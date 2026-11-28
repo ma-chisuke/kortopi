@@ -230,7 +230,13 @@ kortopi はこれらをカタログの上で書き換えと区別できないの
 
 テーブルのストレージを変えない変更は、kortopi は確かめない。
 
-- スナップショットのあとに削除された列は、PostgreSQL のエラー、たとえば `column s.lat does not exist` で読み取りを失敗させる。
+- スナップショットのあと、実行がカタログを読む前に削除された宣言した列は、削除されたテーブルと同じく、カタログを読むときに実行を止める。エラーはその列を挙げる。`another session dropped column "lat" of table geo.postal_codes while the plan read the catalogs` となる。
+- 実行がカタログを読んだあと、テーブルを初めて読むときに変更のロックを待つ間に削除されたり名前を変えられたりした列は、読み取りを失敗させる。エラーは、ほかのセッションがその列を変えたことを伝える。
+
+  ```text
+  kortopi: create the temporary table of table geo.postal_codes: ERROR: column s.lat does not exist (SQLSTATE 42703): another session dropped or renamed a column of table geo.postal_codes after the plan began, which the catalogs that the plan read still show: nothing was changed: run the plan again, and make schema changes before a run of kortopi, not during one
+  ```
+
 - スナップショットのあとに追加された、宣言した列は、スナップショットのテーブルのとおりに、スキーマの適用後に決まるものとして示される（[スキーマの変更を待つテーブルと列](#スキーマの変更を待つテーブルと列)）。`--exit-code` では終了コード 2 になる。
 
 スキーマの変更は kortopi の実行の前にし、実行の間にはしない。
@@ -897,4 +903,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:c8051b82c4bf52eedb6d36acfca57309c21f2b359cbd838e57d7f0debab01c9b -->
+<!-- i18n-source: plan.md sha256:4767ef846ea4895ec06de8d192ad227652aebb46c96b3fe12d67b43bb747726d -->

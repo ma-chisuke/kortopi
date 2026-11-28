@@ -230,7 +230,13 @@ kortopi cannot tell them apart from a rewrite in the catalogs, and stops after t
 
 kortopi does not check what leaves the storage of a table as it is:
 
-- A column dropped after the snapshot makes the read fail with the error of PostgreSQL, such as `column s.lat does not exist`.
+- A declared column dropped after the snapshot and before the run reads the catalogs stops the run as it reads them, as a dropped table does, and the error names the column: `another session dropped column "lat" of table geo.postal_codes while the plan read the catalogs`.
+- A column dropped or renamed after the run read the catalogs, while it waited for the lock of the change at its first read of the table, makes the read fail, and the error says that another session changed the column:
+
+  ```text
+  kortopi: create the temporary table of table geo.postal_codes: ERROR: column s.lat does not exist (SQLSTATE 42703): another session dropped or renamed a column of table geo.postal_codes after the plan began, which the catalogs that the plan read still show: nothing was changed: run the plan again, and make schema changes before a run of kortopi, not during one
+  ```
+
 - A declared column added after the snapshot is shown as known after the schema is applied, as the snapshot holds the table ([Tables and columns that wait for a schema change](#tables-and-columns-that-wait-for-a-schema-change)), and gives status 2 with `--exit-code`.
 
 Make schema changes before a run of kortopi, not during one.

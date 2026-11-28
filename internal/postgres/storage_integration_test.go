@@ -72,6 +72,9 @@ func TestPlanOfATableChangedAfterTheSnapshot(t *testing.T) {
 				// described is true when the change comes after the plan read
 				// the catalogs.
 				described bool
+				// column is true for a change of a column, which leaves the
+				// storage of the table as it is.
+				column bool
 			}{
 				{name: "without a change"},
 				{name: "a column added without a rewrite", change: "ALTER TABLE geo.postal_codes ADD COLUMN k int DEFAULT 7"},
@@ -99,6 +102,26 @@ func TestPlanOfATableChangedAfterTheSnapshot(t *testing.T) {
 						CREATE TABLE geo.postal_codes (LIKE geo.postal_codes_old INCLUDING ALL);
 						INSERT INTO geo.postal_codes SELECT * FROM geo.postal_codes_old`,
 					wantErr: "another session dropped, renamed, or replaced table geo.postal_codes" + after,
+				},
+				{
+					// The functions of the privileges, which read the newest
+					// catalogs, find no such column.
+					name: "a declared column dropped before the plan read the catalogs", change: "ALTER TABLE geo.postal_codes DROP COLUMN lat",
+					wantErr: `another session dropped column "lat" of table geo.postal_codes while the plan read the catalogs: ` +
+						"nothing was changed: run the plan again, and make schema changes before a run of kortopi, not during one",
+				},
+				{
+					// The storage stays, and the catalogs that the plan read
+					// show the column, which the first read of the rows does
+					// not find: as when the plan waits for the lock of the
+					// change at that read.
+					name: "a declared column dropped", change: "ALTER TABLE geo.postal_codes DROP COLUMN lat",
+					wantErr: "create the temporary table of table geo.postal_codes: ERROR: column s.lat does not exist (SQLSTATE 42703): " +
+						"another session dropped or renamed a column of table geo.postal_codes after the plan began, " +
+						"which the catalogs that the plan read still show: " +
+						"nothing was changed: run the plan again, and make schema changes before a run of kortopi, not during one",
+					described: true,
+					column:    true,
 				},
 				{
 					name: "a partition truncated", change: "TRUNCATE geo.regions_1",
@@ -159,7 +182,7 @@ func TestPlanOfATableChangedAfterTheSnapshot(t *testing.T) {
 						return
 					}
 					var changed *storageError
-					if err == nil || err.Error() != tt.wantErr || !errors.As(err, &changed) {
+					if err == nil || err.Error() != tt.wantErr || errors.As(err, &changed) == tt.column {
 						t.Errorf("plan = %v\nwant %s", err, tt.wantErr)
 					}
 				})

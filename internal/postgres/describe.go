@@ -314,6 +314,10 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 			return nil, fmt.Errorf("read the columns of the tables: %w", err)
 		}
 		m := metas[declaration.TableName{Schema: schema, Name: table}]
+		if schemaUsage != nil && deletable != nil && column != nil && (selectable == nil || insertable == nil || updatable == nil) {
+			// The table is there, and its column is gone.
+			return nil, &storageError{cause: fmt.Sprintf("dropped column %q of table %s", *column, m.name), work: s.work(), apply: s.apply, catalogs: true}
+		}
 		if schemaUsage == nil || selectable == nil || insertable == nil || updatable == nil || deletable == nil {
 			return nil, s.droppedError(m.name)
 		}
