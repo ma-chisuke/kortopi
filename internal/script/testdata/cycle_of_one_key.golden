@@ -1,0 +1,16 @@
+-- Written by kortopi from the data directory data, against the database shop.
+-- It is the difference at the moment of the plan: 2 to insert, 0 to update, 0 to delete in 2 tables.
+-- Run the statements in one transaction.
+
+-- These settings make the values below mean what they meant to the plan. SET LOCAL keeps them until the end of the transaction.
+SET LOCAL settings;
+
+-- Tables geo.cities_a and geo.cities_b reference each other through a foreign key that is not deferrable, "cities_near" of geo.cities (for the rows of geo.cities_a and geo.cities_b), and tables geo.cities_a and geo.cities_b have rows to write.
+-- An apply refuses this. Here their statements stand in the order of their names, and when the rows of the tables
+-- need each other in turn, some of them fail on this foreign key whatever the order. Declare this foreign key DEFERRABLE.
+
+-- geo.cities_a: 1 to insert
+INSERT INTO geo.cities_a (10, n10);
+
+-- geo.cities_b: 1 to insert
+INSERT INTO geo.cities_b (20, n20);
