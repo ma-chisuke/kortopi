@@ -1011,6 +1011,15 @@ func TestApplyErrors(t *testing.T) {
 				INSERT INTO app.unp VALUES (1, 'a');
 				CREATE TABLE app.unc (id integer PRIMARY KEY, code text NOT NULL REFERENCES app.unp (code) ON UPDATE SET NULL);
 				INSERT INTO app.unc VALUES (1, 'a');
+				CREATE TABLE app.gu (id integer PRIMARY KEY, a integer NOT NULL, g integer GENERATED ALWAYS AS (a * 10) STORED UNIQUE);
+				INSERT INTO app.gu (id, a) VALUES (1, 1);
+				CREATE DOMAIN app.req_text AS text NOT NULL;
+				CREATE TABLE app.dmp (id integer PRIMARY KEY, code text NOT NULL UNIQUE);
+				INSERT INTO app.dmp VALUES (1, 'a');
+				CREATE TABLE app.dmc (id integer PRIMARY KEY, pcode app.req_text REFERENCES app.dmp (code) ON UPDATE SET NULL);
+				INSERT INTO app.dmc VALUES (1, 'a');
+				CREATE TABLE app.ia (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, code text NOT NULL UNIQUE);
+				INSERT INTO app.ia OVERRIDING SYSTEM VALUE VALUES (1, 'a');
 				CREATE SCHEMA x;
 				CREATE TABLE x.t (id integer PRIMARY KEY);
 				INSERT INTO x.t VALUES (1), (2);
@@ -1268,6 +1277,33 @@ func TestApplyErrors(t *testing.T) {
 					want:  `update table app.unp: null value in column "code" of relation "unc" violates not-null constraint (detail: Failing row contains (1, null).): the update wrote NULL into column "code" of table app.unc, which does not allow it, through an action of a foreign key that references a row to update, ON UPDATE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference`,
 				},
 				{
+					// The insert of id 2 meets the value of row 1, which the
+					// later update changes, through a generated column that
+					// no change of the plan names.
+					name:  "a generated column of a unique key that a later update changes",
+					files: map[string]string{"app/gu.csv": "id,a\n1,2\n2,1\n"},
+					table: csvTable("app", "gu", "id", "a"),
+					want:  `insert into table app.gu: duplicate key value violates unique constraint "gu_g_key" (detail: Key (g)=(10) already exists.) (constraint: gu_g_key): another row already holds the value of a unique key other than the match key: the row may be one that this apply updates later, since an apply inserts before it updates, another declared row, another row whose declared values give generated column "g" the same value, or a row that another transaction wrote after the apply read the table: change the declared values that generated column "g" is computed from, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it`,
+				},
+				{
+					// No column of app.dmp has the domain: the action of the
+					// key wrote NULL into app.dmc, which PostgreSQL does not
+					// name.
+					name:  "a NULL that ON UPDATE SET NULL gives to a domain that is NOT NULL",
+					files: map[string]string{"app/dmp.csv": "id,code\n1,b\n"},
+					table: csvTable("app", "dmp", "id", "code"),
+					want:  `update table app.dmp: domain app.req_text does not allow null values: an action of a foreign key that references a row to update, as ON UPDATE SET NULL, or a trigger, wrote NULL into a column of this domain in another table, or a column of table app.dmp has a domain over this domain, and a row that the update writes holds NULL in it: change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference, or declare a value of the column in every row`,
+				},
+				{
+					// The sequence of an identity column GENERATED ALWAYS is
+					// behind the stored ID.
+					name:  "an identity column GENERATED ALWAYS behind the values of a unique key",
+					files: map[string]string{"app/ia.csv": "code\na\nb\n"},
+					table: csvTable("app", "ia", "code"),
+					key:   []string{"code"},
+					want:  `insert into table app.ia: duplicate key value violates unique constraint "ia_pkey" (detail: Key (id)=(1) already exists.) (constraint: ia_pkey): another row already holds the value of a unique key other than the match key: the row may be another declared row, a stored row that holds the value that the sequence of identity column "id", which is GENERATED ALWAYS, gives, as it does when it is behind the values that the table holds, or a row that another transaction wrote after the apply read the table: move the sequence beyond the values that the table holds, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it`,
+				},
+				{
 					// PostgreSQL 18 names the constraint NOT NULL in the error.
 					name:  "undeclared column without a default",
 					files: map[string]string{"app/nn.csv": "id,v\n1,a\n"},
@@ -1279,9 +1315,7 @@ func TestApplyErrors(t *testing.T) {
 					name:  "undeclared column of a domain that is NOT NULL",
 					files: map[string]string{"app/dom.csv": "id\n1\n"},
 					table: csvTable("app", "dom", "id"),
-					want: `insert into table app.dom: domain app.note_text does not allow null values: column "note" of table app.dom has this domain, ` +
-						"and a row that the insert writes holds NULL in it: declare the column with a value in every row, " +
-						`give it a value in on_insert of [tables."app.dom"] in {dir}kortopi.toml, or give it a default in the schema`,
+					want:  `insert into table app.dom: domain app.note_text does not allow null values: column "note" of table app.dom has this domain, and a row that the insert writes holds NULL in it, or a trigger wrote NULL into a column of this domain in another table: declare the column with a value in every row, give it a value in on_insert of [tables."app.dom"] in {dir}kortopi.toml, or give it a default in the schema, or change the trigger`,
 				},
 			}
 			for _, tt := range tests {

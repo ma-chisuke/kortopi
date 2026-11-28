@@ -39,8 +39,6 @@ type loadedTable struct {
 	updating   bool
 	sync       bool
 	undeclared bool
-	// updated holds the columns that the rows to update of the plan change.
-	updated map[string]bool
 	// tree holds the table and its partitions at every depth, ancestors the
 	// partitioned tables above it, and top the partitioned table at the top,
 	// or the table itself, as Effects read them.
@@ -483,7 +481,10 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 		defer cancel()
 		facts := s.failureFacts(readCtx, lt, verb, isWrite, err)
 		err = s.referencedChange(ctx, lt.writeFailure(failed, isWrite, verb, err, facts), false)
-		if first && ctx.Err() != nil {
+		// The check of the referenced table after a refused reference
+		// stops at an interrupt, as on main, and its advice depends on it,
+		// so such an error stays one of the interrupt.
+		if first && ctx.Err() != nil && !s.checksReference(err) {
 			err = &dialect.FailedBeforeInterruptError{Err: err}
 		}
 		return apply.Count{}, err
@@ -771,23 +772,36 @@ func (lt *loadedTable) domainNullAdvice(err *pgconn.PgError, verb string) string
 	var which, it string
 	switch len(columns) {
 	case 0:
-		which, it = fmt.Sprintf("a column of table %s has this domain, or a domain over it", table), "it"
+		which, it = fmt.Sprintf("a column of table %s has a domain over this domain", table), "it"
 	case 1:
 		which, it = fmt.Sprintf("column %s of table %s has this domain", columns[0], table), "it"
 	default:
 		which, it = fmt.Sprintf("columns %s of table %s have this domain", joinAnd(columns), table), "one of them"
 	}
-	holds := fmt.Sprintf("%s, and a row that the %s writes holds NULL in %s: ", which, verbNoun(verb), it)
-	if verb != "insert into" {
-		// An update writes the declared values alone.
-		return holds + "declare a value of the column in every row"
+	own := fmt.Sprintf("%s, and a row that the %s writes holds NULL in %s", which, verbNoun(verb), it)
+	// An update writes the declared values alone.
+	ownWay := "declare a value of the column in every row"
+	other := "a trigger wrote NULL into a column of this domain in another table"
+	otherWay := "change the trigger"
+	if verb == "insert into" {
+		declare := "declare the column with a value in every row"
+		if len(columns) > 1 {
+			declare = "declare each of them with a value in every row"
+		}
+		ownWay = declare + fmt.Sprintf(", give it a value in on_insert of [tables.%s] in %s, or give it a default in the schema",
+			strconv.Quote(table.String()), lt.settingsFile)
+	} else {
+		other = "an action of a foreign key that references a row to " + strings.TrimSuffix(verb, " from") +
+			", as ON " + strings.ToUpper(strings.TrimSuffix(verb, " from")) + " SET NULL, or a trigger, wrote NULL into a column of this domain in another table"
+		otherWay = "change or remove the rows that reference the rows to " + strings.TrimSuffix(verb, " from") +
+			" first, or declare those rows with the values that they reference"
 	}
-	declare := "declare the column with a value in every row"
-	if len(columns) > 1 {
-		declare = "declare each of them with a value in every row"
+	if len(columns) == 0 {
+		// PostgreSQL names no table in the error of a domain, and no column
+		// of the table has this domain.
+		return other + ", or " + own + ": " + otherWay + ", or " + ownWay
 	}
-	return holds + declare + fmt.Sprintf(", give it a value in on_insert of [tables.%s] in %s, or give it a default in the schema",
-		strconv.Quote(table.String()), lt.settingsFile)
+	return own + ", or " + other + ": " + ownWay + ", or " + otherWay
 }
 
 // joinAnd joins items with commas and a last "and": "a", "a and b", or
@@ -1026,7 +1040,7 @@ func (lt *loadedTable) uniqueAdvice(verb, index string, facts writeFacts) string
 	deferrable := plain && facts.known && !facts.referenced
 	head := "another row already holds the value of a unique key other than the match key: the row may be "
 	if verb == "insert into" {
-		causes := append(lt.laterRows(verb, columns, plain), "another declared row")
+		causes := append(lt.laterRows(verb), "another declared row")
 		ways := []string{"change the declared value"}
 		switch {
 		case !plain:
@@ -1054,7 +1068,7 @@ func (lt *loadedTable) uniqueAdvice(verb, index string, facts writeFacts) string
 		}
 	}
 	ways = append(ways, lt.changeFirst("value"), concurrentWay)
-	return head + joinOr(append(append(causes, lt.laterRows(verb, columns, plain)...), concurrentRow)) + ": " + joinOr(ways)
+	return head + joinOr(append(append(causes, lt.laterRows(verb)...), concurrentRow)) + ": " + joinOr(ways)
 }
 
 // A row that another transaction wrote after the apply read the table is a
@@ -1073,13 +1087,15 @@ const (
 // value when it is a constant, or a value that a stored row holds when it
 // takes it from a sequence that is behind the values of the table.
 func (lt *loadedTable) givenValues(names []string) (causes, ways []string) {
-	var fromOnInsert, generated, defaults []string
+	var fromOnInsert, generated, identities, defaults []string
 	for _, name := range names {
 		switch m, _ := lt.meta.column(name); {
 		case slices.ContainsFunc(lt.c.onInsert, func(c insertColumn) bool { return c.name == name }):
 			fromOnInsert = append(fromOnInsert, name)
 		case m.generated:
 			generated = append(generated, name)
+		case m.identityAlways:
+			identities = append(identities, name)
 		default:
 			defaults = append(defaults, name)
 		}
@@ -1095,6 +1111,12 @@ func (lt *loadedTable) givenValues(names []string) (causes, ways []string) {
 	if len(generated) > 0 {
 		causes = append(causes, "another row whose declared values give generated "+columns(generated)+" the same value")
 		ways = append(ways, "change the declared values that generated "+columns(generated)+" "+plural(int64(len(generated)), "is", "are")+" computed from")
+	}
+	if len(identities) > 0 {
+		// A row cannot give such a column a value of its own.
+		causes = append(causes, "a stored row that holds the value that the sequence of identity "+columns(identities)+", which is GENERATED ALWAYS, gives, "+
+			"as it does when it is behind the values that the table holds")
+		ways = append(ways, "move the sequence beyond the values that the table holds")
 	}
 	if len(defaults) > 0 {
 		causes = append(causes, "a row that holds the value that the default of "+columns(defaults)+", which the declaration does not name, gives: "+
@@ -1125,7 +1147,7 @@ func (lt *loadedTable) exclusionAdvice(verb string, facts writeFacts) string {
 	head := "another row already holds values that conflict with the row under the exclusion constraint: the row may be "
 	if verb == "insert into" {
 		ways := []string{"change the declared values", lt.changeFirst("values") + ", and then declare the new row", concurrentWay}
-		return head + joinOr(append(lt.laterRows(verb, nil, false), "another declared row", concurrentRow)) + ": " + joinOr(ways)
+		return head + joinOr(append(lt.laterRows(verb), "another declared row", concurrentRow)) + ": " + joinOr(ways)
 	}
 	causes := []string{"another declared row whose values conflict with it"}
 	ways := []string{"give the declared rows values that do not conflict"}
@@ -1138,7 +1160,7 @@ func (lt *loadedTable) exclusionAdvice(verb string, facts writeFacts) string {
 		}
 	}
 	ways = append(ways, lt.changeFirst("values"), concurrentWay)
-	return head + joinOr(append(append(causes, lt.laterRows(verb, nil, false)...), concurrentRow)) + ": " + joinOr(ways)
+	return head + joinOr(append(append(causes, lt.laterRows(verb)...), concurrentRow)) + ": " + joinOr(ways)
 }
 
 // rowByRow says why an update fails on rows that swap their values of what,
@@ -1154,18 +1176,15 @@ func (lt *loadedTable) rowByRow(facts writeFacts, what string) string {
 
 // laterRows names the rows besides the declared rows of the write verb that
 // can hold a value that it writes, as far as the plan shows them: those that
-// a later update of the apply changes, when the plan has rows to update that
-// change one of columns, the columns of the key, or any when known is false;
-// and those that the declaration lacks, which mode sync deletes later and
-// the other modes leave in place, when the plan has such rows, or could not
-// count them.
-func (lt *loadedTable) laterRows(verb string, columns []string, known bool) []string {
+// a later update of the apply changes, when the plan has rows to update, and
+// those that the declaration lacks, which mode sync deletes later and the
+// other modes leave in place, when the plan has such rows, or could not
+// count them. Any update can change a value of a key, also of a column that
+// it does not write: a generated column, a trigger, or ON UPDATE CASCADE
+// does.
+func (lt *loadedTable) laterRows(verb string) []string {
 	var rows []string
-	updates := lt.updates > 0
-	if known {
-		updates = slices.ContainsFunc(columns, func(name string) bool { return lt.updated[name] })
-	}
-	if verb == "insert into" && updates {
+	if verb == "insert into" && lt.updates > 0 {
 		rows = append(rows, "one that this apply updates later, since an apply inserts before it updates")
 	}
 	switch {

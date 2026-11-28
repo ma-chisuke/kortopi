@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -429,27 +430,38 @@ func TestWriteFailureOfADomain(t *testing.T) {
 		{
 			name: "one column", verb: "insert into", err: domainErr("s", "note_text"), columns: all[:7],
 			want: `insert into table s.t: domain s.note_text does not allow null values: column "note" of table s.t has this domain, ` +
-				"and a row that the insert writes holds NULL in it: declare the column with a value in every row, " +
-				`give it a value in on_insert of [tables."s.t"] in d2/kortopi.toml, or give it a default in the schema`,
+				"and a row that the insert writes holds NULL in it, or a trigger wrote NULL into a column of this domain in another table: declare the column with a value in every row, " +
+				`give it a value in on_insert of [tables."s.t"] in d2/kortopi.toml, or give it a default in the schema, or change the trigger`,
 		},
 		{
 			name: "two columns", verb: "insert into", err: domainErr("s", "note_text"),
 			want: `insert into table s.t: domain s.note_text does not allow null values: columns "note" and "memo" of table s.t have this domain, ` +
-				"and a row that the insert writes holds NULL in one of them: declare each of them with a value in every row, " +
-				`give it a value in on_insert of [tables."s.t"] in d2/kortopi.toml, or give it a default in the schema`,
+				"and a row that the insert writes holds NULL in one of them, or a trigger wrote NULL into a column of this domain in another table: declare each of them with a value in every row, " +
+				`give it a value in on_insert of [tables."s.t"] in d2/kortopi.toml, or give it a default in the schema, or change the trigger`,
 		},
 		{
 			// A column of a domain over the domain of the error.
 			name: "no column", verb: "insert into", err: domainErr("s", "base_text"),
-			want: `insert into table s.t: domain s.base_text does not allow null values: a column of table s.t has this domain, or a domain over it, ` +
-				"and a row that the insert writes holds NULL in it: declare the column with a value in every row, " +
-				`give it a value in on_insert of [tables."s.t"] in d2/kortopi.toml, or give it a default in the schema`,
+			want: `insert into table s.t: domain s.base_text does not allow null values: a trigger wrote NULL into a column of this domain in another table, ` +
+				"or a column of table s.t has a domain over this domain, and a row that the insert writes holds NULL in it: change the trigger, " +
+				`or declare the column with a value in every row, give it a value in on_insert of [tables."s.t"] in d2/kortopi.toml, or give it a default in the schema`,
 		},
 		{
-			// An update writes only declared values.
+			// An update writes only declared values, and an action of a
+			// foreign key can write NULL into another table, which
+			// PostgreSQL does not name.
 			name: "update", verb: "update", err: domainErr("s", "note_text"), columns: all[:7],
 			want: `update table s.t: domain s.note_text does not allow null values: column "note" of table s.t has this domain, ` +
-				"and a row that the update writes holds NULL in it: declare a value of the column in every row",
+				"and a row that the update writes holds NULL in it, or an action of a foreign key that references a row to update, as ON UPDATE SET NULL, or a trigger, wrote NULL into a column of this domain in another table: " +
+				"declare a value of the column in every row, or change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference",
+		},
+		{
+			// No column of the table has the domain: an action of a foreign
+			// key comes first.
+			name: "update, no column", verb: "update", err: domainErr("s", "base_text"),
+			want: `update table s.t: domain s.base_text does not allow null values: an action of a foreign key that references a row to update, as ON UPDATE SET NULL, or a trigger, wrote NULL into a column of this domain in another table, ` +
+				"or a column of table s.t has a domain over this domain, and a row that the update writes holds NULL in it: " +
+				"change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference, or declare a value of the column in every row",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -497,9 +509,8 @@ func TestWriteFailureOfACheck(t *testing.T) {
 // The advice of a unique key or an exclusion constraint names the causes
 // that the plan and the catalogs leave, and the ways out that the kind of
 // the key and the mode allow: an insert runs before the updates and the
-// deletions, the rows to update that change a column of the key, the rows
-// to delete, and the stored rows that the declaration lacks, are those that
-// the plan counted, mode sync deletes with --allow-delete and the other
+// deletions, the rows to update, the rows to delete, and the stored rows
+// that the declaration lacks, are those that the plan counted, mode sync deletes with --allow-delete and the other
 // modes delete nothing, and an update checks a constraint that is not
 // DEFERRABLE row by row, so that rows cannot swap their values. Rows match
 // by a unique key whose columns are declared and NOT NULL, of an index that
@@ -515,7 +526,7 @@ func TestUniqueAndExclusionAdvice(t *testing.T) {
 	// that is NOT NULL, and t_tag_key, t_ident_key, and t_gen_key columns
 	// that the declaration does not name, of on_insert, of a default, and
 	// generated; t_expr_key is set aside, as an index of an expression is.
-	meta.keyIndexes = map[string][]string{"t_name_key": {"name"}, "t_slug_key": {"slug"}, "t_tag_key": {"tag"}, "t_ident_key": {"ident"}, "t_gen_key": {"gen"}}
+	meta.keyIndexes = map[string][]string{"t_name_key": {"name"}, "t_slug_key": {"slug"}, "t_tag_key": {"tag"}, "t_ident_key": {"ident"}, "t_gen_key": {"gen"}, "t_x_key": {"x"}}
 	c := &comparison{
 		key: []column{{name: "id", eq: op}}, compare: []column{{name: "name", eq: op}, {name: "slug", eq: op}},
 		onInsert: []insertColumn{{name: "tag", literal: "'x'"}},
@@ -524,10 +535,10 @@ func TestUniqueAndExclusionAdvice(t *testing.T) {
 		lt.meta, lt.c, lt.settingsFile = meta, c, "data/kortopi.toml"
 		return &lt
 	}
-	sync := table(loadedTable{updating: true, sync: true, updates: 1, deletes: 1, updated: map[string]bool{"slug": true}})
-	syncOther := table(loadedTable{updating: true, sync: true, updates: 1, updated: map[string]bool{"name": true}})
+	sync := table(loadedTable{updating: true, sync: true, updates: 1, deletes: 1})
+	syncUpdates := table(loadedTable{updating: true, sync: true, updates: 1})
 	syncNone := table(loadedTable{updating: true, sync: true})
-	upsert := table(loadedTable{updating: true, updates: 1, undeclared: true, updated: map[string]bool{"name": true}})
+	upsert := table(loadedTable{updating: true, updates: 1, undeclared: true})
 	upsertNone := table(loadedTable{updating: true})
 	insert := table(loadedTable{undeclared: true})
 	plain := writeFacts{known: true}
@@ -559,8 +570,10 @@ func TestUniqueAndExclusionAdvice(t *testing.T) {
 				"change the declared value, match the rows by that key, " + changeSync + ", and then declare the new row, or " + again,
 		},
 		{
-			name: "insert, sync, updates that change no column of the key", lt: syncOther, code: uniqueViolation, index: "t_slug_key", verb: "insert into", facts: plain,
-			want: unique + "another declared row or " + another + ": " +
+			// Any update can change a value of the key, also through a
+			// generated column, a trigger, or ON UPDATE CASCADE.
+			name: "insert, sync, rows to update and none to delete", lt: syncUpdates, code: uniqueViolation, index: "t_slug_key", verb: "insert into", facts: plain,
+			want: unique + updateLater + "another declared row, or " + another + ": " +
 				"change the declared value, match the rows by that key, " + changeSync + ", and then declare the new row, or " + again,
 		},
 		{
@@ -586,12 +599,19 @@ func TestUniqueAndExclusionAdvice(t *testing.T) {
 				"and then declare the new row, or " + again,
 		},
 		{
-			name: "insert, a default or a sequence", lt: syncNone, code: uniqueViolation, index: "t_ident_key", verb: "insert into", facts: plain,
-			want: unique + `another declared row, a row that holds the value that the default of column "ident", which the declaration does not name, gives: ` +
+			name: "insert, a default or a sequence", lt: syncNone, code: uniqueViolation, index: "t_x_key", verb: "insert into", facts: plain,
+			want: unique + `another declared row, a row that holds the value that the default of column "x", which the declaration does not name, gives: ` +
 				"another row to insert, when the default gives every row the same value, or a stored row, when it takes the value from a sequence " +
 				"that is behind the values that the table holds, or " + another + ": " +
-				`declare column "ident" with a value of its own in each row, or move the sequence beyond the values that the table holds, ` +
+				`declare column "x" with a value of its own in each row, or move the sequence beyond the values that the table holds, ` +
 				changeSync + ", and then declare the new row, or " + again,
+		},
+		{
+			// A row cannot give an identity column GENERATED ALWAYS a value.
+			name: "insert, an identity column GENERATED ALWAYS", lt: syncNone, code: uniqueViolation, index: "t_ident_key", verb: "insert into", facts: plain,
+			want: unique + `another declared row, a stored row that holds the value that the sequence of identity column "ident", which is GENERATED ALWAYS, gives, ` +
+				"as it does when it is behind the values that the table holds, or " + another + ": " +
+				"move the sequence beyond the values that the table holds, " + changeSync + ", and then declare the new row, or " + again,
 		},
 		{
 			name: "insert, a generated column", lt: syncNone, code: uniqueViolation, index: "t_gen_key", verb: "insert into", facts: plain,
@@ -868,5 +888,22 @@ func TestWriteFailureOfAWrittenNull(t *testing.T) {
 	own := &pgconn.PgError{Code: notNullViolation, SchemaName: "s", TableName: "t", ColumnName: "name"}
 	if got := lt.advice(own, "insert into", writeFacts{known: true}); got != `column "name" gets no value: declare the column, or give it a default` {
 		t.Errorf("advice of a column of the table = %s", got)
+	}
+}
+
+// The error of a reference that a foreign key refused, whose referenced
+// table the check after the failure reads, is one whose advice depends on
+// that check: after an interrupt, the apply reports the interrupt, as main
+// does, and not the error (write).
+func TestChecksReference(t *testing.T) {
+	s := &Session{references: map[constraintKey]readTable{{schema: "s", table: "r", name: "r_t_fkey"}: {}}}
+	refused := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: foreignKeyViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey"}}
+	if !s.checksReference(refused) || !s.checksReference(fmt.Errorf("wrapped: %w", refused)) {
+		t.Error("checksReference(a reference that the check reads) = false")
+	}
+	other := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: foreignKeyViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_u_fkey"}}
+	unique := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: uniqueViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey"}}
+	if s.checksReference(other) || s.checksReference(unique) || s.checksReference(errors.New("conn closed")) {
+		t.Error("checksReference(another error) = true")
 	}
 }

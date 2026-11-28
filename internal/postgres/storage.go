@@ -362,6 +362,17 @@ func (s *Session) referencedChange(ctx context.Context, err error, ended bool) e
 	return &referenceError{cause: cause, key: we.err.ConstraintName, table: table, referenced: ref.name, err: we}
 }
 
+// checksReference reports whether err is the error of a write that a
+// foreign key refused, whose referenced table referencedChange checks.
+func (s *Session) checksReference(err error) bool {
+	var we *writeError
+	if !errors.As(err, &we) || we.err.Code != foreignKeyViolation {
+		return false
+	}
+	_, ok := s.references[constraintKey{schema: we.err.SchemaName, table: we.err.TableName, name: we.err.ConstraintName}]
+	return ok
+}
+
 // referencedStorageChange says what another session did to table ref, which
 // a foreign key references, after the snapshot (storageChange), or returns
 // nothing when the table is as the snapshot shows it, or when the session
