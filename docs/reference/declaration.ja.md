@@ -121,11 +121,13 @@ kortopi: data/facility/room_types.csv:3: column "capacity": invalid input syntax
 ```
 
 行の番号はファイルの行であり、改行を含む引用符付きの値のあとでもずれない。
-どの行も原因でないエラーは、それが来たときに読み込みが着いていた行ではなく、テーブルを挙げる。`statement_timeout` による読み込みの終わり、サーバーのディスクがいっぱいになったとき、切れた接続などである。
+行のどの値も原因でないエラーは、それが来たときに読み込みが着いていた行ではなく、テーブルを挙げる。`statement_timeout` や `transaction_timeout` による読み込みの終わり、サーバーのディスクがいっぱいになったとき、切れた接続などである。
 
 ```text
 kortopi: data/m/item.csv: load the rows of table m.item: canceling statement due to statement timeout: the statement was cancelled, by statement_timeout or by another session, often while it waited for a lock that another session holds: nothing was changed: run the plan again once that session has released the lock, or allow the statement more time
 ```
+
+値が原因になりうるエラーは、行と列を挙げる。内部エラーもそうであり、拡張の型の入力関数は、拒む値にそれを出す。
 
 ## SQL ファイル
 
@@ -581,4 +583,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:08f3d9b896f83588ddadbc0990801c7685d2f32bc6ca2b757f1e65a40a51f1c5 -->
+<!-- i18n-source: declaration.md sha256:5cb0e51cc8daaa7148480620a67ea7f8a4533e325139f9354b9cc89b7137e948 -->

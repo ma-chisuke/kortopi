@@ -563,11 +563,23 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
   続けて、apply が手前に残した各シーケンスについて、コミットされた場合に要る進め方を注記で伝える。`note: if the commit was made, sequence ...` の形である。
 
 - コミットのあと、apply が列の値より手前に残したシーケンスと、位置の分からないシーケンスごとに、標準出力の行のあとで標準エラー出力に注記を出す。`note: sequence ...` の形で、シーケンスの位置・理由・すべきことを伝える（[シーケンス](#シーケンス)）。
-- 実行中にサーバーが送る警告は、届くたびに標準エラー出力への注記になる。トリガーが `RAISE WARNING` で送るものなどであり、`note: the server warned: ...` の形で、その詳細とヒントも示す。コミットの警告は、コミットの結果が分かるまで待ち、なされたコミットの注記はそう伝える。
-  同期スタンバイを待つコミットを、ほかのセッションが `pg_cancel_backend` などで待たせるのをやめさせると、コミットはサーバーでなされ、apply は 0 で終わる。しかしスタンバイは変更を持たないかもしれない。メッセージが英語のサーバーでは、注記は確かめることを伝える。
+- 実行中にサーバーが送る警告は、届くたびに標準エラー出力への注記になる。トリガーが `RAISE WARNING` で送るものなどであり、`note: the server warned: ...` の形で、その詳細とヒントも示す。
+  実行は、警告の文面を一度だけ示し、異なる警告を最初の10件まで示す。そのときは最後の注記が、サーバーがあと何件送ったかを伝える。
+  `note: the server sent 16 more warnings, which kortopi did not show: 10 that repeated a warning above, and 6 after the first 10 different ones` となる。
+  コミットの警告は、コミットの結果が分かるまで待ち、なされたコミットの注記はそう伝える。その注記は、コミットの間に来た割り込みの行のあとに出る。
+- コミットの同期スタンバイの待ちが、スタンバイがコミットを確かめる前に終わると、サーバーはコミットをなしたうえで警告する。kortopi はこの警告を、送った PostgreSQL の関数で見分け、必ず示す。サーバーは、どの言語でもその関数の名前を送る。
+  ほかのセッションが `pg_cancel_backend` などで待ちをやめさせると、サーバーはコミットに答え、apply は 0 で終わる。しかしスタンバイは変更を持たないかもしれず、注記は確かめることを伝える。
 
   ```text
   note: the commit was made, and the server warned during it: canceling wait for synchronous replication due to user request (detail: The transaction has already committed locally, but might not have been replicated to the standby.): the changes may not be on a synchronous standby yet: check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there
+  ```
+
+  待ちの間に、ほかのセッションが `pg_terminate_backend` などでセッションを終わらせることもある。サーバーが高速シャットダウンすることもある。そのときは、警告のあと、コミットへの答えなしに接続が閉じる。
+  エラーは、変更がサーバーにあることと、スタンバイがそれを持たないかもしれないことを伝える。後者は `kortopi plan` が示さない。apply は、結果が分からないコミットと同じく 1 で終わる。
+
+  ```text
+  note: the server warned: canceling the wait for synchronous replication and terminating connection due to administrator command (detail: The transaction has already committed locally, but might not have been replicated to the standby.)
+  kortopi: commit the apply: the server warned during the commit that the transaction had committed on it, and no answer to the commit came after the warning, so the changes are on that server, as a plan of it shows, but its synchronous standbys may not have them, which a plan does not show: check the standbys that synchronous_standby_names names, as pg_stat_replication on that server shows them, before you rely on the changes there (cause: conn closed)
   ```
 
 ## apply に割り込む
@@ -1091,4 +1103,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:2d590b4b0925db3617f9e7fe2e3bb3d4107cd2bc3735228bd8a653b0a7013a66 -->
+<!-- i18n-source: apply.md sha256:3522ea729338533fdda96de6b0e2bbce0251bfbde56a0b76e958a43cd80cf868 -->

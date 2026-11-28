@@ -107,11 +107,19 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 
 - The driver makes an attempt for each address of each host, and with `sslmode` `prefer`, the default, tries TLS first and then a host without it. When the settings allow an attempt without TLS, a refusal of TLS is left out if a later attempt to the same host failed for another reason, because that attempt gives the cause. With `sslmode` `require`, every refusal of TLS stays. An attempt that repeats an earlier one is left out.
 - When the server refuses the password and no password was given, in `PGPASSWORD`, in the password file, or in the service, the line of that attempt ends with `: no password was given: give it in PGPASSWORD, or in the password file, ~/.pgpass or the file that PGPASSFILE names`. The server answers a missing password and a wrong one alike, so without that ending, the password was given and is wrong, or the user cannot log in with it.
-- An attempt that `PGCONNECT_TIMEOUT` ended, whose error the driver gives as a deadline that passed, says so, with the time:
+- An attempt that the connect timeout ended, whose error the driver gives as a deadline that passed, says so, with the time, the setting that gave it, and what to check.
+  Without a service, the setting is `PGCONNECT_TIMEOUT`. With the service that `PGSERVICE` names, which wins over the environment, it is `connect_timeout` of the service, or either of the two when `PGCONNECT_TIMEOUT` holds the same time.
+  An attempt that did not reach the server, a `dial error`, says to check the server, the host and the port, and the network:
 
   ```text
   kortopi: cannot connect to database "app" as user "planner":
-  kortopi:   192.0.2.1:5432 (192.0.2.1): dial error: timeout: context deadline exceeded: the attempt did not end within 3s, the time that PGCONNECT_TIMEOUT, or connect_timeout of the service, allows: check that the server runs at this host and port, and that the network lets kortopi reach it, or allow more time with PGCONNECT_TIMEOUT
+  kortopi:   192.0.2.1:5432 (192.0.2.1): dial error: timeout: context deadline exceeded: the attempt to reach the server did not end within 3s, the time that PGCONNECT_TIMEOUT allows: check that the server runs at this host and port, and that the network lets kortopi reach it, or allow more time with PGCONNECT_TIMEOUT
+  ```
+
+  An attempt that reached the server and did not see the session start, as one that ends with `failed to receive message`, says instead:
+
+  ```text
+  a connection was made, but the server did not finish the start of the session within 3s, the time that PGCONNECT_TIMEOUT allows: check that this host and port are those of the server, that the server, or a connection pooler in front of it, is not too busy to take a new connection, and that its authentication answers, or allow more time with PGCONNECT_TIMEOUT
   ```
 
 ### Connection settings
@@ -236,12 +244,14 @@ kortopi cannot tell them apart from a rewrite in the catalogs, and stops after t
 
 kortopi does not check what leaves the storage of a table as it is:
 
-- A declared column dropped after the snapshot and before the run reads the catalogs stops the run as it reads them, as a dropped table does, and the error names the column: `another session dropped column "lat" of table geo.postal_codes while the plan read the catalogs`.
-- A column dropped or renamed after the run read the catalogs, while it waited for the lock of the change at its first read of the table, makes the read fail, and the error says that another session changed the column:
+- A column of a declared table, declared or not, dropped after the snapshot and before the run reads the catalogs stops the run as it reads them, as a dropped table does, and the error names the column: `another session dropped column "lat" of table geo.postal_codes while the plan read the catalogs`.
+- A column that the run reads, a declared column of a plan or an apply, or a column that an export writes, dropped or renamed after the run read the catalogs, while the run waited for the lock of the change at its first read of the table, makes the read fail. The error says that another session changed the column:
 
   ```text
   kortopi: create the temporary table of table geo.postal_codes: ERROR: column s.lat does not exist (SQLSTATE 42703): another session dropped or renamed a column of table geo.postal_codes after the plan began, which the catalogs that the plan read still show: nothing was changed: run the plan again, and make schema changes before a run of kortopi, not during one
   ```
+
+  When the check after that read finds that another session replaced the table, its error says so in the place of the column, since the new table may lack it. A column that the run does not read, dropped after the run read the catalogs, changes nothing.
 
 - A declared column added after the snapshot is shown as known after the schema is applied, as the snapshot holds the table ([Tables and columns that wait for a schema change](#tables-and-columns-that-wait-for-a-schema-change)), and gives status 2 with `--exit-code`.
 
