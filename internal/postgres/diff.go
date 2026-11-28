@@ -479,7 +479,8 @@ func (s *Session) savepoint(ctx context.Context, keep bool, f func(tx pgx.Tx) er
 // show, which the run read in its snapshot, without a lock on the table. A
 // column that another session dropped or renamed after the snapshot is gone
 // from the newest catalogs, which the statement reads: it leaves the storage
-// of the table as it is (ADR-0047), and the statement fails on the name.
+// of the table as it is (ADR-0047), and the statement fails on the name
+// (columnChange).
 func (s *Session) create(ctx context.Context, tx pgx.Tx, table declaration.Table, sql string) error {
 	if _, err := tx.Exec(ctx, sql); err != nil {
 		var pgErr *pgconn.PgError
@@ -487,24 +488,10 @@ func (s *Session) create(ctx context.Context, tx pgx.Tx, table declaration.Table
 			// read_only_sql_transaction: checkTemporary did not see it coming.
 			return s.temporaryError("the transaction is read-only")
 		}
-		if errors.As(err, &pgErr) && pgErr.Code == undefinedColumn {
-			unchanged := ": nothing was changed"
-			if s.apply {
-				// The last line of a failed apply says so.
-				unchanged = ""
-			}
-			return fmt.Errorf("create the temporary table of table %s: %w: another session dropped or renamed a column of table %s after the %s began, "+
-				"which the catalogs that the %s read still show%s: run the %s again, and make schema changes before a run of kortopi, not during one",
-				table.Name, err, table.Name, s.work(), s.work(), unchanged, s.work())
-		}
-		return fmt.Errorf("create the temporary table of table %s: %w", table.Name, err)
+		return s.columnChange(table.Name, fmt.Errorf("create the temporary table of table %s: %w", table.Name, err))
 	}
 	return nil
 }
-
-// undefinedColumn is the SQLSTATE of PostgreSQL for a column that does not
-// exist.
-const undefinedColumn = "42703"
 
 // load loads the declared rows of table into the temporary table temp, and
 // returns the number of rows.

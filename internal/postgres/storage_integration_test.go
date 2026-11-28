@@ -66,7 +66,9 @@ func TestPlanOfATableChangedAfterTheSnapshot(t *testing.T) {
 			after := " after the plan began, so what the plan read from the table may not be what it holds: " +
 				"nothing was changed: run the plan again, and make schema changes before a run of kortopi, not during one"
 			for _, tt := range []struct {
-				name    string
+				name string
+				// setup runs before the session begins.
+				setup   string
 				change  string
 				wantErr string
 				// described is true when the change comes after the plan read
@@ -124,6 +126,30 @@ func TestPlanOfATableChangedAfterTheSnapshot(t *testing.T) {
 					column:    true,
 				},
 				{
+					// The functions of the privileges read every column of
+					// the table.
+					name: "a column that is not declared dropped before the plan read the catalogs", setup: "ALTER TABLE geo.postal_codes ADD COLUMN note text",
+					change: "ALTER TABLE geo.postal_codes DROP COLUMN note",
+					wantErr: `another session dropped column "note" of table geo.postal_codes while the plan read the catalogs: ` +
+						"nothing was changed: run the plan again, and make schema changes before a run of kortopi, not during one",
+				},
+				{
+					// The plan reads the declared columns alone.
+					name: "a column that is not declared dropped", setup: "ALTER TABLE geo.postal_codes ADD COLUMN note text",
+					change: "ALTER TABLE geo.postal_codes DROP COLUMN note", described: true,
+				},
+				{
+					// The table that the name names now lacks a declared
+					// column: the error names the new table, and not a column.
+					name: "a table replaced with one that lacks a declared column",
+					change: `DROP TABLE geo.postal_codes;
+						CREATE TABLE geo.postal_codes (code text PRIMARY KEY, town text NOT NULL)`,
+					wantErr: "create the temporary table of table geo.postal_codes: ERROR: column s.lat does not exist (SQLSTATE 42703), " +
+						"and another session dropped, renamed, or replaced table geo.postal_codes after the plan began, so the failure may come from that change: " +
+						"nothing was changed: run the plan again, and make schema changes before a run of kortopi, not during one",
+					described: true,
+				},
+				{
 					name: "a partition truncated", change: "TRUNCATE geo.regions_1",
 					wantErr: "another session rewrote or truncated partition geo.regions_1 of table geo.regions" + after,
 				},
@@ -143,6 +169,9 @@ func TestPlanOfATableChangedAfterTheSnapshot(t *testing.T) {
 				t.Run(tt.name, func(t *testing.T) {
 					db := database(t, srv)
 					db.Exec(t, storageSchema)
+					if tt.setup != "" {
+						db.Exec(t, tt.setup)
+					}
 					dir := writeFiles(t, storageFiles)
 					decl, err := declaration.Load(dir, Parser{})
 					if err != nil {
@@ -173,6 +202,9 @@ func TestPlanOfATableChangedAfterTheSnapshot(t *testing.T) {
 					if tt.wantErr == "" {
 						if err != nil {
 							t.Fatalf("plan: %v", err)
+						}
+						if p == nil {
+							return
 						}
 						for _, table := range p.Tables {
 							if d := table.Diff; len(d.Inserts)+len(d.Updates)+len(d.Deletes) > 0 {
@@ -248,6 +280,34 @@ func TestApplyAndExportOfATableRewrittenAfterTheSnapshot(t *testing.T) {
 					t.Errorf("export = %v\nwant %s", err, want)
 				}
 			})
+
+			// A column dropped after the export read the catalogs, as while
+			// the export waits for the lock of the change at its read, in
+			// each format.
+			for name, format := range map[string]declaration.Format{"CSV": declaration.CSV, "SQL": declaration.SQL} {
+				t.Run("export of a column dropped, "+name, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, storageSchema)
+					s, err := ConnectConfig(t.Context(), db.Config, Options{Export: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = s.Close(context.Background()) })
+					table := declaration.TableName{Schema: "geo", Name: "postal_codes"}
+					if _, err := s.Describe(t.Context(), []declaration.TableName{table}); err != nil {
+						t.Fatal(err)
+					}
+					db.Exec(t, "ALTER TABLE geo.postal_codes DROP COLUMN lat")
+					var out bytes.Buffer
+					_, err = s.Write(t.Context(), &out, export.Request{Table: table, Format: format, Columns: []string{"code", "town", "lat"}, OrderBy: []string{"code"}})
+					want := `read the rows of table geo.postal_codes: ERROR: column "lat" does not exist (SQLSTATE 42703): ` +
+						"another session dropped or renamed a column of table geo.postal_codes after the export began, which the catalogs that the export read still show: " +
+						"nothing was changed: run the export again, and make schema changes before a run of kortopi, not during one"
+					if err == nil || err.Error() != want {
+						t.Errorf("export = %v\nwant %s", err, want)
+					}
+				})
+			}
 		})
 	}
 }
