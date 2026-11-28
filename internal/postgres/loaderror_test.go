@@ -3,7 +3,9 @@ package postgres
 import (
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -144,6 +146,88 @@ func TestCSVErrorFieldCount(t *testing.T) {
 		err := s.csvError(tt.table, &pgconn.PgError{Code: badCopyFileFormat, Message: tt.message, Where: tt.where})
 		if err.Error() != tt.want {
 			t.Errorf("csvError(%q) =\n%s\nwant\n%s", tt.message, err, tt.want)
+		}
+	}
+}
+
+// A value that its type rejects gets a hint where the file can tell more: an
+// enum may lack a value that a schema change adds, and in a CSV file, "" is
+// the empty string, which only a type of text takes, while a field with
+// nothing in it is NULL.
+func TestCSVErrorValueHints(t *testing.T) {
+	s := &Session{dir: "data"}
+	file := filepath.Join("data", "s", "t.csv")
+	table := declaration.Table{Name: declaration.TableName{Schema: "s", Name: "t"}, Format: declaration.CSV, File: "s/t.csv", Columns: []string{"id", "n"}}
+	tests := []struct {
+		code, message, want string
+	}{
+		{
+			"22P02", `invalid input value for enum s.mood: "happy"`,
+			file + `:2: column "n": invalid input value for enum s.mood: "happy" ` +
+				"(hint: if the schema change adds the value to the enum, apply the schema first, or correct the value)",
+		},
+		{
+			"22P02", `invalid input syntax for type numeric: ""`,
+			file + `:2: column "n": invalid input syntax for type numeric: "" ` +
+				`(hint: "" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: ` +
+				"leave the field empty for NULL, or write a value)",
+		},
+		{
+			"22007", `invalid input syntax for type date: ""`,
+			file + `:2: column "n": invalid input syntax for type date: "" ` +
+				`(hint: "" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: ` +
+				"leave the field empty for NULL, or write a value)",
+		},
+		{
+			"22P02", `invalid input value for enum s.mood: ""`,
+			file + `:2: column "n": invalid input value for enum s.mood: "" ` +
+				`(hint: "" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: ` +
+				"leave the field empty for NULL, or write a value)",
+		},
+		{"22P02", `invalid input syntax for type integer: "abc"`, file + `:2: column "n": invalid input syntax for type integer: "abc"`},
+	}
+	for _, tt := range tests {
+		err := s.csvError(table, &pgconn.PgError{Code: tt.code, Message: tt.message, Where: `COPY kortopi_1, line 2, column n: ""`})
+		if err.Error() != tt.want {
+			t.Errorf("csvError(%q) =\n%s\nwant\n%s", tt.message, err, tt.want)
+		}
+	}
+	ins := declaration.Insert{SQL: "INSERT INTO s.t (a) VALUES ('')", Line: 3, TableStart: 12, TableEnd: 15}
+	for message, want := range map[string]string{
+		`invalid input value for enum s.mood: "happy"`: `data.sql:3: invalid input value for enum s.mood: "happy" ` +
+			"(hint: if the schema change adds the value to the enum, apply the schema first, or correct the value)",
+		`invalid input syntax for type integer: ""`: `data.sql:3: invalid input syntax for type integer: "" ` +
+			"(hint: '' is the empty string, which the type does not take: write NULL for NULL, or write a value)",
+	} {
+		if err := sqlError("data.sql", ins, "pg_temp.x", &pgconn.PgError{Code: "22P02", Message: message}); err.Error() != want {
+			t.Errorf("sqlError(%q) =\n%s\nwant\n%s", message, err, want)
+		}
+	}
+}
+
+// A row with no field at all is an empty line, which COPY reads as a row,
+// and the hint says so.
+func TestCSVErrorEmptyLine(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "s"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "s", "t.csv"), []byte("id,n,m\n1,2,3\n\n4\r\n\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Session{dir: dir}
+	file := filepath.Join(dir, "s", "t.csv")
+	table := declaration.Table{Name: declaration.TableName{Schema: "s", Name: "t"}, Format: declaration.CSV, File: "s/t.csv", Columns: []string{"id", "n", "m"}}
+	for line, want := range map[int]string{
+		3: file + `:3: missing data for column "n" (hint: the line is empty, and COPY reads an empty line as a row: remove the line)`,
+		5: file + `:5: missing data for column "n" (hint: the line is empty, and COPY reads an empty line as a row: remove the line)`,
+		4: file + `:4: missing data for column "n" (hint: the row has fewer fields than the header, which names 3 columns: ` +
+			"give the row a field for every column, an empty one for NULL)",
+	} {
+		where := "COPY kortopi_1, line " + strconv.Itoa(line) + `: ""`
+		err := s.csvError(table, &pgconn.PgError{Code: badCopyFileFormat, Message: `missing data for column "n"`, Where: where})
+		if err.Error() != want {
+			t.Errorf("csvError of line %d =\n%s\nwant\n%s", line, err, want)
 		}
 	}
 }

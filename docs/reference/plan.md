@@ -475,6 +475,8 @@ Known after the schema is applied: 1 table, 1 column.
   kortopi: data/seed.sql:2: type "facility.level" does not exist (hint: if the schema change adds the type, apply the schema first, or remove the cast)
   ```
 
+  A cast without the schema of a type that another schema has gets a hint that names that schema instead ([Declaration files](declaration.md#values)).
+
 A name that differs from a name of the database only in white space or case does not wait: it is a mistake, and the plan stops ([Declaration files](declaration.md#a-name-in-another-case)).
 Any other misspelled table or column name, such as `sortorder` for `sort_order`, looks the same as one that waits for a schema change, so read these lines in a review.
 

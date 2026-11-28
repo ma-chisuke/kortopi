@@ -104,6 +104,13 @@ Each following line is one row, in the CSV format of PostgreSQL's COPY:
 A spreadsheet saved as CSV writes an empty cell as nothing, so an empty cell is NULL.
 Write `""` where a column needs the empty string.
 
+A spreadsheet that writes every field in quotes writes an empty cell as `""`, the empty string.
+A column of text takes it, and a plan shows a stored NULL there as the change `NULL -> ""`; a column of another type rejects it, and the error says how to write NULL:
+
+```text
+kortopi: data/facility/room_types.csv:2: column "capacity": invalid input syntax for type integer: "" (hint: "" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: leave the field empty for NULL, or write a value)
+```
+
 ### Values and encoding
 
 Write each value as PostgreSQL reads it for the type of its column: `2026-11-19` for a date, `true` or `t` for a boolean, `"{1,2,3}"` for an array, and `"{""a"": 1}"` for a JSON document.
@@ -121,6 +128,11 @@ kortopi: data/facility/room_types.csv:3: column "capacity": invalid input syntax
 ```
 
 The line is the line of the file, also after a quoted value that holds a line break.
+A value that an enum does not have gets a hint, because the schema change of the pull request may add it:
+
+```text
+kortopi: data/facility/rooms.csv:2: column "mood": invalid input value for enum facility.mood: "happy" (hint: if the schema change adds the value to the enum, apply the schema first, or correct the value)
+```
 
 ## SQL files
 
@@ -172,6 +184,11 @@ Without a cast, PostgreSQL reads a constant as the type of its column, so a cast
 A cast to a type outside `pg_catalog` names the schema of the type, as `pg_dump` writes it: `'ok'::facility.mood` works, and `'ok'::mood` does not.
 Built-in types such as `text`, `integer`, `date`, and `numeric(10,2)` need no schema.
 kortopi reads the files with the search path set to `pg_catalog` (see [How values are compared](comparison.md#the-settings-of-the-session)).
+A cast without the schema of a type that another schema has gets a hint that names that schema:
+
+```text
+kortopi: data/seed.sql:1: type "mood" does not exist (hint: kortopi reads a SQL file with the search path set to pg_catalog, so a cast to a type of another schema names its schema, and schema "facility" has a type of that name: write the cast with the schema of the type, as in ::facility.mood, or remove the cast)
+```
 
 Everything else is an error, because a plan must not change the database and must give the same result each time:
 
@@ -352,6 +369,13 @@ kortopi: data/facility/room_types.csv:3: missing data for column "sort_order" (h
 ```
 
 PostgreSQL reads the rows and names the line; kortopi adds the hint.
+An empty line, such as one after the last row, is a row without fields, and the hint says so:
+
+```text
+kortopi: data/facility/room_types.csv:4: missing data for column "name" (hint: the line is empty, and COPY reads an empty line as a row: remove the line)
+```
+
+In a file of one column, an empty line is a row that holds NULL instead.
 A column removed from the header but not from the rows gives the first error: remove its field from every row too, or let [kortopi export](export.md#drop-columns-after-an-export) write the rows again with `--overwrite`.
 A server whose messages are in another language than English gets the error without the hint.
 

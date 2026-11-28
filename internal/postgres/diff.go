@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -105,6 +106,7 @@ func (s *Session) Diff(ctx context.Context, req plan.DiffRequest) (_ plan.TableD
 		diff.Undeclared, diff.Uncounted, err = s.countUndeclared(ctx, tx, table.Name, c)
 		return err
 	})
+	err = s.explainMissingType(ctx, err)
 	// The first read of the rows of the table took a lock that keeps out a
 	// change that gives it new storage or replaces it until the transaction
 	// ends, so the check sees every such change (ADR-0047). A read that
@@ -125,6 +127,60 @@ func (s *Session) Diff(ctx context.Context, req plan.DiffRequest) (_ plan.TableD
 	}
 	s.loaded[table.Name] = lt
 	return diff, nil
+}
+
+// missingType matches the message of PostgreSQL for a type that does not
+// exist, with its name, when the name has no schema. The message is that of
+// a server whose messages are in English.
+var missingType = regexp.MustCompile(`^type "([^".]+)" does not exist$`)
+
+// explainMissingType returns err, the error of the load of a table, with the
+// hint that names the schemas that have the type when err is a cast of a SQL
+// file to a type without its schema, and another schema has a type of that
+// name: the session reads the files with the search path set to pg_catalog
+// (ADR-0023), so such a cast names no type. The savepoint of the load has
+// been rolled back, so the session can read the catalogs. It returns err as
+// it is when it finds no such type, or cannot read them.
+func (s *Session) explainMissingType(ctx context.Context, err error) error {
+	var le *LoadError
+	if !errors.As(err, &le) || le.Err.Code != undefinedObject {
+		return err
+	}
+	m := missingType.FindStringSubmatch(le.Err.Message)
+	if m == nil {
+		return err
+	}
+	rows, qerr := s.tx.Query(ctx, `SELECT n.nspname::pg_catalog.text, pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(t.typname)
+		FROM pg_catalog.pg_type AS t
+		JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
+		WHERE t.typname = $1 AND n.nspname <> 'pg_catalog'
+		ORDER BY n.nspname COLLATE pg_catalog."C"`, m[1])
+	if qerr != nil {
+		return err
+	}
+	defer rows.Close()
+	var schemas []string
+	var first string
+	for rows.Next() {
+		var schema, name string
+		if rows.Scan(&schema, &name) != nil {
+			return err
+		}
+		if first == "" {
+			first = name
+		}
+		schemas = append(schemas, strconv.Quote(schema))
+	}
+	if rows.Err() != nil || len(schemas) == 0 {
+		return err
+	}
+	where := "schema " + schemas[0] + " has"
+	if len(schemas) > 1 {
+		where = "schemas " + joinAnd(schemas) + " have"
+	}
+	le.hint = fmt.Sprintf("kortopi reads a SQL file with the search path set to pg_catalog, so a cast to a type of another schema names its schema, "+
+		"and %s a type of that name: write the cast with the schema of the type, as in ::%s, or remove the cast", where, first)
+	return err
 }
 
 // compareRows compares the declared rows in the temporary table of c with

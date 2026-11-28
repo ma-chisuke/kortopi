@@ -1,6 +1,8 @@
 package postgres
 
 import (
+	"bufio"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -96,8 +98,62 @@ func (s *Session) csvError(table declaration.Table, err error) error {
 		}
 	}
 	e.context = strings.Join(context, "; ")
-	e.hint = fieldCountHint(pgErr, len(table.Columns))
+	e.hint = cmp.Or(fieldCountHint(pgErr, len(table.Columns)), valueHint(pgErr, csvEmptyString))
+	if e.hint != "" && strings.HasPrefix(pgErr.Message, "missing data for column ") && e.Line > 0 && s.emptyLine(table, e.Line) {
+		e.hint = "the line is empty, and COPY reads an empty line as a row: remove the line"
+	}
 	return e
+}
+
+// emptyLine reports whether line n of the CSV file of table holds nothing,
+// but for a carriage return. It reads the file again, for the hint of an
+// error, and reports false when it cannot.
+func (s *Session) emptyLine(table declaration.Table, n int) bool {
+	f, err := declaration.OpenCSV(s.dir, table)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	r := bufio.NewReader(f)
+	for line := 1; ; line++ {
+		text, err := r.ReadString('\n')
+		switch {
+		case err != nil && (text == "" || !errors.Is(err, io.EOF)):
+			// No such line, or the file cannot be read.
+			return false
+		case line == n:
+			return strings.TrimSuffix(strings.TrimSuffix(text, "\n"), "\r") == ""
+		}
+	}
+}
+
+// The empty strings of a CSV file and of a SQL file, for valueHint.
+const (
+	csvEmptyString = `"" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: ` +
+		"leave the field empty for NULL, or write a value"
+	sqlEmptyString = "'' is the empty string, which the type does not take: write NULL for NULL, or write a value"
+)
+
+// enumHint follows the error of a value that an enum does not have: the
+// schema change may add it.
+const enumHint = "if the schema change adds the value to the enum, apply the schema first, or correct the value"
+
+// valueHint says what a user needs to know about a value that its type
+// rejects, when the message of PostgreSQL tells more: the empty string, which
+// a file writes as "" or ” where NULL may be meant, gets empty, and a value
+// that an enum does not have, which a schema change may add, gets enumHint.
+// The messages are those of a server whose messages are in English; for
+// another language, or another error, it returns "".
+func valueHint(err *pgconn.PgError, empty string) string {
+	syntax := strings.HasPrefix(err.Message, "invalid input syntax for type ")
+	enum := strings.HasPrefix(err.Message, "invalid input value for enum ")
+	switch {
+	case (syntax || enum) && strings.HasSuffix(err.Message, `: ""`):
+		return empty
+	case enum:
+		return enumHint
+	}
+	return ""
 }
 
 // badCopyFileFormat is the SQLSTATE of PostgreSQL for a line of COPY that
@@ -138,6 +194,8 @@ func sqlError(file string, ins declaration.Insert, temp string, err error) error
 	e := &LoadError{File: file, Line: statementLine(ins, temp, int(pgErr.Position)), Err: pgErr, context: pgErr.Where}
 	if pgErr.Code == undefinedObject {
 		e.hint = missingTypeHint
+	} else {
+		e.hint = valueHint(pgErr, sqlEmptyString)
 	}
 	return e
 }

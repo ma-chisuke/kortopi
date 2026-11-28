@@ -104,6 +104,13 @@ suite,"Suite, with a view",4
 スプレッドシートを CSV として保存すると、空のセルは何もない欄になる。そのため、空のセルは NULL になる。
 空文字列が要る列には `""` と書く。
 
+すべての欄を引用符で囲むスプレッドシートは、空のセルを空文字列の `""` として書く。
+テキストの列はそれを受け付け、計画はそこに保存された NULL を変更 `NULL -> ""` として示す。ほかの型の列はそれを拒み、エラーは NULL の書き方を伝える。
+
+```text
+kortopi: data/facility/room_types.csv:2: column "capacity": invalid input syntax for type integer: "" (hint: "" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: leave the field empty for NULL, or write a value)
+```
+
 ### 値と文字コード
 
 値は、列の型として PostgreSQL が読める形に書く。日付なら `2026-11-19`、真偽値なら `true` か `t`、配列なら `"{1,2,3}"`、JSON の文書なら `"{""a"": 1}"` である。
@@ -121,6 +128,11 @@ kortopi: data/facility/room_types.csv:3: column "capacity": invalid input syntax
 ```
 
 行の番号はファイルの行であり、改行を含む引用符付きの値のあとでもずれない。
+列挙型にない値にはヒントが付く。プルリクエストのスキーマの変更が、その値を足すかもしれないからである。
+
+```text
+kortopi: data/facility/rooms.csv:2: column "mood": invalid input value for enum facility.mood: "happy" (hint: if the schema change adds the value to the enum, apply the schema first, or correct the value)
+```
 
 ## SQL ファイル
 
@@ -172,6 +184,11 @@ PostgreSQL と同じく、引用符のない名前は小文字になり、引用
 `pg_catalog` の外の型へキャストするときは、`pg_dump` と同じように型のスキーマを書く。`'ok'::facility.mood` は通るが、`'ok'::mood` は通らない。
 `text`・`integer`・`date`・`numeric(10,2)` のような組み込みの型には、スキーマは要らない。
 kortopi は、検索パスを `pg_catalog` にしてファイルを読むからである（[値の比べ方](comparison.ja.md#セッションの設定)を参照）。
+別のスキーマにある型へスキーマなしでキャストすると、そのスキーマを挙げるヒントが付く。
+
+```text
+kortopi: data/seed.sql:1: type "mood" does not exist (hint: kortopi reads a SQL file with the search path set to pg_catalog, so a cast to a type of another schema names its schema, and schema "facility" has a type of that name: write the cast with the schema of the type, as in ::facility.mood, or remove the cast)
+```
 
 それ以外はすべてエラーである。計画はデータベースを変えてはならず、毎回同じ結果を返さなければならないからである。
 
@@ -354,6 +371,13 @@ kortopi: data/facility/room_types.csv:3: missing data for column "sort_order" (h
 ```
 
 行を読んで行番号を示すのは PostgreSQL であり、ヒントは kortopi が足す。
+最後の行のあとの空行などの空の行は、フィールドのない行であり、ヒントはそう伝える。
+
+```text
+kortopi: data/facility/room_types.csv:4: missing data for column "name" (hint: the line is empty, and COPY reads an empty line as a row: remove the line)
+```
+
+1列のファイルでは、空の行は、かわりに NULL を持つ行になる。
 見出しの行から除いた列を行から除かなければ、1つ目のエラーになる。その列のフィールドをすべての行からも除くか、[kortopi export](export.ja.md#書き出しのあとで列を除く) に `--overwrite` で行を書き直させる。
 メッセージが英語以外のサーバーでは、ヒントのないエラーになる。
 
@@ -576,4 +600,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:6f0aa1db01b6bb625974aca372672784bfd069a63c7309bd200f9d1938c845a1 -->
+<!-- i18n-source: declaration.md sha256:33db08b06ee2328f7aa9fce89ecfebea55fe5132062b99b3c064836bb15cd51c -->
