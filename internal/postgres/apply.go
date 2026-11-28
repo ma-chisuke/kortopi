@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -466,19 +467,20 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 	}
 	pick, wrote, failed, isWrite, err := s.execWrite(ctx, prepare, batchStatement{what: verb + " table " + lt.meta.name.String(), sql: sql})
 	if err != nil {
-		// The reads that tell the cause of the error read the catalogs
-		// alone, so they wait for no lock, and they go on through an
-		// interrupt that comes after the failure, within closeTimeout. The
-		// error of the write is then the error of the apply, and not the
-		// interrupt (dialect.FailedBeforeInterruptError).
+		// The reads that tell the cause of the error run under the context
+		// of the apply, so an interrupt ends them at once, and within
+		// failureReadWait. When an interrupt came after the failure, the
+		// error of the write is the error of the apply, with the advice of
+		// the facts that the reads gave, or of facts not known
+		// (dialect.FailedBeforeInterruptError).
 		first := ctx.Err() == nil
 		if s.afterFailedWrite != nil {
 			s.afterFailedWrite()
 		}
-		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		readCtx, cancel := context.WithTimeout(ctx, failureReadWait)
 		defer cancel()
 		facts := s.failureFacts(readCtx, lt, verb, isWrite, err)
-		err = s.referencedChange(readCtx, lt.writeFailure(failed, isWrite, verb, err, facts), false)
+		err = s.referencedChange(ctx, lt.writeFailure(failed, isWrite, verb, err, facts), false)
 		if first && ctx.Err() != nil {
 			err = &dialect.FailedBeforeInterruptError{Err: err}
 		}
@@ -538,8 +540,10 @@ type writeFacts struct {
 // The reads run after the rollback, without the settings that the session
 // pins, such as its search path and the lock_timeout of --lock-timeout, so
 // they qualify every operator (op), and read the catalogs alone, with no
-// function that locks a table: a schema change that holds a lock on the
-// table or a partition of it does not hold them up.
+// function that takes a lock on a table: a lock that another session holds
+// on the table or a partition of it does not hold them up. A lock on a
+// system catalog can, until the deadline of ctx (failureReadWait), and an
+// interrupt ends them.
 func (s *Session) failureFacts(ctx context.Context, lt *loadedTable, verb string, isWrite bool, err error) writeFacts {
 	var pgErr *pgconn.PgError
 	if ctx.Err() != nil || !errors.As(err, &pgErr) {
@@ -582,6 +586,12 @@ func (s *Session) endFailed(ctx context.Context) bool {
 	}
 	return true
 }
+
+// failureReadWait is the longest time that the reads of the cause of a
+// failed write take (failureFacts), well under the wait of a close after an
+// interrupt (ADR-0043): what they cannot read in it, the advice names as not
+// known.
+const failureReadWait = 2 * time.Second
 
 // The bits of pg_trigger.tgtype for a trigger of each statement of a write.
 var triggerTypes = map[string]int{"insert into": 4, "delete from": 8, "update": 16}
