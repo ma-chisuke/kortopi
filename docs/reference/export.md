@@ -206,7 +206,7 @@ A foreign key between two declared tables is declared with the values of its col
 A declared reference to a generated ID holds the ID of one environment, and an apply in another environment fails on the foreign key, although the referenced row is declared:
 
 ```text
-kortopi: insert into table m.room: insert or update on table "room" violates foreign key constraint "room_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-6f1e-4c55-9d0e-5a1f2b3c4d5e) is not present in table "room_type".) (constraint: room_room_type_id_fkey): a row refers to a row that does not exist: declare the referenced row too, or correct the reference
+kortopi: insert into table m.room: insert or update on table "room" violates foreign key constraint "room_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-6f1e-4c55-9d0e-5a1f2b3c4d5e) is not present in table "room_type".) (constraint: room_room_type_id_fkey): a row refers to a row that does not exist: table m.room_type, which foreign key "room_room_type_id_fkey" references, is declared, but not its column "id", which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: declare column "id" for table m.room_type too, with the values that the references hold, make the key reference the match key of table m.room_type, which the declaration holds, or correct the reference
 ```
 
 Where master tables reference each other and their generated IDs differ between environments, let the foreign keys reference the natural keys, as `room_type_code text REFERENCES m.room_type (code)` does.

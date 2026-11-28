@@ -206,7 +206,7 @@ UPDATE inv.bed_types SET code = 'twin_standard' WHERE code = 'twin';
 振られる ID への宣言した参照は1つの環境の ID を持つので、別の環境での apply は、参照される行を宣言していても、外部キーで失敗する。
 
 ```text
-kortopi: insert into table m.room: insert or update on table "room" violates foreign key constraint "room_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-6f1e-4c55-9d0e-5a1f2b3c4d5e) is not present in table "room_type".) (constraint: room_room_type_id_fkey): a row refers to a row that does not exist: declare the referenced row too, or correct the reference
+kortopi: insert into table m.room: insert or update on table "room" violates foreign key constraint "room_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-6f1e-4c55-9d0e-5a1f2b3c4d5e) is not present in table "room_type".) (constraint: room_room_type_id_fkey): a row refers to a row that does not exist: table m.room_type, which foreign key "room_room_type_id_fkey" references, is declared, but not its column "id", which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: declare column "id" for table m.room_type too, with the values that the references hold, make the key reference the match key of table m.room_type, which the declaration holds, or correct the reference
 ```
 
 マスタテーブルどうしが参照し合い、振られる ID が環境ごとに違うときは、`room_type_code text REFERENCES m.room_type (code)` のように、外部キーに自然キーを参照させる。
@@ -551,4 +551,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:6701fccbad3faf7b0b29f38d7f5b99e95c9483f7b3c668369c44cc5fa1885b77 -->
+<!-- i18n-source: export.md sha256:77dfbd3fed8d38ac2794fe68066eefd63c9579684149097942fed0fdd49c2719 -->

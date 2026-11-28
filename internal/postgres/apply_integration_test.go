@@ -1114,6 +1114,86 @@ func TestApplyErrors(t *testing.T) {
 	}
 }
 
+// A reference that a foreign key refuses gets advice from what the key and
+// the declaration tell: a key MATCH FULL refuses a reference with NULL in a
+// part of its columns, and a key to a column that the declaration of the
+// referenced table leaves to the database, such as a generated ID, finds
+// other values in each database.
+func TestApplyErrorsOfAReference(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, `
+				CREATE SCHEMA app;
+				CREATE TABLE app.room_type (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), code text NOT NULL UNIQUE);
+				INSERT INTO app.room_type (code) VALUES ('twin');
+				CREATE TABLE app.rate (code text PRIMARY KEY, room_type_id uuid REFERENCES app.room_type (id));
+				CREATE TABLE app.region (country text, code text, PRIMARY KEY (country, code));
+				INSERT INTO app.region VALUES ('JP', 'kanto');
+				CREATE TABLE app.city (id integer PRIMARY KEY, country text, region_code text,
+					FOREIGN KEY (country, region_code) REFERENCES app.region (country, code) MATCH FULL);
+			`)
+			for _, tt := range []struct {
+				name   string
+				files  map[string]string
+				tables []declaration.Table
+				keys   [][]string
+				want   string
+			}{
+				{
+					name: "an ID of another database",
+					files: map[string]string{
+						"app/room_type.csv": "code\ntwin\n",
+						"app/rate.csv":      "code,room_type_id\nstd,0b9d3c62-5b1e-4f1a-9a57-3c1f0e2d7a10\n",
+					},
+					tables: []declaration.Table{csvTable("app", "room_type", "code"), csvTable("app", "rate", "code", "room_type_id")},
+					keys:   [][]string{{"code"}, nil},
+					want: `insert into table app.rate: insert or update on table "rate" violates foreign key constraint "rate_room_type_id_fkey" ` +
+						`(detail: Key (room_type_id)=(0b9d3c62-5b1e-4f1a-9a57-3c1f0e2d7a10) is not present in table "room_type".) (constraint: rate_room_type_id_fkey): ` +
+						`a row refers to a row that does not exist: table app.room_type, which foreign key "rate_room_type_id_fkey" references, is declared, ` +
+						`but not its column "id", which the key references, so the declaration does not decide the values that a reference finds, ` +
+						"and they can differ between databases: declare column \"id\" for table app.room_type too, with the values that the references hold, " +
+						"make the key reference the match key of table app.room_type, which the declaration holds, or correct the reference",
+				},
+				{
+					// The referenced table is not declared: the referenced row
+					// may be missing.
+					name:   "a referenced table that is not declared",
+					files:  map[string]string{"app/rate.csv": "code,room_type_id\nstd,0b9d3c62-5b1e-4f1a-9a57-3c1f0e2d7a10\n"},
+					tables: []declaration.Table{csvTable("app", "rate", "code", "room_type_id")},
+					keys:   [][]string{nil},
+					want: `insert into table app.rate: insert or update on table "rate" violates foreign key constraint "rate_room_type_id_fkey" ` +
+						`(detail: Key (room_type_id)=(0b9d3c62-5b1e-4f1a-9a57-3c1f0e2d7a10) is not present in table "room_type".) (constraint: rate_room_type_id_fkey): ` +
+						"a row refers to a row that does not exist: declare the referenced row too, or correct the reference",
+				},
+				{
+					name:   "a key MATCH FULL with NULL in a part of its columns",
+					files:  map[string]string{"app/city.csv": "id,country,region_code\n1,JP,\n"},
+					tables: []declaration.Table{csvTable("app", "city", "id", "country", "region_code")},
+					keys:   [][]string{nil},
+					want: `insert into table app.city: insert or update on table "city" violates foreign key constraint "city_country_region_code_fkey" ` +
+						"(detail: MATCH FULL does not allow mixing of null and nonnull key values.) (constraint: city_country_region_code_fkey): " +
+						`a row refers to a row that does not exist, or holds NULL in some of the columns of foreign key "city_country_region_code_fkey" but not in all of them, ` +
+						"which MATCH FULL does not allow: declare the referenced row too, correct the reference, " +
+						"or give the row a value in every column of the key, or NULL in each",
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					s := db.applySession(t, db.Config, writeFiles(t, tt.files))
+					reqs := make([]plan.DiffRequest, len(tt.tables))
+					for i, table := range tt.tables {
+						reqs[i] = request(t, s, table, tt.keys[i], config.ModeUpsert)
+					}
+					_, err := applyAll(t.Context(), s, reqs, false)
+					if err == nil || err.Error() != tt.want {
+						t.Errorf("apply:\n%v\nwant\n%s", err, tt.want)
+					}
+				})
+			}
+		})
+	}
+}
+
 // A connection that the server ends before the commit gives no answer to
 // COMMIT, so Commit reports that the outcome is not known. Here the outcome
 // is in fact "not committed": the server ended the session, and its

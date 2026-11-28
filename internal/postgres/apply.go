@@ -460,7 +460,7 @@ func (lt *loadedTable) writeFailure(failed string, isWrite bool, verb string, er
 	if !errors.As(err, &pgErr) {
 		return fmt.Errorf("%s: %w", failed, err)
 	}
-	e := &writeError{statement: failed, err: pgErr, advice: lt.advice(pgErr, verb)}
+	e := &writeError{statement: failed, err: pgErr, advice: lt.advice(pgErr, verb), refers: refersToMissing(pgErr, verb, lt.meta.name)}
 	if isWrite && pgErr.Code == uniqueViolation && lt.matchKeyIndex(pgErr.ConstraintName) {
 		e.conflict = true
 		e.advice = keyConflictAdvice(verb, lt.meta.name)
@@ -574,6 +574,17 @@ type writeError struct {
 	// conflict is true for an error that another transaction caused, as
 	// for a serialization failure.
 	conflict bool
+	// refers is true for a foreign key that refuses a row that the write
+	// gives a reference (refersToMissing).
+	refers bool
+}
+
+// refersToMissing reports whether err is a foreign key that refuses a row
+// that the write verb on table writes, for a reference that finds no row,
+// rather than a row that the write deletes or changes while other rows
+// reference it. The table of the error is the referencing table.
+func refersToMissing(err *pgconn.PgError, verb string, table declaration.TableName) bool {
+	return err.Code == foreignKeyViolation && (verb == "insert into" || verb == "update" && err.TableName == table.Name)
 }
 
 // Error returns the statement, what PostgreSQL said, and the advice, on one
@@ -622,6 +633,47 @@ func conflict(err *pgconn.PgError) bool {
 
 // deadlockDetected is the SQLSTATE of PostgreSQL for a deadlock.
 const deadlockDetected = "40P01"
+
+// refersAdvice says what to do about a reference that foreign key ref
+// refused in the write of we, when kortopi can tell more than adviceFor: the
+// key is MATCH FULL, which refuses NULL in some of its columns and not in
+// all, or the key references columns that the declaration of the referenced
+// table does not hold, such as an ID that the database generates, so that a
+// declared reference can hold the value of another database. Otherwise it
+// returns "".
+func (s *Session) refersAdvice(we *writeError, ref readTable) string {
+	if !we.refers {
+		return ""
+	}
+	key := strconv.Quote(we.err.ConstraintName)
+	if ref.matchFull {
+		return fmt.Sprintf("a row refers to a row that does not exist, or holds NULL in some of the columns of foreign key %s but not in all of them, "+
+			"which MATCH FULL does not allow: declare the referenced row too, correct the reference, "+
+			"or give the row a value in every column of the key, or NULL in each", key)
+	}
+	lt, ok := s.loaded[ref.name]
+	if !ok {
+		return ""
+	}
+	var undeclared []string
+	for _, name := range ref.columns {
+		if !slices.ContainsFunc(slices.Concat(lt.c.key, lt.c.compare), func(c column) bool { return c.name == name }) {
+			undeclared = append(undeclared, strconv.Quote(name))
+		}
+	}
+	if len(undeclared) == 0 {
+		return ""
+	}
+	columns := "its column " + undeclared[0]
+	if len(undeclared) > 1 {
+		columns = "its columns " + joinAnd(undeclared)
+	}
+	return fmt.Sprintf("a row refers to a row that does not exist: table %s, which foreign key %s references, is declared, but not %s, "+
+		"which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: "+
+		"declare %s for table %s too, with the values that the references hold, "+
+		"make the key reference the match key of table %s, which the declaration holds, or correct the reference",
+		ref.name, key, columns, strings.TrimPrefix(columns, "its "), ref.name, ref.name)
+}
 
 // deferredForeignKey says what a foreign key that fails when its deferred
 // check runs found.

@@ -793,6 +793,18 @@ kortopi: an apply needs DELETE on table app.t, and the role "deployer" lacks it:
 kortopi: insert into table app.child: insert or update on table "child" violates foreign key constraint "child_parent_fkey" (detail: Key (parent)=(9) is not present in table "parent".) (constraint: child_parent_fkey): a row refers to a row that does not exist: declare the referenced row too, or correct the reference
 ```
 
+When the referenced table is declared, matched by another key, and the declaration does not hold the columns that the foreign key references, such as an ID that the database generates, the error says that a declared reference can hold the value of another database ([kortopi export](export.md#a-natural-key-in-place-of-a-generated-id)):
+
+```text
+kortopi: insert into table app.rate: insert or update on table "rate" violates foreign key constraint "rate_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-5b1e-4f1a-9a57-3c1f0e2d7a10) is not present in table "room_type".) (constraint: rate_room_type_id_fkey): a row refers to a row that does not exist: table app.room_type, which foreign key "rate_room_type_id_fkey" references, is declared, but not its column "id", which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: declare column "id" for table app.room_type too, with the values that the references hold, make the key reference the match key of table app.room_type, which the declaration holds, or correct the reference
+```
+
+A foreign key `MATCH FULL` also refuses a row that holds NULL in some of its columns and not in all of them, and its error names that too:
+
+```text
+kortopi: insert into table app.city: insert or update on table "city" violates foreign key constraint "city_country_region_code_fkey" (detail: MATCH FULL does not allow mixing of null and nonnull key values.) (constraint: city_country_region_code_fkey): a row refers to a row that does not exist, or holds NULL in some of the columns of foreign key "city_country_region_code_fkey" but not in all of them, which MATCH FULL does not allow: declare the referenced row too, correct the reference, or give the row a value in every column of the key, or NULL in each
+```
+
 ### A row to delete that is still referenced
 
 ```text
