@@ -39,6 +39,8 @@ type loadedTable struct {
 	updating   bool
 	sync       bool
 	undeclared bool
+	// updated holds the columns that the rows to update of the plan change.
+	updated map[string]bool
 	// tree holds the table and its partitions at every depth, ancestors the
 	// partitioned tables above it, and top the partitioned table at the top,
 	// or the table itself, as Effects read them.
@@ -640,13 +642,19 @@ var foreignKeyActionSQL = `SELECT co.confdeltype::pg_catalog.text
 // the cause.
 func (lt *loadedTable) advice(err *pgconn.PgError, verb string, facts writeFacts) string {
 	switch {
+	case err.Code == notNullViolation && (verb == "delete from" || err.TableName != "" && !lt.owns(err)):
+		return writtenNullAdvice(err, verb)
 	case err.Code == notNullViolation && err.ColumnName == "" && err.DataTypeName != "":
 		return lt.domainNullAdvice(err, verb)
 	case err.Code == foreignKeyViolation && verb == "delete from" && facts.action == "d":
-		return fmt.Sprintf("the deletion set the columns of foreign key %q in rows of table %s that reference a row that it deletes to their defaults, "+
-			"through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, "+
-			"change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration",
-			err.ConstraintName, declaration.TableName{Schema: err.SchemaName, Name: err.TableName})
+		return setDefaultAdvice(err)
+	case err.Code == foreignKeyViolation && verb == "delete from" && !facts.known:
+		// The read of the action of the key failed: it may be SET DEFAULT.
+		still := "the row is still referenced by other rows: change or remove those rows first, or keep the row in the declaration"
+		if len(lt.deleteKeys) > 0 {
+			still = lt.stillReferencedAdvice()
+		}
+		return still + "; or " + setDefaultAdvice(err)
 	case err.Code == foreignKeyViolation && verb == "delete from" && len(lt.deleteKeys) > 0:
 		return lt.stillReferencedAdvice()
 	case err.Code == foreignKeyViolation && verb == "update":
@@ -656,11 +664,6 @@ func (lt *loadedTable) advice(err *pgconn.PgError, verb string, facts writeFacts
 			return "a row refers to a row that does not exist: declare the referenced row too, or correct the reference"
 		}
 		return referencedUpdateAdvice(err)
-	case err.Code == notNullViolation && verb == "delete from":
-		return fmt.Sprintf("the deletion wrote NULL into column %q of table %s, which does not allow it: ON DELETE SET NULL of a foreign key "+
-			"set it in a row that references a row to delete, or a trigger of the deletion wrote it: "+
-			"change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration",
-			err.ColumnName, declaration.TableName{Schema: err.SchemaName, Name: err.TableName})
 	case err.Code == uniqueViolation && (verb == "insert into" || verb == "update" || verb == "delete from"):
 		return lt.uniqueAdvice(verb, err.ConstraintName, facts)
 	case err.Code == exclusionViolation && (verb == "insert into" || verb == "update" || verb == "delete from"):
@@ -676,6 +679,40 @@ func (lt *loadedTable) advice(err *pgconn.PgError, verb string, facts writeFacts
 		return "a row to update breaks a CHECK constraint of the table with a declared value, or a value that a trigger writes: change the value that breaks it"
 	}
 	return adviceFor(err, verb, lt.meta.name)
+}
+
+// setDefaultAdvice says what to do about a deletion that a foreign key
+// refused after its action ON DELETE SET DEFAULT gave the referencing rows a
+// default that refers to a row that does not exist.
+func setDefaultAdvice(err *pgconn.PgError) string {
+	return fmt.Sprintf("the deletion set the columns of foreign key %q in rows of table %s that reference a row that it deletes to their defaults, "+
+		"through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, "+
+		"change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration",
+		err.ConstraintName, declaration.TableName{Schema: err.SchemaName, Name: err.TableName})
+}
+
+// writtenNullAdvice says what to do about NULL that the statement verb wrote
+// into a column of another table than its own, or that a deletion wrote: an
+// action of a foreign key or a trigger wrote it, not a declared value, so
+// the advice names neither the declaration of the column nor its default.
+// PostgreSQL names the column and its table, or, for a domain that is NOT
+// NULL, the domain alone.
+func writtenNullAdvice(err *pgconn.PgError, verb string) string {
+	what := fmt.Sprintf("column %q of table %s", err.ColumnName, declaration.TableName{Schema: err.SchemaName, Name: err.TableName})
+	if err.ColumnName == "" && err.DataTypeName != "" {
+		what = "a column of domain " + declaration.TableName{Schema: err.SchemaName, Name: err.DataTypeName}.String()
+	}
+	switch verb {
+	case "delete from":
+		return "the deletion wrote NULL into " + what + ", which does not allow it, through an action of a foreign key that references a row to delete, " +
+			"ON DELETE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: " +
+			"change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration"
+	case "update":
+		return "the update wrote NULL into " + what + ", which does not allow it, through an action of a foreign key that references a row to update, " +
+			"ON UPDATE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: " +
+			"change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference"
+	}
+	return "the " + verbNoun(verb) + " wrote NULL into " + what + ", which does not allow it, through a trigger: change the trigger"
 }
 
 // owns reports whether the table of err, which PostgreSQL names by its
@@ -955,15 +992,19 @@ func deferredExclusionAdvice() string {
 // index, the index of the key. An apply inserts the rows of a table before
 // it updates them, and deletes last. PostgreSQL checks a unique key that is
 // not DEFERRABLE as each row is written, so two rows of an update cannot
-// swap its values, and one that is DEFERRABLE at the end of the statement.
+// swap its values, and one that is DEFERRABLE at the end of the statement. A
+// row that another transaction wrote after the apply read the table can
+// always be the other row.
 //
-// The advice offers only a way out that the facts at hand show to work. A
+// The ways out are those that the kind of the key and the mode of the table
+// allow; whether one fits the rows at hand is for the operator to judge. A
 // unique key that can match rows, which the catalogs of the plan hold by its
 // index (keyIndexes), has columns, not expressions, is not partial, and is
 // not DEFERRABLE: rows can be matched by it when the declaration names its
 // columns and they are NOT NULL, as a match key needs, and it can be created
 // again as a DEFERRABLE constraint when no foreign key references it, which
-// facts tell. Another index offers neither.
+// facts tell. Another index offers neither, and kortopi does not know its
+// columns.
 func (lt *loadedTable) uniqueAdvice(verb, index string, facts writeFacts) string {
 	if verb == "delete from" {
 		return "the deletion wrote a value of a unique key that another row holds: ON DELETE SET NULL or SET DEFAULT of a foreign key " +
@@ -985,21 +1026,22 @@ func (lt *loadedTable) uniqueAdvice(verb, index string, facts writeFacts) string
 	deferrable := plain && facts.known && !facts.referenced
 	head := "another row already holds the value of a unique key other than the match key: the row may be "
 	if verb == "insert into" {
-		causes := append(lt.laterRows(verb), "another declared row")
+		causes := append(lt.laterRows(verb, columns, plain), "another declared row")
 		ways := []string{"change the declared value"}
 		switch {
 		case !plain:
 			causes = append(causes, "another row to insert, with a declared value, a value of on_insert, or the default of a column that the declaration does not name")
 			ways = []string{"change the value that the rows give the key"}
 		case len(undeclared) > 0:
-			causes = append(causes, "another row to insert, which gets the same "+lt.givenValues(undeclared))
-			ways = []string{"declare " + plural(int64(len(undeclared)), "column ", "columns ") + quotedAnd(undeclared) + " with a value of its own in each row"}
+			given, change := lt.givenValues(undeclared)
+			causes = append(causes, given...)
+			ways = change
 		}
 		if matchable {
 			ways = append(ways, "match the rows by that key")
 		}
-		ways = append(ways, lt.changeFirst("value")+", and then declare the new row")
-		return head + joinOr(causes) + ": " + joinOr(ways)
+		ways = append(ways, lt.changeFirst("value")+", and then declare the new row", concurrentWay)
+		return head + joinOr(append(causes, concurrentRow)) + ": " + joinOr(ways)
 	}
 	causes := []string{"another declared row that holds the same value"}
 	ways := []string{"give each declared row a value of its own"}
@@ -1011,31 +1053,56 @@ func (lt *loadedTable) uniqueAdvice(verb, index string, facts writeFacts) string
 			ways = append(ways, "create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement")
 		}
 	}
-	ways = append(ways, lt.changeFirst("value"))
-	return head + joinOr(append(causes, lt.laterRows(verb)...)) + ": " + joinOr(ways)
+	ways = append(ways, lt.changeFirst("value"), concurrentWay)
+	return head + joinOr(append(append(causes, lt.laterRows(verb, columns, plain)...), concurrentRow)) + ": " + joinOr(ways)
 }
 
+// A row that another transaction wrote after the apply read the table is a
+// cause of a violation of a unique key or an exclusion constraint that
+// nothing rules out, and running the apply again its way out.
+const (
+	concurrentRow = "a row that another transaction wrote after the apply read the table"
+	concurrentWay = "run the apply again, if another transaction wrote it"
+)
+
 // givenValues names where the values of the columns of names, which the
-// declaration does not name, come from in a row to insert: on_insert, or
-// the default of the column.
-func (lt *loadedTable) givenValues(names []string) string {
-	var fromOnInsert, defaults []string
+// declaration does not name, come from in a row to insert, as causes, and
+// how to change them, as ways out: on_insert, which gives every row to
+// insert one value; a generated column, which PostgreSQL computes from the
+// other columns; and the default of the column, which gives every row one
+// value when it is a constant, or a value that a stored row holds when it
+// takes it from a sequence that is behind the values of the table.
+func (lt *loadedTable) givenValues(names []string) (causes, ways []string) {
+	var fromOnInsert, generated, defaults []string
 	for _, name := range names {
-		if slices.ContainsFunc(lt.c.onInsert, func(c insertColumn) bool { return c.name == name }) {
+		switch m, _ := lt.meta.column(name); {
+		case slices.ContainsFunc(lt.c.onInsert, func(c insertColumn) bool { return c.name == name }):
 			fromOnInsert = append(fromOnInsert, name)
-		} else {
+		case m.generated:
+			generated = append(generated, name)
+		default:
 			defaults = append(defaults, name)
 		}
 	}
-	var parts []string
+	columns := func(names []string) string {
+		return plural(int64(len(names)), "column ", "columns ") + quotedAnd(names)
+	}
 	if len(fromOnInsert) > 0 {
-		parts = append(parts, fmt.Sprintf("value of on_insert of [tables.%s] in %s for %s %s",
-			strconv.Quote(lt.meta.name.String()), lt.settingsFile, plural(int64(len(fromOnInsert)), "column", "columns"), quotedAnd(fromOnInsert)))
+		causes = append(causes, fmt.Sprintf("another row to insert, which gets the same value of on_insert of [tables.%s] in %s for %s",
+			strconv.Quote(lt.meta.name.String()), lt.settingsFile, columns(fromOnInsert)))
+		ways = append(ways, "declare "+columns(fromOnInsert)+" with a value of its own in each row")
+	}
+	if len(generated) > 0 {
+		causes = append(causes, "another row whose declared values give generated "+columns(generated)+" the same value")
+		ways = append(ways, "change the declared values that generated "+columns(generated)+" "+plural(int64(len(generated)), "is", "are")+" computed from")
 	}
 	if len(defaults) > 0 {
-		parts = append(parts, fmt.Sprintf("default of %s %s, which the declaration does not name", plural(int64(len(defaults)), "column", "columns"), quotedAnd(defaults)))
+		causes = append(causes, "a row that holds the value that the default of "+columns(defaults)+", which the declaration does not name, gives: "+
+			"another row to insert, when the default gives every row the same value, or a stored row, when it takes the value from a sequence "+
+			"that is behind the values that the table holds")
+		ways = append(ways, "declare "+columns(defaults)+" with a value of its own in each row, or move the sequence beyond the values that the table holds")
 	}
-	return strings.Join(parts, " and the same ")
+	return causes, ways
 }
 
 // quotedAnd joins names, each quoted, with joinAnd.
@@ -1057,8 +1124,8 @@ func (lt *loadedTable) exclusionAdvice(verb string, facts writeFacts) string {
 	}
 	head := "another row already holds values that conflict with the row under the exclusion constraint: the row may be "
 	if verb == "insert into" {
-		ways := []string{"change the declared values", lt.changeFirst("values") + ", and then declare the new row"}
-		return head + joinOr(append(lt.laterRows(verb), "another declared row")) + ": " + joinOr(ways)
+		ways := []string{"change the declared values", lt.changeFirst("values") + ", and then declare the new row", concurrentWay}
+		return head + joinOr(append(lt.laterRows(verb, nil, false), "another declared row", concurrentRow)) + ": " + joinOr(ways)
 	}
 	causes := []string{"another declared row whose values conflict with it"}
 	ways := []string{"give the declared rows values that do not conflict"}
@@ -1070,8 +1137,8 @@ func (lt *loadedTable) exclusionAdvice(verb string, facts writeFacts) string {
 			ways = append(ways, "create the constraint again as DEFERRABLE, which PostgreSQL then checks at the end of the statement")
 		}
 	}
-	ways = append(ways, lt.changeFirst("values"))
-	return head + joinOr(append(causes, lt.laterRows(verb)...)) + ": " + joinOr(ways)
+	ways = append(ways, lt.changeFirst("values"), concurrentWay)
+	return head + joinOr(append(append(causes, lt.laterRows(verb, nil, false)...), concurrentRow)) + ": " + joinOr(ways)
 }
 
 // rowByRow says why an update fails on rows that swap their values of what,
@@ -1087,13 +1154,18 @@ func (lt *loadedTable) rowByRow(facts writeFacts, what string) string {
 
 // laterRows names the rows besides the declared rows of the write verb that
 // can hold a value that it writes, as far as the plan shows them: those that
-// a later update of the apply changes, when the plan has rows to update, and
-// those that the declaration lacks, which mode sync deletes later and the
-// other modes leave in place, when the plan has such rows, or could not
+// a later update of the apply changes, when the plan has rows to update that
+// change one of columns, the columns of the key, or any when known is false;
+// and those that the declaration lacks, which mode sync deletes later and
+// the other modes leave in place, when the plan has such rows, or could not
 // count them.
-func (lt *loadedTable) laterRows(verb string) []string {
+func (lt *loadedTable) laterRows(verb string, columns []string, known bool) []string {
 	var rows []string
-	if verb == "insert into" && lt.updates > 0 {
+	updates := lt.updates > 0
+	if known {
+		updates = slices.ContainsFunc(columns, func(name string) bool { return lt.updated[name] })
+	}
+	if verb == "insert into" && updates {
 		rows = append(rows, "one that this apply updates later, since an apply inserts before it updates")
 	}
 	switch {

@@ -117,7 +117,7 @@ func (s *Session) Diff(ctx context.Context, req plan.DiffRequest) (_ plan.TableD
 	}
 	lt := &loadedTable{
 		meta: meta, c: c, inserts: len(diff.Inserts), updates: len(diff.Updates), deletes: len(diff.Deletes),
-		updating: req.Updates, sync: req.Deletes, undeclared: diff.Undeclared > 0 || diff.Uncounted != "", settingsFile: filepath.Join(s.dir, config.FileName),
+		updating: req.Updates, sync: req.Deletes, undeclared: diff.Undeclared > 0 || diff.Uncounted != "", updated: updatedColumns(diff.Updates), settingsFile: filepath.Join(s.dir, config.FileName),
 		deleteKeys: firstKeys(c.key, diff.Deletes),
 	}
 	if s.apply {
@@ -934,4 +934,15 @@ func toValues(texts []pgtype.Text) []plan.Value {
 		values[i] = toValue(t)
 	}
 	return values
+}
+
+// updatedColumns returns the columns that updates change.
+func updatedColumns(updates []plan.Update) map[string]bool {
+	columns := make(map[string]bool)
+	for _, u := range updates {
+		for _, c := range u.Changes {
+			columns[c.Column] = true
+		}
+	}
+	return columns
 }

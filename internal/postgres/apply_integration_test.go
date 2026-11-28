@@ -994,6 +994,23 @@ func TestApplyErrors(t *testing.T) {
 				CREATE TABLE app.rpc (code text REFERENCES app.rp (code), region integer) PARTITION BY LIST (region);
 				CREATE TABLE app.rpc_1 PARTITION OF app.rpc FOR VALUES IN (1);
 				INSERT INTO app.rpc VALUES ('a', 1);
+				CREATE TABLE app.gc (id integer PRIMARY KEY, code text NOT NULL, lc text GENERATED ALWAYS AS (lower(code)) STORED UNIQUE);
+				INSERT INTO app.gc (id, code) VALUES (1, 'A');
+				CREATE TABLE app.sq (id serial PRIMARY KEY, code text NOT NULL UNIQUE);
+				INSERT INTO app.sq VALUES (1, 'a');
+				CREATE TABLE app.dfp (id integer PRIMARY KEY);
+				INSERT INTO app.dfp VALUES (1), (2);
+				CREATE TABLE app.dfc (id integer PRIMARY KEY, p integer NOT NULL REFERENCES app.dfp ON DELETE SET DEFAULT);
+				INSERT INTO app.dfc VALUES (1, 2);
+				CREATE DOMAIN app.req_int AS integer NOT NULL;
+				CREATE TABLE app.dnp (id integer PRIMARY KEY);
+				INSERT INTO app.dnp VALUES (1), (2);
+				CREATE TABLE app.dnc (id integer PRIMARY KEY, p app.req_int REFERENCES app.dnp ON DELETE SET NULL);
+				INSERT INTO app.dnc VALUES (1, 2);
+				CREATE TABLE app.unp (id integer PRIMARY KEY, code text NOT NULL UNIQUE);
+				INSERT INTO app.unp VALUES (1, 'a');
+				CREATE TABLE app.unc (id integer PRIMARY KEY, code text NOT NULL REFERENCES app.unp (code) ON UPDATE SET NULL);
+				INSERT INTO app.unc VALUES (1, 'a');
 				CREATE SCHEMA x;
 				CREATE TABLE x.t (id integer PRIMARY KEY);
 				INSERT INTO x.t VALUES (1), (2);
@@ -1056,11 +1073,7 @@ func TestApplyErrors(t *testing.T) {
 					name:  "unique key other than the match key",
 					files: map[string]string{"app/u.csv": "id,code\n1,a\n2,a\n"},
 					table: csvTable("app", "u", "id", "code"),
-					want: `insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) ` +
-						`(constraint: u_code_key): another row already holds the value of a unique key other than the match key: ` +
-						"the row may be another declared row: " +
-						"change the declared value or change or delete that row in an earlier apply " +
-						"(declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row",
+					want:  `insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row or a row that another transaction wrote after the apply read the table: change the declared value, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it`,
 				},
 				{
 					// Mode upsert leaves the stored row in place, also with
@@ -1069,26 +1082,14 @@ func TestApplyErrors(t *testing.T) {
 					files: map[string]string{"app/u.csv": "id,code\n2,a\n"},
 					table: csvTable("app", "u", "id", "code"),
 					mode:  config.ModeUpsert,
-					want: `insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) ` +
-						`(constraint: u_code_key): another row already holds the value of a unique key other than the match key: ` +
-						"the row may be a stored row that the declaration lacks, which mode upsert leaves in place or another declared row: " +
-						"change the declared value or change or delete that row first " +
-						"(declare its new value in an earlier apply, or delete it with a statement of your own), and then declare the new row",
+					want:  `insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be a stored row that the declaration lacks, which mode upsert leaves in place, another declared row, or a row that another transaction wrote after the apply read the table: change the declared value, change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own), and then declare the new row, or run the apply again, if another transaction wrote it`,
 				},
 				{
 					// Two declared rows that hold one value of a key.
 					name:  "two declared rows with the same value of a unique key",
 					files: map[string]string{"app/dup.csv": "id,code\n1,x\n2,x\n"},
 					table: csvTable("app", "dup", "id", "code"),
-					want: `update table app.dup: duplicate key value violates unique constraint "dup_code_key" (detail: Key (code)=(x) already exists.) ` +
-						"(constraint: dup_code_key): another row already holds the value of a unique key other than the match key: " +
-						"the row may be another declared row that holds the same value " +
-						"or a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, " +
-						"which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it: " +
-						"give each declared row a value of its own, change rows that swap or pass on their values in two applies, " +
-						"the first of which gives them values that no row holds, " +
-						"create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
-						"or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete)",
+					want:  `update table app.dup: duplicate key value violates unique constraint "dup_code_key" (detail: Key (code)=(x) already exists.) (constraint: dup_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or a row that another transaction wrote after the apply read the table: give each declared row a value of its own, change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds, create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), or run the apply again, if another transaction wrote it`,
 				},
 				{
 					// A key that is DEFERRABLE already: the other row is one
@@ -1097,11 +1098,7 @@ func TestApplyErrors(t *testing.T) {
 					files: map[string]string{"app/dkey.csv": "id,code\n1,c\n2,a\n"},
 					table: csvTable("app", "dkey", "id", "code"),
 					mode:  config.ModeUpsert,
-					want: `update table app.dkey: duplicate key value violates unique constraint "dkey_code_key" (detail: Key (code)=(c) already exists.) ` +
-						"(constraint: dkey_code_key): another row already holds the value of a unique key other than the match key: " +
-						"the row may be another declared row that holds the same value " +
-						"or a stored row that the declaration lacks, which mode upsert leaves in place: give each declared row a value of its own " +
-						"or change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own)",
+					want:  `update table app.dkey: duplicate key value violates unique constraint "dkey_code_key" (detail: Key (code)=(c) already exists.) (constraint: dkey_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a stored row that the declaration lacks, which mode upsert leaves in place, or a row that another transaction wrote after the apply read the table: give each declared row a value of its own, change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own), or run the apply again, if another transaction wrote it`,
 				},
 				{
 					name:  "a value of a unique key that ON DELETE SET DEFAULT gives",
@@ -1139,16 +1136,8 @@ func TestApplyErrors(t *testing.T) {
 					name:  "two rows that swap the values of a unique key",
 					files: map[string]string{"app/swap.csv": "id,code\n1,b\n2,a\n"},
 					table: csvTable("app", "swap", "id", "code"),
-					want: `update table app.swap: duplicate key value violates unique constraint "swap_code_key" (detail: Key (code)=({key}) already exists.) ` +
-						"(constraint: swap_code_key): another row already holds the value of a unique key other than the match key: " +
-						"the row may be another declared row that holds the same value " +
-						"or a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, " +
-						"which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it: " +
-						"give each declared row a value of its own, change rows that swap or pass on their values in two applies, " +
-						"the first of which gives them values that no row holds, " +
-						"create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
-						"or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete)",
-					keys: []string{"a", "b"},
+					want:  `update table app.swap: duplicate key value violates unique constraint "swap_code_key" (detail: Key (code)=({key}) already exists.) (constraint: swap_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or a row that another transaction wrote after the apply read the table: give each declared row a value of its own, change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds, create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), or run the apply again, if another transaction wrote it`,
+					keys:  []string{"a", "b"},
 				},
 				{
 					name:     "a value of on_insert that breaks a CHECK constraint",
@@ -1170,17 +1159,8 @@ func TestApplyErrors(t *testing.T) {
 					name:  "two rows that swap their values under an exclusion constraint",
 					files: map[string]string{"app/slot.csv": "id,during\n1,\"[5,10)\"\n2,\"[1,5)\"\n"},
 					table: csvTable("app", "slot", "id", "during"),
-					want: `update table app.slot: conflicting key value violates exclusion constraint "slot_during_excl" ` +
-						"(detail: Key (during)=({key}) conflicts with existing key (during)=({key}).) (constraint: slot_during_excl): " +
-						"another row already holds values that conflict with the row under the exclusion constraint: " +
-						"the row may be another declared row whose values conflict with it or a declared row whose values the update changes too, " +
-						"as when declared rows swap their values or pass them on, which fails because the constraint is not DEFERRABLE, " +
-						"so PostgreSQL checks it for each row as the update writes it: " +
-						"give the declared rows values that do not conflict, change rows that swap or pass on their values in two applies, " +
-						"the first of which gives them values that conflict with no row, create the constraint again as DEFERRABLE, " +
-						"which PostgreSQL then checks at the end of the statement, or change or delete that row in an earlier apply " +
-						"(declare its new values, or remove it from the declaration and apply with --allow-delete)",
-					keys: []string{"[1,5)", "[5,10)"},
+					want:  `update table app.slot: conflicting key value violates exclusion constraint "slot_during_excl" (detail: Key (during)=({key}) conflicts with existing key (during)=({key}).) (constraint: slot_during_excl): another row already holds values that conflict with the row under the exclusion constraint: the row may be another declared row whose values conflict with it, a declared row whose values the update changes too, as when declared rows swap their values or pass them on, which fails because the constraint is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or a row that another transaction wrote after the apply read the table: give the declared rows values that do not conflict, change rows that swap or pass on their values in two applies, the first of which gives them values that conflict with no row, create the constraint again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, change or delete that row in an earlier apply (declare its new values, or remove it from the declaration and apply with --allow-delete), or run the apply again, if another transaction wrote it`,
+					keys:  []string{"[1,5)", "[5,10)"},
 				},
 				{
 					// A partial index can neither match rows nor be a
@@ -1188,10 +1168,7 @@ func TestApplyErrors(t *testing.T) {
 					name:  "a partial unique index",
 					files: map[string]string{"app/pu.csv": "id,code\n1,a\n2,a\n"},
 					table: csvTable("app", "pu", "id", "code"),
-					want: `insert into table app.pu: duplicate key value violates unique constraint "pu_code_live" (detail: Key (code)=(a) already exists.) ` +
-						`(constraint: pu_code_live): another row already holds the value of a unique key other than the match key: the row may be another declared row or another row to insert, with a declared value, ` +
-						"a value of on_insert, or the default of a column that the declaration does not name: " +
-						"change the value that the rows give the key or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row",
+					want:  `insert into table app.pu: duplicate key value violates unique constraint "pu_code_live" (detail: Key (code)=(a) already exists.) (constraint: pu_code_live): another row already holds the value of a unique key other than the match key: the row may be another declared row, another row to insert, with a declared value, a value of on_insert, or the default of a column that the declaration does not name, or a row that another transaction wrote after the apply read the table: change the value that the rows give the key, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it`,
 				},
 				{
 					// Nor can an index of an expression, also in an update.
@@ -1199,9 +1176,7 @@ func TestApplyErrors(t *testing.T) {
 					files: map[string]string{"app/eu.csv": "id,code\n1,b\n2,a\n"},
 					table: csvTable("app", "eu", "id", "code"),
 					keys:  []string{"a", "b"},
-					want: `update table app.eu: duplicate key value violates unique constraint "eu_lower_code" (detail: Key (lower(code))=({key}) already exists.) ` +
-						`(constraint: eu_lower_code): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value or a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it: ` +
-						"give each declared row a value of its own, change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds, or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete)",
+					want:  `update table app.eu: duplicate key value violates unique constraint "eu_lower_code" (detail: Key (lower(code))=({key}) already exists.) (constraint: eu_lower_code): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or a row that another transaction wrote after the apply read the table: give each declared row a value of its own, change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), or run the apply again, if another transaction wrote it`,
 				},
 				{
 					// Every row to insert gets the one value of on_insert.
@@ -1209,20 +1184,14 @@ func TestApplyErrors(t *testing.T) {
 					files:    map[string]string{"app/ou.csv": "id\n1\n2\n"},
 					table:    csvTable("app", "ou", "id"),
 					onInsert: []config.InsertValue{{Column: "slug", Value: "x"}},
-					want: `insert into table app.ou: duplicate key value violates unique constraint "ou_slug_key" (detail: Key (slug)=(x) already exists.) ` +
-						`(constraint: ou_slug_key): another row already holds the value of a unique key other than the match key: the row may be another declared row or another row to insert, ` +
-						`which gets the same value of on_insert of [tables."app.ou"] in {dir}kortopi.toml for column "slug": ` +
-						`declare column "slug" with a value of its own in each row or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row`,
+					want:     `insert into table app.ou: duplicate key value violates unique constraint "ou_slug_key" (detail: Key (slug)=(x) already exists.) (constraint: ou_slug_key): another row already holds the value of a unique key other than the match key: the row may be another declared row, another row to insert, which gets the same value of on_insert of [tables."app.ou"] in {dir}kortopi.toml for column "slug", or a row that another transaction wrote after the apply read the table: declare column "slug" with a value of its own in each row, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it`,
 				},
 				{
 					// And the one default of a column that it does not name.
 					name:  "a default of a unique key",
 					files: map[string]string{"app/du.csv": "id\n1\n2\n"},
 					table: csvTable("app", "du", "id"),
-					want: `insert into table app.du: duplicate key value violates unique constraint "du_slug_key" (detail: Key (slug)=(x) already exists.) ` +
-						`(constraint: du_slug_key): another row already holds the value of a unique key other than the match key: the row may be another declared row or another row to insert, ` +
-						`which gets the same default of column "slug", which the declaration does not name: ` +
-						`declare column "slug" with a value of its own in each row or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row`,
+					want:  `insert into table app.du: duplicate key value violates unique constraint "du_slug_key" (detail: Key (slug)=(x) already exists.) (constraint: du_slug_key): another row already holds the value of a unique key other than the match key: the row may be another declared row, a row that holds the value that the default of column "slug", which the declaration does not name, gives: another row to insert, when the default gives every row the same value, or a stored row, when it takes the value from a sequence that is behind the values that the table holds, or a row that another transaction wrote after the apply read the table: declare column "slug" with a value of its own in each row, or move the sequence beyond the values that the table holds, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it`,
 				},
 				{
 					// A key that a foreign key references cannot become
@@ -1231,9 +1200,7 @@ func TestApplyErrors(t *testing.T) {
 					files: map[string]string{"app/rk.csv": "id,code\n1,b\n2,a\n"},
 					table: csvTable("app", "rk", "id", "code"),
 					keys:  []string{"a", "b"},
-					want: `update table app.rk: duplicate key value violates unique constraint "rk_code_key" (detail: Key (code)=({key}) already exists.) ` +
-						`(constraint: rk_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value or a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it: ` +
-						"give each declared row a value of its own, change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds, or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete)",
+					want:  `update table app.rk: duplicate key value violates unique constraint "rk_code_key" (detail: Key (code)=({key}) already exists.) (constraint: rk_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or a row that another transaction wrote after the apply read the table: give each declared row a value of its own, change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), or run the apply again, if another transaction wrote it`,
 				},
 				{
 					// ON DELETE SET NULL writes NULL into a column of another
@@ -1241,10 +1208,7 @@ func TestApplyErrors(t *testing.T) {
 					name:  "a NULL that ON DELETE SET NULL gives",
 					files: map[string]string{"app/snp.csv": "id\n1\n"},
 					table: csvTable("app", "snp", "id"),
-					want: `delete from table app.snp: null value in column "p" of relation "snc" violates not-null constraint (detail: Failing row contains (1, null).): ` +
-						`the deletion wrote NULL into column "p" of table app.snc, which does not allow it: ON DELETE SET NULL of a foreign key ` +
-						"set it in a row that references a row to delete, or a trigger of the deletion wrote it: " +
-						"change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration",
+					want:  `delete from table app.snp: null value in column "p" of relation "snc" violates not-null constraint (detail: Failing row contains (1, null).): the deletion wrote NULL into column "p" of table app.snc, which does not allow it, through an action of a foreign key that references a row to delete, ON DELETE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration`,
 				},
 				{
 					// The row to update is declared: the update changes what
@@ -1267,6 +1231,41 @@ func TestApplyErrors(t *testing.T) {
 						"(constraint: t_pkey): the deletion wrote a value of a unique key that another row holds: ON DELETE SET NULL or SET DEFAULT of a foreign key " +
 						"set a column of the key in a row that references a row to delete, or a trigger of the deletion wrote the row: " +
 						"change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration",
+				},
+				{
+					// A generated column is computed from the declared values.
+					name:  "a generated column of a unique key",
+					files: map[string]string{"app/gc.csv": "id,code\n1,A\n2,a\n"},
+					table: csvTable("app", "gc", "id", "code"),
+					want:  `insert into table app.gc: duplicate key value violates unique constraint "gc_lc_key" (detail: Key (lc)=(a) already exists.) (constraint: gc_lc_key): another row already holds the value of a unique key other than the match key: the row may be another declared row, another row whose declared values give generated column "lc" the same value, or a row that another transaction wrote after the apply read the table: change the declared values that generated column "lc" is computed from, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it`,
+				},
+				{
+					// A sequence behind the stored IDs gives one of them.
+					name:  "a sequence behind the values of a unique key",
+					files: map[string]string{"app/sq.csv": "code\na\nb\n"},
+					table: csvTable("app", "sq", "code"),
+					key:   []string{"code"},
+					want:  `insert into table app.sq: duplicate key value violates unique constraint "sq_pkey" (detail: Key (id)=(1) already exists.) (constraint: sq_pkey): another row already holds the value of a unique key other than the match key: the row may be another declared row, a row that holds the value that the default of column "id", which the declaration does not name, gives: another row to insert, when the default gives every row the same value, or a stored row, when it takes the value from a sequence that is behind the values that the table holds, or a row that another transaction wrote after the apply read the table: declare column "id" with a value of its own in each row, or move the sequence beyond the values that the table holds, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it`,
+				},
+				{
+					// SET DEFAULT into a column that is NOT NULL and has no
+					// default writes NULL.
+					name:  "a NULL that ON DELETE SET DEFAULT gives",
+					files: map[string]string{"app/dfp.csv": "id\n1\n"},
+					table: csvTable("app", "dfp", "id"),
+					want:  `delete from table app.dfp: null value in column "p" of relation "dfc" violates not-null constraint (detail: Failing row contains (1, null).): the deletion wrote NULL into column "p" of table app.dfc, which does not allow it, through an action of a foreign key that references a row to delete, ON DELETE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration`,
+				},
+				{
+					name:  "a NULL that ON DELETE SET NULL gives to a domain that is NOT NULL",
+					files: map[string]string{"app/dnp.csv": "id\n1\n"},
+					table: csvTable("app", "dnp", "id"),
+					want:  `delete from table app.dnp: domain app.req_int does not allow null values: the deletion wrote NULL into a column of domain app.req_int, which does not allow it, through an action of a foreign key that references a row to delete, ON DELETE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration`,
+				},
+				{
+					name:  "a NULL that ON UPDATE SET NULL gives",
+					files: map[string]string{"app/unp.csv": "id,code\n1,b\n"},
+					table: csvTable("app", "unp", "id", "code"),
+					want:  `update table app.unp: null value in column "code" of relation "unc" violates not-null constraint (detail: Failing row contains (1, null).): the update wrote NULL into column "code" of table app.unc, which does not allow it, through an action of a foreign key that references a row to update, ON UPDATE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference`,
 				},
 				{
 					// PostgreSQL 18 names the constraint NOT NULL in the error.
