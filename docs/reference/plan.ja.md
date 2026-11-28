@@ -245,7 +245,7 @@ kortopi はこれらをカタログの上で書き換えと区別できないの
 テーブルのストレージを変えない変更は、kortopi は確かめない。
 
 - 宣言したテーブルの列が、スナップショットのあと、実行がカタログを読む前に削除されると、削除されたテーブルと同じく、カタログを読むときに実行を止める。宣言した列でもそうでなくても同じである。エラーはその列を挙げる。`another session dropped column "lat" of table geo.postal_codes while the plan read the catalogs` となる。
-- 実行が読む列を、実行がカタログを読んだあとにほかのセッションが削除したり名前を変えたりすると、読み取りは失敗する。実行が読む列とは、計画や apply の宣言した列と、書き出しが書く列である。テーブルを初めて読むときに実行が変更のロックを待つ間などに起きる。エラーは、ほかのセッションがその列を変えたことを伝える。
+- 実行が読む列を、実行がカタログを読んだあとにほかのセッションが削除したり名前を変えたりすると、読み取りは失敗する。実行が読む列とは、計画や apply の宣言した列と、書き出しが書く列である。それは、テーブルを初めて読むときに実行が変更のロックを待つ間に起きる。エラーは、ほかのセッションがその列を変えたことを伝える。
 
   ```text
   kortopi: create the temporary table of table geo.postal_codes: ERROR: column s.lat does not exist (SQLSTATE 42703): another session dropped or renamed a column of table geo.postal_codes after the plan began, which the catalogs that the plan read still show: nothing was changed: run the plan again, and make schema changes before a run of kortopi, not during one
