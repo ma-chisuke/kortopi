@@ -33,34 +33,54 @@ func (w written) since(before written) written {
 	return written{deleted: w.deleted - before.deleted, updated: w.updated - before.updated, inserted: w.inserted - before.inserted}
 }
 
-// writtenRows returns the rows that the transaction deleted, updated, and
-// inserted so far in each table that is not temporary. With byTop, it adds
-// them up by the partitioned table at the top of each relation: PostgreSQL
-// counts the rows of a partitioned table in its partitions. Without it, it
-// returns them by relation, so a partition has its own counts.
-func (s *Session) writtenRows(ctx context.Context, byTop bool) (map[uint32]written, error) {
-	group := "t.relid"
-	if byTop {
-		group = "COALESCE(pg_catalog.pg_partition_root(t.relid)::pg_catalog.oid, t.relid)"
+// relationCount is what the transaction wrote in one relation, with top,
+// the partitioned table at the top of the tree of the relation, or the
+// relation itself.
+type relationCount struct {
+	written
+	top uint32
+}
+
+// relationCounts holds the counts of relations by their OIDs.
+type relationCounts map[uint32]relationCount
+
+// byTop adds the counts up by the partitioned table at the top of each
+// relation: PostgreSQL counts the rows of a partitioned table in its
+// partitions.
+func (c relationCounts) byTop() map[uint32]written {
+	out := make(map[uint32]written, len(c))
+	for _, r := range c {
+		w := out[r.top]
+		w.deleted += r.deleted
+		w.updated += r.updated
+		w.inserted += r.inserted
+		out[r.top] = w
 	}
-	rows, err := s.tx.Query(ctx, `SELECT `+group+`,
-			pg_catalog.sum(t.n_tup_del)::pg_catalog.int8, pg_catalog.sum(t.n_tup_upd)::pg_catalog.int8, pg_catalog.sum(t.n_tup_ins)::pg_catalog.int8
+	return out
+}
+
+// writtenRows returns the rows that the transaction deleted, updated, and
+// inserted so far in each relation that is not temporary, by relation, so
+// that a partition has its own counts, each with the partitioned table at
+// the top of its tree. A relation of no count is left out.
+func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
+	rows, err := s.tx.Query(ctx, `SELECT t.relid, COALESCE(pg_catalog.pg_partition_root(t.relid)::pg_catalog.oid, t.relid),
+			t.n_tup_del, t.n_tup_upd, t.n_tup_ins
 		FROM pg_catalog.pg_stat_xact_user_tables AS t
 		JOIN pg_catalog.pg_class AS c ON c.oid = t.relid
-		WHERE c.relpersistence <> 't' AND (t.n_tup_del > 0 OR t.n_tup_upd > 0 OR t.n_tup_ins > 0)
-		GROUP BY 1`)
+		WHERE c.relpersistence <> 't' AND (t.n_tup_del > 0 OR t.n_tup_upd > 0 OR t.n_tup_ins > 0)`)
 	if err != nil {
-		return nil, fmt.Errorf("read the rows that the apply deleted and updated: %w", err)
+		return nil, fmt.Errorf("read the rows that the transaction deleted, updated, and inserted: %w", err)
 	}
 	defer rows.Close()
-	out := make(map[uint32]written)
+	out := make(relationCounts)
 	for rows.Next() {
 		var oid uint32
-		var w written
-		if err := rows.Scan(&oid, &w.deleted, &w.updated, &w.inserted); err != nil {
-			return nil, fmt.Errorf("read the rows that the apply deleted and updated: %w", err)
+		var r relationCount
+		if err := rows.Scan(&oid, &r.top, &r.deleted, &r.updated, &r.inserted); err != nil {
+			return nil, fmt.Errorf("read the rows that the transaction deleted, updated, and inserted: %w", err)
 		}
-		out[oid] = w
+		out[oid] = r
 	}
 	return out, rows.Err()
 }
@@ -314,10 +334,11 @@ func (s *Session) checkReachedRows(ctx context.Context) error {
 // the plan to the tables of tops, by their OIDs, which allow_unplanned_changes
 // names (ADR-0051).
 func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declaration.TableName) ([]apply.Unplanned, error) {
-	now, err := s.writtenRows(ctx, true)
+	nowRel, err := s.writtenRows(ctx)
 	if err != nil {
 		return nil, err
 	}
+	now, before := nowRel.byTop(), s.writtenBefore.byTop()
 	// expected holds the rows that the deletions delete and change in each
 	// table, by the partitioned table at the top of each relation.
 	expected := make(map[uint32]written)
@@ -385,7 +406,7 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 	for _, oid := range oids {
 		want := expected[oid]
 		most := upper[oid]
-		got := now[oid].since(s.writtenBefore[oid])
+		got := now[oid].since(before[oid])
 		// PostgreSQL moves a row whose partition key changes to another
 		// partition, as a deletion and an insertion: each further deletion
 		// must come with an insertion, and counts as one change.
@@ -446,11 +467,9 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 		default:
 			continue
 		}
-		var name declaration.TableName
-		if err := s.tx.QueryRow(ctx, `SELECT n.nspname::pg_catalog.text, c.relname::pg_catalog.text
-			FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-			WHERE c.oid = $1`, oid).Scan(&name.Schema, &name.Name); err != nil {
-			return nil, fmt.Errorf("read the name of a table that the deletions changed: %w", err)
+		name, err := s.relationName(ctx, oid)
+		if err != nil {
+			return nil, err
 		}
 		// The counts are what the database counted for the transaction, not
 		// rows that the table lost or gained, and the error says so.
@@ -525,6 +544,17 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 		return cmp.Or(cmp.Compare(a.Table.Schema, b.Table.Schema), cmp.Compare(a.Table.Name, b.Table.Name))
 	})
 	return beyond, nil
+}
+
+// relationName returns the name of the relation oid.
+func (s *Session) relationName(ctx context.Context, oid uint32) (declaration.TableName, error) {
+	var name declaration.TableName
+	if err := s.tx.QueryRow(ctx, `SELECT n.nspname::pg_catalog.text, c.relname::pg_catalog.text
+		FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+		WHERE c.oid = $1`, oid).Scan(&name.Schema, &name.Name); err != nil {
+		return declaration.TableName{}, fmt.Errorf("read the name of a table that the deletions changed: %w", err)
+	}
+	return name, nil
 }
 
 // declaredSync reports whether the table oid, the partitioned table at the
