@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 )
@@ -113,7 +115,7 @@ func (s *Session) Diff(ctx context.Context, req plan.DiffRequest) (_ plan.TableD
 	}
 	lt := &loadedTable{
 		meta: meta, c: c, inserts: len(diff.Inserts), updates: len(diff.Updates), deletes: len(diff.Deletes),
-		updating: req.Updates, sync: req.Deletes,
+		updating: req.Updates, sync: req.Deletes, settingsFile: filepath.Join(s.dir, config.FileName),
 	}
 	if s.apply {
 		if err := s.checkWrites(lt, table); err != nil {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -943,12 +944,17 @@ func TestApplyErrors(t *testing.T) {
 				CREATE TABLE app.u (id integer PRIMARY KEY, code text UNIQUE);
 				INSERT INTO app.u VALUES (1, 'a');
 				CREATE TABLE app.nn (id integer PRIMARY KEY, v text, must text NOT NULL);
+				CREATE DOMAIN app.note_text AS text NOT NULL;
+				CREATE TABLE app.dom (id integer PRIMARY KEY, note app.note_text);
 			`)
 			tests := []struct {
 				name  string
 				files map[string]string
 				table declaration.Table
-				want  string
+				// want is the whole error, with {dir} for the data directory;
+				// part is a part of it, for an error whose detail differs
+				// between the versions of PostgreSQL.
+				want, part string
 			}{
 				{
 					name:  "missing referenced row",
@@ -978,17 +984,34 @@ func TestApplyErrors(t *testing.T) {
 						`or match the rows by that key`,
 				},
 				{
+					// PostgreSQL 18 names the constraint NOT NULL in the error.
 					name:  "undeclared column without a default",
 					files: map[string]string{"app/nn.csv": "id,v\n1,a\n"},
 					table: csvTable("app", "nn", "id", "v"),
-					want:  `column "must" gets no value: declare the column, or give it a default`,
+					part:  `column "must" gets no value: declare the column, or give it a default`,
+				},
+				{
+					// A domain names no column, and the advice finds it.
+					name:  "undeclared column of a domain that is NOT NULL",
+					files: map[string]string{"app/dom.csv": "id\n1\n"},
+					table: csvTable("app", "dom", "id"),
+					want: `insert into table app.dom: domain app.note_text does not allow null values: column "note" of table app.dom has this domain, ` +
+						"and a row that the insert writes holds NULL in it: declare the column with a value in every row, " +
+						`give it a value in on_insert of [tables."app.dom"] in {dir}kortopi.toml, or give it a default in the schema`,
 				},
 			}
 			for _, tt := range tests {
 				t.Run(tt.name, func(t *testing.T) {
-					s := db.applySession(t, db.Config, writeFiles(t, tt.files))
+					dir := writeFiles(t, tt.files)
+					s := db.applySession(t, db.Config, dir)
 					_, err := applyAll(t.Context(), s, []plan.DiffRequest{request(t, s, tt.table, nil, config.ModeSync)}, true)
-					wantError(t, err, tt.want)
+					if tt.part != "" {
+						wantError(t, err, tt.part)
+						return
+					}
+					if want := strings.ReplaceAll(tt.want, "{dir}", dir+string(filepath.Separator)); err == nil || err.Error() != want {
+						t.Errorf("apply:\n%v\nwant\n%s", err, want)
+					}
 				})
 			}
 		})

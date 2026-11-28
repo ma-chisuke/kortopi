@@ -823,6 +823,17 @@ kortopi: nothing was changed
 An apply reports this mistake before it prints its plan, and `kortopi plan` reports it too.
 Declare the column, give it a value with `on_insert` ([Declaration files](declaration.md#kortopitoml)), or give it a default in the schema.
 
+### A column of a domain that does not allow NULL
+
+```text
+kortopi: insert into table facility.rooms: domain facility.note_text does not allow null values: column "note" of table facility.rooms has this domain, and a row that the insert writes holds NULL in it: declare the column with a value in every row, give it a value in on_insert of [tables."facility.rooms"] in data/kortopi.toml, or give it a default in the schema
+kortopi: nothing was changed
+```
+
+A plan checks the columns that are `NOT NULL` themselves, not a domain that is `NOT NULL`, so the insert of the apply fails on such a column.
+PostgreSQL names the domain and not the column, so kortopi names the columns of the table that have the domain, or, when none has it, a column of a domain over it.
+An update writes the declared values alone, so its error says to declare a value of the column in every row.
+
 ### A cycle without a deferrable foreign key
 
 ```text

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -39,6 +40,9 @@ type loadedTable struct {
 	tree      []uint32
 	ancestors []uint32
 	top       uint32
+	// settingsFile is the settings file of the data directory, which the
+	// advice of an error names.
+	settingsFile string
 }
 
 // ErrConflict is the error of an apply that another transaction may have got
@@ -434,12 +438,75 @@ func (lt *loadedTable) writeFailure(failed string, isWrite bool, verb string, er
 	if !errors.As(err, &pgErr) {
 		return fmt.Errorf("%s: %w", failed, err)
 	}
-	e := &writeError{statement: failed, err: pgErr, advice: adviceFor(pgErr, verb, lt.meta.name)}
+	e := &writeError{statement: failed, err: pgErr, advice: lt.advice(pgErr, verb)}
 	if isWrite && pgErr.Code == uniqueViolation && lt.matchKeyIndex(pgErr.ConstraintName) {
 		e.conflict = true
 		e.advice = keyConflictAdvice(verb, lt.meta.name)
 	}
 	return e
+}
+
+// advice says what to do about the error of PostgreSQL in the statement verb
+// on the table, as adviceFor does, with what the table tells about the
+// cause.
+func (lt *loadedTable) advice(err *pgconn.PgError, verb string) string {
+	if err.Code == notNullViolation && err.ColumnName == "" && err.DataTypeName != "" {
+		return lt.domainNullAdvice(err, verb)
+	}
+	return adviceFor(err, verb, lt.meta.name)
+}
+
+// notNullViolation is the SQLSTATE of PostgreSQL for NULL in a column that
+// is NOT NULL, or in a value of a domain that is NOT NULL.
+const notNullViolation = "23502"
+
+// domainNullAdvice says what to do about NULL in a value of a domain that is
+// NOT NULL. PostgreSQL names the domain, not the column, so the advice names
+// the columns of the table that have the domain. A column of a domain over
+// the domain has none of them.
+func (lt *loadedTable) domainNullAdvice(err *pgconn.PgError, verb string) string {
+	domain := quoteIdent(err.SchemaName) + "." + quoteIdent(err.DataTypeName)
+	var columns []string
+	for _, c := range lt.meta.columns {
+		if c.typeName == domain {
+			columns = append(columns, strconv.Quote(c.name))
+		}
+	}
+	table := lt.meta.name
+	var which, it string
+	switch len(columns) {
+	case 0:
+		which, it = fmt.Sprintf("a column of table %s has this domain, or a domain over it", table), "it"
+	case 1:
+		which, it = fmt.Sprintf("column %s of table %s has this domain", columns[0], table), "it"
+	default:
+		which, it = fmt.Sprintf("columns %s of table %s have this domain", joinAnd(columns), table), "one of them"
+	}
+	holds := fmt.Sprintf("%s, and a row that the %s writes holds NULL in %s: ", which, verbNoun(verb), it)
+	if verb != "insert into" {
+		// An update writes the declared values alone.
+		return holds + "declare a value of the column in every row"
+	}
+	declare := "declare the column with a value in every row"
+	if len(columns) > 1 {
+		declare = "declare each of them with a value in every row"
+	}
+	return holds + declare + fmt.Sprintf(", give it a value in on_insert of [tables.%s] in %s, or give it a default in the schema",
+		strconv.Quote(table.String()), lt.settingsFile)
+}
+
+// joinAnd joins items with commas and a last "and": "a", "a and b", or
+// "a, b, and c".
+func joinAnd(items []string) string {
+	switch len(items) {
+	case 0:
+		return ""
+	case 1:
+		return items[0]
+	case 2:
+		return items[0] + " and " + items[1]
+	}
+	return strings.Join(items[:len(items)-1], ", ") + ", and " + items[len(items)-1]
 }
 
 // writeError is an error of PostgreSQL in a statement of an apply. It keeps

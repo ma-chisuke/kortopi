@@ -833,6 +833,17 @@ kortopi: nothing was changed
 apply はこの誤りを計画を出す前に報告し、`kortopi plan` も報告する。
 その列を宣言するか、`on_insert` で値を与える（[宣言のファイル](declaration.ja.md#kortopitoml)）か、スキーマで既定値を与える。
 
+### NULL を許さないドメインの列
+
+```text
+kortopi: insert into table facility.rooms: domain facility.note_text does not allow null values: column "note" of table facility.rooms has this domain, and a row that the insert writes holds NULL in it: declare the column with a value in every row, give it a value in on_insert of [tables."facility.rooms"] in data/kortopi.toml, or give it a default in the schema
+kortopi: nothing was changed
+```
+
+計画が確かめるのは、それ自体が `NOT NULL` の列であり、`NOT NULL` のドメインではない。そのため、そうした列で apply の挿入が失敗する。
+PostgreSQL が挙げるのは列ではなくドメインなので、kortopi はそのドメインを持つテーブルの列を挙げる。そうした列がないときは、それを基にしたドメインの列とだけ伝える。
+更新が書くのは宣言した値だけなので、そのエラーは、すべての行でその列の値を宣言するよう伝える。
+
 ### 遅らせられる外部キーのない循環
 
 ```text
@@ -1104,4 +1115,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:741da92c41396fea0407b44d94610d707dbae9c35b223c3441d07bf58e0add08 -->
+<!-- i18n-source: apply.md sha256:4e61a5d36ebac77e5d4e3091d936c2da9f65f58560713d3e216b7be2c08b0674 -->

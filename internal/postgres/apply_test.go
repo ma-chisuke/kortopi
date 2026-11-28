@@ -361,6 +361,64 @@ func TestMatchKeyIndex(t *testing.T) {
 	}
 }
 
+// A domain that does not allow NULL names no column in its error, so the
+// advice names the columns of the table that have the domain.
+func TestWriteFailureOfADomain(t *testing.T) {
+	meta := testMeta()
+	meta.columns = append(meta.columns,
+		columnMeta{name: "note", typeName: `"s"."note_text"`}, columnMeta{name: "memo", typeName: `"s"."note_text"`},
+		columnMeta{name: "other", typeName: `"s"."other_text"`})
+	all := meta.columns
+	op := equality{kind: compareOperator, schema: "pg_catalog", op: "="}
+	lt := &loadedTable{meta: meta, c: &comparison{key: []column{{name: "id", eq: op}}}, settingsFile: "d2/kortopi.toml"}
+	domainErr := func(schema, name string) *pgconn.PgError {
+		return &pgconn.PgError{Code: "23502", Message: "domain " + schema + "." + name + " does not allow null values", SchemaName: schema, DataTypeName: name}
+	}
+	for _, tt := range []struct {
+		name, verb string
+		err        *pgconn.PgError
+		columns    []columnMeta
+		want       string
+	}{
+		{
+			name: "one column", verb: "insert into", err: domainErr("s", "note_text"), columns: all[:7],
+			want: `insert into table s.t: domain s.note_text does not allow null values: column "note" of table s.t has this domain, ` +
+				"and a row that the insert writes holds NULL in it: declare the column with a value in every row, " +
+				`give it a value in on_insert of [tables."s.t"] in d2/kortopi.toml, or give it a default in the schema`,
+		},
+		{
+			name: "two columns", verb: "insert into", err: domainErr("s", "note_text"),
+			want: `insert into table s.t: domain s.note_text does not allow null values: columns "note" and "memo" of table s.t have this domain, ` +
+				"and a row that the insert writes holds NULL in one of them: declare each of them with a value in every row, " +
+				`give it a value in on_insert of [tables."s.t"] in d2/kortopi.toml, or give it a default in the schema`,
+		},
+		{
+			// A column of a domain over the domain of the error.
+			name: "no column", verb: "insert into", err: domainErr("s", "base_text"),
+			want: `insert into table s.t: domain s.base_text does not allow null values: a column of table s.t has this domain, or a domain over it, ` +
+				"and a row that the insert writes holds NULL in it: declare the column with a value in every row, " +
+				`give it a value in on_insert of [tables."s.t"] in d2/kortopi.toml, or give it a default in the schema`,
+		},
+		{
+			// An update writes only declared values.
+			name: "update", verb: "update", err: domainErr("s", "note_text"), columns: all[:7],
+			want: `update table s.t: domain s.note_text does not allow null values: column "note" of table s.t has this domain, ` +
+				"and a row that the update writes holds NULL in it: declare a value of the column in every row",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lt.meta.columns = all
+			if tt.columns != nil {
+				lt.meta.columns = tt.columns
+			}
+			err := lt.writeFailure(tt.verb+" table s.t", true, tt.verb, tt.err)
+			if err == nil || err.Error() != tt.want {
+				t.Errorf("writeFailure =\n%v\nwant\n%s", err, tt.want)
+			}
+		})
+	}
+}
+
 // commitTx is a transaction whose Commit returns err.
 type commitTx struct {
 	pgx.Tx
