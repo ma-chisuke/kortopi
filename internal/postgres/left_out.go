@@ -82,11 +82,8 @@ func (s *Session) CountLeftOut(ctx context.Context) (_ map[declaration.TableName
 	}
 	out := make(map[declaration.TableName]apply.Written, len(s.leftOut))
 	for _, lt := range s.leftOut {
-		oid := lt.meta.oid
-		out[lt.meta.name] = apply.Written{
-			Deleted:  int(now[oid].deleted - s.leftOutBefore[oid].deleted),
-			Inserted: int(now[oid].inserted - s.leftOutBefore[oid].inserted),
-		}
+		w := now[lt.meta.oid].since(s.leftOutBefore[lt.meta.oid])
+		out[lt.meta.name] = apply.Written{Deleted: int(w.deleted), Inserted: int(w.inserted)}
 	}
 	return out, nil
 }

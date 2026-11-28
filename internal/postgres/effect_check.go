@@ -25,6 +25,14 @@ type written struct {
 	inserted int64
 }
 
+// since returns what the transaction wrote after the counts before: the
+// check after the deletions counts from the first deletion, and the check of
+// the tables whose rows to delete an apply leaves in place from the first
+// write (ADR-0042).
+func (w written) since(before written) written {
+	return written{deleted: w.deleted - before.deleted, updated: w.updated - before.updated, inserted: w.inserted - before.inserted}
+}
+
 // writtenRows returns the rows that the transaction deleted, updated, and
 // inserted so far in each table that is not temporary. With byTop, it adds
 // them up by the partitioned table at the top of each relation: PostgreSQL
@@ -373,11 +381,7 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 	for _, oid := range oids {
 		want := expected[oid]
 		most := upper[oid]
-		got := written{
-			deleted:  now[oid].deleted - s.writtenBefore[oid].deleted,
-			updated:  now[oid].updated - s.writtenBefore[oid].updated,
-			inserted: now[oid].inserted - s.writtenBefore[oid].inserted,
-		}
+		got := now[oid].since(s.writtenBefore[oid])
 		// PostgreSQL moves a row whose partition key changes to another
 		// partition, as a deletion and an insertion: each further deletion
 		// must come with an insertion, and counts as one change.
