@@ -371,7 +371,8 @@ func TestApplyFailureChangesNothing(t *testing.T) {
 			}
 			_, err := applyAll(t.Context(), s, reqs, true)
 			want := `insert into table app.b: new row for relation "b" violates check constraint "b_n_check" ` +
-				`(detail: Failing row contains (2, -5).) (constraint: b_n_check): a declared value breaks a CHECK constraint of the table: change the value`
+				`(detail: Failing row contains (2, -5).) (constraint: b_n_check): a row to insert breaks a CHECK constraint of the table with a declared value, ` +
+				`the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it`
 			if err == nil || err.Error() != want {
 				t.Errorf("apply: %v\nwant %s", err, want)
 			}
