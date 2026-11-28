@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -110,7 +111,9 @@ func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
 //     changed row that moves to another partition counts as one deletion
 //     and one insertion instead of an update. A table with rows to delete,
 //     or whose rows Effects counted as deleted or changed, gained no
-//     insertion but those of such moves (ADR-0053).
+//     insertion but those of such moves, and no relation has fewer counts
+//     than at the first deletion, as a TRUNCATE in the transaction leaves it
+//     (ADR-0053).
 //
 // The first finds a foreign key, a partition, a trigger, or a rule that
 // another session added, removed, or changed after the snapshot, which a
@@ -338,6 +341,9 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkCountsGoOn(ctx, nowRel); err != nil {
+		return nil, err
+	}
 	now, before := nowRel.byTop(), s.writtenBefore.byTop()
 	// expected holds the rows that the deletions delete and change in each
 	// table, by the partitioned table at the top of each relation.
@@ -546,6 +552,30 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 		return cmp.Or(cmp.Compare(a.Table.Schema, b.Table.Schema), cmp.Compare(a.Table.Name, b.Table.Name))
 	})
 	return beyond, nil
+}
+
+// checkCountsGoOn returns an error when a count of a relation of now, the
+// counts of the transaction by relation, is below what it was at the first
+// deletion: a TRUNCATE of the relation in the transaction sets its counts
+// back, so its deletions, updates, and insertions since then no longer show
+// in them, and the check after the deletions cannot tell what the deletions
+// did there. No table may change below its counts, also one of
+// allow_unplanned_changes (ADR-0053).
+func (s *Session) checkCountsGoOn(ctx context.Context, now relationCounts) error {
+	for _, rel := range slices.Sorted(maps.Keys(s.writtenBefore)) {
+		b, n := s.writtenBefore[rel], now[rel]
+		if n.deleted >= b.deleted && n.updated >= b.updated && n.inserted >= b.inserted {
+			continue
+		}
+		name, err := s.relationName(ctx, rel)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("after its first deletion, the database counted fewer deletions, updates, or insertions in table %s for the transaction than before it, "+
+			"which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: "+
+			"find the trigger, the rule, or the constraint trigger that empties table %s, on that table or on another, and change it", name, name)
+	}
+	return nil
 }
 
 // relationName returns the name of the relation oid.

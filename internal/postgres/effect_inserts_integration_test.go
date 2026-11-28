@@ -51,8 +51,9 @@ INSERT INTO app.codes VALUES ('a', 'x'), ('a', 'y'), ('b', 'z');
 // deletion writes; an insertion that a block of a trigger rolled back; a
 // constraint trigger deferred to the commit; triggers of tables that SET
 // NULL and SET DEFAULT change; and a trigger that inserts into another
-// partition of a tree that the deletions reach. A table that the deletions do
-// not reach may gain rows, the inserts of the apply come before its first
+// partition of a tree that the deletions reach. A table whose counts go back,
+// as after a TRUNCATE, stops the apply too. A table that the deletions do not
+// reach may gain rows, the inserts of the apply come before its first
 // deletion, a row that SET NULL moves to another partition is one insertion
 // that the plan explains, and a table of allow_unplanned_changes may gain
 // rows, which the apply returns. Every error is compared whole, so that the
@@ -258,6 +259,21 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 						INSERT INTO app.audit (plan_code, what) VALUES ('legacy', 'created');`,
 					tables: []string{"app.audit"},
 					rows:   []string{"app.plans (basic)", `app.orders (1,basic,"")`, "app.audit (1,basic,created)"},
+				},
+				{
+					// The inserts of the apply give the orders counts before the
+					// first deletion, and the TRUNCATE sets them back.
+					name: "a TRUNCATE of a table that the deletions reach",
+					setUp: `CREATE FUNCTION app.welcome() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN INSERT INTO app.orders VALUES (100, NEW.code, 'welcome'); RETURN NEW; END $$;
+						CREATE TRIGGER welcome AFTER INSERT ON app.plans FOR EACH ROW EXECUTE FUNCTION app.welcome();
+						CREATE FUNCTION app.wipe() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN TRUNCATE app.orders; RETURN NULL; END $$;
+						CREATE TRIGGER wipe BEFORE DELETE ON app.plans FOR EACH STATEMENT EXECUTE FUNCTION app.wipe();`,
+					files: map[string]string{"app/plans.csv": "code\nbasic\npro\n"},
+					wantErr: "after its first deletion, the database counted fewer deletions, updates, or insertions in table app.orders for the transaction than before it, " +
+						"which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: " +
+						"find the trigger, the rule, or the constraint trigger that empties table app.orders, on that table or on another, and change it",
 				},
 				{
 					// A log of the deletions, in a table that they do not reach,
