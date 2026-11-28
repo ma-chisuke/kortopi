@@ -515,10 +515,10 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 				config.UnplannedKey, settingsFile, name)
 		case short || s.effectMoves[oid]:
 			// Naming the table would not let the apply pass.
-		case onlyInserts && s.declaredSync(oid):
-			// Nor would it for a declared table of mode sync as a whole: a row
-			// that the declaration lacks stops the comparison before the commit
-			// (ADR-0042).
+		case onlyInserts && s.insertedIntoSync(oid, nowRel):
+			// Nor would it when the insertions are in a declared table of mode
+			// sync, or in a partition below one: a row that the declaration
+			// lacks stops the comparison before the commit there (ADR-0042).
 		case strings.Contains(name.Schema, ".") || strings.Contains(name.Name, "."):
 			setting = fmt.Sprintf(", which %s of %s cannot name, since its name holds a dot", config.UnplannedKey, settingsFile)
 		case onlyInserts:
@@ -526,19 +526,21 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 		default:
 			setting = fmt.Sprintf(", or, if it changes table %s on purpose, name the table in %s of %s", name, config.UnplannedKey, settingsFile)
 		}
-		cause, look := "a trigger or a rule of a table that the deletions reach, or a constraint trigger deferred to the commit, "+
-			"which the apply runs before this check, did other than the plan shows", "changes table "+name.String()
 		if onlyInserts {
-			// The counts hold what a block of a trigger rolled back, so the check
-			// errs on the side of stopping, and the error says so.
-			cause = "the deletions delete or change rows of the table, and a trigger or a rule that inserts rows into it when rows of it are deleted or changed, " +
-				"or a constraint trigger deferred to the commit, which the apply runs before this check, inserted rows that the plan does not show, " +
-				"which can put back a row that it shows as deleted, or attempted to in a block that it rolled back, which the count holds too"
-			look = "inserts rows into table " + name.String() + ", and change it"
+			// The trigger, the rule, or the constraint trigger that inserted the
+			// rows can belong to any table, one that the deletions do not reach
+			// too, as a trigger of a table that a trigger of the deletions
+			// writes. The counts hold what a block of a trigger rolled back, so
+			// the check errs on the side of stopping, and the error says so.
+			return nil, fmt.Errorf("after its first deletion, the database counted %s: a trigger, a rule, or a constraint trigger deferred to the commit "+
+				"inserted rows into the table, which the deletions reach, or attempted to in a block that it rolled back, which the count holds too, "+
+				"so nothing was written: find the trigger, the rule, or the constraint trigger that inserts rows into table %s, "+
+				"on that table or on another, and change it%s", what, name, setting)
 		}
-		return nil, fmt.Errorf("after its first deletion, the database counted %s: %s, so nothing was written: "+
-			"check the triggers and the rules of the tables that the deletions reach, "+
-			"and the constraint triggers of the tables that the apply writes, for one that %s%s", what, cause, look, setting)
+		return nil, fmt.Errorf("after its first deletion, the database counted %s: a trigger or a rule of a table that the deletions reach, "+
+			"or a constraint trigger deferred to the commit, which the apply runs before this check, did other than the plan shows, "+
+			"so nothing was written: check the triggers and the rules of the tables that the deletions reach, "+
+			"and the constraint triggers of the tables that the apply writes, for one that changes table %s%s", what, name, setting)
 	}
 	slices.SortFunc(beyond, func(a, b apply.Unplanned) int {
 		return cmp.Or(cmp.Compare(a.Table.Schema, b.Table.Schema), cmp.Compare(a.Table.Name, b.Table.Name))
@@ -557,14 +559,22 @@ func (s *Session) relationName(ctx context.Context, oid uint32) (declaration.Tab
 	return name, nil
 }
 
-// declaredSync reports whether the table oid, the partitioned table at the
-// top of a relation or a table that is no partition, is a declared table of
-// mode sync of the run: every row of its tree is then a row of the declared
-// table.
-func (s *Session) declaredSync(oid uint32) bool {
+// insertedIntoSync reports whether the transaction inserted rows since its
+// first deletion, by now, its counts by relation, into a declared table of
+// mode sync in the tree of the table oid, the partitioned table at the top of
+// a relation or a table that is no partition: the declared table itself, a
+// declared partition, or a partition below one. The counts of each relation
+// are its own, so insertions into the other partitions of the tree do not
+// count.
+func (s *Session) insertedIntoSync(oid uint32, now relationCounts) bool {
 	for _, lt := range s.loaded {
-		if lt.sync && lt.meta.oid == oid {
-			return true
+		if !lt.sync || lt.top != oid {
+			continue
+		}
+		for _, rel := range lt.tree {
+			if now[rel].inserted > s.writtenBefore[rel].inserted {
+				return true
+			}
 		}
 	}
 	return false

@@ -67,11 +67,9 @@ func TestApplyInsertionsWhereTheDeletionsReachCommand(t *testing.T) {
 			code, stdout, stderr := runTest(t, append([]string{"apply", "--dir", without, "--allow-delete"}, e.conn...), e.dialects(t))
 			checkRun(t, code, stdout, stderr, exitError, planText,
 				"kortopi: after its first deletion, the database counted 1 insertion in table app.orders for the transaction, and the plan counted 0: "+
-					"the deletions delete or change rows of the table, and a trigger or a rule that inserts rows into it when rows of it are deleted or changed, "+
-					"or a constraint trigger deferred to the commit, which the apply runs before this check, inserted rows that the plan does not show, "+
-					"which can put back a row that it shows as deleted, or attempted to in a block that it rolled back, which the count holds too, "+
-					"so nothing was written: check the triggers and the rules of the tables that the deletions reach, "+
-					"and the constraint triggers of the tables that the apply writes, for one that inserts rows into table app.orders, and change it, "+
+					"a trigger, a rule, or a constraint trigger deferred to the commit inserted rows into the table, which the deletions reach, "+
+					"or attempted to in a block that it rolled back, which the count holds too, so nothing was written: "+
+					"find the trigger, the rule, or the constraint trigger that inserts rows into table app.orders, on that table or on another, and change it, "+
 					"or, if it inserts rows into table app.orders on purpose, name the table in allow_unplanned_changes of "+filepath.Join(without, "kortopi.toml")+"\n"+
 					"kortopi: nothing was changed\n")
 			if got := rows(); !slices.Equal(got, before) {

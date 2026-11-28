@@ -3,6 +3,7 @@
 package postgres
 
 import (
+	"cmp"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -31,17 +32,32 @@ END
 $$;
 `
 
+// codesSchema is a table of codes, partitioned by their kind, whose
+// partition of kind a a declaration declares in mode sync.
+const codesSchema = `
+CREATE SCHEMA app;
+CREATE TABLE app.codes (kind text, code text, PRIMARY KEY (kind, code)) PARTITION BY LIST (kind);
+CREATE TABLE app.codes_a PARTITION OF app.codes FOR VALUES IN ('a');
+CREATE TABLE app.codes_b PARTITION OF app.codes FOR VALUES IN ('b');
+INSERT INTO app.codes VALUES ('a', 'x'), ('a', 'y'), ('b', 'z');
+`
+
 // An apply that deletes stops before its commit when the database counted
 // insertions into a table whose rows the deletions delete or change beyond
-// those that the plan explains (ADR-0053): the trigger of issue 70, which
-// puts a deleted row back, an insertion that a block of a trigger rolled
-// back, a constraint trigger deferred to the commit, and a trigger of a
-// change of SET NULL. A table that the deletions do not reach may gain rows,
-// the inserts of the apply come before its first deletion, a row that SET
-// NULL moves to another partition is one insertion that the plan explains,
-// and a table of allow_unplanned_changes may gain rows, which the apply
-// returns. Every error is compared whole, so that the advice to name a table
-// shows only where naming it helps.
+// those that the plan explains, by the partitioned table at the top of its
+// tree (ADR-0053): the trigger of issue 70, which puts a deleted row back;
+// a trigger, a statement trigger, and a rule that insert other rows; a
+// trigger of a table that the deletions do not reach, which a trigger of the
+// deletion writes; an insertion that a block of a trigger rolled back; a
+// constraint trigger deferred to the commit; triggers of tables that SET
+// NULL and SET DEFAULT change; and a trigger that inserts into another
+// partition of a tree that the deletions reach. A table that the deletions do
+// not reach may gain rows, the inserts of the apply come before its first
+// deletion, a row that SET NULL moves to another partition is one insertion
+// that the plan explains, and a table of allow_unplanned_changes may gain
+// rows, which the apply returns. Every error is compared whole, so that the
+// advice to name a table shows only where naming it helps, and the cases
+// where it does not, with the table named, show that the apply still stops.
 func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -49,11 +65,9 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 			// follows the advice to change the trigger.
 			inserted := func(what, table, after string) string {
 				return "after its first deletion, the database counted " + what + " in table " + table + " for the transaction, and the plan counted 0: " +
-					"the deletions delete or change rows of the table, and a trigger or a rule that inserts rows into it when rows of it are deleted or changed, " +
-					"or a constraint trigger deferred to the commit, which the apply runs before this check, inserted rows that the plan does not show, " +
-					"which can put back a row that it shows as deleted, or attempted to in a block that it rolled back, which the count holds too, " +
-					"so nothing was written: check the triggers and the rules of the tables that the deletions reach, " +
-					"and the constraint triggers of the tables that the apply writes, for one that inserts rows into table " + table + ", and change it" + after
+					"a trigger, a rule, or a constraint trigger deferred to the commit inserted rows into the table, which the deletions reach, " +
+					"or attempted to in a block that it rolled back, which the count holds too, so nothing was written: " +
+					"find the trigger, the rule, or the constraint trigger that inserts rows into table " + table + ", on that table or on another, and change it" + after
 			}
 			naming := func(table string) string {
 				return ", or, if it inserts rows into table " + table + " on purpose, name the table in allow_unplanned_changes of {settings}"
@@ -64,9 +78,34 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 				CREATE TABLE app.shelves_legacy PARTITION OF app.shelves FOR VALUES IN ('legacy');
 				CREATE TABLE app.shelves_none PARTITION OF app.shelves DEFAULT;
 				INSERT INTO app.shelves VALUES (1, 'basic'), (2, 'legacy');`
+			ordersByID := `CREATE SCHEMA app;
+				CREATE TABLE app.plans (code text PRIMARY KEY);
+				CREATE TABLE app.orders (id integer PRIMARY KEY, plan_code text REFERENCES app.plans ON DELETE CASCADE, note text NOT NULL DEFAULT '')
+					PARTITION BY RANGE (id);
+				CREATE TABLE app.orders_lo PARTITION OF app.orders FOR VALUES FROM (MINVALUE) TO (100);
+				CREATE TABLE app.orders_hi PARTITION OF app.orders FOR VALUES FROM (100) TO (MAXVALUE);
+				INSERT INTO app.plans VALUES ('basic'), ('legacy');
+				INSERT INTO app.orders VALUES (1, 'basic'), (2, 'legacy');
+				CREATE FUNCTION app.keep_hi() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN INSERT INTO app.orders VALUES (OLD.id + 100, NULL, 'kept'); RETURN NULL; END $$;
+				CREATE TRIGGER keep_hi AFTER DELETE ON app.orders FOR EACH ROW EXECUTE FUNCTION app.keep_hi();`
+			keepCode := `CREATE FUNCTION app.keep_code() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN INSERT INTO app.codes VALUES (OLD.kind, OLD.code); RETURN NULL; END $$;
+				CREATE TRIGGER keep_code AFTER DELETE ON app.codes_a FOR EACH ROW EXECUTE FUNCTION app.keep_code();`
+			logCode := `CREATE FUNCTION app.log_code() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN INSERT INTO app.codes VALUES ('b', 'deleted ' || OLD.code); RETURN NULL; END $$;
+				CREATE TRIGGER log_code AFTER DELETE ON app.codes_a FOR EACH ROW EXECUTE FUNCTION app.log_code();`
+			codesFiles := map[string]string{"app/codes_a.csv": "kind,code\na,x\n"}
+			codesModes := map[declaration.TableName]config.Mode{tn("app", "codes_a"): config.ModeSync}
+			auditLog := `CREATE FUNCTION app.audit_plan() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN INSERT INTO app.audit (plan_code, what) VALUES (NULL, 'deleted ' || OLD.code); RETURN OLD; END $$;
+				CREATE TRIGGER audit_plan AFTER DELETE ON app.plans FOR EACH ROW EXECUTE FUNCTION app.audit_plan();`
 			for _, tt := range []struct {
 				name string
-				// setUp follows insertedSchema.
+				// schema, when it is not empty, stands in place of
+				// insertedSchema, and its declaration declares no plans.
+				schema string
+				// setUp follows insertedSchema, or schema.
 				setUp     string
 				unplanned []string
 				// files is the declaration, the plans alone when it is nil, and
@@ -94,6 +133,131 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 					unplanned: []string{"app.orders"},
 					want:      []apply.Unplanned{{Table: tn("app", "orders"), Inserted: 1}},
 					rows:      []string{"app.plans (basic)", `app.orders (1,basic,"")`, "app.orders (2,,kept)"},
+				},
+				{
+					// The trigger belongs to the table whose rows the plan
+					// deletes, not to the table that it inserts into.
+					name: "a trigger of another table",
+					setUp: `CREATE FUNCTION app.replace_order() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN INSERT INTO app.orders VALUES (3, NULL, 'replacement'); RETURN OLD; END $$;
+						CREATE TRIGGER replace_order AFTER DELETE ON app.plans FOR EACH ROW EXECUTE FUNCTION app.replace_order();`,
+					wantErr: inserted("1 insertion", "app.orders", naming("app.orders")),
+				},
+				{
+					name: "a statement trigger of another table, with the deleted rows",
+					setUp: `CREATE FUNCTION app.replace_all() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN INSERT INTO app.orders SELECT -2, NULL, 'kept: ' || g.code FROM gone AS g; RETURN NULL; END $$;
+						CREATE TRIGGER replace_all AFTER DELETE ON app.plans REFERENCING OLD TABLE AS gone
+							FOR EACH STATEMENT EXECUTE FUNCTION app.replace_all();`,
+					wantErr: inserted("1 insertion", "app.orders", naming("app.orders")),
+				},
+				{
+					// The trigger that inserts belongs to a table that the
+					// deletions do not reach, which a trigger of the deletion
+					// writes.
+					name: "a trigger of a log that a trigger of the deletion writes",
+					setUp: `CREATE TABLE app.log (what text);
+						CREATE FUNCTION app.log_plan() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN INSERT INTO app.log VALUES (OLD.code); RETURN OLD; END $$;
+						CREATE TRIGGER log_plan AFTER DELETE ON app.plans FOR EACH ROW EXECUTE FUNCTION app.log_plan();
+						CREATE FUNCTION app.from_log() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN INSERT INTO app.orders VALUES (-2, NULL, 'from the log'); RETURN NEW; END $$;
+						CREATE TRIGGER from_log AFTER INSERT ON app.log FOR EACH ROW EXECUTE FUNCTION app.from_log();`,
+					tables:  []string{"app.log"},
+					wantErr: inserted("1 insertion", "app.orders", naming("app.orders")),
+				},
+				{
+					name:    "a rule that inserts",
+					setUp:   `CREATE RULE keep AS ON DELETE TO app.orders DO ALSO INSERT INTO app.orders VALUES (-OLD.id, NULL, 'kept by a rule');`,
+					wantErr: inserted("1 insertion", "app.orders", naming("app.orders")),
+				},
+				{
+					// The rows cannot move between the partitions of the orders,
+					// and the counts are those of the tree, which the setting can
+					// name as a whole.
+					name:    "a trigger that inserts into another partition of a tree that the deletions reach",
+					schema:  ordersByID,
+					tables:  []string{"app.orders_lo", "app.orders_hi"},
+					wantErr: inserted("1 insertion", "app.orders", naming("app.orders")),
+				},
+				{
+					name:      "a trigger that inserts into another partition of a tree that the deletions reach, which the setting names",
+					schema:    ordersByID,
+					files:     map[string]string{"app/plans.csv": "code\nbasic\n"},
+					modes:     map[declaration.TableName]config.Mode{tn("app", "plans"): config.ModeSync},
+					unplanned: []string{"app.orders"},
+					tables:    []string{"app.plans", "app.orders_lo", "app.orders_hi"},
+					want:      []apply.Unplanned{{Table: tn("app", "orders"), Inserted: 1}},
+					rows:      []string{"app.plans (basic)", `app.orders_lo (1,basic,"")`, "app.orders_hi (102,,kept)"},
+				},
+				{
+					// The partition of the codes of kind a holds the row that the
+					// trigger puts back, which the declaration lacks, so naming
+					// the tree would not help, as the next case shows.
+					name:    "a declared partition of mode sync whose deleted row a trigger puts back",
+					schema:  codesSchema,
+					setUp:   keepCode,
+					files:   codesFiles,
+					modes:   codesModes,
+					tables:  []string{"app.codes_a", "app.codes_b"},
+					wantErr: inserted("1 insertion", "app.codes", ""),
+				},
+				{
+					name:      "a declared partition of mode sync whose deleted row a trigger puts back, with the tree named",
+					schema:    codesSchema,
+					setUp:     keepCode,
+					files:     codesFiles,
+					modes:     codesModes,
+					unplanned: []string{"app.codes"},
+					tables:    []string{"app.codes_a", "app.codes_b"},
+					wantErr: "{dir}app/codes_a.csv: after the writes of the apply, table app.codes_a still differs from the declaration in 1 row to delete: " +
+						`- kind=a  code=y: declare the rows that the writes add to the table, or give the table mode upsert in [tables."app.codes_a"] of {settings}, which deletes no row` +
+						"\n" + resultCauses,
+				},
+				{
+					// A log in another partition of the tree is in the tree that
+					// the deletions reach, and the setting can name the tree.
+					name:    "a declared partition of mode sync whose trigger logs into another partition",
+					schema:  codesSchema,
+					setUp:   logCode,
+					files:   codesFiles,
+					modes:   codesModes,
+					tables:  []string{"app.codes_a", "app.codes_b"},
+					wantErr: inserted("1 insertion", "app.codes", naming("app.codes")),
+				},
+				{
+					name:      "a declared partition of mode sync whose trigger logs into another partition, with the tree named",
+					schema:    codesSchema,
+					setUp:     logCode,
+					files:     codesFiles,
+					modes:     codesModes,
+					unplanned: []string{"app.codes"},
+					tables:    []string{"app.codes_a", "app.codes_b"},
+					want:      []apply.Unplanned{{Table: tn("app", "codes"), Inserted: 1}},
+					rows:      []string{"app.codes_a (a,x)", "app.codes_b (b,z)", `app.codes_b (b,"deleted y")`},
+				},
+				{
+					// The plan shows the rows of the audit as changed, not as
+					// deleted.
+					name: "a log of the deletions in a table that SET NULL reaches",
+					setUp: `CREATE TABLE app.audit (id serial PRIMARY KEY, plan_code text REFERENCES app.plans ON DELETE SET NULL, what text);
+						INSERT INTO app.audit (plan_code, what) VALUES ('legacy', 'created');` + auditLog,
+					tables:  []string{"app.audit"},
+					wantErr: inserted("1 insertion", "app.audit", naming("app.audit")),
+				},
+				{
+					name: "a log of the deletions in a table that SET DEFAULT reaches",
+					setUp: `CREATE TABLE app.audit (id serial PRIMARY KEY, plan_code text DEFAULT 'basic' REFERENCES app.plans ON DELETE SET DEFAULT, what text);
+						INSERT INTO app.audit (plan_code, what) VALUES ('legacy', 'created');` + auditLog,
+					tables:  []string{"app.audit"},
+					wantErr: inserted("1 insertion", "app.audit", naming("app.audit")),
+				},
+				{
+					name: "rows that SET DEFAULT changes",
+					setUp: `CREATE TABLE app.audit (id serial PRIMARY KEY, plan_code text DEFAULT 'basic' REFERENCES app.plans ON DELETE SET DEFAULT, what text);
+						INSERT INTO app.audit (plan_code, what) VALUES ('legacy', 'created');`,
+					tables: []string{"app.audit"},
+					rows:   []string{"app.plans (basic)", `app.orders (1,basic,"")`, "app.audit (1,basic,created)"},
 				},
 				{
 					// A log of the deletions, in a table that they do not reach,
@@ -216,7 +380,8 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					db := database(t, srv)
-					db.Exec(t, insertedSchema+tt.setUp)
+					schema := cmp.Or(tt.schema, insertedSchema)
+					db.Exec(t, schema+tt.setUp)
 					files := tt.files
 					if files == nil {
 						files = map[string]string{"app/plans.csv": "code\nbasic\n"}
@@ -231,16 +396,23 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 						schema, table, _ := strings.Cut(n, ".")
 						names[i] = tn(schema, table)
 					}
-					modes := map[declaration.TableName]config.Table{tn("app", "plans"): {Mode: config.ModeSync}}
+					modes := make(map[declaration.TableName]config.Table)
+					if _, ok := files["app/plans.csv"]; ok {
+						modes[tn("app", "plans")] = config.Table{Mode: config.ModeSync}
+					}
 					for name, mode := range tt.modes {
 						modes[name] = config.Table{Mode: mode}
 					}
 					settings := config.New(modes, names...)
-					tables := append([]string{"app.plans", "app.orders"}, tt.tables...)
+					tables := tt.tables
+					if tt.schema == "" {
+						tables = append([]string{"app.plans", "app.orders"}, tt.tables...)
+					}
 					before := dump(t, db, tables...)
 					r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: true, MaxDelete: apply.DefaultMaxDelete})
 					if tt.wantErr != "" {
 						want := strings.ReplaceAll(tt.wantErr, "{settings}", filepath.Join(dir, config.FileName))
+						want = strings.ReplaceAll(want, "{dir}", dir+string(filepath.Separator))
 						if err == nil || err.Error() != want {
 							t.Errorf("apply: %v\nwant %s", err, want)
 						}
