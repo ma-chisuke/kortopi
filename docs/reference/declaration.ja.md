@@ -480,6 +480,12 @@ kortopi: data/app/plans.csv: column "id" of the primary key of table app.plans i
 
 キーの列をファイルに足すか、ファイルにある列からなる一意キーを `key` で指定する。
 
+フィールドの間にセミコロンやタブを置いて CSV ファイルを書くプログラムは、1列の見出しの行を生む。その列の名前がすべてを含むからであり、エラーはそう伝える。
+
+```text
+kortopi: data/facility/rooms.csv: column "code" of the primary key of table facility.rooms is not declared, so no row can be matched: the header names one column, "code;name;capacity", which holds semicolons, and a CSV file separates its fields with commas: write the file with commas, add the column to the file, or name another key with key in data/kortopi.toml
+```
+
 ### 大小の違う名前
 
 ```text
@@ -612,4 +618,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:915087f4af550d0ed9e78aa837660800383ec3f2df7ac18b6bc6f6beb5e47d16 -->
+<!-- i18n-source: declaration.md sha256:f35b01335b3dc1d1b2a851a7bd30e208e3fce4f5b58fb9eee8d3d8e32629855e -->

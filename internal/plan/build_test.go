@@ -507,6 +507,25 @@ func TestBuildErrors(t *testing.T) {
 			want:  `data/a/t.csv: column "id" of the primary key of table a.t is not declared, so no row can be matched: add the column to the file, or name another key with key in data/kortopi.toml`,
 		},
 		{
+			// A file that another program wrote with semicolons, or with
+			// tabs, has a header of one column that holds them.
+			name:  "a header of one column that holds semicolons",
+			table: csvTable(tableT, "id;name"),
+			info:  existing(pk, "id", "name"),
+			want: `data/a/t.csv: column "id" of the primary key of table a.t is not declared, so no row can be matched: ` +
+				`the header names one column, "id;name", which holds semicolons, and a CSV file separates its fields with commas: ` +
+				`write the file with commas, add the column to the file, or name another key with key in data/kortopi.toml`,
+		},
+		{
+			name:     "a header of one column that holds tabs, and a chosen key",
+			table:    csvTable(tableT, "code\tname"),
+			info:     with(existing(pk, "id", "code", "name"), unique([]string{"code"})),
+			settings: config.Table{Key: []string{"code"}},
+			want: `data/a/t.csv: key column "code" of table a.t is not declared, so no row can be matched: ` +
+				`the header names one column, "code\tname", which holds tabs, and a CSV file separates its fields with commas: ` +
+				`write the file with commas, add the column to the file, or name another key with key in data/kortopi.toml`,
+		},
+		{
 			name:  "columns of a composite primary key not declared",
 			table: csvTable(tableT, "name"),
 			info:  existing([]string{"code", "version"}, "code", "version", "name"),

@@ -637,8 +637,8 @@ func (c *check) primaryKey() ([]string, []error) {
 	var errs []error
 	for _, name := range c.info.PrimaryKey {
 		if !c.declared[name] && !c.misnamedAs[name] {
-			errs = append(errs, fmt.Errorf("%s: column %q of the primary key of table %s is not declared, so no row can be matched: add the column to the file, or name another key with key in %s",
-				c.file, name, c.table.Name, c.settingsFile))
+			errs = append(errs, fmt.Errorf("%s: column %q of the primary key of table %s is not declared, so no row can be matched: %sadd the column to the file, or name another key with key in %s",
+				c.file, name, c.table.Name, separatorHint(c.table), c.settingsFile))
 		}
 	}
 	return c.info.PrimaryKey, errs
@@ -717,11 +717,33 @@ func (c *check) chosenKey(key []string) ([]string, []error) {
 	}
 	for _, name := range key {
 		if !c.declared[name] && !c.misnamedAs[name] {
-			errs = append(errs, fmt.Errorf("%s: key column %q of table %s is not declared, so no row can be matched: add the column to the file, or name another key with key in %s",
-				c.file, name, c.table.Name, c.settingsFile))
+			errs = append(errs, fmt.Errorf("%s: key column %q of table %s is not declared, so no row can be matched: %sadd the column to the file, or name another key with key in %s",
+				c.file, name, c.table.Name, separatorHint(c.table), c.settingsFile))
 		}
 	}
 	return key, errs
+}
+
+// separatorHint says, for a CSV file whose header names one column that
+// holds semicolons or tabs, that a CSV file separates its fields with commas,
+// as the start of the advice of a key column that the file does not declare:
+// another program wrote such a file with another separator, so its header is
+// one column whose name holds them all. It returns "" for any other file.
+func separatorHint(t *declaration.Table) string {
+	if t.Format != declaration.CSV || len(t.Columns) != 1 {
+		return ""
+	}
+	var holds string
+	switch {
+	case strings.Contains(t.Columns[0], ";"):
+		holds = "semicolons"
+	case strings.Contains(t.Columns[0], "\t"):
+		holds = "tabs"
+	default:
+		return ""
+	}
+	return fmt.Sprintf("the header names one column, %s, which holds %s, and a CSV file separates its fields with commas: write the file with commas, ",
+		strconv.Quote(t.Columns[0]), holds)
 }
 
 // isKey reports whether key has the columns of the primary key or of a unique

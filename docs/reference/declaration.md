@@ -478,6 +478,12 @@ kortopi: data/app/plans.csv: column "id" of the primary key of table app.plans i
 
 Add the key columns to the file, or name a unique key whose columns the file has with `key`.
 
+A program that writes a CSV file with semicolons or tabs between the fields gives a header of one column, whose name holds them all, and the error says so:
+
+```text
+kortopi: data/facility/rooms.csv: column "code" of the primary key of table facility.rooms is not declared, so no row can be matched: the header names one column, "code;name;capacity", which holds semicolons, and a CSV file separates its fields with commas: write the file with commas, add the column to the file, or name another key with key in data/kortopi.toml
+```
+
 ### A name in another case
 
 ```text
