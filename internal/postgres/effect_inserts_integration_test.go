@@ -53,9 +53,10 @@ INSERT INTO app.codes VALUES ('a', 'x'), ('a', 'y'), ('b', 'z');
 // NULL and SET DEFAULT change; and a trigger that inserts into another
 // partition of a tree that the deletions reach. A table that they reach
 // whose counts go back, as after a TRUNCATE that hides a row put back, and a
-// materialized view of allow_unplanned_changes that a refresh sets back stop
-// the apply too, and so does a table that they reach and that a trigger
-// drops. A table that the deletions do not reach may gain rows, and be
+// materialized view or a table of allow_unplanned_changes whose counts go
+// back stop the apply too, and so does a table that they reach and that a
+// trigger drops, or a table of the setting or a partition of either that the
+// transaction wrote. A table that the deletions do not reach may gain rows, and be
 // emptied or dropped after it was written, the inserts of the apply come
 // before its first deletion, a row that SET NULL moves to another partition
 // is one insertion that the plan explains, a table that inherits from a
@@ -111,6 +112,22 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 				CREATE FUNCTION app.log_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 				BEGIN INSERT INTO app.log VALUES ('inserted ' || NEW.code); DELETE FROM app.log WHERE what = 'old'; RETURN NEW; END $$;
 				CREATE TRIGGER log_insert AFTER INSERT ON app.plans FOR EACH ROW EXECUTE FUNCTION app.log_insert();`
+			// insertLogged writes a log when a plan is inserted, before the
+			// first deletion: an insertion alone, into app.log, or into
+			// app.plog_a, the partition of app.plog.
+			insertLogged := `CREATE TABLE app.log (what text);
+				CREATE TABLE app.plog (what text) PARTITION BY LIST (what); CREATE TABLE app.plog_a PARTITION OF app.plog DEFAULT;
+				CREATE FUNCTION app.log_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN INSERT INTO app.log VALUES ('inserted ' || NEW.code); INSERT INTO app.plog VALUES ('inserted ' || NEW.code); RETURN NEW; END $$;
+				CREATE TRIGGER log_insert AFTER INSERT ON app.plans FOR EACH ROW EXECUTE FUNCTION app.log_insert();`
+			// goneCounts is the error of a relation whose counts the apply
+			// reads, and that a trigger dropped.
+			goneCounts := func(table string) string {
+				return "table " + table + ", whose counts the apply reads after the deletions, is gone from the transaction of the apply: " +
+					"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, " +
+					"so the apply cannot tell what the transaction did there, and nothing was written: " +
+					"find the trigger, the rule, or the constraint trigger that drops table " + table + ", on that table or on another, and change it"
+			}
 			// afterDelete runs body once after the deletion of the plans.
 			afterDelete := func(body string) string {
 				return `CREATE FUNCTION app.after_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ` + body + ` RETURN NULL; END $$;
@@ -342,6 +359,50 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 					files:  withPro,
 					tables: []string{"app.log"},
 					rows:   []string{"app.plans (basic)", "app.plans (pro)", `app.orders (1,basic,"")`, "app.log (emptied)"},
+				},
+				{
+					// The setting asks for the counts of the log, which the
+					// TRUNCATE sets back.
+					name:      "a TRUNCATE of a table that the setting names, after it was written",
+					setUp:     insertLogged + afterDelete("TRUNCATE app.log;"),
+					files:     withPro,
+					unplanned: []string{"app.log"},
+					tables:    []string{"app.log"},
+					wantErr:   wentBack("app.log"),
+				},
+				{
+					// The snapshot no longer resolves the name of the log, but
+					// its counts at the first deletion hold it.
+					name:      "a table that the setting names, which a trigger drops after it was written",
+					setUp:     insertLogged + afterDelete("DROP TABLE app.log;"),
+					files:     withPro,
+					unplanned: []string{"app.log"},
+					tables:    []string{"app.log"},
+					wantErr:   goneCounts("app.log"),
+				},
+				{
+					name:      "a partition of a table that the setting names, which a trigger drops after it was written",
+					setUp:     insertLogged + afterDelete("DROP TABLE app.plog_a;"),
+					files:     withPro,
+					unplanned: []string{"app.plog"},
+					tables:    []string{"app.plog"},
+					wantErr:   goneCounts("app.plog_a"),
+				},
+				{
+					// The comparison of the schema does not compare the partition
+					// beside the declared one, which the insert of the apply wrote
+					// through a trigger, so its counts find it gone.
+					name:   "a partition of a tree that the deletions reach, which a trigger drops after it was written",
+					schema: codesSchema,
+					setUp: `CREATE FUNCTION app.note_code() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN INSERT INTO app.codes_b VALUES ('b', 'noted ' || NEW.code); RETURN NEW; END $$;
+						CREATE TRIGGER note_code AFTER INSERT ON app.codes_a FOR EACH ROW EXECUTE FUNCTION app.note_code();
+						CREATE FUNCTION app.drop_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DROP TABLE app.codes_b; RETURN NULL; END $$;
+						CREATE TRIGGER drop_b AFTER DELETE ON app.codes_a FOR EACH STATEMENT EXECUTE FUNCTION app.drop_b();`,
+					files:   map[string]string{"app/codes_a.csv": "kind,code\na,w\na,x\n"},
+					modes:   codesModes,
+					tables:  []string{"app.codes_a", "app.codes_b"},
+					wantErr: goneCounts("app.codes_b"),
 				},
 				{
 					name:  "a table that the deletions do not reach, which a trigger drops after it was written",
