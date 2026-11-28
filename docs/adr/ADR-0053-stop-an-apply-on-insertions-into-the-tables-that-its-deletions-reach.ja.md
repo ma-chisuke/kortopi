@@ -115,7 +115,9 @@ ADR-0039 は、apply が出力の伝えない状態を決してコミットし�
 
 - 挙げたマテリアライズドビューには、リフレッシュを名指すエラーが出る。どの外部キーもビューを参照しないので、削除はビューに着かない。
   `CONCURRENTLY` のないリフレッシュについて、データベースは挿入だけを数える。そのため、そうしたリフレッシュには設定での名前が要らない。
-  `CONCURRENTLY` のあるリフレッシュは削除と挿入を数え、apply はそれを読む。エラーは、そのどちらかをするよう伝える。
+  `CONCURRENTLY` のあるリフレッシュは削除と挿入を数え、apply はそれを読む。
+  そうしたリフレッシュには、`WHERE` のない、列についてのビューの一意インデックスと、リフレッシュがすでに満たしたビューが要る。リファレンスはそれをエラーの隣で伝える。
+  エラーは、そのどちらかをするよう伝える。
 
   ```text
   kortopi: after its first deletion, the database counted fewer deletions, updates, or insertions in materialized view app.plan_list for the transaction than before it, which a REFRESH MATERIALIZED VIEW without CONCURRENTLY in the transaction does, so the apply cannot return what the transaction did there, as allow_unplanned_changes of data/kortopi.toml asks by naming the view, and nothing was written: take the view out of allow_unplanned_changes, which a refresh without CONCURRENTLY does not need, since the deletions do not reach a view and the database counts only insertions for such a refresh, or refresh the view with CONCURRENTLY, whose counts the apply reads
@@ -124,7 +126,8 @@ ADR-0039 は、apply が出力の伝えない状態を決してコミットし�
 - ほかのリレーションは、この決まりの外にある。ADR-0039 が、波及が着かないテーブルから `TRUNCATE` が空にする行をそう扱うのと同じである。
   検査はそれに、行を削除も変更もしないことだけを求める。そのため、数が戻ったときは0から、つまり戻ってからの数で数え、トランザクションが `DROP` したリレーションは外す。
   トランザクションが書いたあとでトリガーが空にするか `DROP` する削除の記録や、トリガーが `CONCURRENTLY` なしでリフレッシュするマテリアライズドビューは、apply を止めない。
-- 削除が着き、トリガーが `DROP` するテーブルは、apply のトランザクションから消える。数より先に行う、削除のあとのスキーマの比較（ADR-0048）がそれを見つけ、そう伝える。
+- たどったテーブルは、削除する行を持つテーブルか、たどる処理が出会った外部キーの参照する側のテーブルである。トリガーがそれを `DROP` すると、それは apply のトランザクションから消える。
+  数より先に行う、削除のあとのスキーマの比較（ADR-0048）がそれを見つけ、そう伝える。
   その外部キーを、ほかのセッションの変更として挙げはしない。apply のスナップショットは、ほかのセッションが `DROP` するテーブルを残す。
   そのため、たどったテーブルのうちトランザクションがもう見ないものは、トランザクション自身が `DROP` したものである。
 
@@ -132,9 +135,21 @@ ADR-0039 は、apply が出力の伝えない状態を決してコミットし�
   kortopi: table app.orders, whose schema decides what the deletions do, is gone from the transaction of the apply: a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so nothing was written: find the trigger, the rule, or the constraint trigger that drops table app.orders, on that table or on another, and change it
   ```
 
+- これが成り立つのはたどったテーブルだけであり、これは分かっている制限である。比較がパーティションテーブルを通して見つける、そのパーティションは見分けない。
+  それを `DROP` するかデタッチするトリガーは、今までどおり、ほかのセッションを挙げるエラーで apply を止める。
+- 最初の削除の前にトランザクションが書き、トリガーが `DROP` し、比較が挙げないリレーションには、数が残らない。削除が着くツリーのリレーションと、設定のテーブルやそのパーティションがそれに当たる。
+  apply は、そうしたどのリレーションにも成り立つことを伝える、別のエラーで止まる。挙げたテーブルは、トランザクションがもうその名前を解決しないので、最初の削除のときの名前で見つける。
+
+  ```text
+  kortopi: table app.log, whose counts the apply reads after the deletions, is gone from the transaction of the apply: a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so the apply cannot tell what the transaction did there, and nothing was written: find the trigger, the rule, or the constraint trigger that drops table app.log, on that table or on another, and change it
+  ```
+
+- 最初の削除の前にトランザクションが書かなかったリレーションは、見落とす数を残さない。これは分かっている制限である。
+  比較の外にあるパーティションを `DROP` するトリガーは、今までどおり、何も伝えずにその行を消す。宣言したパーティションのツリーのほかのパーティションがその例である。設定のテーブルを `DROP` するトリガーも同じである。
 - 数が最初の削除のときと同じかそれ以上になり、しかも計画の範囲に収まる `TRUNCATE` やリフレッシュは見えない。これは分かっている制限である。
   削除が着くテーブルを空にしてから、計画が数えるだけの行をそこに挿入して削除するトリガーは通る。
-  トランザクションの中の前のリフレッシュと同じかそれ以上の行を残す、挙げたビューのリフレッシュも通る。そのときコミットのあとの行は、最後のリフレッシュの挿入から前のものを引いた数を伝える。
+  最初の削除のときにデータベースがビューで数えた挿入以上の行を残す、挙げたビューのリフレッシュも通る。
+  そのときコミットのあとの行は、そのリフレッシュの挿入からそれを引いた数を伝え、それはデータベースの数ではない。
   最初の削除の前にトランザクションが書かなかったテーブルの数はそのとき0なので、その `TRUNCATE` が数を戻すことはない。
 
 そのままのもの：
@@ -175,11 +190,14 @@ ADR-0039 は、apply が出力の伝えない状態を決してコミットし�
   - そうした挿入を、ロールバックするブロックの中で試みるトリガー；
   - 宣言したパーティションの削除の記録を、そのツリーの別のパーティションに書くトリガー；
   - 削除が着くテーブルか設定が挙げるテーブルに、トランザクションが書いたあとで、その数を最初の削除のときより下に戻す `TRUNCATE`；
-  - 設定が挙げるビューの、`CONCURRENTLY` のない `REFRESH MATERIALIZED VIEW`。トランザクションの中の前のリフレッシュが数えたより少ない行をビューに残すものである。
+  - 設定が挙げるビューに、トランザクションが書いたあとで、その数を最初の削除のときより下に戻す、`CONCURRENTLY` のない `REFRESH MATERIALIZED VIEW`。
+    データベースがそのとき数えたビューへの挿入より少ない行を残すリフレッシュがそうする；
+  - トランザクションが書いたあとで、設定が挙げるテーブルやそのパーティションを `DROP` するトリガー；
+  - トランザクションが書いたあとで、スキーマの比較が比べない、削除が着くツリーのパーティションを `DROP` するトリガー。宣言したパーティションのツリーのほかのパーティションがその例である。
 
   既存の利用者がすること：トリガーを変えて削除が着かないテーブルに挿入させる。挿入が意図したものなら、`kortopi.toml` の先頭の `allow_unplanned_changes` にそのテーブルを挙げる（ADR-0051）。すると apply はコミットし、その挿入をコミットのあとに伝える。
   モード `sync` の宣言したテーブルやパーティションは宣言にない行を持たない。そのため、そこへの挿入についてそのツリーを挙げて通るのは、挿入した行が残らないときだけである。
-  ブロックが挿入をロールバックするときがそれに当たる。行が残るトリガーは変える。削除の間のそうしたテーブルの `TRUNCATE` はやめる。
+  ブロックが挿入をロールバックするときがそれに当たる。行が残るトリガーは変える。削除の間のそうしたテーブルの `TRUNCATE` はやめ、そのとき挙げたテーブルを `DROP` するトリガーもやめる。
   トリガーが `CONCURRENTLY` なしでリフレッシュする挙げたビューは、設定から外すか、トリガーが `CONCURRENTLY` でリフレッシュするようにする。
   記録のように、削除が着かないテーブルに行を挿入する削除のトリガーには、何も要らない。そのテーブルを空にするか `DROP` するトリガーや、設定が挙げないビューをリフレッシュするトリガーも同じである。
 - 悪い点：数はデータベースの数なので、トリガーのブロックがロールバックした挿入も、行が戻らないのに apply を止める。
@@ -198,7 +216,9 @@ ADR-0039 は、apply が出力の伝えない状態を決してコミットし�
     別のパーティションに記録を書くトリガーを持つ宣言したパーティションを、ツリーを挙げない場合と挙げる場合で確かめる。
     `SET NULL` と `SET DEFAULT` が着くテーブルへの削除の記録と、`SET DEFAULT` が変える行を確かめる。
     削除が着くテーブルの数を戻し、issue 70 のトリガーが戻す行を隠す `TRUNCATE` を確かめる。この決まりがなければ、それはコミットする。
-    トランザクションが書いたあとでトリガーが空にするか `DROP` する記録と、トリガーが `DROP` する、削除の着くテーブルを確かめる。
+    トランザクションが書いたあとでトリガーが空にするか `DROP` する記録を確かめる。
+    トランザクションが書いたあとで、設定が挙げるテーブルをトリガーが空にする場合、`DROP` する場合、そのパーティションを `DROP` する場合を確かめる。
+    トランザクションが書いた、宣言したパーティションの隣のツリーのパーティションをトリガーが `DROP` する場合と、トリガーが `DROP` する、削除の着くテーブルも確かめる。
     トリガーがリフレッシュするマテリアライズドビューを、`CONCURRENTLY` なしで挙げない場合と挙げる場合、`CONCURRENTLY` ありで挙げる場合で確かめる。
     注文を継承するテーブルに行を戻すトリガーも確かめ、それはコミットする。
     削除が着かないテーブルへの削除の記録も確かめる。
@@ -241,4 +261,4 @@ ADR-0039 は、apply が出力の伝えない状態を決してコミットし�
 - [Overview of trigger behavior](https://www.postgresql.org/docs/current/trigger-definition.html)：行を書く `AFTER DELETE` のトリガーについて
 - 利用者向けのリファレンス：[docs/reference/apply.ja.md](../reference/apply.ja.md#削除が着くテーブルにトリガーが挿入する行)
 
-<!-- i18n-source: ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.md sha256:b839b240cdf5fc867b4b3fe584cb840b0601bee0785c766fab21434ab0755210 -->
+<!-- i18n-source: ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.md sha256:1b1c69d935c3dc43256cde8c2325387abed5074d758a9d9df51fb3197b45340b -->
