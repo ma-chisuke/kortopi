@@ -58,7 +58,8 @@ INSERT INTO app.codes VALUES ('a', 'x'), ('a', 'y'), ('b', 'z');
 // drops. A table that the deletions do not reach may gain rows, and be
 // emptied or dropped after it was written, the inserts of the apply come
 // before its first deletion, a row that SET NULL moves to another partition
-// is one insertion that the plan explains, and a table of
+// is one insertion that the plan explains, a table that inherits from a
+// reached table is not reached (Known limits), and a table of
 // allow_unplanned_changes may gain rows, which the apply returns. Every error
 // is compared whole, so that the advice to name a table shows only where
 // naming it helps, and the cases where it does not, with the table named,
@@ -389,6 +390,18 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 					tables:    []string{"app.plan_list"},
 					want:      []apply.Unplanned{{Table: tn("app", "plan_list"), Deleted: 1}},
 					rows:      []string{"app.plans (basic)", "app.plans (pro)", `app.orders (1,basic,"")`, "app.plan_list (basic)", "app.plan_list (pro)"},
+				},
+				{
+					// A table that inherits from the orders is no partition: the
+					// deletions do not reach it, and a query of the orders without
+					// ONLY still returns the row (Known limits).
+					name: "a trigger that puts the row back into a table that inherits from the orders",
+					setUp: `CREATE TABLE app.orders_old () INHERITS (app.orders);
+						CREATE FUNCTION app.keep_old() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN INSERT INTO app.orders_old VALUES (OLD.id, NULL, 'kept'); RETURN NULL; END $$;
+						CREATE TRIGGER keep_old AFTER DELETE ON app.orders FOR EACH ROW EXECUTE FUNCTION app.keep_old();`,
+					tables: []string{"app.orders_old"},
+					rows:   []string{"app.plans (basic)", `app.orders (1,basic,"")`, "app.orders (2,,kept)", "app.orders_old (2,,kept)"},
 				},
 				{
 					// A log of the deletions, in a table that they do not reach,
