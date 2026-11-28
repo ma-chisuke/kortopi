@@ -946,15 +946,24 @@ func TestApplyErrors(t *testing.T) {
 				CREATE TABLE app.nn (id integer PRIMARY KEY, v text, must text NOT NULL);
 				CREATE DOMAIN app.note_text AS text NOT NULL;
 				CREATE TABLE app.dom (id integer PRIMARY KEY, note app.note_text);
+				CREATE TABLE app.swap (id integer PRIMARY KEY, code text NOT NULL UNIQUE);
+				INSERT INTO app.swap VALUES (1, 'a'), (2, 'b');
+				CREATE TABLE app.dswap (id integer PRIMARY KEY, code text NOT NULL UNIQUE DEFERRABLE);
+				INSERT INTO app.dswap VALUES (1, 'a'), (2, 'b');
+				CREATE TABLE app.slot (id integer PRIMARY KEY, during int4range NOT NULL, EXCLUDE USING gist (during WITH &&));
+				INSERT INTO app.slot VALUES (1, '[1,5)'), (2, '[5,10)');
 			`)
 			tests := []struct {
 				name  string
 				files map[string]string
 				table declaration.Table
-				// want is the whole error, with {dir} for the data directory;
-				// part is a part of it, for an error whose detail differs
-				// between the versions of PostgreSQL.
+				// want is the whole error, with {dir} for the data directory and
+				// {key} for one of keys, which PostgreSQL may meet in either
+				// order; part is a part of it, for an error whose detail
+				// differs between the versions of PostgreSQL. With neither,
+				// the apply succeeds.
 				want, part string
+				keys       []string
 			}{
 				{
 					name:  "missing referenced row",
@@ -978,10 +987,48 @@ func TestApplyErrors(t *testing.T) {
 					table: csvTable("app", "u", "id", "code"),
 					want: `insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) ` +
 						`(constraint: u_code_key): another row already holds the value of a unique key other than the match key: ` +
-						`the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete, ` +
-						`and an apply inserts before it deletes: delete that row in an earlier apply ` +
-						`(remove it from the declaration and apply with --allow-delete, then declare the new row), change the declared value, ` +
-						`or match the rows by that key`,
+						"the row may be one that this apply updates or deletes later, since an apply inserts before it updates and deletes, " +
+						"one that it leaves in place without --allow-delete, or another declared row: " +
+						"change the declared value, match the rows by that key, or change or delete that row in an earlier apply " +
+						"(declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row",
+				},
+				{
+					// The update meets the other row of the swap first, in
+					// either order.
+					name:  "two rows that swap the values of a unique key",
+					files: map[string]string{"app/swap.csv": "id,code\n1,b\n2,a\n"},
+					table: csvTable("app", "swap", "id", "code"),
+					want: `update table app.swap: duplicate key value violates unique constraint "swap_code_key" (detail: Key (code)=({key}) already exists.) ` +
+						"(constraint: swap_code_key): another row already holds the value of a unique key other than the match key: " +
+						"PostgreSQL checks a unique key that is not DEFERRABLE for each row as the update writes it, " +
+						"so declared rows that swap their values of the key, or pass them on, fail although the result would be unique: " +
+						"make the key DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
+						"or change the rows in two applies, the first of which gives them values that no row holds; " +
+						"otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: " +
+						"change the declared value, delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete), " +
+						"or match the rows by that key",
+					keys: []string{"a", "b"},
+				},
+				{
+					// The way out that the advice gives.
+					name:  "two rows that swap the values of a unique key that is DEFERRABLE",
+					files: map[string]string{"app/dswap.csv": "id,code\n1,b\n2,a\n"},
+					table: csvTable("app", "dswap", "id", "code"),
+				},
+				{
+					name:  "two rows that swap their values under an exclusion constraint",
+					files: map[string]string{"app/slot.csv": "id,during\n1,\"[5,10)\"\n2,\"[1,5)\"\n"},
+					table: csvTable("app", "slot", "id", "during"),
+					want: `update table app.slot: conflicting key value violates exclusion constraint "slot_during_excl" ` +
+						"(detail: Key (during)=({key}) conflicts with existing key (during)=({key}).) (constraint: slot_during_excl): " +
+						"another row already holds values that conflict with the row under the exclusion constraint: " +
+						"PostgreSQL checks an exclusion constraint that is not DEFERRABLE for each row as the update writes it, " +
+						"so declared rows that swap their values, or pass them on, fail although the result would not conflict: " +
+						"make the constraint DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
+						"or change the rows in two applies, the first of which gives them values that conflict with no row; " +
+						"otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: " +
+						"change the declared values, or delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete)",
+					keys: []string{"[1,5)", "[5,10)"},
 				},
 				{
 					// PostgreSQL 18 names the constraint NOT NULL in the error.
@@ -1005,12 +1052,26 @@ func TestApplyErrors(t *testing.T) {
 					dir := writeFiles(t, tt.files)
 					s := db.applySession(t, db.Config, dir)
 					_, err := applyAll(t.Context(), s, []plan.DiffRequest{request(t, s, tt.table, nil, config.ModeSync)}, true)
-					if tt.part != "" {
+					switch {
+					case tt.part != "":
 						wantError(t, err, tt.part)
 						return
+					case tt.want == "":
+						if err != nil {
+							t.Errorf("apply: %v", err)
+						}
+						return
 					}
-					if want := strings.ReplaceAll(tt.want, "{dir}", dir+string(filepath.Separator)); err == nil || err.Error() != want {
-						t.Errorf("apply:\n%v\nwant\n%s", err, want)
+					want := strings.ReplaceAll(tt.want, "{dir}", dir+string(filepath.Separator))
+					wants := []string{want}
+					if len(tt.keys) > 0 {
+						wants = nil
+						for _, k := range tt.keys {
+							wants = append(wants, strings.ReplaceAll(want, "{key}", k))
+						}
+					}
+					if err == nil || !slices.Contains(wants, err.Error()) {
+						t.Errorf("apply:\n%v\nwant one of\n%s", err, strings.Join(wants, "\n"))
 					}
 				})
 			}

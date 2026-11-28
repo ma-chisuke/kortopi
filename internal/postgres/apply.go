@@ -597,11 +597,10 @@ func adviceFor(err *pgconn.PgError, verb string, table declaration.TableName) st
 			return "the row is still referenced by other rows: change or remove those rows first, or keep the row in the declaration"
 		}
 		return "a row refers to a row that does not exist: declare the referenced row too, or correct the reference"
-	case "23505":
-		return "another row already holds the value of a unique key other than the match key: the row may be one that this apply deletes later, " +
-			"or one that it leaves in place without --allow-delete, and an apply inserts before it deletes: delete that row in an earlier apply " +
-			"(remove it from the declaration and apply with --allow-delete, then declare the new row), change the declared value, " +
-			"or match the rows by that key"
+	case uniqueViolation:
+		return uniqueAdvice(verb)
+	case exclusionViolation:
+		return exclusionAdvice(verb)
 	case "23514":
 		return "a declared value breaks a CHECK constraint of the table: change the value"
 	case "23502":
@@ -611,6 +610,62 @@ func adviceFor(err *pgconn.PgError, verb string, table declaration.TableName) st
 	}
 	return ""
 }
+
+// uniqueAdvice says where the other row of a violation of a unique key other
+// than the match key may come from, in the statement verb, and what to do.
+// An apply inserts the rows of a table before it updates them, and deletes
+// last. PostgreSQL checks a unique key that is not DEFERRABLE as each row is
+// written, so two rows of an update cannot swap its values, and one that is
+// DEFERRABLE at the end of the statement, or at the commit when it is
+// deferred.
+func uniqueAdvice(verb string) string {
+	switch verb {
+	case "insert into":
+		return "another row already holds the value of a unique key other than the match key: " + otherRowOfInsert +
+			"change the declared value, match the rows by that key, or change or delete that row in an earlier apply " +
+			"(declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row"
+	case "update":
+		return "another row already holds the value of a unique key other than the match key: " +
+			"PostgreSQL checks a unique key that is not DEFERRABLE for each row as the update writes it, " +
+			"so declared rows that swap their values of the key, or pass them on, fail although the result would be unique: " +
+			"make the key DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
+			"or change the rows in two applies, the first of which gives them values that no row holds; " + otherRowOfUpdate +
+			"change the declared value, delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete), " +
+			"or match the rows by that key"
+	}
+	return "two rows hold the same value of a unique key that is deferred to the commit, after the writes of the apply: " +
+		"change the declared value, or the row of the database that holds it"
+}
+
+// exclusionAdvice says where the other row of a violation of an exclusion
+// constraint may come from, in the statement verb, and what to do. PostgreSQL
+// checks an exclusion constraint as it checks a unique key.
+func exclusionAdvice(verb string) string {
+	switch verb {
+	case "insert into":
+		return "another row already holds values that conflict with the row under the exclusion constraint: " + otherRowOfInsert +
+			"change the declared values, or change or delete that row in an earlier apply " +
+			"(declare its new values, or remove it from the declaration and apply with --allow-delete), and then declare the new row"
+	case "update":
+		return "another row already holds values that conflict with the row under the exclusion constraint: " +
+			"PostgreSQL checks an exclusion constraint that is not DEFERRABLE for each row as the update writes it, " +
+			"so declared rows that swap their values, or pass them on, fail although the result would not conflict: " +
+			"make the constraint DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
+			"or change the rows in two applies, the first of which gives them values that conflict with no row; " + otherRowOfUpdate +
+			"change the declared values, or delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete)"
+	}
+	return "two rows conflict under an exclusion constraint that is deferred to the commit, after the writes of the apply: " +
+		"change the declared values, or the row of the database that conflicts with them"
+}
+
+// otherRowOfInsert says which rows can hold the value that an insert writes,
+// for uniqueAdvice and exclusionAdvice.
+const otherRowOfInsert = "the row may be one that this apply updates or deletes later, since an apply inserts before it updates and deletes, " +
+	"one that it leaves in place without --allow-delete, or another declared row: "
+
+// otherRowOfUpdate says which rows other than the declared rows of the update
+// can hold the value that it writes.
+const otherRowOfUpdate = "otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: "
 
 // checkWrites returns an error when the role may not insert into or update
 // the columns that the plan of the table needs to write: the declared

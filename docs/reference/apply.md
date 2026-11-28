@@ -804,7 +804,22 @@ The plan shows such references after the counts of the table, before the apply r
 ### A value of another unique key
 
 ```text
-kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete, and an apply inserts before it deletes: delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete, then declare the new row), change the declared value, or match the rows by that key
+kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be one that this apply updates or deletes later, since an apply inserts before it updates and deletes, one that it leaves in place without --allow-delete, or another declared row: change the declared value, match the rows by that key, or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row
+```
+
+An apply inserts the rows of a table before it updates them, and deletes last, so the row that holds the value can be one that a later statement of the apply would change.
+Two rows that swap the values of a unique key in an update fail too, as `id` 1 and 2 swap the codes `a` and `b` here:
+
+```text
+kortopi: update table app.plan: duplicate key value violates unique constraint "plan_code_key" (detail: Key (code)=(b) already exists.) (constraint: plan_code_key): another row already holds the value of a unique key other than the match key: PostgreSQL checks a unique key that is not DEFERRABLE for each row as the update writes it, so declared rows that swap their values of the key, or pass them on, fail although the result would be unique: make the key DEFERRABLE, which PostgreSQL then checks at the end of the statement, or change the rows in two applies, the first of which gives them values that no row holds; otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: change the declared value, delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete), or match the rows by that key
+```
+
+PostgreSQL checks a unique key that is not `DEFERRABLE` as it writes each row, and one that is `DEFERRABLE` at the end of the statement, which an apply writes in one statement for each table.
+Make the key `DEFERRABLE`, or swap the values in two applies: the first gives one of the rows a value that no row holds, as `b_old`, and the second declares the values that you want.
+An exclusion constraint is checked in the same way, and its error says so:
+
+```text
+kortopi: update table app.slot: conflicting key value violates exclusion constraint "slot_during_excl" (detail: Key (during)=([5,10)) conflicts with existing key (during)=([5,10)).) (constraint: slot_during_excl): another row already holds values that conflict with the row under the exclusion constraint: PostgreSQL checks an exclusion constraint that is not DEFERRABLE for each row as the update writes it, so declared rows that swap their values, or pass them on, fail although the result would not conflict: make the constraint DEFERRABLE, which PostgreSQL then checks at the end of the statement, or change the rows in two applies, the first of which gives them values that conflict with no row; otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: change the declared values, or delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete)
 ```
 
 ### A `CHECK` constraint

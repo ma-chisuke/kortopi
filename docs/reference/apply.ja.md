@@ -814,7 +814,22 @@ kortopi: delete from table app.parent: update or delete on table "parent" violat
 ### 別の一意キーの値
 
 ```text
-kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete, and an apply inserts before it deletes: delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete, then declare the new row), change the declared value, or match the rows by that key
+kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be one that this apply updates or deletes later, since an apply inserts before it updates and deletes, one that it leaves in place without --allow-delete, or another declared row: change the declared value, match the rows by that key, or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row
+```
+
+apply は、テーブルの行を挿入してから更新し、最後に削除する。そのため、その値を持つ行は、apply のあとの文が変えるはずの行であることがある。
+更新で一意キーの値を入れ替える2つの行も失敗する。ここでは `id` 1 と 2 の行が、互いのコード `a`・`b` を入れ替える。
+
+```text
+kortopi: update table app.plan: duplicate key value violates unique constraint "plan_code_key" (detail: Key (code)=(b) already exists.) (constraint: plan_code_key): another row already holds the value of a unique key other than the match key: PostgreSQL checks a unique key that is not DEFERRABLE for each row as the update writes it, so declared rows that swap their values of the key, or pass them on, fail although the result would be unique: make the key DEFERRABLE, which PostgreSQL then checks at the end of the statement, or change the rows in two applies, the first of which gives them values that no row holds; otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: change the declared value, delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete), or match the rows by that key
+```
+
+PostgreSQL は、`DEFERRABLE` でない一意キーを各行を書くときに確かめ、`DEFERRABLE` の一意キーを文の終わりに確かめる。apply は、テーブルごとに1つの文で書く。
+キーを `DEFERRABLE` にするか、2回の apply で値を入れ替える。1回目は、行の1つに、どの行も持たない値（`b_old` など）を与え、2回目で望む値を宣言する。
+排他制約も同じように確かめられ、そのエラーはそう伝える。
+
+```text
+kortopi: update table app.slot: conflicting key value violates exclusion constraint "slot_during_excl" (detail: Key (during)=([5,10)) conflicts with existing key (during)=([5,10)).) (constraint: slot_during_excl): another row already holds values that conflict with the row under the exclusion constraint: PostgreSQL checks an exclusion constraint that is not DEFERRABLE for each row as the update writes it, so declared rows that swap their values, or pass them on, fail although the result would not conflict: make the constraint DEFERRABLE, which PostgreSQL then checks at the end of the statement, or change the rows in two applies, the first of which gives them values that conflict with no row; otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: change the declared values, or delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete)
 ```
 
 ### `CHECK` 制約
@@ -1115,4 +1130,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:4e61a5d36ebac77e5d4e3091d936c2da9f65f58560713d3e216b7be2c08b0674 -->
+<!-- i18n-source: apply.md sha256:794c4aa647212ef7cfb004079665f532f59aa82396ff12f4817c4c4c1abf92e6 -->

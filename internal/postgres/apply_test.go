@@ -144,8 +144,6 @@ func TestWriteError(t *testing.T) {
 		{"row to delete", &pgconn.PgError{Code: "23503", TableName: "other"}, "delete from", "the row is still referenced"},
 		{"deferred at the commit", &pgconn.PgError{Code: "23503"}, "commit", "a deferred foreign key failed at the commit"},
 		{"deferred before the moves", &pgconn.PgError{Code: "23503"}, checkDeferredVerb, "a deferred foreign key failed before the moves of the sequences, as it would at the commit"},
-		{"unique", &pgconn.PgError{Code: "23505"}, "insert into", "the row may be one that this apply deletes later, " +
-			"or one that it leaves in place without --allow-delete, and an apply inserts before it deletes: delete that row in an earlier apply"},
 		{"check", &pgconn.PgError{Code: "23514"}, "update", "breaks a CHECK constraint"},
 		{"not null", &pgconn.PgError{Code: "23502", ColumnName: "c"}, "insert into", `column "c" gets no value`},
 		{"privilege", &pgconn.PgError{Code: "42501"}, "insert into", "grant it to the role"},
@@ -155,6 +153,65 @@ func TestWriteError(t *testing.T) {
 		got := adviceFor(tt.err, tt.verb, table)
 		if tt.advice == "" && got != "" || !strings.Contains(got, tt.advice) {
 			t.Errorf("%s: adviceFor = %q, want %q in it", tt.name, got, tt.advice)
+		}
+	}
+	// A unique key and an exclusion constraint say where the other row may
+	// come from, which depends on the statement: an insert runs before the
+	// updates and the deletions, and an update checks a constraint that is
+	// not deferrable row by row, so rows cannot swap their values.
+	for _, tt := range []struct {
+		code, verb, want string
+	}{
+		{
+			code: "23505", verb: "insert into",
+			want: "another row already holds the value of a unique key other than the match key: " +
+				"the row may be one that this apply updates or deletes later, since an apply inserts before it updates and deletes, " +
+				"one that it leaves in place without --allow-delete, or another declared row: " +
+				"change the declared value, match the rows by that key, or change or delete that row in an earlier apply " +
+				"(declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row",
+		},
+		{
+			code: "23505", verb: "update",
+			want: "another row already holds the value of a unique key other than the match key: " +
+				"PostgreSQL checks a unique key that is not DEFERRABLE for each row as the update writes it, " +
+				"so declared rows that swap their values of the key, or pass them on, fail although the result would be unique: " +
+				"make the key DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
+				"or change the rows in two applies, the first of which gives them values that no row holds; " +
+				"otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: " +
+				"change the declared value, delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete), " +
+				"or match the rows by that key",
+		},
+		{
+			code: "23505", verb: "commit",
+			want: "two rows hold the same value of a unique key that is deferred to the commit, after the writes of the apply: " +
+				"change the declared value, or the row of the database that holds it",
+		},
+		{
+			code: "23P01", verb: "insert into",
+			want: "another row already holds values that conflict with the row under the exclusion constraint: " +
+				"the row may be one that this apply updates or deletes later, since an apply inserts before it updates and deletes, " +
+				"one that it leaves in place without --allow-delete, or another declared row: " +
+				"change the declared values, or change or delete that row in an earlier apply " +
+				"(declare its new values, or remove it from the declaration and apply with --allow-delete), and then declare the new row",
+		},
+		{
+			code: "23P01", verb: "update",
+			want: "another row already holds values that conflict with the row under the exclusion constraint: " +
+				"PostgreSQL checks an exclusion constraint that is not DEFERRABLE for each row as the update writes it, " +
+				"so declared rows that swap their values, or pass them on, fail although the result would not conflict: " +
+				"make the constraint DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
+				"or change the rows in two applies, the first of which gives them values that conflict with no row; " +
+				"otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: " +
+				"change the declared values, or delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete)",
+		},
+		{
+			code: "23P01", verb: checkDeferredVerb,
+			want: "two rows conflict under an exclusion constraint that is deferred to the commit, after the writes of the apply: " +
+				"change the declared values, or the row of the database that conflicts with them",
+		},
+	} {
+		if got := adviceFor(&pgconn.PgError{Code: tt.code}, tt.verb, table); got != tt.want {
+			t.Errorf("adviceFor(%s, %s) =\n%s\nwant\n%s", tt.code, tt.verb, got, tt.want)
 		}
 	}
 	// A serialization failure and a deadlock each say what happened.
