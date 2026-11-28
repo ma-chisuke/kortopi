@@ -450,11 +450,20 @@ func (lt *loadedTable) writeFailure(failed string, isWrite bool, verb string, er
 // on the table, as adviceFor does, with what the table tells about the
 // cause.
 func (lt *loadedTable) advice(err *pgconn.PgError, verb string) string {
-	if err.Code == notNullViolation && err.ColumnName == "" && err.DataTypeName != "" {
+	switch {
+	case err.Code == notNullViolation && err.ColumnName == "" && err.DataTypeName != "":
 		return lt.domainNullAdvice(err, verb)
+	case err.Code == checkViolation && verb == "insert into" && len(lt.c.onInsert) > 0:
+		// The constraint may check a column that on_insert sets.
+		return fmt.Sprintf("a row to insert breaks a CHECK constraint of the table with a declared value or a value of on_insert of [tables.%s] in %s: "+
+			"change the value", strconv.Quote(lt.meta.name.String()), lt.settingsFile)
 	}
 	return adviceFor(err, verb, lt.meta.name)
 }
+
+// checkViolation is the SQLSTATE of PostgreSQL for a row that breaks a CHECK
+// constraint.
+const checkViolation = "23514"
 
 // notNullViolation is the SQLSTATE of PostgreSQL for NULL in a column that
 // is NOT NULL, or in a value of a domain that is NOT NULL.
@@ -601,9 +610,9 @@ func adviceFor(err *pgconn.PgError, verb string, table declaration.TableName) st
 		return uniqueAdvice(verb)
 	case exclusionViolation:
 		return exclusionAdvice(verb)
-	case "23514":
+	case checkViolation:
 		return "a declared value breaks a CHECK constraint of the table: change the value"
-	case "23502":
+	case notNullViolation:
 		return fmt.Sprintf("column %q gets no value: declare the column, or give it a default", err.ColumnName)
 	case "42501":
 		return "the role lacks a privilege that the statement needs: grant it to the role"

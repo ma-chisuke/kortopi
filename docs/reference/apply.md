@@ -828,6 +828,14 @@ kortopi: update table app.slot: conflicting key value violates exclusion constra
 kortopi: insert into table app.b: new row for relation "b" violates check constraint "b_n_check" (detail: Failing row contains (2, -5).) (constraint: b_n_check): a declared value breaks a CHECK constraint of the table: change the value
 ```
 
+When the settings of the table give columns values in `on_insert`, a row to insert holds those values too, and the error of an insert names them:
+
+```text
+kortopi: insert into table facility.items: new row for relation "items" violates check constraint "items_weight_check" (detail: Failing row contains (heavy, 11).) (constraint: items_weight_check): a row to insert breaks a CHECK constraint of the table with a declared value or a value of on_insert of [tables."facility.items"] in data/kortopi.toml: change the value
+```
+
+The detail of PostgreSQL shows the row, and the definition of the constraint names the columns that it checks.
+
 ### A column that the rows to insert would lack
 
 ```text

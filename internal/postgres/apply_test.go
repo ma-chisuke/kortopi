@@ -476,6 +476,32 @@ func TestWriteFailureOfADomain(t *testing.T) {
 	}
 }
 
+// A CHECK constraint that an insert breaks may come from a value of
+// on_insert, which the advice names when the table has such values.
+func TestWriteFailureOfACheck(t *testing.T) {
+	op := equality{kind: compareOperator, schema: "pg_catalog", op: "="}
+	lt := &loadedTable{meta: testMeta(), c: &comparison{key: []column{{name: "id", eq: op}}}, settingsFile: "d14/kortopi.toml"}
+	check := &pgconn.PgError{Code: "23514", Message: `new row for relation "t" violates check constraint "t_x_check"`, ConstraintName: "t_x_check"}
+	want := `insert into table s.t: new row for relation "t" violates check constraint "t_x_check" (constraint: t_x_check): ` +
+		"a declared value breaks a CHECK constraint of the table: change the value"
+	if err := lt.writeFailure("insert into table s.t", true, "insert into", check); err == nil || err.Error() != want {
+		t.Errorf("writeFailure without on_insert =\n%v\nwant\n%s", err, want)
+	}
+	lt.c.onInsert = []insertColumn{{name: "x", literal: "'11'"}}
+	want = `insert into table s.t: new row for relation "t" violates check constraint "t_x_check" (constraint: t_x_check): ` +
+		`a row to insert breaks a CHECK constraint of the table with a declared value or a value of on_insert of [tables."s.t"] in d14/kortopi.toml: ` +
+		"change the value"
+	if err := lt.writeFailure("insert into table s.t", true, "insert into", check); err == nil || err.Error() != want {
+		t.Errorf("writeFailure with on_insert =\n%v\nwant\n%s", err, want)
+	}
+	// An update writes no value of on_insert.
+	want = `update table s.t: new row for relation "t" violates check constraint "t_x_check" (constraint: t_x_check): ` +
+		"a declared value breaks a CHECK constraint of the table: change the value"
+	if err := lt.writeFailure("update table s.t", true, "update", check); err == nil || err.Error() != want {
+		t.Errorf("writeFailure of an update =\n%v\nwant\n%s", err, want)
+	}
+}
+
 // commitTx is a transaction whose Commit returns err.
 type commitTx struct {
 	pgx.Tx

@@ -952,6 +952,7 @@ func TestApplyErrors(t *testing.T) {
 				INSERT INTO app.dswap VALUES (1, 'a'), (2, 'b');
 				CREATE TABLE app.slot (id integer PRIMARY KEY, during int4range NOT NULL, EXCLUDE USING gist (during WITH &&));
 				INSERT INTO app.slot VALUES (1, '[1,5)'), (2, '[5,10)');
+				CREATE TABLE app.item (code text PRIMARY KEY, weight integer NOT NULL CHECK (weight <= 10));
 			`)
 			tests := []struct {
 				name  string
@@ -964,6 +965,7 @@ func TestApplyErrors(t *testing.T) {
 				// the apply succeeds.
 				want, part string
 				keys       []string
+				onInsert   []config.InsertValue
 			}{
 				{
 					name:  "missing referenced row",
@@ -1010,6 +1012,16 @@ func TestApplyErrors(t *testing.T) {
 					keys: []string{"a", "b"},
 				},
 				{
+					name:     "a value of on_insert that breaks a CHECK constraint",
+					files:    map[string]string{"app/item.csv": "code\nheavy\n"},
+					table:    csvTable("app", "item", "code"),
+					onInsert: []config.InsertValue{{Column: "weight", Value: "11"}},
+					want: `insert into table app.item: new row for relation "item" violates check constraint "item_weight_check" ` +
+						`(detail: Failing row contains (heavy, 11).) (constraint: item_weight_check): ` +
+						`a row to insert breaks a CHECK constraint of the table with a declared value or a value of on_insert of [tables."app.item"] in {dir}kortopi.toml: ` +
+						"change the value",
+				},
+				{
 					// The way out that the advice gives.
 					name:  "two rows that swap the values of a unique key that is DEFERRABLE",
 					files: map[string]string{"app/dswap.csv": "id,code\n1,b\n2,a\n"},
@@ -1051,7 +1063,9 @@ func TestApplyErrors(t *testing.T) {
 				t.Run(tt.name, func(t *testing.T) {
 					dir := writeFiles(t, tt.files)
 					s := db.applySession(t, db.Config, dir)
-					_, err := applyAll(t.Context(), s, []plan.DiffRequest{request(t, s, tt.table, nil, config.ModeSync)}, true)
+					req := request(t, s, tt.table, nil, config.ModeSync)
+					req.OnInsert = tt.onInsert
+					_, err := applyAll(t.Context(), s, []plan.DiffRequest{req}, true)
 					switch {
 					case tt.part != "":
 						wantError(t, err, tt.part)
