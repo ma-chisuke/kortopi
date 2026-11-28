@@ -26,6 +26,9 @@ app.labels (upsert, key: id)
   ~ id=25  value: ガス -> "カ\u3099ス"
   ~ id=26  value: "e\u0301 x" -> "é x"
   ~ id=27  value: "ᄀ\u1161" -> 가
-  20 to insert, 7 to update
+  ~ id=28  value: Å -> "\u212b"
+  ~ id=29  value: 朗 -> "\uf929"
+  ~ id=30  value: 𝅗𝅥 -> "\U0001d15e"
+  20 to insert, 10 to update
 
-Plan: 20 to insert, 7 to update, 0 to delete in 1 table.
+Plan: 20 to insert, 10 to update, 0 to delete in 1 table.

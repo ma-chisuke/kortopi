@@ -344,10 +344,10 @@ func FormatTable(n declaration.TableName) string {
 
 // formatValue returns a value as a plan prints it. A value that is not in
 // Unicode normalization form NFC, such as カ followed by the combining mark
-// U+3099, prints as one character in a terminal, the same as the value in
-// NFC, ガ, although the two differ: it prints in double quotes, with each
-// character that combines with the one before it as an escape, so that the
-// difference shows.
+// U+3099, or the sign U+212B, prints in a terminal as the value in NFC does,
+// ガ or U+00C5, although the two differ: it prints in double quotes, with
+// each character that NFC would replace as an escape, so that the difference
+// shows.
 func formatValue(v Value) string {
 	switch {
 	case v.Null:
@@ -361,13 +361,16 @@ func formatValue(v Value) string {
 }
 
 // quoteCombining returns s in double quotes, as strconv.Quote does, but for
-// each character that combines in NFC with the one before it, which it
-// writes as an escape, \u and four hexadecimal digits, or \U and eight.
+// each character that NFC would replace, which it writes as an escape, \u
+// and four hexadecimal digits, or \U and eight: a character that combines
+// with the one before it, and one that is not in NFC by itself, such as
+// U+212B, which NFC replaces with U+00C5. A string is in NFC when it holds
+// neither, so a value that is not shows at least one escape.
 func quoteCombining(s string) string {
 	var b strings.Builder
 	b.WriteByte('"')
 	for _, r := range s {
-		if !norm.NFC.PropertiesString(string(r)).BoundaryBefore() {
+		if c := string(r); !norm.NFC.PropertiesString(c).BoundaryBefore() || !norm.NFC.IsNormalString(c) {
 			if r > 0xFFFF {
 				fmt.Fprintf(&b, `\U%08x`, r)
 			} else {

@@ -661,9 +661,11 @@ A value prints in double quotes, with the escapes of Go, when it is empty, when 
 | `value="東京\u3000タワー"` | a value with an ideographic space, which does not print as a space |
 | `value=back\slash` | a backslash, which needs no quotes |
 | `value="カ\u3099ス"` | a value that is not in Unicode normalization form NFC, whose character that combines with the one before it prints as an escape |
+| `value="\u212b"` | the sign `U+212B`, which NFC replaces with `U+00C5`, `Å`, and which prints as an escape |
 
 A value that is not in NFC can print in a terminal as the value in NFC does, although the two differ, and a plan would show `name: ガス -> ガス` for a value that a file holds decomposed, as some editors and file systems write it.
-So such a value prints in double quotes, with each character that combines with the one before it, such as the voiced sound mark U+3099 or a combining accent, as an escape: `name: ガス -> "カ\u3099ス"`.
+So such a value prints in double quotes, with each character that NFC would replace as an escape: a character that combines with the one before it, such as the voiced sound mark U+3099 or a combining accent, and a character that is not in NFC by itself, such as `U+212B` or a compatibility ideograph: `name: ガス -> "カ\u3099ス"`.
+A value in NFC prints as before.
 
 The name of a schema, a table, or a column prints in quotes in the same way when it holds a character that the layout uses, such as a space, a dot, a comma, or a colon:
 
