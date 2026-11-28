@@ -122,7 +122,8 @@ func Arrange(tables []declaration.TableName, keys []ForeignKey, writes map[decla
 	names = slices.Compact(names)
 	keys = slices.DeleteFunc(slices.Clone(keys), func(k ForeignKey) bool { return k.NotEnforced })
 	slices.SortStableFunc(keys, func(a, b ForeignKey) int {
-		return cmp.Or(compareNames(a.Table, b.Table), cmp.Compare(a.Name, b.Name), compareNames(a.References, b.References))
+		return cmp.Or(compareNames(a.Table, b.Table), cmp.Compare(a.Name, b.Name), compareNames(a.References, b.References),
+			compareNames(a.Constraint(), b.Constraint()))
 	})
 	index := make(map[declaration.TableName]int, len(names))
 	for i, n := range names {

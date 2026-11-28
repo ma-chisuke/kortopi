@@ -395,6 +395,17 @@ func TestOrderOfKeysOfPartitions(t *testing.T) {
 		t.Errorf("order() error =\n%v\nwant\n%s", err, want)
 	}
 
+	// Two constraints of one name, between the same tables, that two tables
+	// define come in the order of the tables that define them, whatever the
+	// order of the keys.
+	inherited, own, back := deferrable(on(fk("k", "app.p_1", "app.r"), "app.p")), deferrable(fk("k", "app.p_1", "app.r")), deferrable(fk("back", "app.r", "app.p_1"))
+	for _, keys := range [][]ForeignKey{{inherited, own, back}, {own, inherited, back}} {
+		o := Arrange(tns("app.p_1", "app.r"), keys, writing("app.p_1", "app.r"))
+		if want := []ForeignKey{inherited, own, back}; !reflect.DeepEqual(o.Deferred, want) {
+			t.Errorf("Arrange(%+v) defers %+v, want %+v", keys, o.Deferred, want)
+		}
+	}
+
 	// A key that the declared table defines itself names no other table,
 	// also when On names the table itself.
 	if got := on(fk("a_b", "a.a", "a.b"), "a.a").RowsOf(); got != "" {

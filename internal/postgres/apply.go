@@ -66,7 +66,9 @@ var errNotApply = errors.New("the session is for a plan, which writes nothing: o
 // for the partitions on either side, which readReferences reads for the
 // errors of the writes, are copies of it, with its deferrability and its
 // enforcement. A key that a named table holds through another table comes
-// with that table, apply.ForeignKey.On.
+// with that table, apply.ForeignKey.On. The keys are sorted by that table
+// too, last, so that two constraints of one name between the same tables
+// keep their order.
 //
 // A key NOT ENFORCED, of PostgreSQL 18 and later, has no triggers, so
 // PostgreSQL neither checks it nor runs its action: it comes marked
@@ -119,7 +121,7 @@ func (s *Session) ForeignKeys(ctx context.Context, names []declaration.TableName
 		JOIN pg_catalog.pg_namespace AS dn ON dn.oid = dc.relnamespace
 		WHERE co.contype = 'f' AND co.conparentid = 0
 		ORDER BY f.schema COLLATE pg_catalog."C", f.name COLLATE pg_catalog."C", co.conname COLLATE pg_catalog."C",
-			t.schema COLLATE pg_catalog."C", t.name COLLATE pg_catalog."C"`,
+			t.schema COLLATE pg_catalog."C", t.name COLLATE pg_catalog."C", dn.nspname COLLATE pg_catalog."C", dc.relname COLLATE pg_catalog."C"`,
 		schemas, tables)
 	if err != nil {
 		return nil, fmt.Errorf("read the foreign keys of the tables: %w", err)
