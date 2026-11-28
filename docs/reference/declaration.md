@@ -555,8 +555,20 @@ kortopi: data/kortopi.toml: on_insert of table facility.rooms names column "floo
 ### A key that two rows hold
 
 ```text
-kortopi: data/facility/room_types.csv: declared rows repeat a key, so they would match the same row: (code)=(twin) 2 times: declare each key once
+kortopi: data/facility/room_types.csv: declared rows repeat a key, so they would match the same row: (code)=(twin) 2 times, on lines 2 and 4: declare each key once
 ```
+
+In a CSV file, the error names the lines of the rows that hold a key, where the file writes the key as the database prints it, as `twin`.
+A key written in another way, as `1` and `1` in a column of integers, which the database reads as one value, gets no lines, and a SQL file gets none.
+
+A key column that a row leaves empty holds NULL, and no row can be matched by it:
+
+```text
+kortopi: data/facility/room_types.csv: 2 declared rows hold NULL in the key (code), on lines 2 and 4: give every row a value in each key column
+kortopi: data/facility/tags.csv: 1 declared row holds NULL in the key (tag), on line 3: the line is empty, and in a file of one column, COPY reads an empty line as a row that holds NULL: remove the line
+```
+
+In a file of one column, an empty line, such as one after the last row, is such a row.
 
 ### NULL in a NOT NULL column
 

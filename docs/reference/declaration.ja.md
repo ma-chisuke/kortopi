@@ -557,8 +557,20 @@ kortopi: data/kortopi.toml: on_insert of table facility.rooms names column "floo
 ### 2つの行が持つキー
 
 ```text
-kortopi: data/facility/room_types.csv: declared rows repeat a key, so they would match the same row: (code)=(twin) 2 times: declare each key once
+kortopi: data/facility/room_types.csv: declared rows repeat a key, so they would match the same row: (code)=(twin) 2 times, on lines 2 and 4: declare each key once
 ```
+
+CSV ファイルでは、エラーは、キーを持つ行の行番号を挙げる。ただし、ファイルがそのキーをデータベースの表示と同じに書いているとき（`twin` など）に限る。
+別の書き方のキー、たとえば整数の列の `1` と `1` は、データベースは1つの値として読むが、行番号を得ない。SQL ファイルも行番号を得ない。
+
+行がキーの列を空にすると、その列は NULL を持ち、どの行もそれでは照合できない。
+
+```text
+kortopi: data/facility/room_types.csv: 2 declared rows hold NULL in the key (code), on lines 2 and 4: give every row a value in each key column
+kortopi: data/facility/tags.csv: 1 declared row holds NULL in the key (tag), on line 3: the line is empty, and in a file of one column, COPY reads an empty line as a row that holds NULL: remove the line
+```
+
+1列のファイルでは、空の行（最後の行のあとの空行など）がそうした行になる。
 
 ### NOT NULL の列の NULL
 
@@ -600,4 +612,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:33db08b06ee2328f7aa9fce89ecfebea55fe5132062b99b3c064836bb15cd51c -->
+<!-- i18n-source: declaration.md sha256:915087f4af550d0ed9e78aa837660800383ec3f2df7ac18b6bc6f6beb5e47d16 -->

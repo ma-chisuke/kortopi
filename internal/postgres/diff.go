@@ -617,8 +617,7 @@ func (s *Session) checkKeys(ctx context.Context, tx pgx.Tx, table declaration.Ta
 		return fmt.Errorf("check the keys of the declared rows of table %s: %w", table.Name, err)
 	}
 	if nulls > 0 {
-		return fmt.Errorf("%s: %d declared %s NULL in the key (%s): give every row a value in each key column",
-			table.Path(s.dir), nulls, plural(nulls, "row holds", "rows hold"), keyNames)
+		return s.keyNullsError(table, c, nulls, keyNames)
 	}
 	// Keys that differ only by their text would look repeated below.
 	if err := s.checkDeclaredSplits(ctx, tx, table, c, splits); err != nil {
@@ -631,6 +630,8 @@ func (s *Session) checkKeys(ctx context.Context, tx pgx.Tx, table declaration.Ta
 	}
 	defer rows.Close()
 	var dups []string
+	var dupTexts [][]string
+	var dupCounts []int64
 	for rows.Next() {
 		values := make([]pgtype.Text, len(c.key))
 		var count int64
@@ -647,6 +648,7 @@ func (s *Session) checkKeys(ctx context.Context, tx pgx.Tx, table declaration.Ta
 			texts[i] = v.String
 		}
 		dups = append(dups, fmt.Sprintf("(%s)=(%s) %d times", keyNames, strings.Join(texts, ", "), count))
+		dupTexts, dupCounts = append(dupTexts, texts), append(dupCounts, count)
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("check the keys of the declared rows of table %s: %w", table.Name, err)
@@ -659,8 +661,38 @@ func (s *Session) checkKeys(ctx context.Context, tx pgx.Tx, table declaration.Ta
 		dups = dups[:maxDuplicates]
 		more = ", and more"
 	}
+	if table.Format == declaration.CSV {
+		// The lines of each key, where the file holds the key as the
+		// database prints it, in every row that holds it.
+		for i := range dups {
+			if lines, _ := s.csvKeyLines(table, c.key, textsMatch(dupTexts[i])); int64(len(lines)) == dupCounts[i] {
+				dups[i] += ", on " + linesPhrase(lines, len(lines))
+			}
+		}
+	}
 	return fmt.Errorf("%s: declared rows repeat a key, so they would match the same row: %s%s: declare each key once",
 		table.Path(s.dir), strings.Join(dups, ", "), more)
+}
+
+// keyNullsError is the error of nulls declared rows of table that hold NULL
+// in a column of the key. For a CSV file, it names the lines of the rows,
+// where it finds as many as the database counted, and says so when they are
+// all empty lines, which COPY reads as rows that hold NULL in a file of one
+// column.
+func (s *Session) keyNullsError(table declaration.Table, c *comparison, nulls int64, keyNames string) error {
+	rows := fmt.Sprintf("%d declared %s NULL in the key (%s)", nulls, plural(nulls, "row holds", "rows hold"), keyNames)
+	advice := "give every row a value in each key column"
+	if table.Format == declaration.CSV {
+		if lines, empty := s.csvKeyLines(table, c.key, anyNull); int64(len(lines)) == nulls {
+			rows += ", on " + linesPhrase(lines, len(lines))
+			if empty {
+				advice = plural(nulls, "the line is empty", "the lines are empty") +
+					", and in a file of one column, COPY reads an empty line as a row that holds NULL: " +
+					plural(nulls, "remove the line", "remove the empty lines")
+			}
+		}
+	}
+	return fmt.Errorf("%s: %s: %s", table.Path(s.dir), rows, advice)
 }
 
 // flagged is what flaggedSQL found for one condition.
