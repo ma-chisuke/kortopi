@@ -32,6 +32,25 @@ type LoadError struct {
 	context string
 	// hint is a hint of kortopi's own.
 	hint string
+	// table is the table that the load was for, when the error is not one of
+	// a row of the file (notOfARow), and the error names it in the place of
+	// the line and the column.
+	table declaration.TableName
+}
+
+// notOfARow reports whether err is an error that no row of the file causes:
+// a lack of resources, such as a full disk, an end of the statement by a
+// timeout, a cancel, or an administrator, an error of the system or of the
+// connection, a conflict with another transaction, an object in the wrong
+// state, such as a lock that is not available, or an internal error, by the
+// class of its SQLSTATE. COPY names the line that it had reached when such an
+// error came, which is not the cause.
+func notOfARow(err *pgconn.PgError) bool {
+	switch err.Code[:min(len(err.Code), 2)] {
+	case "08", "40", "53", "55", "57", "58", "XX":
+		return true
+	}
+	return false
 }
 
 // Error returns the file and the line, then the message of PostgreSQL with
@@ -43,6 +62,9 @@ func (e *LoadError) Error() string {
 		b.WriteString(":" + strconv.Itoa(e.Line))
 	}
 	b.WriteString(": ")
+	if e.table != (declaration.TableName{}) {
+		b.WriteString("load the rows of table " + e.table.String() + ": ")
+	}
 	if e.Column != "" {
 		b.WriteString("column " + strconv.Quote(e.Column) + ": ")
 	}
@@ -97,6 +119,9 @@ func (s *Session) csvError(table declaration.Table, err error) error {
 	}
 	e.context = strings.Join(context, "; ")
 	e.hint = fieldCountHint(pgErr, len(table.Columns))
+	if notOfARow(pgErr) {
+		e.Line, e.Column, e.table = 0, "", table.Name
+	}
 	return e
 }
 
@@ -136,8 +161,11 @@ func sqlError(file string, ins declaration.Insert, temp string, err error) error
 		return fmt.Errorf("%s:%d: %w", file, ins.Line, err)
 	}
 	e := &LoadError{File: file, Line: statementLine(ins, temp, int(pgErr.Position)), Err: pgErr, context: pgErr.Where}
-	if pgErr.Code == undefinedObject {
+	switch {
+	case pgErr.Code == undefinedObject:
 		e.hint = missingTypeHint
+	case notOfARow(pgErr):
+		e.Line, e.table = 0, ins.Table
 	}
 	return e
 }
