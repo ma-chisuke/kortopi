@@ -370,6 +370,11 @@ const missingPassword = "no password was given: give it in PGPASSWORD, or in the
 // given. password tells whether the settings held a password, from any
 // source. An attempt that the connect timeout ended says so, with the
 // settings that timeout names (timeoutSource.text).
+//
+// The driver gives the attempts to one address, which follow one another,
+// one connect timeout, as for the attempt with TLS and the one without it of
+// sslmode prefer: an attempt after one that the timeout ended had no time
+// left, and fails at once, and its line says so instead.
 func connectError(err error, password bool, timeout timeoutSource) error {
 	var connectErr *pgconn.ConnectError
 	if !errors.As(err, &connectErr) {
@@ -379,13 +384,14 @@ func connectError(err error, password bool, timeout timeoutSource) error {
 	for _, f := range connectErr.Config.Fallbacks {
 		plain = plain || f.TLSConfig == nil
 	}
-	lines := attemptCauses(attemptsOf(connectErr.Unwrap()), password, plain)
-	for i, a := range attemptsAfterCauses(connectErr.Unwrap(), lines) {
-		// The driver says that a deadline passed, and not whose: the
-		// connection has no other.
-		if a != nil && (pgconn.Timeout(a) || errors.Is(a, context.DeadlineExceeded)) {
-			lines[i] += timeout.text(connectErr.Config.ConnectTimeout, lines[i])
+	attempts := attemptsOf(connectErr.Unwrap())
+	lines := attemptCauses(attempts, password, plain)
+	for i, a := range attemptsAfterCauses(attempts, lines) {
+		if a < 0 || !connectTimedOut(attempts[a]) {
+			continue
 		}
+		spent := a > 0 && connectTimedOut(attempts[a-1]) && attemptAddress(attempts[a-1].Error()) == attemptAddress(attempts[a].Error())
+		lines[i] += timeout.text(connectErr.Config.ConnectTimeout, lines[i], spent)
 	}
 	msg := fmt.Sprintf("cannot connect to database %q as user %q:\n  %s",
 		connectErr.Config.Database, connectErr.Config.User, strings.Join(lines, "\n  "))
@@ -421,15 +427,41 @@ func connectTimeoutSource(timeout time.Duration) timeoutSource {
 	return timeoutSource{gave: "PGCONNECT_TIMEOUT, or " + ofService + ", which wins over it,", more: inService + ", or with PGCONNECT_TIMEOUT if the service sets none"}
 }
 
+// connectTimedOut reports whether the connect timeout ended an attempt: the
+// driver then gives the error of its context, whose deadline passed
+// (guard.dial). Another timeout, such as that of the system for a TCP
+// connect, gives an error that says "timeout" without it.
+func connectTimedOut(attempt error) bool {
+	return errors.Is(attempt, context.DeadlineExceeded)
+}
+
+// attemptAddress returns the address that the error of one attempt names,
+// as the driver writes it: "address:port (host): ...", after the message
+// that the driver may write before every attempt.
+func attemptAddress(text string) string {
+	end := strings.Index(text, "): ")
+	start := strings.LastIndex(text[:max(end, 0)], " (")
+	if end < 0 || start < 0 {
+		return text
+	}
+	return text[:start]
+}
+
 // text returns what the line of an attempt that the connect timeout ended
 // adds, for the attempt whose line is line: the phase that the driver names,
 // with what to check for it, the time, and the settings. Before the
 // connection is made, the driver says "dial error"; after it, as it waits
 // for the start of the session, it names the step, such as "failed to
-// receive message". Without the settings, or a timeout, it returns "".
-func (t timeoutSource) text(timeout time.Duration, line string) string {
-	if t.gave == "" || timeout <= 0 {
+// receive message". spent is true for an attempt after one to the same
+// address that the timeout ended, which had no time left. Without the
+// settings, or a timeout, it returns "".
+func (t timeoutSource) text(timeout time.Duration, line string, spent bool) string {
+	switch {
+	case t.gave == "" || timeout <= 0:
 		return ""
+	case spent:
+		return fmt.Sprintf(": the attempts to this address share the %s that %s allows, and the attempt before this one used them up, so this one had no time left",
+			timeout, t.gave)
 	}
 	if strings.Contains(line, "): dial error: ") {
 		return fmt.Sprintf(": the attempt to reach the server did not end within %s, the time that %s allows: "+
@@ -440,18 +472,12 @@ func (t timeoutSource) text(timeout time.Duration, line string) string {
 		"and that its authentication answers, or %s", timeout, t.gave, t.more)
 }
 
-// attemptsAfterCauses returns, for each line of attemptCauses, the attempt
-// of err whose text the line starts with, or nil.
-func attemptsAfterCauses(err error, lines []string) []error {
-	attempts := attemptsOf(err)
-	out := make([]error, len(lines))
+// attemptsAfterCauses returns, for each line of attemptCauses, the index of
+// the attempt whose text the line starts with, or -1.
+func attemptsAfterCauses(attempts []error, lines []string) []int {
+	out := make([]int, len(lines))
 	for i, line := range lines {
-		for _, a := range attempts {
-			if strings.HasPrefix(line, strings.ReplaceAll(a.Error(), "\n", " ")) {
-				out[i] = a
-				break
-			}
-		}
+		out[i] = slices.IndexFunc(attempts, func(a error) bool { return strings.HasPrefix(line, strings.ReplaceAll(a.Error(), "\n", " ")) })
 	}
 	return out
 }

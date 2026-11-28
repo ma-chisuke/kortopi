@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -355,8 +356,11 @@ func silentServer(t *testing.T) string {
 
 // An attempt that the connect timeout ended after the connection was made
 // says so, with the time and the settings that gave it, as the environment
-// tells them: PGCONNECT_TIMEOUT, or the service, which wins over it. The
-// test sets the environment, so it does not run in parallel.
+// tells them: PGCONNECT_TIMEOUT, or the service, which wins over it. With
+// sslmode prefer, the default, the attempt with TLS uses up the time that it
+// shares with the attempt without TLS to the same address, which then has
+// none, and says so. The test sets the environment, so it does not run in
+// parallel.
 func TestConnectErrorOfATimeout(t *testing.T) {
 	port := silentServer(t)
 	services := filepath.Join(t.TempDir(), "services")
@@ -378,6 +382,14 @@ func TestConnectErrorOfATimeout(t *testing.T) {
 			name: "PGCONNECT_TIMEOUT",
 			opts: Options{settings: "host=127.0.0.1 port=" + port + " user=app dbname=app sslmode=disable connect_timeout=1"},
 			want: start + "PGCONNECT_TIMEOUT" + check + "PGCONNECT_TIMEOUT",
+		},
+		{
+			name: "sslmode prefer",
+			opts: Options{settings: "host=127.0.0.1 port=" + port + " user=app dbname=app sslmode=prefer connect_timeout=1"},
+			want: "cannot connect to database \"app\" as user \"app\":\n  127.0.0.1:" + port + " (127.0.0.1): tls error: timeout: context deadline exceeded: " +
+				"a connection was made, but the server did not finish the start of the session within 1s, the time that PGCONNECT_TIMEOUT" + check + "PGCONNECT_TIMEOUT\n" +
+				"  127.0.0.1:" + port + " (127.0.0.1): dial error: timeout: context deadline exceeded: " +
+				"the attempts to this address share the 1s that PGCONNECT_TIMEOUT allows, and the attempt before this one used them up, so this one had no time left",
 		},
 		{
 			name: "the service", service: "deploy", environment: "5",
@@ -426,18 +438,49 @@ func TestTimeoutText(t *testing.T) {
 	line := "192.0.2.1:5432 (192.0.2.1): dial error: timeout: context deadline exceeded"
 	want := ": the attempt to reach the server did not end within 3s, the time that PGCONNECT_TIMEOUT allows: " +
 		"check that the server runs at this host and port, and that the network lets kortopi reach it, or allow more time with PGCONNECT_TIMEOUT"
-	if got := source.text(3*time.Second, line); got != want {
+	if got := source.text(3*time.Second, line, false); got != want {
 		t.Errorf("text(%q) =\n%s\nwant\n%s", line, got, want)
 	}
 	line = "192.0.2.1:5432 (192.0.2.1): tls error: timeout: context deadline exceeded"
-	if got := source.text(3*time.Second, line); !strings.HasPrefix(got, ": a connection was made, but the server did not finish the start of the session within 3s") {
+	if got := source.text(3*time.Second, line, false); !strings.HasPrefix(got, ": a connection was made, but the server did not finish the start of the session within 3s") {
 		t.Errorf("text(%q) = %s", line, got)
 	}
-	if got := (timeoutSource{}).text(3*time.Second, line); got != "" {
+	if got := (timeoutSource{}).text(3*time.Second, line, false); got != "" {
 		t.Errorf("text without the settings = %q", got)
 	}
-	if got := source.text(0, line); got != "" {
+	if got := source.text(0, line, false); got != "" {
 		t.Errorf("text without a timeout = %q", got)
+	}
+}
+
+// Only the deadline of the context of an attempt is its connect timeout:
+// the dialer of a session gives that error when the deadline has passed,
+// also when the dialer said "i/o timeout" first, and another timeout, as
+// that of the system for a TCP connect, is not one.
+func TestConnectTimedOut(t *testing.T) {
+	t.Parallel()
+	if !connectTimedOut(fmt.Errorf("dial error: %w", context.DeadlineExceeded)) {
+		t.Error("connectTimedOut(the deadline of the context) = false")
+	}
+	if connectTimedOut(fmt.Errorf("dial error: %w", &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded})) {
+		t.Error("connectTimedOut(a timeout of the system) = true")
+	}
+	dial := (&guard{}).dial(time.Minute)
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if _, err := dial(expired, "tcp", "127.0.0.1:1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("dial after the deadline = %v, want the deadline of the context", err)
+	}
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := l.Addr().String()
+	_ = l.Close()
+	open, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if _, err := dial(open, "tcp", closed); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("dial to a closed port = %v, want its own error", err)
 	}
 }
 

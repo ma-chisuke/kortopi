@@ -129,6 +129,13 @@ func (g *guard) dial(timeout time.Duration) pgconn.DialFunc {
 		}
 		conn, err := d.DialContext(ctx, network, addr)
 		if err != nil {
+			if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+				// The connect timeout of the attempt ended the dial. The
+				// dialer may say only "i/o timeout" before the context says
+				// that its deadline passed, and the driver then gives that
+				// alone, as for a timeout of the system (connectTimedOut).
+				return nil, context.DeadlineExceeded
+			}
 			return nil, err
 		}
 		if tcp, ok := conn.(*net.TCPConn); ok {
