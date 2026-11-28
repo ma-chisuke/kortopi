@@ -41,6 +41,7 @@ Which foreign keys order a declared partition, and which name does an apply defe
 
 - The order exists because PostgreSQL checks the keys (ADR-0017): a key that PostgreSQL checks on the rows of a declared table orders that table, whatever table defines it.
 - Each key counts once, however many copies PostgreSQL made of it.
+- Two tables whose rows can never reference each other through a key, as two partitions that the key keeps apart, are not linked by it.
 - A deferral defers everything that PostgreSQL checks for the key, on either side, and the check of the names before it looks where `SET CONSTRAINTS` looks.
 - A message names a key by what the user can change.
 - The plan as SQL writes in the order of an apply, and defers what an apply defers (ADR-0029).
@@ -65,13 +66,21 @@ The keys of the declared tables:
 - A foreign key links two declared tables when the table that defines it is the first table, a partitioned table above it, or a partition below it, at any depth, and the table that it references is the second table, a partitioned table above it, or a partition below it. The rows of each such pair can be checked against each other, so the pair is one key of the order.
 - Each key is read once, where it is defined, without a parent constraint, and gives one key of the order for each pair of declared tables that it links. The copies that PostgreSQL makes for the partitions are not read for the order: a copy on a partition of the referencing table references the table that the key references, not its partitions, so a declared partition on each side would have no copy that links them, and a key that a partition defines would not link its declared partitioned table.
 - So a declared partition is ordered by the keys of its partitioned tables at every depth, in any schema, and by those of its own partitions; a declared partitioned table by those of its partitions; and a table that references a partitioned table comes after each declared partition of it.
-- A partition that held a key of its own before it was attached, which PostgreSQL then took as its copy of an equal key of the partitioned table, keeps the name of its key. That copy is not read either: the key of the partitioned table orders the partition, and a write that it refuses names the copy, as PostgreSQL does.
+- A partition that held a key of its own before it was attached, which PostgreSQL then took as its copy of an equal key of the partitioned table, keeps the name of its key. That copy is not read either: the key of the partitioned table orders the partition, and a write that it refuses names the copy, as PostgreSQL does. A key of the partition that differs, as in its deferrability, stays a key of its own, beside a copy that PostgreSQL makes under another name, and orders the partition as any key does. Two such keys can have one name, between the same two tables: the keys are sorted by the table that defines them too, last, so that their order does not depend on the order in which the catalogs return them.
 - A table that inherits from another, without being a partition, links only itself: PostgreSQL does not pass a foreign key on through inheritance.
 - A key `NOT ENFORCED` is one by its definition, and orders nothing (ADR-0049). PostgreSQL 18 makes the copies of such a key `NOT ENFORCED` too, and refuses a key of a partitioned table whose enforcement differs from that of an equal key that a partition holds, which it would take as its copy. A key `NOT VALID` orders as any key, also on a partitioned table, which PostgreSQL 18 allows and PostgreSQL 15 to 17 refuse.
 
 A partitioned table that references itself:
 
-- Its key links each pair of its declared partitions, both ways, since a row of one partition can reference a row of another. Two such partitions with rows to write are a cycle: the key is deferred when it is `DEFERRABLE`, and the apply stops before any write when it is not, as for any cycle (ADR-0026).
+- Its key links each pair of its declared partitions, both ways, where a row of one partition can reference a row of another. Two such partitions with rows to write are a cycle: the key is deferred when it is `DEFERRABLE`, and the apply stops before any write when it is not, as for any cycle (ADR-0026).
+- A key keeps two declared partitions apart when, at the partitioned table where their trees part, the lowest that holds both, it maps each column of the partition key to itself: the referencing column and the referenced column have the name of the column of the partition key, at the same place of the key. A row and the row that it references then have equal values there, by the equality of the key, so PostgreSQL routes both to the same partition below that table, and a row of one of the two partitions never references a row of the other. The apply leaves such a pair out: a table of each tenant, whose key holds the tenant, writes its declared partitions in the order of their names, and defers nothing.
+- Only that table decides: below it, the two partitions are in different trees already, and above it, they are in the same. The kinds of partitioning do not matter, a list, a range, or a hash, with or without a default partition, since equal values go to the same partition under each, and neither do the partition keys of the levels below, by other columns.
+- The pair is kept wherever the inference is not certain:
+  - a column of the partition key that is an expression;
+  - a column of the partition key that the key does not map to itself;
+  - a collation of the partition key that differs from that of the column, or a column on either side of the key with another collation: the key compares with the collation of the column, and PostgreSQL routes with that of the partition key, so two values that the key holds equal could go to different partitions;
+  - an equality of the key that is not the equality of the operator family of the partition key, by which PostgreSQL routes the rows: of B-tree for a list or a range, of hash for a hash.
+- PostgreSQL refuses a unique key on a partitioned table whose partition key is an expression, or has another collation than its column, and asks such a key to hold every column of the partition key, by its operator family: tests on PostgreSQL 15 to 18 show the first two. So the last three kinds come only from a key between partitions that have unique keys of their own, under a partitioned table without one. `TestForeignKeysOfATreeToItself` has a case of each.
 - Declared as a whole, the partitioned table references itself, and needs nothing, as before (ADR-0026).
 
 The deferral and the names:
@@ -79,7 +88,20 @@ The deferral and the names:
 - `SET CONSTRAINTS` names a key by its name in the schema of the table that defines it. PostgreSQL defers with it every constraint that it made from it, for the partitions on either side, at every depth, also in another schema: `TestDeferTheKeyOfAPartitionedTable` shows it on PostgreSQL 15 to 18, for a partition two levels down, a partition in another schema, a copy that a partition held before it was attached, and the check of a deletion on a partition of the referenced table.
 - A key that links several pairs of declared tables is deferred once, and once it is deferred, it orders the deletions of none of its pairs.
 - The check of the names before `SET CONSTRAINTS` looks in the schema of the table that defines the key, where `SET CONSTRAINTS` looks. A constraint of the same name in the schema of a declared partition, which `SET CONSTRAINTS` does not look in, is no obstacle.
-- The messages name a key by the table that defines it, and, when that is not the declared table, say for the rows of which declared table, as in `"rates_region_id_fkey" of app.rates (for the rows of app.rates_low)`. PostgreSQL refuses `ALTER TABLE ... ALTER CONSTRAINT` on the copy that a partition holds, and makes the key `DEFERRABLE` for every partition when it alters the partitioned table, as `TestAlterTheKeyOfAPartitionedTable` shows on PostgreSQL 15 to 18, so the advice of the error of a cycle points at the key that can change.
+- `SET CONSTRAINTS` needs `USAGE` on that schema, which can be another schema than that of the declared partition. The apply checks it with the names, before its first write, and stops without it:
+
+  ```text
+  kortopi: foreign key "rates_region_id_fkey" of table hidden.rates (for the rows of app.rates_low) cannot be deferred: SET CONSTRAINTS names it in schema "hidden", of the table that defines it, and the role "deployer" may not use that schema: grant the role USAGE on schema "hidden"
+  kortopi: nothing was changed
+  ```
+
+  The plan as SQL names the key in the same schema, and does not check the privilege of the role that will run it.
+- The messages name each key once, by the table that defines it, and, when that is not the declared table, say for the rows of which declared tables, each once, as in `"rates_region_id_fkey" of app.rates (for the rows of app.rates_low)`, or `"nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_1 and app.nodes_2)`. A cycle of one key says so: `through a foreign key that is not deferrable, ...: declare this foreign key DEFERRABLE`. PostgreSQL refuses `ALTER TABLE ... ALTER CONSTRAINT` on the copy that a partition holds, and makes the key `DEFERRABLE` for every partition when it alters the partitioned table, as `TestAlterTheKeyOfAPartitionedTable` shows on PostgreSQL 15 to 18, so the advice of the error of a cycle points at the key that can change.
+- The error of a cycle, and the comment of the plan as SQL, said that no order of the tables can write their changes, and that some statements may fail whatever the order. Neither holds for rows that do not need each other, which the apply does not look at. They now say that the rows can need each other in turn, which no order of the tables can serve, and that some statements fail, whatever the order, when they do:
+
+  ```text
+  kortopi: tables app.rates_low and app.regions reference each other through foreign keys that are not deferrable, "rates_region_id_fkey" of app.rates (for the rows of app.rates_low) and "regions_rate_id_fkey" of app.regions, and tables app.rates_low and app.regions have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE
+  ```
 
 What stays as it is:
 
@@ -90,27 +112,39 @@ What stays as it is:
 What this refines:
 
 - ADR-0017: "kortopi reads the foreign keys between the tables from the catalog of the target database." Those are the keys that link the declared tables through their trees of partitions, as above.
-- ADR-0026: "A foreign key from a table to itself does not order the tables, and it is not deferred." It holds for a table declared as a whole; the key of a partitioned table to itself links its declared partitions, each a table of the run. "SET CONSTRAINTS ... can fail on an unrelated constraint of the same name": in the schema of the table that defines the key.
+- ADR-0026: "A foreign key from a table to itself does not order the tables, and it is not deferred." It holds for a table declared as a whole; the key of a partitioned table to itself links its declared partitions, each a table of the run, but those that it keeps apart. "SET CONSTRAINTS ... can fail on an unrelated constraint of the same name": in the schema of the table that defines the key. "`--schema` narrows the run ... A foreign key to a table outside the run does not affect the order": a partitioned table outside the run whose key a declared partition of the run holds orders the partition through that key.
+- ADR-0029, on a cycle that an apply refuses: the comment "says that some statements may fail on those keys whatever the order". It says that they fail, whatever the order, when the rows of the tables need each other in turn, and names each key once.
+- ADR-0049 quotes the error of a cycle as it was; the error now reads as above.
 
 ### Consequences
 
-- Good, because the apply of issue 71 commits, and the deletions of a declared partition come before those of the table that it references.
-- Good, because a key to a partitioned table orders its declared partitions, and a key that a partition defines orders its declared partitioned table, which the walk of the deletions already followed.
+- Good, because the apply of issue 71 commits.
+- Good, because a key to a partitioned table orders the inserts and updates of its declared partitions, and a key that a partition defines those of its declared partitioned table. The deletions of such tables came in the right order already, through the walk of the deletions (ADR-0039), which followed these keys; `TestApplyOrderOfADeclaredPartitionCommand` keeps a deletion of issue 71 as a guard of that.
 - Good, because a cycle through a key of a partitioned table is deferred, or refused before any write with an error that names the key that can change, where an apply failed on the key in the middle of its writes, with advice that did not hold.
-- Bad, because an apply that committed can now stop before any write: two declared partitions of a partitioned table that references itself through a key that is not deferrable, and a declared partition and a table that reference each other through keys that are not deferrable, when two of their tables have rows to write. The order of the names wrote them before, and committed when the rows happened to fit it. Make the key `DEFERRABLE`, on the partitioned table, or declare the partitioned table as a whole, which references itself.
-- Bad, because a key links every declared partition of a tree, also one that holds no row that it reaches, so the order and its cycles can be stricter than the rows need.
-- Bad, because the query of the order walks the trees of partitions of the declared tables in the catalogs, up and down, which costs a little more than one lookup of the keys.
+- Good, because a table of each tenant, whose key keeps its partitions apart, needs neither a deferral nor a change.
+- Bad, because an apply that committed can now stop before any write, and changes nothing:
+  - two declared partitions of a partitioned table that references itself through a key that is not deferrable, and that does not keep them apart, when both have rows to write;
+  - a declared partition and a table that reference each other through keys that are not deferrable, when both have rows to write;
+  - a cycle through a deferrable key of a partitioned table, when the role may not use the schema of the partitioned table, which `SET CONSTRAINTS` names;
+  - a cycle through a deferrable key of a partitioned table, when another table in the schema of the partitioned table has a constraint of the same name that is not deferrable.
+
+  The order of the names wrote the first two before, and committed when the rows happened to fit it, and the last two deferred nothing then. Make the key `DEFERRABLE`, on the partitioned table, declare the partitioned table as a whole, grant the role `USAGE` on the schema of the partitioned table, or rename one of the two constraints.
+- Bad, because the error of a cycle reads otherwise, also for tables without partitions, which a tool that matches its text sees.
+- Bad, because a key links every declared partition of a tree, also one that holds no row that it reaches, but where it keeps two partitions apart by their partition key as above, so the order and its cycles can be stricter than the rows need: a key of a tree to another tree, or one that maps the partition key otherwise, links all the declared partitions of both.
+- Bad, because the query of the order walks the trees of partitions of the declared tables in the catalogs, up and down, and reads the partition keys where two declared partitions of one tree meet, which costs a little more than one lookup of the keys.
 
 ### Confirmation
 
-- Unit tests in `internal/apply`: `TestOrderOfKeysOfPartitions`, for the order of a partition by the key of its partitioned table, a key deferred once for every pair of partitions that it links, and the names of the error of a cycle; `TestDeletionOrder`, for a key of a partition and a deferred key that orders no pair of its tables.
+- Unit tests in `internal/apply`: `TestOrderOfKeysOfPartitions`, for the order of a partition by the key of its partitioned table, a key deferred once for every pair of partitions that it links, the names of the error of a cycle, each key once, of one key and of several, and two keys of one name that two tables define, in one order whatever the order of the input; `TestDeletionOrder`, for a key of a partition, which orders deletions that the reverse of the writes would not, and a deferred key that orders no pair of its tables; `TestWrite` in `internal/script`, for the comment of a cycle.
 - Integration tests against PostgreSQL 15 to 18 in `make check-all`, in `internal/postgres`:
-  - `TestForeignKeysThroughPartitions`: the keys of a partition two levels down, of one in another schema, and of one that held its key before it was attached; a key to a partitioned table whose partitions are declared, on either side and in another schema; a key that a partition defines, with its partitioned table declared; a partitioned table that references itself; the partitioned tables themselves, whose keys are as before; and a key `NOT VALID` of a partition, and, on PostgreSQL 18, keys `NOT ENFORCED` and `NOT VALID` of a partitioned table, whose copies are `NOT ENFORCED` too;
-  - `TestApplyOrderOfDeclaredPartitions`: issue 71, with a partition in another schema too; a cycle through the key of the partitioned table, deferred and not deferrable; a constraint of the same name in the schema of the partitioned table, which stops the apply and the plan as SQL, and in the schema of the partition, which does not; a key to a partitioned table whose partition is declared, with inserts and deletions; a partitioned table that references itself, deferred, not deferrable, and with one partition to write; and, on PostgreSQL 18, a cycle through a key `NOT ENFORCED`. Each case checks the plan as SQL too;
-  - `TestDeferTheKeyOfAPartitionedTable`: `SET CONSTRAINTS` of the name of the key in the schema of the table that defines it defers its copies, which the writes of each case would break at the end of each statement without it;
+  - `TestForeignKeysThroughPartitions`: the keys of a partition two levels down, of one in another schema, and of one that held its key before it was attached; a key to a partitioned table whose partitions are declared, on either side and in another schema; a key that a partition defines, with its partitioned table declared; a partitioned table that references itself; the partitioned tables themselves, whose keys are as before; tables that inherit and tables that others inherit from, on either side, which link nothing; and a key `NOT VALID` of a partition, and, on PostgreSQL 18, keys `NOT ENFORCED` and `NOT VALID` of a partitioned table, whose copies are `NOT ENFORCED` too;
+  - `TestApplyOrderOfDeclaredPartitions`: issue 71, with a partition in another schema too; a cycle through the key of the partitioned table, deferred and not deferrable; a constraint of the same name in the schema of the partitioned table, which stops the apply and the plan as SQL, and in the schema of the partition, which does not; a key to a partitioned table whose partition is declared, with inserts and deletions; a partitioned table that references itself, deferred, not deferrable, and with one partition to write; a table of each tenant whose key keeps its partitions apart, also with a deferrable key, written in the order of the names and with no `SET CONSTRAINTS`; and, on PostgreSQL 18, a cycle through a key `NOT ENFORCED`. Each case checks the plan as SQL too;
+  - `TestForeignKeysOfATreeToItself`: the pairs of partitions that a key keeps apart, under a list with a default partition and a level below by another column, and under a hash; and the pairs that it keeps, for a key that maps another column to a column of the partition key, one that swaps that column with another, a partition key that is an expression, one of another collation than its column, and one of `record_image_ops`, whose operator family lacks the equality of the key;
+  - `TestDeferTheKeyOfAPartitionedTable`: `SET CONSTRAINTS` of the name of the key in the schema of the table that defines it defers its copies, which the writes of each case would break at the end of each statement without it, also for a partition in another schema that held its key under its own name, where naming the key in the schema of the partition finds no constraint;
+  - `TestDeferNeedsUsageOnTheSchemaOfTheKey`: a deferral of the key of a partitioned table in a schema that the role may not use, which stops before any write, and with `USAGE`, which commits;
   - `TestAlterTheKeyOfAPartitionedTable`: `ALTER CONSTRAINT` refused on the copy of a partition, and on the partitioned table making every copy `DEFERRABLE`;
   - `TestWriteThatTheKeyOfAPartitionedTableRefuses`: the error of a write that the key refuses on a declared partition, with its advice, and after another session rewrote the referenced table.
-- In `cmd/kortopi`, `TestApplyOrderOfADeclaredPartitionCommand` runs issue 71 through the command against each version: the plan as SQL, the apply, and an apply that deletes the rows again.
+- In `cmd/kortopi`, `TestApplyOrderOfADeclaredPartitionCommand` runs issue 71 through the command against each version: the plan as SQL, the apply, and an apply that deletes the rows again, which the walk of the deletions orders, as a guard.
 
 ## Pros and Cons of the Options
 
@@ -118,7 +152,7 @@ What this refines:
 
 - Good, because every key that PostgreSQL checks on the rows of a declared table orders it, in both directions of every tree, each key once.
 - Good, because the name that it gives a key is the one that `SET CONSTRAINTS` defers as a whole and that `ALTER CONSTRAINT` can change.
-- Bad, because it links whole trees, and not the partitions that the rows reach.
+- Bad, because it links whole trees, and not the partitions that the rows reach, but the pairs that a key keeps apart by the partition key.
 
 ### Read every row of `pg_constraint` between the declared tables, the copies too
 

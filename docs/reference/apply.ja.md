@@ -77,6 +77,9 @@ apply には、計画に要るものがすべて要る（[kortopi plan](plan.ja.
 削除する行を参照する宣言したテーブル（自分自身を参照するテーブルなど）でも同じである。ほかの点では、ロールに要るのはその宣言した列だけであっても変わらない。ほかの行が参照する削除する行のテーブルには、参照される列に対する `SELECT` も要る。
 `--allow-delete` があるとき、削除がロールの読めないテーブルの行を消すか変えるなら、apply は止まる（[削除の安全策](#削除の安全策)）。
 
+循環の外部キーを遅らせるため、apply は各キーを、それを定義するテーブルのスキーマで `SET CONSTRAINTS` によって名指しする。それにはそのスキーマの `USAGE` が要る。宣言したパーティションがパーティションテーブルを通して持つキーでは、それはパーティションテーブルのスキーマであり、パーティションのスキーマと違うことがある（[外部キーと循環](#外部キーと循環)）。
+apply は最初の書き込みの前にそれを確かめ、なければ止まる。
+
 削除する行を持つ `--allow-delete` 付きの apply は、削除のあとに、データベースへの2つ目の接続を開く。接続先は自分の接続が届いたアドレスであり、設定も同じである。削除が着くテーブルのスキーマを、今のものと比べるためである（[削除の安全策](#削除の安全策)）。
 そのため、`max_connections`・ロールの接続数の上限・コネクションプーラーのプールの範囲で、空いた接続枠が要る。しかも、その接続は同じサーバーとデータベースに届かなければならない。
 2つ目の接続は、セッションの設定によらず、接続を最大 10 秒待ち、システムカタログのロックを最大 5 秒待つ。`connect_timeout` や `--lock-timeout` のほうが短ければ、そちらに従う。
@@ -318,17 +321,20 @@ apply はデータベースの中で、次のことをこの順に行い、そ�
 - 自分自身を参照するテーブルには、何も要らない。PostgreSQL は、そのキーを各文の終わりに検査する。
 - 宣言したパーティションは、そのツリーの外部キーで順序づける。上のパーティションテーブルがどの段で定義したキーも含む。PostgreSQL は、それを各パーティションに写す。自分のパーティションのキーも含む。
   宣言したパーティションテーブルは、そのパーティションが定義するキーでも順序づける。パーティションテーブルを参照するキーは、その宣言した各パーティションを参照される側として順序づける。
-  アタッチの前からキーを持っていたパーティションは、そのキーの名前を保つ。それでも、パーティションテーブルのキーがそれを順序づける。
-  各キーは、それが結ぶ宣言したテーブルの組ごとに1回数える。循環のエラーは、それを定義するテーブルで名指しし、宣言したテーブルの行のためのものと添える。たとえば `"rates_region_id_fkey" of app.rates (for the rows of app.rates_low)` である。
-- 自分自身を参照するパーティションテーブルは、宣言したパーティション同士を両向きに結ぶ。あるパーティションの行が、別のパーティションの行を参照しうるからである。
+  パーティションテーブルのものと等しいキーをアタッチの前から持っていたパーティションは、その写しにそのキーの名前を保ち、パーティションテーブルのキーがそれを順序づける。違うキーはそれ自身のキーとして写しと並び、それもパーティションを順序づける。
+  各キーは、それが結ぶ宣言したテーブルの組ごとに1回数える。循環のエラーは、各キーを1回、それを定義するテーブルで名指しし、その行を検査する宣言したテーブルを添える。たとえば `"rates_region_id_fkey" of app.rates (for the rows of app.rates_low)` である。
+- あるパーティションの行が別のパーティションの行を参照しうるところでは、自分自身を参照するパーティションテーブルは、宣言したパーティション同士を両向きに結ぶ。
   そのうち2つに書く行があるとき、キーが `DEFERRABLE` なら遅らせ、そうでなければ、どの循環とも同じく、どの書き込みよりも前に apply は止まる。パーティションテーブルを丸ごと宣言するか、キーを `DEFERRABLE` にする。丸ごと宣言すれば、テーブルは自分自身を参照するだけで、何も要らない。
+- 2つのパーティションのツリーが分かれるパーティションテーブルで、キーがパーティションキーの各列をその列自身に写すとき、キーはその2つを隔て、結ばない。
+  そのとき行とそれが参照する行はそのキーで等しい値を持つので、PostgreSQL は両方を同じパーティションに振り分ける。テナントを持つキーの、テナントごとのテーブルがそれに当たる。そのパーティションは名前の順に書き、何も遅らせない。
+  確かでないところでは、apply は結びを残す。式であるパーティションキー、キーがその列自身に写さないパーティションキーの列、列と照合順序の違うパーティションキー、キーの等価性を持たないパーティションキーの演算子族である。
 - 2つ以上のテーブルが循環して互いを参照し、そのうち2つ以上に書く行があるときは、kortopi は循環の外部キーのうち `DEFERRABLE` なものをコミットまで遅らせる。遅らせられるキーのない循環は、そのとき、どの書き込みよりも前のエラーになる。エラーはテーブルとキーを挙げ、どれか1つを `DEFERRABLE` と宣言するよう伝える。
 - キーを遅らせる `SET CONSTRAINTS` は、制約をスキーマと名前で指す。そのスキーマの別のテーブルに、同じ名前で遅らせられない制約があれば、apply は止まり、どちらかの名前を変えるよう求める。遅らせられない `NOT ENFORCED` の制約も数える。`SET CONSTRAINTS` はそれも断るからである。
   宣言したパーティションがパーティションテーブルを通して持つキーは、それを定義するパーティションテーブルの名前とスキーマで遅らせる。
   PostgreSQL は、どちらの側のパーティションのために写した制約も、別のスキーマにあっても一緒に遅らせる。そのため、パーティションのスキーマにある同じ名前の制約は妨げにならない。
 - PostgreSQL 18 が許す `NOT ENFORCED` の外部キーには、トリガーがない。PostgreSQL はそれを検査せず、その動作も働かせない。そのため、そのキーはテーブルの順番を決めず、`DEFERRABLE` であっても遅らせず、循環を作らない。一方は PostgreSQL が検査するキーで、もう一方は `NOT ENFORCED` のキーで互いを参照する2つのテーブルは、前者のキーの順に書き、何も要らない。
 - ほかのセッションが apply の実行中にそうしたキーを検査するキーへ変えたとき、apply が参照する側のテーブルを読む時点でコミットしていない変更は apply を待ち、そのあとで apply がコミットした行を検査する。apply のスナップショットからその読み取りまでの間にコミットした変更では、スナップショットのカタログはキーを `NOT ENFORCED` と見せたまま、PostgreSQL は書き込みでキーを検査する。apply の始まりにロックを持っている変更も同じである。apply は、その読み取りでそのロックを待つからである。そのキーが書き込みを拒むと、apply はその変更を挙げるエラーで止まり（[検査が途中で始まったキー](#検査が途中で始まったキー)）、何も変わらない。次の apply はそのキーでテーブルを順序づけるか、循環を断る。そうした変更は、apply の実行中ではなく、その前にする（[デプロイでの使い方](#デプロイでの使い方)）。
-- `--schema` を使うと、実行の外のテーブルは順番に影響しない。行がそうしたテーブルへの外部キーを破れば、PostgreSQL のエラーがテーブルと制約を示す。
+- `--schema` を使うと、実行の外のテーブルはそれ自身では順番に影響しない。しかし実行の宣言したパーティションがキーを持つ、実行の外のパーティションテーブルは、そのキーを通してパーティションを順序づけ、キーはそのパーティションテーブルのスキーマで遅らせる。行が実行の外のテーブルへの外部キーを破れば、PostgreSQL のエラーがテーブルと制約を示す。
 
 ## 削除の安全策
 
@@ -842,16 +848,20 @@ apply はこの誤りを計画を出す前に報告し、`kortopi plan` も報�
 ### 遅らせられる外部キーのない循環
 
 ```text
-kortopi: tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE
+kortopi: tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE
 ```
 
+apply は、行が互いを順に要するかどうかを行を見て確かめない。ある順番で書ける行も断る。
 エラーが挙げるキーは、PostgreSQL が検査するキーである。`NOT ENFORCED` の外部キーは循環を作らない（[外部キーと循環](#外部キーと循環)）。
-宣言したパーティションがパーティションテーブルを通して持つキーは、それを定義するパーティションテーブルで名指しし、パーティションの行のためのものと添える。
+宣言したパーティションがパーティションテーブルを通して持つキーは、それを定義するパーティションテーブルで1回名指しし、その行を検査するパーティションを添える。
 PostgreSQL は、パーティションが持つキーの写しへの `ALTER TABLE ... ALTER CONSTRAINT` を断り、パーティションテーブルに対してなら、すべてのパーティションでキーを `DEFERRABLE` にする。
 
 ```text
-kortopi: tables app.rates_low and app.regions reference each other through foreign keys that are not deferrable, "rates_region_id_fkey" of app.rates (for the rows of app.rates_low) and "regions_rate_id_fkey" of app.regions, and tables app.rates_low and app.regions have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE
+kortopi: tables app.rates_low and app.regions reference each other through foreign keys that are not deferrable, "rates_region_id_fkey" of app.rates (for the rows of app.rates_low) and "regions_rate_id_fkey" of app.regions, and tables app.rates_low and app.regions have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE
+kortopi: tables app.nodes_1 and app.nodes_2 reference each other through a foreign key that is not deferrable, "nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_1 and app.nodes_2), and tables app.nodes_1 and app.nodes_2 have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare this foreign key DEFERRABLE
 ```
+
+2つ目は、パーティションを隔てないキーで自分自身を参照するパーティションテーブルである。
 
 ### コミットで失敗する遅らせた外部キー
 
@@ -874,6 +884,13 @@ kortopi: foreign key "link" of table app.x cannot be deferred: table app.other h
 ```
 
 宣言したパーティションがパーティションテーブルを通して持つキーは、パーティションテーブルのスキーマで名指しし、そこで探す。たとえば `foreign key "rates_region_id_fkey" of table app.rates (for the rows of app.rates_low) cannot be deferred: ...` である。
+
+`SET CONSTRAINTS` にはそのスキーマの `USAGE` が要り、apply は最初の書き込みの前にそれを確かめる。
+
+```text
+kortopi: foreign key "rates_region_id_fkey" of table hidden.rates (for the rows of app.rates_low) cannot be deferred: SET CONSTRAINTS names it in schema "hidden", of the table that defines it, and the role "deployer" may not use that schema: grant the role USAGE on schema "hidden"
+kortopi: nothing was changed
+```
 
 ### 検査が途中で始まったキー
 
@@ -1101,4 +1118,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:6f12d8c376d30a61aa5eac504a70b2fe2f516bed8fb10fbf4fa7ea67d78602c1 -->
+<!-- i18n-source: apply.md sha256:ea2bab36b3c6d02897ace63996a004e1aa757811c19ead63f085821f754b4175 -->
