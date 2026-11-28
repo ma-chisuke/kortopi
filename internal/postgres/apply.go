@@ -195,6 +195,9 @@ func (s *Session) Defer(ctx context.Context, keys []apply.ForeignKey) (err error
 	if err := s.checkConstraintNames(ctx, keys); err != nil {
 		return err
 	}
+	if err := s.checkConstraintSchemas(ctx, keys); err != nil {
+		return err
+	}
 	names := constraintNames(keys)
 	if _, err := s.tx.Exec(ctx, "SET CONSTRAINTS "+strings.Join(names, ", ")+" DEFERRED"); err != nil {
 		return fmt.Errorf("defer the foreign keys %s: %w", strings.Join(names, ", "), err)
@@ -216,6 +219,32 @@ func constraintNames(keys []apply.ForeignKey) []string {
 		}
 	}
 	return names
+}
+
+// checkConstraintSchemas returns an error, before SET CONSTRAINTS, when the
+// role may not use the schema of the table that defines a key, where SET
+// CONSTRAINTS names it: a declared partition can be in another schema than
+// its partitioned table, whose key it holds. Without USAGE, SET CONSTRAINTS
+// fails, in the transaction of the apply.
+func (s *Session) checkConstraintSchemas(ctx context.Context, keys []apply.ForeignKey) error {
+	schemas := make([]string, len(keys))
+	for i, k := range keys {
+		schemas[i] = k.Constraint().Schema
+	}
+	var i int64
+	err := s.tx.QueryRow(ctx, `SELECT k.i FROM pg_catalog.unnest($1::pg_catalog.text[]) WITH ORDINALITY AS k(schema, i)
+		JOIN pg_catalog.pg_namespace AS n ON n.nspname = k.schema
+		WHERE NOT pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+		ORDER BY k.i LIMIT 1`, schemas).Scan(&i)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the privileges on the schemas of the constraints to defer: %w", err)
+	}
+	k := keys[i-1]
+	return fmt.Errorf("foreign key %q of table %s%s cannot be deferred: SET CONSTRAINTS names it in schema %q, of the table that defines it, "+
+		"and the role %q may not use that schema: grant the role USAGE on schema %q", k.Name, k.Constraint(), k.RowsOf(), k.Constraint().Schema, s.role, k.Constraint().Schema)
 }
 
 // checkConstraintNames returns an error when a constraint of another table

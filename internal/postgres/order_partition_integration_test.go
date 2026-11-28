@@ -5,6 +5,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -761,6 +762,58 @@ func TestAlterTheKeyOfAPartitionedTable(t *testing.T) {
 				FROM pg_catalog.pg_constraint WHERE conname = 'rates_region_id_fkey'`)
 			if got[0][0] != "0/3" {
 				t.Errorf("copies of the key that are not deferrable, of all: %s, want 0/3", got[0][0])
+			}
+		})
+	}
+}
+
+// SET CONSTRAINTS names a key in the schema of the table that defines it,
+// which needs USAGE on that schema: an apply that defers the key of a
+// partitioned table in a schema that the role may not use stops before any
+// write, with an error that names the schema and the key (ADR-0054). With
+// USAGE, it commits.
+func TestDeferNeedsUsageOnTheSchemaOfTheKey(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, usage := range []bool{false, true} {
+				t.Run(fmt.Sprintf("usage %v", usage), func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, `CREATE SCHEMA app; CREATE SCHEMA hidden;
+						CREATE TABLE app.regions (id integer PRIMARY KEY, rate_id integer);
+						CREATE TABLE hidden.rates (id integer PRIMARY KEY, region_id integer) PARTITION BY RANGE (id);
+						CREATE TABLE app.rates_low PARTITION OF hidden.rates FOR VALUES FROM (0) TO (100);
+						ALTER TABLE hidden.rates ADD CONSTRAINT rates_region_id_fkey FOREIGN KEY (region_id) REFERENCES app.regions DEFERRABLE;
+						ALTER TABLE app.regions ADD CONSTRAINT regions_rate_id_fkey FOREIGN KEY (rate_id) REFERENCES hidden.rates DEFERRABLE;`)
+					cfg := db.Role(t, "applier")
+					grants := "GRANT USAGE ON SCHEMA app TO {role}; GRANT SELECT, INSERT, UPDATE ON app.regions, app.rates_low TO {role}; " +
+						"GRANT TEMPORARY ON DATABASE " + quoteIdent(db.Name) + " TO {role};"
+					if usage {
+						grants += " GRANT USAGE ON SCHEMA hidden TO {role};"
+					}
+					db.Exec(t, strings.ReplaceAll(grants, "{role}", quoteIdent(cfg.User)))
+					dir := writeFiles(t, map[string]string{"app/rates_low.csv": "id,region_id\n1,7\n", "app/regions.csv": "id,rate_id\n7,1\n"})
+					decl, err := declaration.Load(dir, Parser{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					s := db.applySession(t, cfg, dir)
+					r, err := apply.Run(t.Context(), decl, config.New(nil), s, apply.Options{})
+					if usage {
+						if err != nil || !r.Committed {
+							t.Errorf("apply = %+v, %v, want a commit", r, err)
+						}
+						return
+					}
+					want := `foreign key "rates_region_id_fkey" of table hidden.rates (for the rows of app.rates_low) cannot be deferred: ` +
+						`SET CONSTRAINTS names it in schema "hidden", of the table that defines it, and the role "` + cfg.User + `" may not use that schema: ` +
+						`grant the role USAGE on schema "hidden"`
+					if err == nil || err.Error() != want {
+						t.Errorf("apply: %v\nwant %s", err, want)
+					}
+					if rows := db.Query(t, "SELECT (SELECT count(*) FROM app.regions) || '/' || (SELECT count(*) FROM hidden.rates)"); rows[0][0] != "0/0" {
+						t.Errorf("rows after the refused apply: %v, want none", rows)
+					}
+				})
 			}
 		})
 	}
