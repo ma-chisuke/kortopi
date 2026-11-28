@@ -87,6 +87,17 @@ func TestLoadErrorsCSV(t *testing.T) {
 					code: "22P02",
 				},
 				{
+					// COPY counts no line for an LF alone inside quotes in a
+					// file of CRLF, and names line 3 for the row that ends on
+					// line 5 of the file.
+					name:    "a row after an LF alone inside quotes, in a file of CRLF",
+					columns: []string{"id", "note", "n"},
+					csv:     "id,note,n\r\n\"1\",\"x\n\ny\",1\r\n2,B\r\n",
+					want: []string{"s/t.csv:5: missing data for column \"n\" (hint: the row has fewer fields than the header, which names 3 columns: " +
+						"give the row a field for every column, an empty one for NULL)"},
+					code: "22P04",
+				},
+				{
 					name:    "an empty line",
 					columns: []string{"id", "n"},
 					csv:     "id,n\n1,1\n\n",

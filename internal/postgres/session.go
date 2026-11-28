@@ -228,6 +228,9 @@ type Session struct {
 	pid         int32
 	// commitSent is true once the commit has gone to the server.
 	commitSent bool
+	// csvStamps holds the stamp of each CSV file that the session loaded, by
+	// the path of the file in the data directory (stampCSV).
+	csvStamps map[string]fileStamp
 	// failedEnded is true once the transaction of a statement that failed
 	// has been rolled back, so that the session could read the catalogs for
 	// its error (endFailed).

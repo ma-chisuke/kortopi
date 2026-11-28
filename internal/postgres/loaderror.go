@@ -1,7 +1,6 @@
 package postgres
 
 import (
-	"bufio"
 	"cmp"
 	"errors"
 	"fmt"
@@ -99,31 +98,33 @@ func (s *Session) csvError(table declaration.Table, err error) error {
 	}
 	e.context = strings.Join(context, "; ")
 	e.hint = cmp.Or(fieldCountHint(pgErr, len(table.Columns)), valueHint(pgErr, csvEmptyString))
-	if e.hint != "" && strings.HasPrefix(pgErr.Message, "missing data for column ") && e.Line > 0 && s.emptyLine(table, e.Line) {
-		e.hint = "the line is empty, and COPY reads an empty line as a row: remove the line"
+	if e.Line > 0 {
+		s.fileLine(table, pgErr, e)
 	}
 	return e
 }
 
-// emptyLine reports whether line n of the CSV file of table holds nothing,
-// but for a carriage return. It reads the file again, for the hint of an
-// error, and reports false when it cannot.
-func (s *Session) emptyLine(table declaration.Table, n int) bool {
-	f, err := declaration.OpenCSV(s.dir, table)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = f.Close() }()
-	r := bufio.NewReader(f)
-	for line := 1; ; line++ {
-		text, err := r.ReadString('\n')
-		switch {
-		case err != nil && (text == "" || !errors.Is(err, io.EOF)):
-			// No such line, or the file cannot be read.
-			return false
-		case line == n:
-			return strings.TrimSuffix(strings.TrimSuffix(text, "\n"), "\r") == ""
+// fileLine turns the line that COPY named in e, an error of the load of the
+// CSV file of table, into the line of the file on which the record ends, and
+// gives a row with fewer fields than the header that is an empty line the
+// hint that says so. COPY counts a line for each record, and one for each
+// line break inside quotes of the kind that ends the first line of the file,
+// so in a file of CRLF it does not count an LF alone inside quotes, which is
+// a line of the file. It reads the file again (readCSVAgain), and leaves e as
+// it is when it cannot, or when the file changed since the load.
+func (s *Session) fileLine(table declaration.Table, pgErr *pgconn.PgError, e *LoadError) {
+	var found *csvRecord
+	s.readCSVAgain(table, func(r csvRecord) {
+		if found == nil && r.copyLine == e.Line {
+			found = &r
 		}
+	})
+	if found == nil {
+		return
+	}
+	e.Line = found.end
+	if e.hint != "" && strings.HasPrefix(pgErr.Message, "missing data for column ") && found.empty() {
+		e.hint = "the line is empty, and COPY reads an empty line as a row: remove the line"
 	}
 }
 

@@ -559,6 +559,7 @@ func (s *Session) load(ctx context.Context, tx pgx.Tx, table declaration.Table, 
 
 // copyCSV streams the CSV file of table into temp with COPY.
 func (s *Session) copyCSV(ctx context.Context, tx pgx.Tx, table declaration.Table, temp string) (int64, error) {
+	s.stampCSV(table)
 	f, err := declaration.OpenCSV(s.dir, table)
 	if err != nil {
 		return 0, err
@@ -663,10 +664,16 @@ func (s *Session) checkKeys(ctx context.Context, tx pgx.Tx, table declaration.Ta
 	}
 	if table.Format == declaration.CSV {
 		// The lines of each key, where the file holds the key as the
-		// database prints it, in every row that holds it.
+		// database prints it, in every row that holds it, from one read of
+		// the file.
+		matches := make([]func([]csvField) bool, len(dups))
 		for i := range dups {
-			if lines, _ := s.csvKeyLines(table, c.key, textsMatch(dupTexts[i])); int64(len(lines)) == dupCounts[i] {
-				dups[i] += ", on " + linesPhrase(lines, len(lines))
+			matches[i] = textsMatch(dupTexts[i])
+		}
+		lines, _ := s.csvKeyLines(table, c.key, matches)
+		for i := range lines {
+			if int64(len(lines[i])) == dupCounts[i] {
+				dups[i] += ", on " + linesPhrase(lines[i], len(lines[i]))
 			}
 		}
 	}
@@ -683,9 +690,9 @@ func (s *Session) keyNullsError(table declaration.Table, c *comparison, nulls in
 	rows := fmt.Sprintf("%d declared %s NULL in the key (%s)", nulls, plural(nulls, "row holds", "rows hold"), keyNames)
 	advice := "give every row a value in each key column"
 	if table.Format == declaration.CSV {
-		if lines, empty := s.csvKeyLines(table, c.key, anyNull); int64(len(lines)) == nulls {
-			rows += ", on " + linesPhrase(lines, len(lines))
-			if empty {
+		if lines, empty := s.csvKeyLines(table, c.key, []func([]csvField) bool{anyNull}); len(lines) == 1 && int64(len(lines[0])) == nulls {
+			rows += ", on " + linesPhrase(lines[0], len(lines[0]))
+			if empty[0] {
 				advice = plural(nulls, "the line is empty", "the lines are empty") +
 					", and in a file of one column, COPY reads an empty line as a row that holds NULL: " +
 					plural(nulls, "remove the line", "remove the empty lines")

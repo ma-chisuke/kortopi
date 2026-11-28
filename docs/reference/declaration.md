@@ -127,7 +127,8 @@ PostgreSQL reads the rows when a plan loads them, and a value that the column re
 kortopi: data/facility/room_types.csv:3: column "capacity": invalid input syntax for type integer: "many"
 ```
 
-The line is the line of the file, also after a quoted value that holds a line break.
+The line is the line of the file on which the row ends, also after a quoted value that holds a line break.
+COPY counts the lines otherwise in a file of CRLF whose quoted value holds an LF alone, so kortopi reads the file again to name the line of the file; when the size or the time of modification of the file changed since the load, it names the line that COPY counted.
 A value that an enum does not have gets a hint, because the schema change of the pull request may add it:
 
 ```text
@@ -586,7 +587,8 @@ kortopi: data/facility/room_types.csv: declared rows repeat a key, so they would
 ```
 
 In a CSV file, the error names the lines of the rows that hold a key, where the file writes the key as the database prints it, as `twin`.
-A key written in another way, as `1` and `1` in a column of integers, which the database reads as one value, gets no lines, and a SQL file gets none.
+A key written in another way, as `1` and `01` in a column of integers, which the database reads as one value, gets no lines, and a SQL file gets none.
+kortopi finds the lines in a second read of the file, once for all the keys of the error, and names none when the size or the time of modification of the file changed since the load.
 
 A key column that a row leaves empty holds NULL, and no row can be matched by it:
 

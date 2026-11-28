@@ -206,29 +206,53 @@ func TestCSVErrorValueHints(t *testing.T) {
 }
 
 // A row with no field at all is an empty line, which COPY reads as a row,
-// and the hint says so.
+// and the hint says so, when the record that COPY names is an empty line
+// outside quotes. The line of the error is the line of the file, also where
+// COPY counts the lines otherwise, and a file that changed since the load
+// keeps the line of COPY and the former hint.
 func TestCSVErrorEmptyLine(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, "s"), 0o750); err != nil {
-		t.Fatal(err)
+	file := func(t *testing.T, content string) (*Session, declaration.Table, string) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "s"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "s", "t.csv"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := &Session{dir: dir}
+		table := declaration.Table{Name: declaration.TableName{Schema: "s", Name: "t"}, Format: declaration.CSV, File: "s/t.csv", Columns: []string{"id", "n", "m"}}
+		s.stampCSV(table)
+		return s, table, filepath.Join(dir, "s", "t.csv")
 	}
-	if err := os.WriteFile(filepath.Join(dir, "s", "t.csv"), []byte("id,n,m\n1,2,3\n\n4\r\n\r\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s := &Session{dir: dir}
-	file := filepath.Join(dir, "s", "t.csv")
-	table := declaration.Table{Name: declaration.TableName{Schema: "s", Name: "t"}, Format: declaration.CSV, File: "s/t.csv", Columns: []string{"id", "n", "m"}}
-	for line, want := range map[int]string{
-		3: file + `:3: missing data for column "n" (hint: the line is empty, and COPY reads an empty line as a row: remove the line)`,
-		5: file + `:5: missing data for column "n" (hint: the line is empty, and COPY reads an empty line as a row: remove the line)`,
-		4: file + `:4: missing data for column "n" (hint: the row has fewer fields than the header, which names 3 columns: ` +
-			"give the row a field for every column, an empty one for NULL)",
-	} {
+	missing := func(s *Session, table declaration.Table, line int) error {
 		where := "COPY kortopi_1, line " + strconv.Itoa(line) + `: ""`
-		err := s.csvError(table, &pgconn.PgError{Code: badCopyFileFormat, Message: `missing data for column "n"`, Where: where})
-		if err.Error() != want {
+		return s.csvError(table, &pgconn.PgError{Code: badCopyFileFormat, Message: `missing data for column "n"`, Where: where})
+	}
+	const empty = ` (hint: the line is empty, and COPY reads an empty line as a row: remove the line)`
+	const fewer = ` (hint: the row has fewer fields than the header, which names 3 columns: give the row a field for every column, an empty one for NULL)`
+	s, table, path := file(t, "id,n,m\n1,2,3\n\n4\n")
+	for line, want := range map[int]string{
+		3: path + `:3: missing data for column "n"` + empty,
+		4: path + `:4: missing data for column "n"` + fewer,
+	} {
+		if err := missing(s, table, line); err.Error() != want {
 			t.Errorf("csvError of line %d =\n%s\nwant\n%s", line, err, want)
 		}
+	}
+	// In a file of CRLF, COPY does not count the LF alone inside quotes,
+	// and its line 3 is the row b, which starts and ends on line 5 of the
+	// file; line 3 of the file is the blank line inside the quotes.
+	s, table, path = file(t, "id,n,m\r\n\"a\",\"x\n\ny\",1\r\nb\r\n")
+	if err, want := missing(s, table, 3), path+`:5: missing data for column "n"`+fewer; err.Error() != want {
+		t.Errorf("csvError of a file of CRLF =\n%s\nwant\n%s", err, want)
+	}
+	// A file that changed since the load keeps the line of COPY.
+	if err := os.WriteFile(path, []byte("id,n,m\n\n\n\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err, want := missing(s, table, 3), path+`:3: missing data for column "n"`+fewer; err.Error() != want {
+		t.Errorf("csvError of a file that changed =\n%s\nwant\n%s", err, want)
 	}
 }
 
