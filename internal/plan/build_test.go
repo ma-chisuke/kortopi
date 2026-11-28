@@ -504,6 +504,52 @@ func TestBuildErrors(t *testing.T) {
 				`give the table a primary key or a unique key whose index uses the collation of each column and its default operator class`,
 		},
 		{
+			// A partial index holds a part of the rows.
+			name:  "no primary key, and a partial unique index",
+			table: csvTable(tableT, "code"),
+			info: with(existing(nil, "code"), func(i *TableInfo) {
+				i.SetAsideKeys = []SetAsideKey{{Columns: []string{"code"}, Reason: "its index is partial", Structural: true}}
+			}),
+			want: `table a.t has no key that can match rows: the unique key ("code") cannot, because its index is partial: ` +
+				`give the table a primary key, or a unique key that can match rows: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, ` +
+				`and name it with key in [tables."a.t"] of data/kortopi.toml if it is a unique key`,
+		},
+		{
+			name:  "chosen key that a partial unique index holds",
+			table: csvTable(tableT, "code"),
+			info: with(existing(nil, "code"), func(i *TableInfo) {
+				i.SetAsideKeys = []SetAsideKey{{Columns: []string{"code"}, Reason: "its index is partial", Structural: true}}
+			}),
+			settings: config.Table{Key: []string{"code"}},
+			want:     `data/kortopi.toml: key ("code") of table a.t is a unique key that cannot match rows, because its index is partial: name the columns of the primary key or of another unique key`,
+		},
+		{
+			// An index of an expression holds no column of its own, so the
+			// error names the index.
+			name:  "chosen key of a table with a unique index of an expression",
+			table: csvTable(tableT, "id", "code"),
+			info: with(existing(pk, "id", "code"), func(i *TableInfo) {
+				i.SetAsideKeys = []SetAsideKey{{Index: "t_lower_code", Expression: "lower(code)", Reason: "it holds an expression", Structural: true}}
+			}),
+			settings: config.Table{Key: []string{"code"}},
+			want: `data/kortopi.toml: key ("code") of table a.t is neither the primary key nor a unique key of the table, so a match could be ambiguous, ` +
+				`and the unique index "t_lower_code" on (lower(code)) cannot match rows, because it holds an expression: ` +
+				`name the columns of one of its keys, ("id")`,
+		},
+		{
+			name:  "chosen key of a table whose only unique index holds an expression",
+			table: csvTable(tableT, "code"),
+			info: with(existing(nil, "code"), func(i *TableInfo) {
+				i.SetAsideKeys = []SetAsideKey{{Index: "t_lower_code", Expression: "lower(code)", Reason: "it holds an expression", Structural: true}}
+			}),
+			settings: config.Table{Key: []string{"code"}},
+			want: `data/kortopi.toml: key ("code") of table a.t is neither the primary key nor a unique key of the table, and the table has no key that can match rows: ` +
+				`the unique index "t_lower_code" on (lower(code)) cannot, because it holds an expression: ` +
+				`give the table a primary key, or a unique key that can match rows: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class`,
+		},
+		{
 			name:     "chosen key column in another case than the table",
 			table:    csvTable(tableT, "id", "Code"),
 			info:     with(existing(pk, "id", "code"), unique([]string{"code"})),

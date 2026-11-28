@@ -528,6 +528,16 @@ kortopi: data/kortopi.toml: key ("code") of table facility.room_types is a uniqu
 
 列とは違う照合順序や、既定でない演算子クラスを使う一意インデックスは、計画が比べるとおりには行を照合できない。列そのものに一意インデックスを作るか、別のキーを指定する。
 
+部分的な一意インデックス、式を持つ一意インデックス、有効でない一意インデックス、`DEFERRABLE` の `UNIQUE` 制約も、キーにならない。エラーは、テーブルの持つものがどれかと、その理由を伝える。
+
+```text
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index is partial, so it holds only the rows that its WHERE clause selects: name the columns of the primary key or of another unique key
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because it is DEFERRABLE, so PostgreSQL can let two rows hold the same key until it checks the key: name the columns of the primary key or of another unique key
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is neither the primary key nor a unique key of the table, so a match could be ambiguous, and the unique index "rooms_lower_code" on (lower(code)) cannot match rows, because it holds an expression, where a match key holds columns alone: name the columns of one of its keys, ("id")
+```
+
+主キーも、行を照合できるほかのキーもないときは、助言は一意キーに要ることをすべて挙げる。それは、`DEFERRABLE` でない `UNIQUE` 制約か、有効で部分的でなく式を持たない一意インデックスであることと、そのインデックスが各列の照合順序とその型の既定の演算子クラスを使うことである。
+
 ### ルールを持つテーブル
 
 ```text
@@ -618,4 +628,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:f35b01335b3dc1d1b2a851a7bd30e208e3fce4f5b58fb9eee8d3d8e32629855e -->
+<!-- i18n-source: declaration.md sha256:0919ddcddbe0966ce58275f9943a5c23f9e91d1af3b00d56950abd146d3015f6 -->

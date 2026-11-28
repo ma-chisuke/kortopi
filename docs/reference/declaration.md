@@ -526,6 +526,16 @@ kortopi: data/kortopi.toml: key ("code") of table facility.room_types is a uniqu
 
 A unique index that uses another collation than its column, or an operator class that is not the default, cannot match rows as a plan compares them. Create a unique index on the column itself, or name another key.
 
+A unique index that is partial, holds an expression, or is not valid, and a `UNIQUE` constraint that is `DEFERRABLE`, are no key either, and the error says which one the table has, and why:
+
+```text
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index is partial, so it holds only the rows that its WHERE clause selects: name the columns of the primary key or of another unique key
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because it is DEFERRABLE, so PostgreSQL can let two rows hold the same key until it checks the key: name the columns of the primary key or of another unique key
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is neither the primary key nor a unique key of the table, so a match could be ambiguous, and the unique index "rooms_lower_code" on (lower(code)) cannot match rows, because it holds an expression, where a match key holds columns alone: name the columns of one of its keys, ("id")
+```
+
+Without a primary key or another key that can match rows, the advice lists all that a unique key needs: a `UNIQUE` constraint that is not `DEFERRABLE`, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class.
+
 ### A table with a rule
 
 ```text

@@ -454,10 +454,20 @@ func tableNames(pairs [][]string) []declaration.TableName {
 	return names
 }
 
+// unusableIndexes says, for each kind of unique index that a key cannot use
+// (ADR-0023), why, for the error of a key.
+var unusableIndexes = map[string]string{
+	"invalid":    "its index is not valid, as CREATE INDEX CONCURRENTLY leaves an index that it did not finish",
+	"deferrable": "it is DEFERRABLE, so PostgreSQL can let two rows hold the same key until it checks the key",
+	"expression": "it holds an expression, where a match key holds columns alone",
+	"partial":    "its index is partial, so it holds only the rows that its WHERE clause selects",
+}
+
 // readKeys fills in the primary key and the unique keys of the tables. A
 // unique key is a UNIQUE constraint or a unique index that is valid, not
 // partial, not deferrable, and has no expression among its columns; it lists
-// the key columns, not the INCLUDE columns.
+// the key columns, not the INCLUDE columns. A unique index of another kind is
+// set aside with the reason.
 //
 // A plan matches rows with the collation of each column and the default
 // equality of its type. A key is kept only when its index agrees: for every
@@ -486,11 +496,19 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
 				JOIN pg_catalog.pg_opclass AS oc ON oc.oid = k.opclass
 				WHERE k.n <= i.indnkeyatts AND (k.coll IS DISTINCT FROM a.attcollation OR NOT oc.opcdefault)
-				ORDER BY k.n LIMIT 1)
+				ORDER BY k.n LIMIT 1),
+			CASE WHEN i.indisprimary THEN ''
+				WHEN NOT i.indisvalid THEN 'invalid'
+				WHEN NOT i.indimmediate THEN 'deferrable'
+				WHEN i.indexprs IS NOT NULL THEN 'expression'
+				WHEN i.indpred IS NOT NULL THEN 'partial'
+				ELSE '' END,
+			CASE WHEN i.indexprs IS NOT NULL THEN pg_catalog.array_to_string(ARRAY(
+				SELECT pg_catalog.pg_get_indexdef(i.indexrelid, k.n, true)
+				FROM pg_catalog.generate_series(1, i.indnkeyatts::pg_catalog.int4) AS k(n) ORDER BY k.n), ', ') ELSE '' END
 		FROM pg_catalog.pg_index AS i
 		JOIN pg_catalog.pg_class AS ic ON ic.oid = i.indexrelid
 		WHERE i.indrelid = ANY ($1::pg_catalog.oid[]) AND i.indisunique
-			AND (i.indisprimary OR (i.indisvalid AND i.indimmediate AND i.indpred IS NULL AND i.indexprs IS NULL))
 		ORDER BY i.indrelid, i.indisprimary DESC, ic.relname`, oids)
 	if err != nil {
 		return fmt.Errorf("read the keys of the tables: %w", err)
@@ -501,11 +519,21 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 		var primary bool
 		var index string
 		var partitions, columns, setAside []string
-		if err := rows.Scan(&oid, &primary, &index, &partitions, &columns, &setAside); err != nil {
+		var kind, expression string
+		if err := rows.Scan(&oid, &primary, &index, &partitions, &columns, &setAside, &kind, &expression); err != nil {
 			return fmt.Errorf("read the keys of the tables: %w", err)
 		}
 		m := byOID[oid]
 		switch {
+		case kind != "":
+			// A unique index that no key can use for what it holds or when it
+			// checks the rows (ADR-0023), named so that an error can say why.
+			k := plan.SetAsideKey{Columns: columns, Reason: unusableIndexes[kind], Structural: true}
+			if kind == "expression" {
+				k = plan.SetAsideKey{Index: index, Expression: expression, Reason: unusableIndexes[kind], Structural: true}
+			}
+			m.setAsideKeys = append(m.setAsideKeys, k)
+			continue
 		case len(setAside) == 2:
 			reason := fmt.Sprintf("its index uses another collation than column %q", setAside[1])
 			if setAside[0] == "class" {
