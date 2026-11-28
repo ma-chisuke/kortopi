@@ -276,10 +276,17 @@ func TestDeletionOrder(t *testing.T) {
 			want:     []string{"a.x", "z.tag_2", "z.tag_1"},
 		},
 		{
+			// The reverse of sorted would delete a.x first, as it does
+			// without the key.
 			name:   "a key of a partition orders the deletions",
-			sorted: []string{"a.x", "z.tag_1"},
+			sorted: []string{"z.tag_1", "a.x"},
 			keys:   []ForeignKey{on(fk("tag_x", "z.tag_1", "a.x"), "z.tag")},
 			want:   []string{"z.tag_1", "a.x"},
+		},
+		{
+			name:   "without the key of a partition",
+			sorted: []string{"z.tag_1", "a.x"},
+			want:   []string{"a.x", "z.tag_1"},
 		},
 		{
 			name:   "a key that is not enforced does not order the deletions",

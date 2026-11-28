@@ -65,7 +65,8 @@ CREATE TABLE app.nodes_2 PARTITION OF app.nodes FOR VALUES FROM (100) TO (200);
 // partition defines links its declared partitioned table; and a key of a
 // partitioned table to itself links each pair of its declared partitions,
 // both ways, but those that it keeps apart (TestForeignKeysOfATreeToItself).
-// Without partitions, the keys are as before. A key NOT ENFORCED
+// Without partitions, the keys are as before, and a table that inherits from
+// another, without being a partition, links only itself. A key NOT ENFORCED
 // is marked so through its partitions, and a key NOT VALID is like any key.
 func TestForeignKeysThroughPartitions(t *testing.T) {
 	tn := func(schema, name string) declaration.TableName {
@@ -111,6 +112,24 @@ func TestForeignKeysThroughPartitions(t *testing.T) {
 						{Name: "nodes_parent_id_fkey", Table: nodes, References: nodes},
 						{Name: "rates_region_id_fkey", Table: rates, References: regions},
 						{Name: "sites_zone_id_fkey", Table: tn("app", "sites"), References: tn("app", "zones")},
+					},
+				},
+				{
+					// A table that inherits from another holds no key of it, nor
+					// does the other hold one of the table, and a key to either
+					// references the rows of that table alone.
+					name: "tables that inherit",
+					extra: `CREATE TABLE app.base (id integer PRIMARY KEY, region_id integer REFERENCES app.regions);
+						CREATE TABLE app.derived () INHERITS (app.base);
+						CREATE TABLE app.kinds (id integer PRIMARY KEY);
+						CREATE TABLE app.subkinds () INHERITS (app.kinds);
+						CREATE TABLE app.things (id integer PRIMARY KEY, kind_id integer REFERENCES app.kinds);
+						CREATE TABLE app.subthings () INHERITS (app.things);
+						CREATE TABLE app.labels (id integer PRIMARY KEY);
+						CREATE TABLE app.sublabels (region_id integer REFERENCES app.regions, PRIMARY KEY (id)) INHERITS (app.labels);
+						CREATE TABLE app.notes (id integer PRIMARY KEY, label_id integer REFERENCES app.sublabels);`,
+					tables: []declaration.TableName{
+						tn("app", "derived"), regions, tn("app", "subkinds"), tn("app", "subthings"), tn("app", "labels"), tn("app", "notes"),
 					},
 				},
 				{
@@ -645,8 +664,9 @@ func planSQL(t *testing.T, db testDB, decl *declaration.Declaration, settings *c
 
 // deferSchema has deferrable keys of a partitioned table, with a partition
 // two levels down, one in another schema, and one that held an equal key
-// before it was attached, and a deferrable key to a partitioned table with a
-// partition in another schema, whose row a site references.
+// before it was attached, in the schema of the table and in another schema,
+// and a deferrable key to a partitioned table with a partition in another
+// schema, whose row a site references.
 const deferSchema = `
 CREATE SCHEMA app; CREATE SCHEMA other;
 CREATE TABLE app.regions (id integer PRIMARY KEY);
@@ -661,6 +681,9 @@ CREATE TABLE app.zones (id integer PRIMARY KEY) PARTITION BY RANGE (id);
 CREATE TABLE other.zones_b PARTITION OF app.zones FOR VALUES FROM (10) TO (20);
 CREATE TABLE app.sites (id integer PRIMARY KEY, zone_id integer REFERENCES app.zones DEFERRABLE);
 INSERT INTO app.zones VALUES (15); INSERT INTO app.sites VALUES (1, 15);
+CREATE SCHEMA b;
+CREATE TABLE b.rates_x (id integer PRIMARY KEY, region_id integer, CONSTRAINT x_own_fk FOREIGN KEY (region_id) REFERENCES app.regions DEFERRABLE);
+ALTER TABLE app.rates ATTACH PARTITION b.rates_x FOR VALUES FROM (200) TO (300);
 `
 
 // Defer defers a key that a declared partition holds by the name of the key
@@ -692,6 +715,12 @@ func TestDeferTheKeyOfAPartitionedTable(t *testing.T) {
 				{
 					name: "a partition that held its key before it was attached", tables: []string{"app.rates_mid", "app.regions"},
 					writes: []string{"INSERT INTO app.rates_mid VALUES (60, 9)", "INSERT INTO app.regions VALUES (9)"},
+				},
+				{
+					// The copy of the key is x_own_fk, in schema b, so naming the
+					// key in the schema of the partition finds no constraint.
+					name: "a partition in another schema that held its key before it was attached", tables: []string{"b.rates_x", "app.regions"},
+					writes: []string{"INSERT INTO b.rates_x VALUES (201, 10)", "INSERT INTO app.regions VALUES (10)"},
 				},
 				{
 					name: "a partition of the referenced table in another schema", tables: []string{"app.sites", "other.zones_b"},
