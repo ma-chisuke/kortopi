@@ -36,6 +36,13 @@ func deferrable(k ForeignKey) ForeignKey {
 	return k
 }
 
+// on returns k as a key that table on defines for the rows of k.Table, a
+// partition of it or a partitioned table above it.
+func on(k ForeignKey, table string) ForeignKey {
+	k.On = tn(table)
+	return k
+}
+
 // notEnforced returns k as a key that the database does not enforce.
 func notEnforced(k ForeignKey) ForeignKey {
 	k.NotEnforced = true
@@ -333,6 +340,62 @@ func checkOrder(t *testing.T, sorted []declaration.TableName, keys []ForeignKey,
 			t.Errorf("order %v puts %v before %v, which it references through %s", sorted, k.Table, k.References, k.Name)
 		}
 	}
+}
+
+// A key that a declared partition holds through the table that defines it
+// orders the partition as any key does, and one constraint that links
+// several pairs of tables, as the key of a partitioned table that
+// references itself links each pair of its declared partitions, is deferred
+// once (ADR-0054). The error of a cycle names such a key by the table that
+// defines it, for the rows of the declared table.
+func TestOrderOfKeysOfPartitions(t *testing.T) {
+	t.Parallel()
+
+	inherited := on(fk("rates_region_id_fkey", "app.rates_low", "app.regions"), "app.rates")
+	if got, want := sortedNames(t, []string{"app.rates_low", "app.regions"}, []ForeignKey{inherited}), tns("app.regions", "app.rates_low"); !slices.Equal(got, want) {
+		t.Errorf("order of a partition that holds the key of its partitioned table = %v, want %v", got, want)
+	}
+
+	self := []ForeignKey{
+		deferrable(on(fk("nodes_parent_id_fkey", "app.nodes_1", "app.nodes_1"), "app.nodes")),
+		deferrable(on(fk("nodes_parent_id_fkey", "app.nodes_1", "app.nodes_2"), "app.nodes")),
+		deferrable(on(fk("nodes_parent_id_fkey", "app.nodes_2", "app.nodes_1"), "app.nodes")),
+		deferrable(on(fk("nodes_parent_id_fkey", "app.nodes_2", "app.nodes_2"), "app.nodes")),
+	}
+	o := Arrange(tns("app.nodes_1", "app.nodes_2"), self, writing("app.nodes_1", "app.nodes_2"))
+	if want := []ForeignKey{self[1]}; !reflect.DeepEqual(o.Deferred, want) || len(o.Cycles) > 0 {
+		t.Errorf("Arrange of the partitions of a table that references itself: deferred %+v, cycles %+v, want %+v and none", o.Deferred, o.Cycles, want)
+	}
+
+	notDeferrable := make([]ForeignKey, len(self))
+	for i, k := range self {
+		k.Deferrable = false
+		notDeferrable[i] = k
+	}
+	_, _, err := order(tns("app.nodes_1", "app.nodes_2"), notDeferrable, writing("app.nodes_1", "app.nodes_2"))
+	want := "tables app.nodes_1 and app.nodes_2 reference each other through foreign keys that are not deferrable, " +
+		`"nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_1) and "nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_2), ` +
+		"and tables app.nodes_1 and app.nodes_2 have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE"
+	if err == nil || err.Error() != want {
+		t.Errorf("order() error =\n%v\nwant\n%s", err, want)
+	}
+
+	// A key that the declared table defines itself names no other table,
+	// also when On names the table itself.
+	if got := on(fk("a_b", "a.a", "a.b"), "a.a").RowsOf(); got != "" {
+		t.Errorf("RowsOf() of a key that its table defines = %q, want nothing", got)
+	}
+}
+
+// sortedNames returns the order of the writes of tables with keys, which all
+// have rows to write.
+func sortedNames(t *testing.T, tables []string, keys []ForeignKey) []declaration.TableName {
+	t.Helper()
+	got, _, err := order(tns(tables...), keys, writing(tables...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
 
 // TestOrderIsDeterministic reorders the tables and the keys and expects the

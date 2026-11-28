@@ -117,7 +117,7 @@ func DeletionOrder(sorted []declaration.TableName, keys []ForeignKey, deferred [
 		}
 	}
 	for _, k := range keys {
-		if !k.NotEnforced && !slices.ContainsFunc(deferred, func(d ForeignKey) bool { return d.Name == k.Name && d.Table == k.Table }) {
+		if !k.NotEnforced && !slices.ContainsFunc(deferred, func(d ForeignKey) bool { return sameConstraint(d, k) }) {
 			add(k.Table, k.References)
 		}
 	}

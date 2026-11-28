@@ -263,6 +263,25 @@ func TestDeletionOrder(t *testing.T) {
 			want:     []string{"a.x", "z.tag"},
 		},
 		{
+			// The deferral of a constraint defers every pair of tables that it
+			// links, between the partitions of its tables (ADR-0054).
+			name:   "a deferred constraint does not order the deletions of any pair of tables that it links",
+			sorted: []string{"a.x", "z.tag_1", "z.tag_2"},
+			keys: []ForeignKey{
+				deferrable(on(fk("tag_x", "z.tag_1", "a.x"), "z.tag")),
+				deferrable(on(fk("tag_x", "z.tag_2", "a.x"), "z.tag")),
+			},
+			deferred: []ForeignKey{deferrable(on(fk("tag_x", "z.tag_1", "a.x"), "z.tag"))},
+			tables:   []plan.Table{withReaches("z.tag_1", "a.x"), withReaches("z.tag_2", "a.x")},
+			want:     []string{"a.x", "z.tag_2", "z.tag_1"},
+		},
+		{
+			name:   "a key of a partition orders the deletions",
+			sorted: []string{"a.x", "z.tag_1"},
+			keys:   []ForeignKey{on(fk("tag_x", "z.tag_1", "a.x"), "z.tag")},
+			want:   []string{"z.tag_1", "a.x"},
+		},
+		{
 			name:   "a key that is not enforced does not order the deletions",
 			sorted: []string{"a.x", "z.tag"},
 			keys:   []ForeignKey{notEnforced(fk("tag_x", "z.tag", "a.x"))},

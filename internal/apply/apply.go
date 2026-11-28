@@ -157,6 +157,15 @@ type ForeignKey struct {
 	// Table is the referencing table, and References the referenced one.
 	Table      declaration.TableName
 	References declaration.TableName
+	// On is the table that defines the constraint, when it is not Table: a
+	// partitioned table above Table, whose key every partition holds, or a
+	// partition below Table, whose rows are rows of Table. It is the zero
+	// name when Table defines the constraint, also when the constraint
+	// references a partitioned table of which References is a partition. The
+	// constraint is deferred by its name in the schema of that table, which
+	// defers with it the constraints that the database made from it for the
+	// partitions on either side (ADR-0054).
+	On declaration.TableName
 	// Deferrable is true when the check of the constraint can be postponed
 	// to the commit.
 	Deferrable bool
@@ -165,6 +174,33 @@ type ForeignKey struct {
 	// does not order the tables, is never deferred, and closes no cycle
 	// (ADR-0049). The zero value is a key that the database enforces.
 	NotEnforced bool
+}
+
+// Constraint returns the table that defines the constraint of the key: On,
+// or Table when On is the zero name.
+func (k ForeignKey) Constraint() declaration.TableName {
+	if k.On == (declaration.TableName{}) {
+		return k.Table
+	}
+	return k.On
+}
+
+// RowsOf returns, for a key that another table defines for the rows of
+// Table, a partitioned table above it or a partition below it, the words
+// that follow the name of the key and of that table in a message, as in
+// " (for the rows of app.rates_low)". It is empty for a key that Table
+// defines.
+func (k ForeignKey) RowsOf() string {
+	if k.On == (declaration.TableName{}) || k.On == k.Table {
+		return ""
+	}
+	return " (for the rows of " + k.Table.String() + ")"
+}
+
+// sameConstraint reports whether two keys are one constraint of the
+// database, which an apply defers as a whole.
+func sameConstraint(a, b ForeignKey) bool {
+	return a.Name == b.Name && a.Constraint() == b.Constraint()
 }
 
 // Options are the guards of an apply (ADR-0018), and how it shows its plan.

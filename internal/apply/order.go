@@ -19,7 +19,7 @@ type Order struct {
 	// reference it. Deletions run in the reverse order.
 	Tables []declaration.TableName
 	// Deferred are the foreign keys to defer to the commit, sorted by the
-	// referencing table and then by name.
+	// referencing table and then by name, one for each constraint.
 	Deferred []ForeignKey
 	// Cycles are the cycles that no order can serve: an apply refuses them.
 	Cycles []Cycle
@@ -45,12 +45,13 @@ func (c Cycle) Error() string {
 		joinAnd(tableNames(c.Tables)), joinAnd(c.KeyNames()), joinAnd(tableNames(c.Writing)))
 }
 
-// KeyNames returns each foreign key of the cycle as its quoted name and its
-// table, such as "a_b" of a.a.
+// KeyNames returns each foreign key of the cycle as its quoted name and the
+// table that defines it, such as "a_b" of a.a, or "p_b" of a.p (for the rows
+// of a.p_1) for a key that a declared partition holds (ForeignKey.RowsOf).
 func (c Cycle) KeyNames() []string {
 	names := make([]string, len(c.Keys))
 	for i, k := range c.Keys {
-		names[i] = strconv.Quote(k.Name) + " of " + k.Table.String()
+		names[i] = strconv.Quote(k.Name) + " of " + k.Constraint().String() + k.RowsOf()
 	}
 	return names
 }
@@ -151,7 +152,9 @@ func Arrange(tables []declaration.TableName, keys []ForeignKey, writes map[decla
 		}
 	}
 	for i, k := range keys {
-		if deferKey[i] {
+		// A constraint that holds several keys, between partitions of the
+		// tables that it links, is deferred once, with all of them.
+		if deferKey[i] && !slices.ContainsFunc(o.Deferred, func(d ForeignKey) bool { return sameConstraint(d, k) }) {
 			o.Deferred = append(o.Deferred, k)
 		}
 	}
