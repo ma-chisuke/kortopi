@@ -288,7 +288,10 @@ func (s *Session) Commit(ctx context.Context) (err error) {
 	// The transaction commits with commitSQL, which sets the settings of
 	// the session first: the deferred constraints and triggers of the
 	// writes run with them, as the writes do (ADR-0037).
-	if err := s.tx.Commit(ctx); err != nil {
+	s.notes.startCommit()
+	err = s.tx.Commit(ctx)
+	s.notes.endCommit(err == nil)
+	if err != nil {
 		var pgErr *pgconn.PgError
 		if s.gaveUp() && !errors.As(err, &pgErr) && !errors.Is(err, pgx.ErrTxCommitRollback) {
 			err = errGaveUp

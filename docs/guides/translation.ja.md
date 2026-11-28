@@ -291,5 +291,6 @@
 | superuser（PostgreSQL の） | スーパーユーザー |
 | replay（スタンバイでのプライマリの変更の）, lag（スタンバイの） | 再生、遅れ |
 | conflict（スタンバイでの再生と読み込みの） | 競合 |
+| operator（デプロイで kortopi を動かし、そのエラーを読む人） | 運用者 |
 
-<!-- i18n-source: translation.md sha256:d8951ba1d0c85396cf41bd6b537660258bc3943bcb9104006d5988739c261f2d -->
+<!-- i18n-source: translation.md sha256:1b7027ee54bd94380f89c92f7dd9bf7fb3c36ae8534a9c1728886b6d31d00ab7 -->

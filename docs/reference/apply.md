@@ -554,6 +554,12 @@ It changes no exit status.
   Each sequence that the apply left behind then gets a note that gives its move, for the case that the commit was made: `note: if the commit was made, sequence ...`.
 
 - After a commit, each sequence that the apply left behind the values of its column, or whose position it does not know, gets a note on standard error, after the lines on standard output: `note: sequence ...` with where it stands, why, and what to do ([Sequences](#sequences)).
+- Each warning that the server sends during the run, as a trigger can with `RAISE WARNING`, gets a note on standard error as it comes: `note: the server warned: ...`, with its detail and its hint. A warning of the commit waits until the outcome of the commit is known, and the note of a commit that was made says so.
+  When a session cancels the wait of the commit for a synchronous standby, as `pg_cancel_backend` does, the commit is made on the server, and the apply exits with 0, but the standby may not have the changes, and the note says what to check, on a server whose messages are in English:
+
+  ```text
+  note: the commit was made, and the server warned during it: canceling wait for synchronous replication due to user request (detail: The transaction has already committed locally, but might not have been replicated to the standby.): the changes may not be on a synchronous standby yet: check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there
+  ```
 
 ## Interrupt an apply
 

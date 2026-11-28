@@ -62,6 +62,7 @@ func options(o dialect.Options) Options {
 		Apply:       o.Apply,
 		Export:      o.Export,
 		Wait:        o.Wait,
+		Notes:       o.Notes,
 		LockTimeout: o.LockTimeout,
 		GiveUp:      o.GiveUp,
 	}

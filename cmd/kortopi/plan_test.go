@@ -531,11 +531,14 @@ func TestRunPlanConnection(t *testing.T) {
 
 	dir := writeFiles(t, twoTables)
 	fd := &fakeDialect{session: &fakeSession{}}
-	code, _, stderr := runTest(t, []string{"plan", "--dir", dir, "--host", "h", "--port", "6543", "--user", "u", "--dbname", "d"}, fd.registry(t))
+	var stdout, stderr strings.Builder
+	code := run(t.Context(), []string{"plan", "--dir", dir, "--host", "h", "--port", "6543", "--user", "u", "--dbname", "d"},
+		env{stdout: &stdout, stderr: &stderr, dialects: fd.registry(t)})
 	if code != exitOK {
-		t.Fatalf("kortopi plan exit status = %d, want %d (stderr %q)", code, exitOK, stderr)
+		t.Fatalf("kortopi plan exit status = %d, want %d (stderr %q)", code, exitOK, stderr.String())
 	}
-	want := dialect.Options{Host: "h", Port: "6543", User: "u", Database: "d", Dir: dir}
+	// The warnings of the server are notes on standard error.
+	want := dialect.Options{Host: "h", Port: "6543", User: "u", Database: "d", Dir: dir, Notes: &stderr}
 	if fd.opts != want {
 		t.Errorf("kortopi plan connected with %+v, want %+v", fd.opts, want)
 	}

@@ -45,6 +45,9 @@ type Options struct {
 	// Wait gets one line when an apply waits for another apply to finish. It
 	// may be nil.
 	Wait io.Writer
+	// Notes gets a note for each warning that the server sends to the
+	// session (serverNotes). It may be nil.
+	Notes io.Writer
 	// LockTimeout, when it is not zero, is the lock_timeout of every
 	// transaction of the session, as --lock-timeout gives it (ADR-0044).
 	LockTimeout time.Duration
@@ -113,6 +116,8 @@ type Session struct {
 	conn *pgx.Conn
 	tx   pgx.Tx
 	dir  string
+	// notes writes the warnings of the server (Options.Notes).
+	notes *serverNotes
 	// apply is true for a session of an apply. loaded holds the declared
 	// rows that Diff loaded, in a plan too, and committed is true after
 	// Commit.
@@ -540,12 +545,14 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 	// connect_timeout; guard.dial dials as it does.
 	cfg.DialFunc = g.dial(cfg.ConnectTimeout)
 	cfg.BuildContextWatcherHandler = g.handler
+	notes := &serverNotes{w: opts.Notes}
+	cfg.OnNotice = notes.receive
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return nil, connectError(err, cfg.Password != "")
 	}
 	s := &Session{
-		conn: conn, dir: opts.Dir, tables: make(map[declaration.TableName]*tableMeta), major: serverMajor(conn),
+		conn: conn, dir: opts.Dir, notes: notes, tables: make(map[declaration.TableName]*tableMeta), major: serverMajor(conn),
 		apply: opts.Apply, export: opts.Export, newest: opts.newest, loaded: make(map[declaration.TableName]*loadedTable),
 		lockTimeout: opts.LockTimeout, guard: g, application: cfg.RuntimeParams["application_name"],
 		config: config, giveUp: opts.GiveUp,

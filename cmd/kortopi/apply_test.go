@@ -589,8 +589,8 @@ func TestRunApply(t *testing.T) {
 				t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(tt.session.calls, "\n"), strings.Join(tt.wantCalls, "\n"))
 			}
 			if fd.calls > 0 {
-				if !fd.opts.Apply || fd.opts.Wait != &stderr || fd.opts.Dir != dir {
-					t.Errorf("kortopi apply connected to %+v, want a session for an apply in %s that tells on stderr that it waits", fd.opts, dir)
+				if !fd.opts.Apply || fd.opts.Wait != &stderr || fd.opts.Notes != &stderr || fd.opts.Dir != dir {
+					t.Errorf("kortopi apply connected to %+v, want a session for an apply in %s that tells on stderr that it waits, and the warnings of the server", fd.opts, dir)
 				}
 				if tt.session != nil && !tt.session.closed && tt.session.closeErr == nil {
 					t.Error("kortopi apply left the session open")

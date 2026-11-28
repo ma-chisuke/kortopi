@@ -213,7 +213,7 @@ func makeApply(ctx context.Context, o applyOptions, e env) (r *apply.Result, clo
 	if err != nil {
 		return nil, nil, err
 	}
-	db, err := o.open(ctx, d, dialect.Options{Dir: decl.Dir, Apply: true, Wait: e.stderr}, e)
+	db, err := o.open(ctx, d, dialect.Options{Dir: decl.Dir, Apply: true, Wait: e.stderr, Notes: e.stderr}, e)
 	if err != nil {
 		return nil, nil, err
 	}
