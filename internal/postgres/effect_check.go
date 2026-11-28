@@ -535,12 +535,17 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 				config.UnplannedKey, settingsFile, name)
 		case short || s.effectMoves[oid]:
 			// Naming the table would not let the apply pass.
-		case onlyInserts && s.insertedIntoSync(oid, nowRel):
-			// Nor would it when the insertions are in a declared table of mode
-			// sync, or in a partition below one: a row that the declaration
-			// lacks stops the comparison before the commit there (ADR-0042).
 		case strings.Contains(name.Schema, ".") || strings.Contains(name.Name, "."):
 			setting = fmt.Sprintf(", which %s of %s cannot name, since its name holds a dot", config.UnplannedKey, settingsFile)
+		case onlyInserts && s.insertedIntoSync(oid, nowRel):
+			// In a declared table of mode sync, or in a partition below one,
+			// a row that the declaration lacks stops the comparison before
+			// the commit, named or not (ADR-0042): naming the table lets the
+			// apply pass only when no inserted row stays, as when a block
+			// rolled the insertion back.
+			setting = fmt.Sprintf(", or, if no row that it inserts into table %s stays, as when a block rolls the insertion back, name the table in %s of %s: "+
+				"a row that stays in a declared table or partition of mode sync is one that the declaration lacks, which the comparison before the commit stops on, named or not",
+				name, config.UnplannedKey, settingsFile)
 		case onlyInserts:
 			setting = fmt.Sprintf(", or, if it inserts rows into table %s on purpose, name the table in %s of %s", name, config.UnplannedKey, settingsFile)
 		default:

@@ -77,6 +77,14 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 			naming := func(table string) string {
 				return ", or, if it inserts rows into table " + table + " on purpose, name the table in allow_unplanned_changes of {settings}"
 			}
+			// syncNaming is the advice for insertions into a declared table or
+			// partition of mode sync, where naming the table helps only when
+			// no inserted row stays.
+			syncNaming := func(table string) string {
+				return ", or, if no row that it inserts into table " + table + " stays, as when a block rolls the insertion back, " +
+					"name the table in allow_unplanned_changes of {settings}: a row that stays in a declared table or partition of mode sync " +
+					"is one that the declaration lacks, which the comparison before the commit stops on, named or not"
+			}
 			// wentBack is the error of a table whose counts went back.
 			wentBack := func(table string) string {
 				return "after its first deletion, the database counted fewer deletions, updates, or insertions in table " + table + " for the transaction than before it, " +
@@ -108,6 +116,18 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 					CREATE TRIGGER after_delete AFTER DELETE ON app.plans FOR EACH STATEMENT EXECUTE FUNCTION app.after_delete();`
 			}
 			withPro := map[string]string{"app/plans.csv": "code\nbasic\npro\n"}
+			// tryKeepPlan inserts a deleted plan again in a block that rolls
+			// the insertion back.
+			tryKeepPlan := `CREATE FUNCTION app.try_keep_plan() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					BEGIN
+						INSERT INTO app.plans VALUES (OLD.code);
+						RAISE EXCEPTION 'undo';
+					EXCEPTION WHEN raise_exception THEN NULL;
+					END;
+					RETURN NULL;
+				END $$;
+				CREATE TRIGGER try_keep_plan AFTER DELETE ON app.plans FOR EACH ROW EXECUTE FUNCTION app.try_keep_plan();`
 			keepOrder := `CREATE TRIGGER keep_order AFTER DELETE ON app.orders FOR EACH ROW EXECUTE FUNCTION app.keep_order();`
 			shelves := `CREATE TABLE app.shelves (id int, plan_code text REFERENCES app.plans ON DELETE SET NULL) PARTITION BY LIST (plan_code);
 				CREATE TABLE app.shelves_basic PARTITION OF app.shelves FOR VALUES IN ('basic');
@@ -229,14 +249,15 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 				{
 					// The partition of the codes of kind a holds the row that the
 					// trigger puts back, which the declaration lacks, so naming
-					// the tree would not help, as the next case shows.
+					// the tree helps only for a row that does not stay, as the
+					// next case shows.
 					name:    "a declared partition of mode sync whose deleted row a trigger puts back",
 					schema:  codesSchema,
 					setUp:   keepCode,
 					files:   codesFiles,
 					modes:   codesModes,
 					tables:  []string{"app.codes_a", "app.codes_b"},
-					wantErr: inserted("1 insertion", "app.codes", ""),
+					wantErr: inserted("1 insertion", "app.codes", syncNaming("app.codes")),
 				},
 				{
 					name:      "a declared partition of mode sync whose deleted row a trigger puts back, with the tree named",
@@ -479,13 +500,27 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 				},
 				{
 					// A declared table of mode sync holds no row that the
-					// declaration lacks, so naming it would not help: the
-					// comparison before the commit would find the row.
+					// declaration lacks, so naming it helps only when no
+					// inserted row stays: the comparison before the commit
+					// would find the row.
 					name: "a declared table of mode sync whose deleted row a trigger puts back",
 					setUp: `CREATE FUNCTION app.keep_plan() RETURNS trigger LANGUAGE plpgsql AS $$
 						BEGIN INSERT INTO app.plans VALUES (OLD.code); RETURN NULL; END $$;
 						CREATE TRIGGER keep_plan AFTER DELETE ON app.plans FOR EACH ROW EXECUTE FUNCTION app.keep_plan();`,
-					wantErr: inserted("1 insertion", "app.plans", ""),
+					wantErr: inserted("1 insertion", "app.plans", syncNaming("app.plans")),
+				},
+				{
+					name:    "a declared table of mode sync whose deleted row a block puts back and rolls back",
+					setUp:   tryKeepPlan,
+					wantErr: inserted("1 insertion", "app.plans", syncNaming("app.plans")),
+				},
+				{
+					// No row came back, so the comparison finds none.
+					name:      "a declared table of mode sync whose deleted row a block puts back and rolls back, which the setting names",
+					setUp:     tryKeepPlan,
+					unplanned: []string{"app.plans"},
+					want:      []apply.Unplanned{{Table: tn("app", "plans"), Inserted: 1}},
+					rows:      []string{"app.plans (basic)", `app.orders (1,basic,"")`},
 				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {

@@ -425,7 +425,9 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"kortopi: after its first deletion, the database counted 1 insertion in table app.t for the transaction, and the plan counted 0: "+
 							"a trigger, a rule, or a constraint trigger deferred to the commit inserted rows into the table, which the deletions reach, "+
 							"or attempted to in a block that it rolled back, which the count holds too, so nothing was written: "+
-							"find the trigger, the rule, or the constraint trigger that inserts rows into table app.t, on that table or on another, and change it",
+							"find the trigger, the rule, or the constraint trigger that inserts rows into table app.t, on that table or on another, and change it"+
+							", or, if no row that it inserts into table app.t stays, as when a block rolls the insertion back, name the table in allow_unplanned_changes of {dir}/kortopi.toml: "+
+							"a row that stays in a declared table or partition of mode sync is one that the declaration lacks, which the comparison before the commit stops on, named or not",
 						"kortopi: nothing was changed",
 					),
 				},
