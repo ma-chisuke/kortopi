@@ -74,6 +74,7 @@ type Server struct {
 	Name  string
 	Major int
 
+	image     string
 	container *tcpostgres.PostgresContainer
 	// config connects to the database postgres as the superuser.
 	config *pgx.ConnConfig
@@ -114,18 +115,19 @@ func startServers(ctx context.Context) ([]*Server, error) {
 	return out, errors.Join(errs...)
 }
 
-// startServer starts the server of image and checks its major version.
-func startServer(ctx context.Context, image string) (*Server, error) {
+// startServer starts the server of image, with the settings of the server
+// that args give after those of runContainer, and checks its major version.
+func startServer(ctx context.Context, image string, args ...string) (*Server, error) {
 	tag := image[strings.Index(image, ":")+1 : strings.Index(image, "@")]
 	major, err := strconv.Atoi(strings.Split(tag, ".")[0])
 	if err != nil {
 		return nil, fmt.Errorf("image %s: the tag does not start with the major version", image)
 	}
-	ctr, err := runContainer(ctx, image)
+	ctr, err := runContainer(ctx, image, args...)
 	if err != nil {
 		return nil, fmt.Errorf("start %s: %w", image, err)
 	}
-	srv := &Server{Name: "postgres-" + strconv.Itoa(major), Major: major, container: ctr}
+	srv := &Server{Name: "postgres-" + strconv.Itoa(major), Major: major, image: image, container: ctr}
 	url, err := ctr.ConnectionString(ctx, "sslmode=disable")
 	if err != nil {
 		return srv, fmt.Errorf("address of %s: %w", image, err)
@@ -154,9 +156,9 @@ func startServer(ctx context.Context, image string) (*Server, error) {
 // still be starting when another looks for it.
 const startAttempts = 3
 
-// runContainer starts the container of image, and tries again when the start
-// fails.
-func runContainer(ctx context.Context, image string) (*tcpostgres.PostgresContainer, error) {
+// runContainer starts the container of image, with the settings of the
+// server that args give after its own, and tries again when the start fails.
+func runContainer(ctx context.Context, image string, args ...string) (*tcpostgres.PostgresContainer, error) {
 	var errs []error
 	for attempt := range startAttempts {
 		if attempt > 0 {
@@ -166,12 +168,12 @@ func runContainer(ctx context.Context, image string) (*tcpostgres.PostgresContai
 			tcpostgres.BasicWaitStrategies(),
 			// The servers hold nothing worth keeping, so they do not wait for
 			// the disk: a fresh database per test is then cheap.
-			testcontainers.WithCmdArgs(
+			testcontainers.WithCmdArgs(append([]string{
 				"-c", "max_connections=300",
 				"-c", "fsync=off",
 				"-c", "synchronous_commit=off",
 				"-c", "full_page_writes=off",
-			),
+			}, args...)...),
 		)
 		if err == nil {
 			return ctr, nil
@@ -182,6 +184,24 @@ func runContainer(ctx context.Context, image string) (*tcpostgres.PostgresContai
 		}
 	}
 	return nil, errors.Join(errs...)
+}
+
+// Start starts a server of its own for one test, of the image of s, with
+// the settings of the server that args give, such as "-c",
+// "synchronous_standby_names=nobody", for a test that needs a setting of the
+// whole server, which would change every test that runs on a shared one. It
+// stops the server when the test ends. Its sessions have synchronous_commit
+// off, as on every server of the tests, unless they set it.
+func (s *Server) Start(t *testing.T, args ...string) *Server {
+	t.Helper()
+	srv, err := startServer(t.Context(), s.image, args...)
+	if srv != nil {
+		t.Cleanup(func() { stopServers([]*Server{srv}) })
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
 }
 
 // stopServers stops the containers of the servers.

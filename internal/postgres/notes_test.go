@@ -7,10 +7,24 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// The two warnings of a wait for a synchronous standby that ends early, as
+// PostgreSQL sends them: after a cancel, and after an end of the session or
+// a fast shutdown, which closes the connection next.
+var (
+	standbyCancelled = &pgconn.Notice{
+		SeverityUnlocalized: "WARNING", Code: "01000", Message: "canceling wait for synchronous replication due to user request",
+		Detail: "The transaction has already committed locally, but might not have been replicated to the standby.", File: "syncrep.c", Routine: "SyncRepWaitForLSN",
+	}
+	standbyTerminated = &pgconn.Notice{
+		SeverityUnlocalized: "WARNING", Code: "57P01", Message: "canceling the wait for synchronous replication and terminating connection due to administrator command",
+		Detail: "The transaction has already committed locally, but might not have been replicated to the standby.", File: "syncrep.c", Routine: "SyncRepWaitForLSN",
+	}
+)
+
 // A warning of the server is a note, at once, or, during the commit, once
 // the outcome of the commit is known, which a commit that was made names; a
-// cancelled wait for a synchronous standby says what to check. A notice below
-// WARNING is left out.
+// warning of the wait for a synchronous standby says what to check, by the
+// function that sent it, in any language. A notice below WARNING is left out.
 func TestServerNotes(t *testing.T) {
 	var b strings.Builder
 	n := &serverNotes{w: &b}
@@ -20,16 +34,14 @@ func TestServerNotes(t *testing.T) {
 		t.Errorf("notes =\n%s\nwant\n%s", b.String(), want)
 	}
 	b.Reset()
-	cancelled := &pgconn.Notice{
-		SeverityUnlocalized: "WARNING", Code: "01000", Message: "canceling wait for synchronous replication due to user request",
-		Detail: "The transaction has already committed locally, but might not have been replicated to the standby.",
-	}
 	n.startCommit()
-	n.receive(nil, cancelled)
+	n.receive(nil, standbyCancelled)
 	if b.Len() != 0 {
 		t.Errorf("a warning of the commit was written before its outcome: %s", b.String())
 	}
-	n.endCommit(true)
+	if !n.endCommit(true) {
+		t.Error("endCommit did not report the warning of the wait for a synchronous standby")
+	}
 	want := "note: the commit was made, and the server warned during it: canceling wait for synchronous replication due to user request " +
 		"(detail: The transaction has already committed locally, but might not have been replicated to the standby.): " +
 		"the changes may not be on a synchronous standby yet: " +
@@ -37,26 +49,54 @@ func TestServerNotes(t *testing.T) {
 	if b.String() != want {
 		t.Errorf("notes of the commit =\n%s\nwant\n%s", b.String(), want)
 	}
-	// Another warning of a commit that was made says so, with no more.
+	// The same warning from a server in another language.
+	b.Reset()
+	n = &serverNotes{w: &b}
+	n.startCommit()
+	n.receive(nil, &pgconn.Notice{
+		SeverityUnlocalized: "WARNING", Code: "01000", Message: "annulation de l'attente pour la réplication synchrone",
+		File: "syncrep.c", Routine: "SyncRepWaitForLSN",
+	})
+	n.endCommit(true)
+	want = "note: the commit was made, and the server warned during it: annulation de l'attente pour la réplication synchrone: " +
+		"the changes may not be on a synchronous standby yet: " +
+		"check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there\n"
+	if b.String() != want {
+		t.Errorf("notes of the commit, in French =\n%s\nwant\n%s", b.String(), want)
+	}
+	// Another warning of a commit that was made says so, with no more, also
+	// with the words of the warning of the wait.
 	b.Reset()
 	n.startCommit()
-	n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Code: "01000", Message: "a deferred trigger warns"})
-	n.endCommit(true)
-	if want := "note: the commit was made, and the server warned during it: a deferred trigger warns\n"; b.String() != want {
+	n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Code: "01000", Message: "canceling wait for synchronous replication, says a trigger"})
+	if n.endCommit(true) {
+		t.Error("endCommit reported a warning of a trigger as one of the wait for a synchronous standby")
+	}
+	if want := "note: the commit was made, and the server warned during it: canceling wait for synchronous replication, says a trigger\n"; b.String() != want {
 		t.Errorf("notes of another warning of the commit =\n%s\nwant\n%s", b.String(), want)
 	}
-	// A commit that was not made says no more than the warning.
+	// A commit that got no answer says no more than the warning, and reports
+	// it, for the error of the commit.
 	b.Reset()
+	n = &serverNotes{w: &b}
 	n.startCommit()
-	n.receive(nil, cancelled)
-	n.endCommit(false)
-	if want := "note: the server warned: " + noticeText(cancelled) + "\n"; b.String() != want {
-		t.Errorf("notes of a failed commit =\n%s\nwant\n%s", b.String(), want)
+	n.receive(nil, standbyTerminated)
+	if !n.endCommit(false) {
+		t.Error("endCommit did not report the warning of the wait of a commit that got no answer")
 	}
-	// Without a writer, or without notes, nothing happens.
+	if want := "note: the server warned: " + noticeText(standbyTerminated) + "\n"; b.String() != want {
+		t.Errorf("notes of a commit without an answer =\n%s\nwant\n%s", b.String(), want)
+	}
+	// Without a writer, the warning of the commit still counts.
+	quiet := &serverNotes{}
+	quiet.startCommit()
+	quiet.receive(nil, standbyTerminated)
+	if !quiet.endCommit(false) {
+		t.Error("endCommit without a writer did not report the warning of the wait")
+	}
+	// Without notes, nothing happens.
 	var none *serverNotes
-	none.receive(nil, cancelled)
+	none.receive(nil, standbyCancelled)
 	none.startCommit()
 	none.endCommit(true)
-	(&serverNotes{}).receive(nil, cancelled)
 }
