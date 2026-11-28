@@ -552,6 +552,66 @@ func TestCheckThatReachesAnotherDatabase(t *testing.T) {
 	}
 }
 
+// A second session of the check that a server, here one that never answers,
+// does not let start within its bound stops the apply, with an error that
+// names the bound; the line of its attempt names no setting, since the bound
+// is not the connect_timeout of the settings alone.
+func TestCheckConnectTimeout(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, schemaCheckSchema)
+			ln, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			go func() {
+				var held []net.Conn
+				defer func() {
+					for _, c := range held {
+						_ = c.Close()
+					}
+				}()
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					held = append(held, c)
+				}
+			}()
+			cfg := db.Config.Copy()
+			cfg.ConnectTimeout = time.Second
+			s, err := ConnectConfig(t.Context(), cfg, Options{Dir: writeFiles(t, map[string]string{"m/plan.csv": "id,code\n1,basic\n"}), Apply: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
+			s.adjustNewest = func(*pgx.ConnConfig, string) string { return ln.Addr().String() }
+			req := request(t, s, csvTable("m", "plan", "id", "code"), []string{"code"}, config.ModeSync)
+			if _, err := s.Diff(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Effects(t.Context(), []declaration.TableName{req.Table.Name}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Delete(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			err = s.checkEffect(t.Context())
+			start := "the check after the deletions could not open its second connection within 1s, as connect_timeout allows, so the apply stops before its commit, " +
+				"and nothing was changed: the server, or a connection pooler in front of it, did not accept a new connection in time, as a pooler whose pool is full holds one back: " +
+				"run the apply again when the server accepts a connection, or apply without deleting rows: " +
+				"cannot connect to database " + strconv.Quote(cfg.Database) + " as user " + strconv.Quote(cfg.User) + ":\n  "
+			end := ": failed to receive message: timeout: context deadline exceeded"
+			if err == nil || !strings.HasPrefix(err.Error(), start) || !strings.HasSuffix(err.Error(), end) || strings.Count(err.Error(), "\n") != 1 {
+				t.Errorf("check = %v\nwant two lines, the first\n%s\nand the second ending with\n%s", err, start, end)
+			}
+		})
+	}
+}
+
 // An interrupt while the second session of the check connects, here to a
 // server that never answers, ends the connection, and the session of the
 // apply then rolls back and goes; no session of the check is left to name,

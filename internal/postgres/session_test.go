@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -321,16 +322,15 @@ func TestConnectErrorOfAPortWithoutAServer(t *testing.T) {
 	}
 }
 
-// A server that does not answer within connect_timeout, which PGCONNECT_TIMEOUT
-// sets, ends the attempt with an error of the driver that names neither, and
-// the line of the attempt names the timeout and what to check.
-func TestConnectErrorOfATimeout(t *testing.T) {
+// silentServer listens on an address of TCP that accepts connections and
+// never answers, and returns its port.
+func silentServer(t *testing.T) string {
+	t.Helper()
 	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.Close() })
-	// The listener accepts connections and never answers.
 	go func() {
 		var held []net.Conn
 		defer func() {
@@ -350,16 +350,94 @@ func TestConnectErrorOfATimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return port
+}
+
+// An attempt that the connect timeout ended after the connection was made
+// says so, with the time and the settings that gave it, as the environment
+// tells them: PGCONNECT_TIMEOUT, or the service, which wins over it. The
+// test sets the environment, so it does not run in parallel.
+func TestConnectErrorOfATimeout(t *testing.T) {
+	port := silentServer(t)
+	services := filepath.Join(t.TempDir(), "services")
+	service := "[deploy]\nhost=127.0.0.1\nport=" + port + "\nuser=app\ndbname=app\nsslmode=disable\nconnect_timeout=1\n"
+	if err := os.WriteFile(services, []byte(service), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := "cannot connect to database \"app\" as user \"app\":\n  127.0.0.1:" + port + " (127.0.0.1): failed to receive message: timeout: context deadline exceeded: " +
+		"a connection was made, but the server did not finish the start of the session within 1s, the time that "
+	check := " allows: check that this host and port are those of the server, that the server, or a connection pooler in front of it, " +
+		"is not too busy to take a new connection, and that its authentication answers, or allow more time with "
+	for _, tt := range []struct {
+		name                 string
+		service, environment string
+		opts                 Options
+		want                 string
+	}{
+		{
+			name: "PGCONNECT_TIMEOUT",
+			opts: Options{settings: "host=127.0.0.1 port=" + port + " user=app dbname=app sslmode=disable connect_timeout=1"},
+			want: start + "PGCONNECT_TIMEOUT" + check + "PGCONNECT_TIMEOUT",
+		},
+		{
+			name: "the service", service: "deploy", environment: "5",
+			want: start + `connect_timeout of service "deploy"` + check + `connect_timeout in service "deploy"`,
+		},
+		{
+			name: "either", service: "deploy", environment: "1",
+			want: start + `PGCONNECT_TIMEOUT, or connect_timeout of service "deploy", which wins over it,` + check +
+				`connect_timeout in service "deploy", or with PGCONNECT_TIMEOUT if the service sets none`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("PGSERVICEFILE", services)
+			t.Setenv("PGSERVICE", tt.service)
+			t.Setenv("PGCONNECT_TIMEOUT", tt.environment)
+			_, err := Connect(t.Context(), tt.opts)
+			if err == nil || err.Error() != tt.want {
+				t.Errorf("Connect() =\n%v\nwant\n%s", err, tt.want)
+			}
+		})
+	}
+}
+
+// The second session of an apply bounds its connection itself, and its
+// error says so (readNewestSchema): its attempt names no setting. So does a
+// connection without a connect timeout.
+func TestConnectErrorOfATimeoutWithoutTheSettings(t *testing.T) {
+	t.Parallel()
+	port := silentServer(t)
 	cfg, err := pgx.ParseConfig("host=127.0.0.1 port=" + port + " user=app dbname=app sslmode=disable connect_timeout=1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = ConnectConfig(t.Context(), cfg, Options{})
-	want := "cannot connect to database \"app\" as user \"app\":\n  127.0.0.1:" + port + " (127.0.0.1): "
-	suffix := ": the attempt did not end within 1s, the time that PGCONNECT_TIMEOUT, or connect_timeout of the service, allows: " +
+	_, err = ConnectConfig(t.Context(), cfg, Options{newest: true})
+	want := "cannot connect to database \"app\" as user \"app\":\n  127.0.0.1:" + port + " (127.0.0.1): failed to receive message: timeout: context deadline exceeded"
+	if err == nil || err.Error() != want {
+		t.Errorf("ConnectConfig() =\n%v\nwant\n%s", err, want)
+	}
+}
+
+// The driver says "dial error" for an attempt that did not reach the
+// server, and names the step that it waited for after it.
+func TestTimeoutText(t *testing.T) {
+	t.Parallel()
+	source := timeoutSource{gave: "PGCONNECT_TIMEOUT", more: "allow more time with PGCONNECT_TIMEOUT"}
+	line := "192.0.2.1:5432 (192.0.2.1): dial error: timeout: context deadline exceeded"
+	want := ": the attempt to reach the server did not end within 3s, the time that PGCONNECT_TIMEOUT allows: " +
 		"check that the server runs at this host and port, and that the network lets kortopi reach it, or allow more time with PGCONNECT_TIMEOUT"
-	if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), suffix) || strings.Count(err.Error(), "\n") != 1 {
-		t.Errorf("ConnectConfig() =\n%v\nwant two lines that start with\n%s\nand end with\n%s", err, want, suffix)
+	if got := source.text(3*time.Second, line); got != want {
+		t.Errorf("text(%q) =\n%s\nwant\n%s", line, got, want)
+	}
+	line = "192.0.2.1:5432 (192.0.2.1): tls error: timeout: context deadline exceeded"
+	if got := source.text(3*time.Second, line); !strings.HasPrefix(got, ": a connection was made, but the server did not finish the start of the session within 3s") {
+		t.Errorf("text(%q) = %s", line, got)
+	}
+	if got := (timeoutSource{}).text(3*time.Second, line); got != "" {
+		t.Errorf("text without the settings = %q", got)
+	}
+	if got := source.text(0, line); got != "" {
+		t.Errorf("text without a timeout = %q", got)
 	}
 }
 

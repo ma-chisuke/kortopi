@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,6 +70,10 @@ type Options struct {
 	// that of the connection of the apply.
 	newest bool
 	pinned string
+	// timeout names the settings that gave the connect timeout, for the line
+	// of an attempt that the timeout ended (connectTimeoutSource). Connect
+	// sets it; without it, the line names no setting.
+	timeout timeoutSource
 }
 
 // settings are the settings that change how PostgreSQL reads and prints a
@@ -257,6 +262,7 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	opts.timeout = connectTimeoutSource(cfg.ConnectTimeout)
 	return ConnectConfig(ctx, cfg, opts)
 }
 
@@ -355,8 +361,9 @@ const missingPassword = "no password was given: give it in PGPASSWORD, or in the
 // the same as an earlier one is left out too. An attempt whose password the
 // server refused, when the settings held none, says that no password was
 // given. password tells whether the settings held a password, from any
-// source.
-func connectError(err error, password bool) error {
+// source. An attempt that the connect timeout ended says so, with the
+// settings that timeout names (timeoutSource.text).
+func connectError(err error, password bool, timeout timeoutSource) error {
 	var connectErr *pgconn.ConnectError
 	if !errors.As(err, &connectErr) {
 		return fmt.Errorf("connect to the database: %w", err)
@@ -367,15 +374,63 @@ func connectError(err error, password bool) error {
 	}
 	lines := attemptCauses(attemptsOf(connectErr.Unwrap()), password, plain)
 	for i, a := range attemptsAfterCauses(connectErr.Unwrap(), lines) {
-		if timeout := connectErr.Config.ConnectTimeout; timeout > 0 && errors.Is(a, context.DeadlineExceeded) {
-			// The driver says that a deadline passed, and not whose.
-			lines[i] += fmt.Sprintf(": the attempt did not end within %s, the time that PGCONNECT_TIMEOUT, or connect_timeout of the service, allows: "+
-				"check that the server runs at this host and port, and that the network lets kortopi reach it, or allow more time with PGCONNECT_TIMEOUT", timeout)
+		// The driver says that a deadline passed, and not whose: the
+		// connection has no other.
+		if a != nil && (pgconn.Timeout(a) || errors.Is(a, context.DeadlineExceeded)) {
+			lines[i] += timeout.text(connectErr.Config.ConnectTimeout, lines[i])
 		}
 	}
 	msg := fmt.Sprintf("cannot connect to database %q as user %q:\n  %s",
 		connectErr.Config.Database, connectErr.Config.User, strings.Join(lines, "\n  "))
 	return &connectFailure{msg: msg, err: err}
+}
+
+// timeoutSource names the settings that gave the connect timeout of a
+// connection (connectTimeoutSource): gave names them, and more says how to
+// allow more time. The zero value names none.
+type timeoutSource struct {
+	gave, more string
+}
+
+// connectTimeoutSource returns the settings that gave timeout, the connect
+// timeout that the settings of a connection hold, as the environment of the
+// process tells them. The driver reads connect_timeout from
+// PGCONNECT_TIMEOUT, and from the service that PGSERVICE names, which wins
+// over the environment, and keeps no record of which one it took: without a
+// service, the timeout is that of PGCONNECT_TIMEOUT; with one, it is that of
+// the service when PGCONNECT_TIMEOUT is not set or holds another time, and
+// either when they agree.
+func connectTimeoutSource(timeout time.Duration) timeoutSource {
+	service := os.Getenv("PGSERVICE")
+	if service == "" {
+		return timeoutSource{gave: "PGCONNECT_TIMEOUT", more: "allow more time with PGCONNECT_TIMEOUT"}
+	}
+	ofService := fmt.Sprintf("connect_timeout of service %q", service)
+	inService := fmt.Sprintf("allow more time with connect_timeout in service %q", service)
+	seconds, err := strconv.ParseInt(os.Getenv("PGCONNECT_TIMEOUT"), 10, 64)
+	if err != nil || time.Duration(seconds)*time.Second != timeout {
+		return timeoutSource{gave: ofService, more: inService}
+	}
+	return timeoutSource{gave: "PGCONNECT_TIMEOUT, or " + ofService + ", which wins over it,", more: inService + ", or with PGCONNECT_TIMEOUT if the service sets none"}
+}
+
+// text returns what the line of an attempt that the connect timeout ended
+// adds, for the attempt whose line is line: the phase that the driver names,
+// with what to check for it, the time, and the settings. Before the
+// connection is made, the driver says "dial error"; after it, as it waits
+// for the start of the session, it names the step, such as "failed to
+// receive message". Without the settings, or a timeout, it returns "".
+func (t timeoutSource) text(timeout time.Duration, line string) string {
+	if t.gave == "" || timeout <= 0 {
+		return ""
+	}
+	if strings.Contains(line, "): dial error: ") {
+		return fmt.Sprintf(": the attempt to reach the server did not end within %s, the time that %s allows: "+
+			"check that the server runs at this host and port, and that the network lets kortopi reach it, or %s", timeout, t.gave, t.more)
+	}
+	return fmt.Sprintf(": a connection was made, but the server did not finish the start of the session within %s, the time that %s allows: "+
+		"check that this host and port are those of the server, that the server, or a connection pooler in front of it, is not too busy to take a new connection, "+
+		"and that its authentication answers, or %s", timeout, t.gave, t.more)
 }
 
 // attemptsAfterCauses returns, for each line of attemptCauses, the attempt
@@ -549,7 +604,7 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 	cfg.OnNotice = notes.receive
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
-		return nil, connectError(err, cfg.Password != "")
+		return nil, connectError(err, cfg.Password != "", opts.timeout)
 	}
 	s := &Session{
 		conn: conn, dir: opts.Dir, notes: notes, tables: make(map[declaration.TableName]*tableMeta), major: serverMajor(conn),
