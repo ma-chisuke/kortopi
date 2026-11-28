@@ -105,8 +105,8 @@ func TestServerNotes(t *testing.T) {
 }
 
 // A run shows each text of a warning once, and the first maxNotes different
-// ones, and says at its end how many it did not show; a warning of the wait
-// for a synchronous standby is shown beyond them.
+// ones, and says at its end how many it did not show; a warning of the
+// commit is shown beyond them, also when its text came before the commit.
 func TestServerNotesBound(t *testing.T) {
 	var b strings.Builder
 	n := &serverNotes{w: &b}
@@ -119,14 +119,21 @@ func TestServerNotesBound(t *testing.T) {
 			fmt.Fprintf(&want, "note: the server warned: row %d written\n", i)
 		}
 	}
+	// A warning of the commit is shown, once for each text, also with a
+	// text that was shown before the commit, or after the first maxNotes.
 	n.startCommit()
+	for _, text := range []string{"row 0 written", "row 12 written", "row 12 written"} {
+		n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: text})
+	}
 	n.receive(nil, standbyCancelled)
 	n.endCommit(true)
 	n.finish()
+	want.WriteString("note: the commit was made, and the server warned during it: row 0 written\n" +
+		"note: the commit was made, and the server warned during it: row 12 written\n")
 	want.WriteString("note: the commit was made, and the server warned during it: " + noticeText(standbyCancelled) + ": " +
 		"the changes may not be on a synchronous standby yet: " +
 		"check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there\n")
-	want.WriteString("note: the server sent 16 more warnings, which kortopi did not show: 10 that repeated a warning above, and 6 after the first 10 different ones\n")
+	want.WriteString("note: the server sent 17 more warnings, which kortopi did not show: 11 that repeated a warning above, and 6 after the first 10 different ones\n")
 	if b.String() != want.String() {
 		t.Errorf("notes =\n%s\nwant\n%s", b.String(), want.String())
 	}

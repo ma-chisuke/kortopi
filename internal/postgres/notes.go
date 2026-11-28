@@ -19,10 +19,10 @@ import (
 // A run shows the text of a warning once, and the first maxNotes different
 // texts as they come: a trigger that warns for each row would otherwise fill
 // standard error. It counts the warnings that it does not show, and says how
-// many at the end of the run (finish). A warning that comes during the
+// many when its session closes (finish). A warning that comes during the
 // commit waits for the outcome of the commit, so that the note can say that
-// the commit was made, and a warning of the wait for a synchronous standby
-// is always shown.
+// the commit was made, and is always shown, once for each text, also when
+// the same text came before the commit or after maxNotes different ones.
 type serverNotes struct {
 	w io.Writer
 
@@ -87,7 +87,7 @@ func (n *serverNotes) endCommit(committed bool) (standby bool) {
 					"check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there"
 			}
 		}
-		n.show(notice, line, waited)
+		n.show(notice, line, true)
 	}
 	n.held = nil
 	return standby
@@ -107,30 +107,34 @@ func standbyWarning(notice *pgconn.Notice) bool {
 }
 
 // show writes line, the note of notice, unless the run has shown a warning
-// of the same text, or maxNotes different ones and always is false: it
-// counts such a warning instead.
-func (n *serverNotes) show(notice *pgconn.Notice, line string, always bool) {
+// of the same text, as one of the commit when commit is true, or else
+// maxNotes different ones and commit is false: it counts such a warning
+// instead.
+func (n *serverNotes) show(notice *pgconn.Notice, line string, commit bool) {
 	if n.w == nil {
 		return
 	}
-	text := noticeText(notice)
+	key := noticeText(notice)
+	if commit {
+		key = "commit\x00" + key
+	}
 	switch {
-	case n.shown[text]:
+	case n.shown[key]:
 		n.repeated++
 		return
-	case len(n.shown) >= maxNotes && !always:
+	case len(n.shown) >= maxNotes && !commit:
 		n.beyond++
 		return
 	}
 	if n.shown == nil {
 		n.shown = make(map[string]bool)
 	}
-	n.shown[text] = true
+	n.shown[key] = true
 	n.write(line)
 }
 
-// finish writes, at the end of the run, how many warnings the run did not
-// show, if any.
+// finish writes, as the session of the run closes, how many warnings the
+// run did not show, if any.
 func (n *serverNotes) finish() {
 	if n == nil || n.w == nil {
 		return
