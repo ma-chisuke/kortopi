@@ -326,8 +326,12 @@ apply はデータベースの中で、次のことをこの順に行い、そ�
 - あるパーティションの行が別のパーティションの行を参照しうるところでは、自分自身を参照するパーティションテーブルは、宣言したパーティション同士を両向きに結ぶ。
   そのうち2つに書く行があるとき、キーが `DEFERRABLE` なら遅らせ、そうでなければ、どの循環とも同じく、どの書き込みよりも前に apply は止まる。パーティションテーブルを丸ごと宣言するか、キーを `DEFERRABLE` にする。丸ごと宣言すれば、テーブルは自分自身を参照するだけで、何も要らない。
 - 2つのパーティションのツリーが分かれるパーティションテーブルで、キーがパーティションキーの各列をその列自身に写すとき、キーはその2つを隔て、結ばない。
-  そのとき行とそれが参照する行はそのキーで等しい値を持つので、PostgreSQL は両方を同じパーティションに振り分ける。テナントを持つキーの、テナントごとのテーブルがそれに当たる。そのパーティションは名前の順に書き、何も遅らせない。
-  確かでないところでは、apply は結びを残す。式であるパーティションキー、キーがその列自身に写さないパーティションキーの列、列と照合順序の違うパーティションキー、キーの等価性を持たないパーティションキーの演算子族である。
+  ただし、パーティションキーが型のデフォルトの演算子クラスと決定的な照合順序を持つときである。
+  そのとき行とそれが参照する行はそのキーで等しい値を持ち、そのクラスはキーと同じように比べるので、PostgreSQL は両方を同じパーティションに振り分ける。
+  テナントを持つキーの、テナントごとのテーブルがそれに当たる。そのパーティションは名前の順に書き、何も遅らせない。
+  確かでないところでは、apply は結びを残す。式であるパーティションキー、キーがその列自身に写さないパーティションキーの列、列と照合順序の違うか決定的でないパーティションキーである。
+  デフォルトのものではない演算子クラスと、キーの等価性を持たないパーティションキーの演算子族もそうである。
+  ほかのクラスは、等しい値を2つのパーティションに置きうる。`text_pattern_ops` はバイトで比べ、キーの `=` は照合順序で比べる。照合順序は `'A'` と `'a'` を等しいとしうる。
 - 2つ以上のテーブルが循環して互いを参照し、そのうち2つ以上に書く行があるときは、kortopi は循環の外部キーのうち `DEFERRABLE` なものをコミットまで遅らせる。遅らせられるキーのない循環は、そのとき、どの書き込みよりも前のエラーになる。エラーはテーブルとキーを挙げ、どれか1つを `DEFERRABLE` と宣言するよう伝える。
 - キーを遅らせる `SET CONSTRAINTS` は、制約をスキーマと名前で指す。そのスキーマの別のテーブルに、同じ名前で遅らせられない制約があれば、apply は止まり、どちらかの名前を変えるよう求める。遅らせられない `NOT ENFORCED` の制約も数える。`SET CONSTRAINTS` はそれも断るからである。
   宣言したパーティションがパーティションテーブルを通して持つキーは、それを定義するパーティションテーブルの名前とスキーマで遅らせる。
@@ -1118,4 +1122,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:ea2bab36b3c6d02897ace63996a004e1aa757811c19ead63f085821f754b4175 -->
+<!-- i18n-source: apply.md sha256:2298fde06b88ea309894586e15d67e538e9c04d7ca2402bf7e336d0fa2723441 -->
