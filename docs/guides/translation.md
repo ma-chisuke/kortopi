@@ -291,3 +291,4 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | superuser (of PostgreSQL) | スーパーユーザー |
 | replay (of the changes of the primary on a standby), lag (of a standby) | 再生、遅れ |
 | conflict (of the replay with a read on a standby) | 競合 |
+| copy (of a constraint, that PostgreSQL makes for a partition) | 写し |
