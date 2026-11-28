@@ -185,10 +185,10 @@ Without a cast, PostgreSQL reads a constant as the type of its column, so a cast
 A cast to a type outside `pg_catalog` names the schema of the type, as `pg_dump` writes it: `'ok'::facility.mood` works, and `'ok'::mood` does not.
 Built-in types such as `text`, `integer`, `date`, and `numeric(10,2)` need no schema.
 kortopi reads the files with the search path set to `pg_catalog` (see [How values are compared](comparison.md#the-settings-of-the-session)).
-A cast without the schema of a type that another schema has gets a hint that names that schema:
+A cast without the schema of a type that another schema has gets a hint that names that schema, and the type of the column when the column has a type of that name; when several schemas have one and no column does, it names the schemas and picks none:
 
 ```text
-kortopi: data/seed.sql:1: type "mood" does not exist (hint: kortopi reads a SQL file with the search path set to pg_catalog, so a cast to a type of another schema names its schema, and schema "facility" has a type of that name: write the cast with the schema of the type, as in ::facility.mood, or remove the cast)
+kortopi: data/seed.sql:1: type "mood" does not exist (hint: kortopi reads a SQL file with the search path set to pg_catalog, so a cast to a type of another schema names its schema, and schema "facility" has a type of that name, the type of column "mood": write the cast as ::facility.mood, or remove the cast)
 ```
 
 Everything else is an error, because a plan must not change the database and must give the same result each time:

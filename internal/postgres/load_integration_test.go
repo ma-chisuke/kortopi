@@ -488,17 +488,28 @@ func TestCastToMissingType(t *testing.T) {
 				`(hint: if the schema change adds the type, apply the schema first, or remove the cast)`)
 
 			// A cast without the schema of a type that another schema has.
+			// The hint suggests the type of the column, which only one of the
+			// types of that name is.
 			db.Exec(t, `CREATE SCHEMA "T"; CREATE TYPE "T".kind AS ENUM ('card'); CREATE SCHEMA u; CREATE TYPE u.kind AS ENUM ('card');
-				ALTER TABLE s.t ADD COLUMN kind u.kind`)
+				ALTER TABLE s.t ADD COLUMN kind u.kind, ADD COLUMN note text`)
 			s = db.session(t, t.TempDir())
 			table = sqlTable(t, "s", "t", []string{"id", "kind"},
 				sqlStatement{sql: "INSERT INTO s.t (id, kind) VALUES (1, 'card'::kind)", table: "s.t", rows: 1})
 			err = diffError(t, s, plan.DiffRequest{Table: table, Key: []string{"id"}, Compare: []string{"kind"}})
-			want := `data.sql:1: type "kind" does not exist (hint: kortopi reads a SQL file with the search path set to pg_catalog, ` +
-				`so a cast to a type of another schema names its schema, and schemas "T" and "u" have a type of that name: ` +
-				`write the cast with the schema of the type, as in ::"T".kind, or remove the cast)`
+			const start = `data.sql:1: type "kind" does not exist (hint: kortopi reads a SQL file with the search path set to pg_catalog, ` +
+				`so a cast to a type of another schema names its schema, and schemas "T" and "u" have a type of that name`
+			want := start + `, of which u.kind is the type of column "kind": write the cast as ::u.kind, or remove the cast)`
 			if err == nil || !strings.HasSuffix(err.Error(), string(filepath.Separator)+want) {
 				t.Errorf("error of a cast without a schema:\n%v\nwant\n.../%s", err, want)
+			}
+			// No column of the table has one of them: the hint picks none.
+			s = db.session(t, t.TempDir())
+			table = sqlTable(t, "s", "t", []string{"id", "note"},
+				sqlStatement{sql: "INSERT INTO s.t (id, note) VALUES (1, 'card'::kind)", table: "s.t", rows: 1})
+			err = diffError(t, s, plan.DiffRequest{Table: table, Key: []string{"id"}, Compare: []string{"note"}})
+			want = start + `: write the cast with the schema of the type that the value means, or remove the cast)`
+			if err == nil || !strings.HasSuffix(err.Error(), string(filepath.Separator)+want) {
+				t.Errorf("error of a cast without a schema, to a column of another type:\n%v\nwant\n.../%s", err, want)
 			}
 		})
 	}

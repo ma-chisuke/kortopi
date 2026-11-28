@@ -106,7 +106,7 @@ func (s *Session) Diff(ctx context.Context, req plan.DiffRequest) (_ plan.TableD
 		diff.Undeclared, diff.Uncounted, err = s.countUndeclared(ctx, tx, table.Name, c)
 		return err
 	})
-	err = s.explainMissingType(ctx, err)
+	err = s.explainMissingType(ctx, meta, table.Columns, err)
 	// The first read of the rows of the table took a lock that keeps out a
 	// change that gives it new storage or replaces it until the transaction
 	// ends, so the check sees every such change (ADR-0047). A read that
@@ -138,10 +138,12 @@ var missingType = regexp.MustCompile(`^type "([^".]+)" does not exist$`)
 // hint that names the schemas that have the type when err is a cast of a SQL
 // file to a type without its schema, and another schema has a type of that
 // name: the session reads the files with the search path set to pg_catalog
-// (ADR-0023), so such a cast names no type. The savepoint of the load has
-// been rolled back, so the session can read the catalogs. It returns err as
-// it is when it finds no such type, or cannot read them.
-func (s *Session) explainMissingType(ctx context.Context, err error) error {
+// (ADR-0023), so such a cast names no type. When one of those types is the
+// type of a declared column, which the cast most likely writes, the hint
+// suggests it; otherwise it names the schemas, and picks none. The savepoint
+// of the load has been rolled back, so the session can read the catalogs. It
+// returns err as it is when it finds no such type, or cannot read them.
+func (s *Session) explainMissingType(ctx context.Context, meta *tableMeta, declared []string, err error) error {
 	var le *LoadError
 	if !errors.As(err, &le) || le.Err.Code != undefinedObject {
 		return err
@@ -159,17 +161,21 @@ func (s *Session) explainMissingType(ctx context.Context, err error) error {
 		return err
 	}
 	defer rows.Close()
-	var schemas []string
-	var first string
+	var schemas, names []string
+	// The types of that name that a declared column of the table has, as SQL
+	// names them, and the columns: the cast is most likely of such a column.
+	var types, columns []string
 	for rows.Next() {
 		var schema, name string
 		if rows.Scan(&schema, &name) != nil {
 			return err
 		}
-		if first == "" {
-			first = name
+		schemas, names = append(schemas, strconv.Quote(schema)), append(names, name)
+		for _, c := range meta.columns {
+			if c.typeName == quoteIdent(schema)+"."+quoteIdent(m[1]) && slices.Contains(declared, c.name) {
+				types, columns = append(types, name), append(columns, strconv.Quote(c.name))
+			}
 		}
-		schemas = append(schemas, strconv.Quote(schema))
 	}
 	if rows.Err() != nil || len(schemas) == 0 {
 		return err
@@ -178,8 +184,27 @@ func (s *Session) explainMissingType(ctx context.Context, err error) error {
 	if len(schemas) > 1 {
 		where = "schemas " + joinAnd(schemas) + " have"
 	}
+	advice := "write the cast with the schema of the type"
+	switch {
+	case len(slices.Compact(slices.Clone(types))) == 1:
+		// The type of the column that the cast most likely means.
+		of := "the type of column " + joinAnd(columns)
+		if len(schemas) > 1 {
+			of = "of which " + types[0] + " is the type of column " + joinAnd(columns)
+		} else if len(columns) > 1 {
+			of = "the type of columns " + joinAnd(columns)
+		}
+		where += " a type of that name, " + of
+		advice = "write the cast as ::" + types[0]
+	case len(schemas) == 1:
+		where += " a type of that name"
+		advice += ", as in ::" + names[0]
+	default:
+		where += " a type of that name"
+		advice += " that the value means"
+	}
 	le.hint = fmt.Sprintf("kortopi reads a SQL file with the search path set to pg_catalog, so a cast to a type of another schema names its schema, "+
-		"and %s a type of that name: write the cast with the schema of the type, as in ::%s, or remove the cast", where, first)
+		"and %s: %s, or remove the cast", where, advice)
 	return err
 }
 

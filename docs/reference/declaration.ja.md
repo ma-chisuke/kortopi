@@ -185,10 +185,10 @@ PostgreSQL と同じく、引用符のない名前は小文字になり、引用
 `pg_catalog` の外の型へキャストするときは、`pg_dump` と同じように型のスキーマを書く。`'ok'::facility.mood` は通るが、`'ok'::mood` は通らない。
 `text`・`integer`・`date`・`numeric(10,2)` のような組み込みの型には、スキーマは要らない。
 kortopi は、検索パスを `pg_catalog` にしてファイルを読むからである（[値の比べ方](comparison.ja.md#セッションの設定)を参照）。
-別のスキーマにある型へスキーマなしでキャストすると、そのスキーマを挙げるヒントが付く。
+別のスキーマにある型へスキーマなしでキャストすると、そのスキーマを挙げるヒントが付く。列の型がその名前の型なら、ヒントはその型を挙げる。いくつものスキーマにその名前の型があり、どの列の型でもないときは、スキーマを挙げ、どれも選ばない。
 
 ```text
-kortopi: data/seed.sql:1: type "mood" does not exist (hint: kortopi reads a SQL file with the search path set to pg_catalog, so a cast to a type of another schema names its schema, and schema "facility" has a type of that name: write the cast with the schema of the type, as in ::facility.mood, or remove the cast)
+kortopi: data/seed.sql:1: type "mood" does not exist (hint: kortopi reads a SQL file with the search path set to pg_catalog, so a cast to a type of another schema names its schema, and schema "facility" has a type of that name, the type of column "mood": write the cast as ::facility.mood, or remove the cast)
 ```
 
 それ以外はすべてエラーである。計画はデータベースを変えてはならず、毎回同じ結果を返さなければならないからである。
@@ -641,4 +641,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:de4cf30c5cbf52656fd481731dd16938cc9a74eef96780f89960e076f84abe06 -->
+<!-- i18n-source: declaration.md sha256:30729e0d1be2130215b250c2378976366448cd5f3a2ceb7705153aa4d5d50a6f -->
