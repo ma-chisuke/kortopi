@@ -362,19 +362,24 @@ func TestParseInsertsStatementErrors(t *testing.T) {
 	const only = " is not accepted: a SQL declaration holds only INSERT ... VALUES statements"
 	const selects = only + ", and skips only the calls of pg_catalog.set_config and pg_catalog.setval that a dump writes"
 	const copyFrom = "seed.sql:2: COPY ... FROM stdin is not accepted: write the rows as INSERT ... VALUES statements, as pg_dump --column-inserts writes them, or as a CSV file"
+	// A statement of the schema, which a dump writes without --data-only.
+	const schema = only + ": remove the statement, or, for a dump, dump the rows alone, with pg_dump --data-only --column-inserts"
 	parseCheckErrors(t, []parseErrorCase{
 		{"UPDATE", "SET a = 1;\nUPDATE s.t SET a = 1;", "seed.sql:2: UPDATE" + only},
 		{"DELETE", "SET a = 1;\nDELETE FROM s.t;", "seed.sql:2: DELETE" + only},
 		{"WITH ... DELETE", "SET a = 1;\nWITH x AS (SELECT 1) DELETE FROM s.t;", "seed.sql:2: DELETE" + only},
 		{"MERGE", "SET a = 1;\nMERGE INTO s.t USING s.u ON true WHEN MATCHED THEN DO NOTHING;", "seed.sql:2: MERGE" + only},
 		{"TRUNCATE", "SET a = 1;\nTRUNCATE s.t;", "seed.sql:2: TRUNCATE" + only},
-		{"CREATE TABLE", "SET a = 1;\nCREATE TABLE s.t (a integer);", "seed.sql:2: CREATE TABLE" + only},
-		{"ALTER TABLE", "SET a = 1;\nALTER TABLE ONLY s.t DISABLE TRIGGER ALL;", "seed.sql:2: ALTER TABLE" + only},
-		{"ALTER INDEX", "SET a = 1;\nALTER INDEX s.i SET (fillfactor = 70);", "seed.sql:2: ALTER INDEX" + only},
-		{"ALTER SEQUENCE", "SET a = 1;\nALTER SEQUENCE s.q RESTART;", "seed.sql:2: ALTER" + only},
-		{"CREATE INDEX", "SET a = 1;\nCREATE INDEX i ON s.t (a);", "seed.sql:2: CREATE" + only},
-		{"DROP", "SET a = 1;\ndrop table s.t;", "seed.sql:2: DROP" + only},
-		{"GRANT", "SET a = 1;\nGRANT SELECT ON s.t TO app;", "seed.sql:2: GRANT" + only},
+		{"CREATE TABLE", "SET a = 1;\nCREATE TABLE s.t (a integer);", "seed.sql:2: CREATE TABLE" + schema},
+		{"ALTER TABLE", "SET a = 1;\nALTER TABLE ONLY s.t DISABLE TRIGGER ALL;", "seed.sql:2: ALTER TABLE" + schema},
+		{"ALTER INDEX", "SET a = 1;\nALTER INDEX s.i SET (fillfactor = 70);", "seed.sql:2: ALTER INDEX" + schema},
+		{"ALTER SEQUENCE", "SET a = 1;\nALTER SEQUENCE s.q RESTART;", "seed.sql:2: ALTER" + schema},
+		{"CREATE INDEX", "SET a = 1;\nCREATE INDEX i ON s.t (a);", "seed.sql:2: CREATE" + schema},
+		{"DROP", "SET a = 1;\ndrop table s.t;", "seed.sql:2: DROP" + schema},
+		{"GRANT", "SET a = 1;\nGRANT SELECT ON s.t TO app;", "seed.sql:2: GRANT" + schema},
+		{"REVOKE", "SET a = 1;\nREVOKE ALL ON s.t FROM PUBLIC;", "seed.sql:2: REVOKE" + schema},
+		{"COMMENT", "SET a = 1;\nCOMMENT ON TABLE s.t IS 'x';", "seed.sql:2: COMMENT" + schema},
+		{"CREATE SCHEMA", "SET a = 1;\nCREATE SCHEMA s;", "seed.sql:2: CREATE" + schema},
 		{"RESET", "SET a = 1;\nRESET search_path;", "seed.sql:2: RESET" + only},
 		{"BEGIN", "SET a = 1;\nBEGIN;", "seed.sql:2: BEGIN" + only},
 		{"DO", "SET a = 1;\nDO $$ BEGIN END $$;", "seed.sql:2: DO" + only},

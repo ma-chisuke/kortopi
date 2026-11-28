@@ -236,6 +236,11 @@ Write the values so that they need no setting instead: a timestamp with its offs
 ### Statements that are errors
 
 Every other statement is an error that names its kind: `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE`, `ALTER`, `DROP`, `GRANT`, `BEGIN`, `RESET`, `COPY`, a `SELECT` of anything else, and every other psql meta-command, such as `\connect`.
+A statement of the schema, which `pg_dump` writes without `--data-only`, such as `CREATE`, `ALTER`, `DROP`, `COMMENT`, `GRANT`, or `REVOKE`, says to dump the rows alone:
+
+```text
+kortopi: data/dumps/countries.sql:30: CREATE TABLE is not accepted: a SQL declaration holds only INSERT ... VALUES statements: remove the statement, or, for a dump, dump the rows alone, with pg_dump --data-only --column-inserts
+```
 
 ### Encoding and size
 

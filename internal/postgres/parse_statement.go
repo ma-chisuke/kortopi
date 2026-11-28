@@ -325,7 +325,19 @@ func (r *parseReader) rejectStatement(st *parseStmt) error {
 			"%s is not accepted: a SQL declaration holds only INSERT ... VALUES statements, and skips only the calls of pg_catalog.set_config and pg_catalog.setval that a dump writes",
 			kind)
 	}
+	if word, _, _ := strings.Cut(kind, " "); schemaStatements[word] {
+		// A dump of the schema and the rows writes the schema first.
+		return r.errorf(st.start, "%s is not accepted: a SQL declaration holds only INSERT ... VALUES statements: "+
+			"remove the statement, or, for a dump, dump the rows alone, with pg_dump --data-only --column-inserts", kind)
+	}
 	return r.errorf(st.start, "%s is not accepted: a SQL declaration holds only INSERT ... VALUES statements", kind)
+}
+
+// schemaStatements are the first words of the statements that change or
+// describe the schema, which pg_dump writes when it dumps the schema with
+// the rows, without --data-only.
+var schemaStatements = map[string]bool{
+	"CREATE": true, "ALTER": true, "DROP": true, "COMMENT": true, "GRANT": true, "REVOKE": true, "SECURITY": true,
 }
 
 // parseAlterKinds names an ALTER statement by the kind of object.

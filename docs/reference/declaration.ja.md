@@ -237,6 +237,11 @@ kortopi は、2か所でこれらを見つける。
 
 それ以外の文はすべてエラーであり、エラーは文の種類を示す。`UPDATE`・`DELETE`・`MERGE`・`TRUNCATE`・`CREATE`・`ALTER`・`DROP`・`GRANT`・`BEGIN`・`RESET`・`COPY` がこれにあたる。
 それ以外の `SELECT` と、`\connect` などのほかの psql のメタコマンドもエラーである。
+`pg_dump` が `--data-only` なしで書くスキーマの文（`CREATE`・`ALTER`・`DROP`・`COMMENT`・`GRANT`・`REVOKE` など）は、行だけをダンプするよう伝える。
+
+```text
+kortopi: data/dumps/countries.sql:30: CREATE TABLE is not accepted: a SQL declaration holds only INSERT ... VALUES statements: remove the statement, or, for a dump, dump the rows alone, with pg_dump --data-only --column-inserts
+```
 
 ### 文字コードと大きさ
 
@@ -628,4 +633,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:0919ddcddbe0966ce58275f9943a5c23f9e91d1af3b00d56950abd146d3015f6 -->
+<!-- i18n-source: declaration.md sha256:87a5d184fdb41079e962796e4e7f8c3aae61c56df80949bb8aafe4460fe4176d -->
