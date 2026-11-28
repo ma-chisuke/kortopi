@@ -55,7 +55,7 @@ issue 49 は、アプリケーションとのデッドロックが同じ助言�
 ### 確認の方法
 
 - `internal/postgres` の `TestWriteError`・`TestWriteFailure`・`TestDeferredError` は、各エラーの助言と、1行に収まるデッドロックのエラーと、挿入と更新での照合キーのエラーを固定する。
-- `internal/postgres` の `TestApplyConcurrentChange` は、照合キーのエラーを、別のトランザクションが挿入した行とトリガー `BEFORE INSERT` が変えたキーについて固定する。`make check-all` で各版を相手に動く。
+- `internal/postgres` の `TestApplyConcurrentChange` は、照合キーのエラーを、別のトランザクションが挿入した行とトリガー `BEFORE INSERT` が変えたキーについて固定する。`make check-all` で各バージョンを相手に動く。
 
 ## 選択肢の長所と短所
 
