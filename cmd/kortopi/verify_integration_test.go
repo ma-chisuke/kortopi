@@ -58,6 +58,14 @@ func currencyPlan(price string) string {
 	)
 }
 
+// tombstoneSchema is a table whose trigger inserts a row in place of each
+// row that a deletion takes away.
+const tombstoneSchema = `CREATE SCHEMA app; CREATE TABLE app.t (id int PRIMARY KEY, v text);
+	INSERT INTO app.t VALUES (1, 'a'), (9, 'old');
+	CREATE FUNCTION app.tombstone() RETURNS trigger LANGUAGE plpgsql AS $$
+	BEGIN INSERT INTO app.t VALUES (-OLD.id, 'deleted'); RETURN OLD; END $$;
+	CREATE TRIGGER tombstone AFTER DELETE ON app.t FOR EACH ROW EXECUTE FUNCTION app.tombstone();`
+
 // TestApplyChecksTheResultCommand runs apply as the binary does, against
 // each version, where the database does something else with the writes than
 // the declaration says, or where the other writes of the apply do the work of
@@ -398,21 +406,48 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 					),
 				},
 				{
-					name: "mode sync with --allow-delete, and a row that a trigger of the deletion adds",
-					schema: `CREATE SCHEMA app; CREATE TABLE app.t (id int PRIMARY KEY, v text);
-						INSERT INTO app.t VALUES (1, 'a'), (9, 'old');
-						CREATE FUNCTION app.tombstone() RETURNS trigger LANGUAGE plpgsql AS $$
-						BEGIN INSERT INTO app.t VALUES (-OLD.id, 'deleted'); RETURN OLD; END $$;
-						CREATE TRIGGER tombstone AFTER DELETE ON app.t FOR EACH ROW EXECUTE FUNCTION app.tombstone();`,
-					files: map[string]string{"kortopi.toml": "[tables.\"app.t\"]\nmode = \"sync\"\n", "app/t.csv": "id,v\n1,a\n"},
-					args:  []string{"--allow-delete"},
-					rows:  "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
+					// The check after the deletions counts the insertion into a
+					// table whose rows the deletions delete, and comes first
+					// (ADR-0053).
+					name:   "mode sync with --allow-delete, and a row that a trigger of the deletion adds",
+					schema: tombstoneSchema,
+					files:  map[string]string{"kortopi.toml": "[tables.\"app.t\"]\nmode = \"sync\"\n", "app/t.csv": "id,v\n1,a\n"},
+					args:   []string{"--allow-delete"},
+					rows:   "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
 					wantStdout: lines(
 						"app.t (sync, key: id)",
 						"  - id=9",
 						"  0 to insert, 0 to update, 1 to delete",
 						"",
 						"Plan: 0 to insert, 0 to update, 1 to delete in 1 table.",
+					),
+					wantErr: lines(
+						"kortopi: after its first deletion, the database counted 1 insertion in table app.t for the transaction, and the plan counted 0: "+
+							"the deletions delete or change rows of the table, and a trigger or a rule that inserts rows into it when rows of it are deleted or changed, "+
+							"or a constraint trigger deferred to the commit, which the apply runs before this check, inserted rows that the plan does not show, "+
+							"which can put back a row that it shows as deleted, or attempted to in a block that it rolled back, which the count holds too, "+
+							"so nothing was written: check the triggers and the rules of the tables that the deletions reach, "+
+							"and the constraint triggers of the tables that the apply writes, for one that inserts rows into table app.t, and change it",
+						"kortopi: nothing was changed",
+					),
+				},
+				{
+					// Naming the table lifts the check after the deletions, and
+					// the comparison before the commit finds the row.
+					name:   "mode sync with --allow-delete, and a row that a trigger of the deletion adds, in a table that allow_unplanned_changes names",
+					schema: tombstoneSchema,
+					files: map[string]string{
+						"kortopi.toml": "allow_unplanned_changes = [\"app.t\"]\n\n[tables.\"app.t\"]\nmode = \"sync\"\n", "app/t.csv": "id,v\n1,a\n",
+					},
+					args: []string{"--allow-delete"},
+					rows: "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
+					wantStdout: lines(
+						"app.t (sync, key: id)",
+						"  - id=9",
+						"  0 to insert, 0 to update, 1 to delete",
+						"",
+						"Plan: 0 to insert, 0 to update, 1 to delete in 1 table.",
+						"The deletion may also delete, update, or insert rows of app.t beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.",
 					),
 					wantErr: lines(
 						"kortopi: {dir}/app/t.csv: after the writes of the apply, table app.t still differs from the declaration in 1 row to delete: - id=-9: "+

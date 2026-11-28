@@ -88,7 +88,9 @@ func (s *Session) writtenRows(ctx context.Context, byTop bool) (map[uint32]writt
 //     relation; a table that Effects did not reach lost and changed none. In
 //     a table where such an action sets a column of a partition key, a
 //     changed row that moves to another partition counts as one deletion
-//     and one insertion instead of an update.
+//     and one insertion instead of an update. A table with rows to delete,
+//     or whose rows Effects counted as deleted or changed, gained no
+//     insertion but those of such moves (ADR-0053).
 //
 // The first finds a foreign key, a partition, a trigger, or a rule that
 // another session added, removed, or changed after the snapshot, which a
@@ -97,7 +99,9 @@ func (s *Session) writtenRows(ctx context.Context, byTop bool) (map[uint32]writt
 // another transaction deleted, or pointed at another row, after the
 // snapshot, or that a trigger BEFORE DELETE or a rule of a table that the
 // deletions reach kept. The third finds rows that a trigger or a rule of a
-// table that the deletions reach made the deletions delete or change. A plan
+// table that the deletions reach made the deletions delete or change, and
+// rows that one inserted into a table whose rows the deletions delete or
+// change, such as a row that the plan shows as deleted, put back. A plan
 // stops on the rules of the declared tables that its apply would fire
 // (ADR-0038), but not on those of the other tables that a cascade reaches.
 //
@@ -392,6 +396,15 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 			gone = moved >= 0 && got.inserted == moved
 		}
 		changes := got.updated + moved
+		// In a table whose rows the deletions delete or change, the
+		// insertions must be those that the plan explains (ADR-0053): one for
+		// each row that SET NULL or SET DEFAULT moves to another partition,
+		// which gone holds above, and none in any other such table, where an
+		// insertion can put back a row that the plan shows as deleted. The
+		// inserts of the apply come before its first deletion, so the counts
+		// hold none of them. A table that the deletions do not reach may gain
+		// rows, as a log of the deletions does.
+		inserts := (want.deleted > 0 || want.updated > 0) && !s.effectMoves[oid] && got.inserted > 0
 		// The counts of a table of allow_unplanned_changes may go beyond what
 		// the plan counted, but not below it (ADR-0051). They are counts of the
 		// database, which hold what a block of a trigger rolled back, and both
@@ -405,6 +418,8 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 		unplanned, named := tops[oid]
 		lifted := named && !s.effectMoves[oid]
 		short := got.deleted < want.deleted || changes < want.updated
+		// onlyInserts is true when the insertions alone go beyond the plan.
+		var onlyInserts bool
 		switch {
 		case lifted && !short:
 			if u := (apply.Unplanned{
@@ -424,6 +439,10 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 			// counted did not change, or changes beyond them: of a trigger,
 			// or a rule. A key or a partition that the catalogs of the
 			// snapshot do not show stopped the apply before, in checkSchema.
+		case inserts:
+			// Rows that a trigger or a rule inserted into a table that the
+			// deletions reach, or attempted to insert.
+			onlyInserts = true
 		default:
 			continue
 		}
@@ -441,6 +460,8 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 			allows = fmt.Sprintf("from %d to %d", want.updated, most)
 		}
 		switch {
+		case onlyInserts:
+			what = fmt.Sprintf("%s in table %s for the transaction, and the plan counted 0", counted(got.inserted, "insertion", "insertions"), name)
 		case lifted && got.deleted < want.deleted:
 		case !gone && s.effectMoves[oid] && moved >= 0:
 			what = fmt.Sprintf("%s and %s in table %s for the transaction, and the plan counted %s, "+
@@ -475,20 +496,48 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 				config.UnplannedKey, settingsFile, name)
 		case short || s.effectMoves[oid]:
 			// Naming the table would not let the apply pass.
+		case onlyInserts && s.declaredSync(oid):
+			// Nor would it for a declared table of mode sync as a whole: a row
+			// that the declaration lacks stops the comparison before the commit
+			// (ADR-0042).
 		case strings.Contains(name.Schema, ".") || strings.Contains(name.Name, "."):
 			setting = fmt.Sprintf(", which %s of %s cannot name, since its name holds a dot", config.UnplannedKey, settingsFile)
+		case onlyInserts:
+			setting = fmt.Sprintf(", or, if it inserts rows into table %s on purpose, name the table in %s of %s", name, config.UnplannedKey, settingsFile)
 		default:
 			setting = fmt.Sprintf(", or, if it changes table %s on purpose, name the table in %s of %s", name, config.UnplannedKey, settingsFile)
 		}
-		return nil, fmt.Errorf("after its first deletion, the database counted %s: a trigger or a rule of a table that the deletions reach, "+
-			"or a constraint trigger deferred to the commit, which the apply runs before this check, did other than the plan shows, "+
-			"so nothing was written: check the triggers and the rules of the tables that the deletions reach, "+
-			"and the constraint triggers of the tables that the apply writes, for one that changes table %s%s", what, name, setting)
+		cause, look := "a trigger or a rule of a table that the deletions reach, or a constraint trigger deferred to the commit, "+
+			"which the apply runs before this check, did other than the plan shows", "changes table "+name.String()
+		if onlyInserts {
+			// The counts hold what a block of a trigger rolled back, so the check
+			// errs on the side of stopping, and the error says so.
+			cause = "the deletions delete or change rows of the table, and a trigger or a rule that inserts rows into it when rows of it are deleted or changed, " +
+				"or a constraint trigger deferred to the commit, which the apply runs before this check, inserted rows that the plan does not show, " +
+				"which can put back a row that it shows as deleted, or attempted to in a block that it rolled back, which the count holds too"
+			look = "inserts rows into table " + name.String() + ", and change it"
+		}
+		return nil, fmt.Errorf("after its first deletion, the database counted %s: %s, so nothing was written: "+
+			"check the triggers and the rules of the tables that the deletions reach, "+
+			"and the constraint triggers of the tables that the apply writes, for one that %s%s", what, cause, look, setting)
 	}
 	slices.SortFunc(beyond, func(a, b apply.Unplanned) int {
 		return cmp.Or(cmp.Compare(a.Table.Schema, b.Table.Schema), cmp.Compare(a.Table.Name, b.Table.Name))
 	})
 	return beyond, nil
+}
+
+// declaredSync reports whether the table oid, the partitioned table at the
+// top of a relation or a table that is no partition, is a declared table of
+// mode sync of the run: every row of its tree is then a row of the declared
+// table.
+func (s *Session) declaredSync(oid uint32) bool {
+	for _, lt := range s.loaded {
+		if lt.sync && lt.meta.oid == oid {
+			return true
+		}
+	}
+	return false
 }
 
 // counted returns n with the singular or the plural noun, as in "2
