@@ -815,7 +815,7 @@ The plan shows such references after the counts of the table, before the apply r
 PostgreSQL names the row by the columns that the foreign key references, such as a generated ID, and the plan names it by the match key, so the error names the rows to delete of the table as the plan does: the row, or, for a table with several rows to delete, each of the first five and the number of the others.
 The row that is still referenced can also be one that the deletion deletes in turn, through `ON DELETE CASCADE`, or that a trigger of the deletion deletes.
 
-A foreign key `ON DELETE SET DEFAULT` sets the columns of the rows that reference a row to delete to their defaults, and the key refuses a default that refers to a row that does not exist. The apply reads the action of the key after the failure, and the error says so:
+A foreign key `ON DELETE SET DEFAULT` sets the columns of the rows that reference a row to delete to their defaults, and the key refuses a default that refers to a row that does not exist. The apply reads the action of the key after the failure, and the error says so; when it cannot read it, the error names both causes, a row that is still referenced and a default of `ON DELETE SET DEFAULT` that refers to a row that does not exist:
 
 ```text
 kortopi: delete from table app.fdp: insert or update on table "fdc" violates foreign key constraint "fdc_p_fkey" (detail: Key (p)=(99) is not present in table "fdp".) (constraint: fdc_p_fkey): the deletion set the columns of foreign key "fdc_p_fkey" in rows of table app.fdc that reference a row that it deletes to their defaults, through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
@@ -828,11 +828,11 @@ kortopi: insert into table app.u: duplicate key value violates unique constraint
 ```
 
 An apply inserts the rows of a table before it updates them, and deletes last, so the row that holds the value can be one that a later statement of the apply would change.
-The advice names such a row only when the plan has one: a row that the apply updates later when it has rows to update that change a column of the key, or any rows to update for a key whose columns kortopi does not know, one that it deletes later when it has rows to delete, and a stored row that the declaration lacks when it counted one, or could not count them.
+The advice names such a row only when the plan has one: a row that the apply updates later when it has rows to update, since any update can change a value of the key, also through a generated column, a trigger, or `ON UPDATE CASCADE`, one that it deletes later when it has rows to delete, and a stored row that the declaration lacks when it counted one, or could not count them.
 A row that another transaction wrote after the apply read the table is always a cause, and running the apply again its way out.
 The advice offers to match the rows by the key only for a key that can match rows ([Declaration files](declaration.md#a-key-that-cannot-match-rows)) whose columns the declaration names and are `NOT NULL`, and, for an update, to create the key again as `DEFERRABLE` only for a key that can match rows and that no foreign key references: a partial index or an index of an expression cannot be a constraint.
 These are the ways out that the kind of the key and the mode allow; whether one fits the rows at hand is for you to judge.
-A value of the key that the declaration does not give comes from `on_insert`, which gives every row to insert the same value, from a generated column, which PostgreSQL computes from the declared values, or from the default of the column, which gives every row the same value when it is a constant, or a value that a stored row holds when it takes it from a sequence that is behind the values of the table, and the advice names it:
+A value of the key that the declaration does not give comes from `on_insert`, which gives every row to insert the same value, from a generated column, which PostgreSQL computes from the declared values, from an identity column `GENERATED ALWAYS`, which a row cannot give a value, so that its sequence is the way out, or from the default of the column, which gives every row the same value when it is a constant, or a value that a stored row holds when it takes it from a sequence that is behind the values of the table, and the advice names it:
 
 ```text
 kortopi: insert into table app.ou: duplicate key value violates unique constraint "ou_slug_key" (detail: Key (slug)=(x) already exists.) (constraint: ou_slug_key): another row already holds the value of a unique key other than the match key: the row may be another declared row, another row to insert, which gets the same value of on_insert of [tables."app.ou"] in data/kortopi.toml for column "slug", or a row that another transaction wrote after the apply read the table: declare column "slug" with a value of its own in each row, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it
@@ -914,13 +914,13 @@ Declare the column, give it a value with `on_insert` ([Declaration files](declar
 ### A column of a domain that does not allow NULL
 
 ```text
-kortopi: insert into table facility.rooms: domain facility.note_text does not allow null values: column "note" of table facility.rooms has this domain, and a row that the insert writes holds NULL in it: declare the column with a value in every row, give it a value in on_insert of [tables."facility.rooms"] in data/kortopi.toml, or give it a default in the schema
+kortopi: insert into table facility.rooms: domain facility.note_text does not allow null values: column "note" of table facility.rooms has this domain, and a row that the insert writes holds NULL in it, or a trigger wrote NULL into a column of this domain in another table: declare the column with a value in every row, give it a value in on_insert of [tables."facility.rooms"] in data/kortopi.toml, or give it a default in the schema, or change the trigger
 kortopi: nothing was changed
 ```
 
 A plan checks the columns that are `NOT NULL` themselves, not a domain that is `NOT NULL`, so the insert of the apply fails on such a column.
-PostgreSQL names the domain and not the column, so kortopi names the columns of the table that have the domain, or, when none has it, a column of a domain over it.
-An update writes the declared values alone, so its error says to declare a value of the column in every row.
+PostgreSQL names the domain and not the column, nor its table, so kortopi names the columns of the table that have the domain, or, when none has it, a column of a domain over it, and, as a cause too, an action of a foreign key, as `ON UPDATE SET NULL`, or a trigger that wrote NULL into a column of the domain in another table: the latter first when no column of the table has the domain.
+An update writes the declared values alone, so for a column of the table its error says to declare a value of the column in every row.
 
 ### A cycle without a deferrable foreign key
 

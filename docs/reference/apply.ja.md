@@ -825,7 +825,7 @@ kortopi: delete from table app.method: update or delete on table "method" violat
 PostgreSQL は、外部キーが参照する列（生成された ID など）でその行を挙げ、計画は照合キーで行を挙げる。そこでエラーは、テーブルの削除する行を計画と同じく挙げる。その行か、削除する行がいくつもあるテーブルなら、最初の5行とほかの行の数である。
 まだ参照されている行は、削除が `ON DELETE CASCADE` を通して続けて削除する行や、削除のトリガーが削除する行のこともある。
 
-外部キー `ON DELETE SET DEFAULT` は、削除する行を参照する行の列を既定値にする。そしてその外部キーは、存在しない行を参照する既定値を拒む。apply は失敗のあとでその外部キーの動作を読み、エラーはそう伝える。
+外部キー `ON DELETE SET DEFAULT` は、削除する行を参照する行の列を既定値にする。そしてその外部キーは、存在しない行を参照する既定値を拒む。apply は失敗のあとでその外部キーの動作を読み、エラーはそう伝える。読めなかったときは、エラーは両方の原因を挙げる。まだ参照されている行と、存在しない行を参照する `ON DELETE SET DEFAULT` の既定値である。
 
 ```text
 kortopi: delete from table app.fdp: insert or update on table "fdc" violates foreign key constraint "fdc_p_fkey" (detail: Key (p)=(99) is not present in table "fdp".) (constraint: fdc_p_fkey): the deletion set the columns of foreign key "fdc_p_fkey" in rows of table app.fdc that reference a row that it deletes to their defaults, through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
@@ -838,11 +838,11 @@ kortopi: insert into table app.u: duplicate key value violates unique constraint
 ```
 
 apply は、テーブルの行を挿入してから更新し、最後に削除する。そのため、その値を持つ行は、apply のあとの文が変えるはずの行であることがある。
-助言は、計画にそうした行があるときだけそれを挙げる。あとで更新する行は、計画にキーの列を変える更新があるときに挙げる。kortopi がキーの列を知らないときは、更新があれば挙げる。あとで削除する行は削除する行があるときに挙げる。宣言にない保存された行は、計画がそれを数えたときと、数えられなかったときに挙げる。
+助言は、計画にそうした行があるときだけそれを挙げる。あとで更新する行は、計画に更新する行があるときに挙げる。どの更新もキーの値を変えうるからであり、生成列・トリガー・`ON UPDATE CASCADE` を通してもそうなる。あとで削除する行は削除する行があるときに挙げる。宣言にない保存された行は、計画がそれを数えたときと、数えられなかったときに挙げる。
 apply がテーブルを読んだあとに別のトランザクションが書いた行は、いつも原因として挙げ、apply をもう一度実行することをその抜け道とする。
 キーで行を照合することは、行を照合できるキー（[宣言のファイル](declaration.ja.md#行を照合できないキー)）で、その列を宣言が挙げ、列が `NOT NULL` のときだけ勧める。更新でキーを `DEFERRABLE` として作り直すことは、行を照合できるキーを外部キーが参照しないときだけ勧める。部分インデックスや式のインデックスは制約になれないからである。
 これらは、キーの種類とモードが許す抜け道である。どれが手元の行に合うかは、利用者が判断する。
-宣言が与えないキーの値は、`on_insert`・生成列・列の既定値のどれかから来る。`on_insert` は挿入するどの行にも同じ値を与え、生成列の値は PostgreSQL が宣言した値から計算する。既定値は、定数ならどの行にも同じ値を与え、テーブルの値より遅れたシーケンスから取るなら保存された行の持つ値を与える。助言はそれを挙げる。
+宣言が与えないキーの値は、`on_insert`・生成列・`GENERATED ALWAYS` の識別列・列の既定値のどれかから来る。識別列には行が値を与えられないので、そのシーケンスが抜け道になる。`on_insert` は挿入するどの行にも同じ値を与え、生成列の値は PostgreSQL が宣言した値から計算する。既定値は、定数ならどの行にも同じ値を与え、テーブルの値より遅れたシーケンスから取るなら保存された行の持つ値を与える。助言はそれを挙げる。
 
 ```text
 kortopi: insert into table app.ou: duplicate key value violates unique constraint "ou_slug_key" (detail: Key (slug)=(x) already exists.) (constraint: ou_slug_key): another row already holds the value of a unique key other than the match key: the row may be another declared row, another row to insert, which gets the same value of on_insert of [tables."app.ou"] in data/kortopi.toml for column "slug", or a row that another transaction wrote after the apply read the table: declare column "slug" with a value of its own in each row, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it
@@ -924,13 +924,14 @@ apply はこの誤りを計画を出す前に報告し、`kortopi plan` も報�
 ### NULL を許さないドメインの列
 
 ```text
-kortopi: insert into table facility.rooms: domain facility.note_text does not allow null values: column "note" of table facility.rooms has this domain, and a row that the insert writes holds NULL in it: declare the column with a value in every row, give it a value in on_insert of [tables."facility.rooms"] in data/kortopi.toml, or give it a default in the schema
+kortopi: insert into table facility.rooms: domain facility.note_text does not allow null values: column "note" of table facility.rooms has this domain, and a row that the insert writes holds NULL in it, or a trigger wrote NULL into a column of this domain in another table: declare the column with a value in every row, give it a value in on_insert of [tables."facility.rooms"] in data/kortopi.toml, or give it a default in the schema, or change the trigger
 kortopi: nothing was changed
 ```
 
 計画が確かめるのは、それ自体が `NOT NULL` の列であり、`NOT NULL` のドメインではない。そのため、そうした列で apply の挿入が失敗する。
-PostgreSQL が挙げるのは列ではなくドメインなので、kortopi はそのドメインを持つテーブルの列を挙げる。そうした列がないときは、それを基にしたドメインの列とだけ伝える。
-更新が書くのは宣言した値だけなので、そのエラーは、すべての行でその列の値を宣言するよう伝える。
+PostgreSQL は列もそのテーブルも挙げず、ドメインだけを挙げるので、kortopi はそのドメインを持つテーブルの列を挙げる。そうした列がないときは、それを基にしたドメインの列と伝える。
+原因としてはもう1つ、別のテーブルのそのドメインの列に NULL を書いた外部キーの動作（`ON UPDATE SET NULL` など）かトリガーも挙げる。テーブルのどの列もそのドメインを持たないときは、こちらを先に挙げる。
+更新が書くのは宣言した値だけなので、テーブルの列については、そのエラーはすべての行でその列の値を宣言するよう伝える。
 
 ### 遅らせられる外部キーのない循環
 
@@ -1209,4 +1210,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:4fd34d95dc5232fa3ead7723d40eed5f3f5b7c19b0b56a77dd1665f76396275c -->
+<!-- i18n-source: apply.md sha256:7e14e4c0501914491f5ec4d06cb95915138c62cbf16630954aed3ecec1f60125 -->
