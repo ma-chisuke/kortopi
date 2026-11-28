@@ -63,7 +63,8 @@ CREATE TABLE app.nodes_2 PARTITION OF app.nodes FOR VALUES FROM (100) TO (200);
 // to a partitioned table links each of its declared partitions; a key that a
 // partition defines links its declared partitioned table; and a key of a
 // partitioned table to itself links each pair of its declared partitions,
-// both ways. Without partitions, the keys are as before. A key NOT ENFORCED
+// both ways, but those that it keeps apart (TestForeignKeysOfATreeToItself).
+// Without partitions, the keys are as before. A key NOT ENFORCED
 // is marked so through its partitions, and a key NOT VALID is like any key.
 func TestForeignKeysThroughPartitions(t *testing.T) {
 	tn := func(schema, name string) declaration.TableName {
@@ -163,6 +164,151 @@ func TestForeignKeysThroughPartitions(t *testing.T) {
 						if got[0][0] != "0" {
 							t.Errorf("copies of rates_ignored_fkey that PostgreSQL enforces: %s, want 0", got[0][0])
 						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// A key of a tree of partitions to itself leaves out the pairs of declared
+// partitions that it keeps apart, where the trees of the two partitions part
+// at a partitioned table whose partition key the key maps to itself, with
+// the collation and the equality of the partition key: a list, a hash, and a
+// default partition, and a level below them by other columns. It keeps the
+// pair, on either side, for a key that maps another column to a column of the
+// partition key or that column to another, a partition key that is an
+// expression, a collation of the
+// partition key that differs from that of the column, and a partition key
+// whose operator family lacks the equality of the key (ADR-0054). The last
+// three need a key between partitions that have unique keys of their own:
+// PostgreSQL refuses a unique key on a partitioned table with any of them.
+func TestForeignKeysOfATreeToItself(t *testing.T) {
+	tn := func(s string) declaration.TableName {
+		schema, name, _ := strings.Cut(s, ".")
+		return declaration.TableName{Schema: schema, Name: name}
+	}
+	// between is a key of a partition b of a tree to a partition a, each with
+	// a unique key of its own, under a partitioned table app.p by key.
+	between := func(column, key string) string {
+		return `CREATE SCHEMA app;
+			CREATE TABLE app.p (tenant ` + column + `, id integer, parent_id integer) PARTITION BY LIST (` + key + `);
+			CREATE TABLE app.p_a PARTITION OF app.p FOR VALUES IN (` + "'a'" + `);
+			CREATE TABLE app.p_b PARTITION OF app.p FOR VALUES IN (` + "'b'" + `);
+			ALTER TABLE app.p_a ADD UNIQUE (tenant, id);
+			ALTER TABLE app.p_b ADD CONSTRAINT b_to_a FOREIGN KEY (tenant, parent_id) REFERENCES app.p_a (tenant, id);`
+	}
+	toA := []apply.ForeignKey{{Name: "b_to_a", Table: tn("app.p_b"), References: tn("app.p_a")}}
+	self := func(tables ...string) []apply.ForeignKey {
+		var keys []apply.ForeignKey
+		for _, t := range tables {
+			keys = append(keys, apply.ForeignKey{Name: "n_parent_fkey", Table: tn(t), References: tn(t), On: tn("app.n")})
+		}
+		return keys
+	}
+	// eachPair links app.n_1 and app.n_2 both ways, and each to itself.
+	eachPair := []apply.ForeignKey{
+		{Name: "n_parent_fkey", Table: tn("app.n_1"), References: tn("app.n_1"), On: tn("app.n")},
+		{Name: "n_parent_fkey", Table: tn("app.n_1"), References: tn("app.n_2"), On: tn("app.n")},
+		{Name: "n_parent_fkey", Table: tn("app.n_2"), References: tn("app.n_1"), On: tn("app.n")},
+		{Name: "n_parent_fkey", Table: tn("app.n_2"), References: tn("app.n_2"), On: tn("app.n")},
+	}
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, tt := range []struct {
+				name, schema string
+				tables       []string
+				want         []apply.ForeignKey
+			}{
+				{
+					name: "a list with a default partition, and a level below by another column",
+					schema: `CREATE SCHEMA app;
+						CREATE TABLE app.n (tenant text, region integer, id integer, parent_id integer, PRIMARY KEY (tenant, region, id)) PARTITION BY LIST (tenant);
+						CREATE TABLE app.n_1 PARTITION OF app.n FOR VALUES IN ('one') PARTITION BY RANGE (region);
+						CREATE TABLE app.n_1_low PARTITION OF app.n_1 FOR VALUES FROM (0) TO (10);
+						CREATE TABLE app.n_2 PARTITION OF app.n FOR VALUES IN ('two');
+						CREATE TABLE app.n_3 PARTITION OF app.n DEFAULT;
+						ALTER TABLE app.n ADD CONSTRAINT n_parent_fkey FOREIGN KEY (tenant, region, parent_id) REFERENCES app.n (tenant, region, id);`,
+					tables: []string{"app.n_1_low", "app.n_2", "app.n_3"},
+					want:   self("app.n_1_low", "app.n_2", "app.n_3"),
+				},
+				{
+					name: "a hash",
+					schema: `CREATE SCHEMA app;
+						CREATE TABLE app.n (tenant integer, id integer, parent_id integer, PRIMARY KEY (tenant, id)) PARTITION BY HASH (tenant);
+						CREATE TABLE app.n_0 PARTITION OF app.n FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+						CREATE TABLE app.n_1 PARTITION OF app.n FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+						ALTER TABLE app.n ADD CONSTRAINT n_parent_fkey FOREIGN KEY (tenant, parent_id) REFERENCES app.n (tenant, id);`,
+					tables: []string{"app.n_0", "app.n_1"},
+					want:   self("app.n_0", "app.n_1"),
+				},
+				{
+					name: "a key that maps another column to the partition key",
+					schema: `CREATE SCHEMA app;
+						CREATE TABLE app.n (tenant text, home text, id integer, parent_id integer, PRIMARY KEY (tenant, id)) PARTITION BY LIST (tenant);
+						CREATE TABLE app.n_1 PARTITION OF app.n FOR VALUES IN ('one');
+						CREATE TABLE app.n_2 PARTITION OF app.n FOR VALUES IN ('two');
+						ALTER TABLE app.n ADD CONSTRAINT n_parent_fkey FOREIGN KEY (home, parent_id) REFERENCES app.n (tenant, id);`,
+					tables: []string{"app.n_1", "app.n_2"},
+					want:   eachPair,
+				},
+				{
+					// Each side has the column of the partition key, but the key
+					// maps it to the other column.
+					name: "a key that swaps the partition key with another column",
+					schema: `CREATE SCHEMA app;
+						CREATE TABLE app.n (tenant text, home text, id integer, parent_id integer, PRIMARY KEY (tenant, id), UNIQUE (home, tenant, id)) PARTITION BY LIST (tenant);
+						CREATE TABLE app.n_1 PARTITION OF app.n FOR VALUES IN ('one');
+						CREATE TABLE app.n_2 PARTITION OF app.n FOR VALUES IN ('two');
+						ALTER TABLE app.n ADD CONSTRAINT n_parent_fkey FOREIGN KEY (tenant, home, parent_id) REFERENCES app.n (home, tenant, id);`,
+					tables: []string{"app.n_1", "app.n_2"},
+					want:   eachPair,
+				},
+				{
+					name:   "a partition key that the key maps to itself",
+					schema: between("text", "tenant"),
+					tables: []string{"app.p_a", "app.p_b"},
+				},
+				{
+					name:   "a partition key that is an expression",
+					schema: between("text", "lower(tenant)"),
+					tables: []string{"app.p_a", "app.p_b"},
+					want:   toA,
+				},
+				{
+					name:   "a partition key of another collation than the column",
+					schema: between("text", `tenant COLLATE "C"`),
+					tables: []string{"app.p_a", "app.p_b"},
+					want:   toA,
+				},
+				{
+					// The equality of the key is the = of the records, which the
+					// family of record_image_ops lacks: it compares by *=.
+					name: "a partition key whose operator family lacks the equality of the key",
+					schema: `CREATE SCHEMA app; CREATE TYPE app.pair AS (a integer, b integer);
+						CREATE TABLE app.p (tenant app.pair, id integer, parent_id integer) PARTITION BY LIST (tenant record_image_ops);
+						CREATE TABLE app.p_a PARTITION OF app.p FOR VALUES IN ('(1,1)');
+						CREATE TABLE app.p_b PARTITION OF app.p FOR VALUES IN ('(1,2)');
+						ALTER TABLE app.p_a ADD UNIQUE (tenant, id);
+						ALTER TABLE app.p_b ADD CONSTRAINT b_to_a FOREIGN KEY (tenant, parent_id) REFERENCES app.p_a (tenant, id);`,
+					tables: []string{"app.p_a", "app.p_b"},
+					want:   toA,
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, tt.schema)
+					names := make([]declaration.TableName, len(tt.tables))
+					for i, n := range tt.tables {
+						names[i] = tn(n)
+					}
+					s := db.session(t, t.TempDir())
+					keys, err := s.ForeignKeys(t.Context(), names)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(keys, tt.want) {
+						t.Errorf("ForeignKeys =\n%+v\nwant\n%+v", keys, tt.want)
 					}
 				})
 			}
@@ -326,6 +472,29 @@ func TestApplyOrderOfDeclaredPartitions(t *testing.T) {
 					rows:  nodeRows, wantRows: []string{"nodes app.nodes_1:1/101 app.nodes_2:101/-"},
 				},
 			)
+			// The key holds the tenant, the partition key, so a row references
+			// rows of its own partition alone: any order writes the rows.
+			tenants := `CREATE SCHEMA app;
+				CREATE TABLE app.nodes (tenant text, id integer, parent_id integer, PRIMARY KEY (tenant, id)) PARTITION BY LIST (tenant);
+				CREATE TABLE app.nodes_1 PARTITION OF app.nodes FOR VALUES IN ('one');
+				CREATE TABLE app.nodes_2 PARTITION OF app.nodes FOR VALUES IN ('two');
+				CREATE TABLE app.nodes_3 PARTITION OF app.nodes DEFAULT;
+				ALTER TABLE app.nodes ADD CONSTRAINT nodes_parent_fkey FOREIGN KEY (tenant, parent_id) REFERENCES app.nodes (tenant, id) `
+			tenantFiles := map[string]string{
+				"app/nodes_1.csv": "tenant,id,parent_id\none,2,1\none,1,\n",
+				"app/nodes_2.csv": "tenant,id,parent_id\ntwo,1,\ntwo,2,1\n",
+				"app/nodes_3.csv": "tenant,id,parent_id\nthree,1,\nthree,2,1\n",
+			}
+			tenantRows := `SELECT 'nodes ' || coalesce(string_agg(tableoid::regclass || ':' || tenant || '/' || id || '/' || coalesce(parent_id::text, '-'), ' ' ORDER BY tenant, id), '') FROM app.nodes`
+			tenantWant := []string{"nodes app.nodes_1:one/1/- app.nodes_1:one/2/1 app.nodes_3:three/1/- app.nodes_3:three/2/1 app.nodes_2:two/1/- app.nodes_2:two/2/1"}
+			for _, clauses := range []string{"", "DEFERRABLE"} {
+				tests = append(tests, applyCase{
+					name:   strings.TrimSpace("a partitioned table of tenants whose key holds the tenant " + clauses),
+					schema: tenants + clauses + ";",
+					files:  tenantFiles, rows: tenantRows, wantRows: tenantWant,
+					first: `INSERT INTO "app"."nodes_2"`, then: `INSERT INTO "app"."nodes_3"`,
+				})
+			}
 			if srv.Major >= enforcedSince {
 				tests = append(tests, applyCase{
 					name:   "a cycle through a key of the partitioned table NOT ENFORCED",

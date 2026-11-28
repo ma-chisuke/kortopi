@@ -70,6 +70,20 @@ var errNotApply = errors.New("the session is for a plan, which writes nothing: o
 // too, last, so that two constraints of one name between the same tables
 // keep their order.
 //
+// A key of a tree of partitions to itself links no two named partitions of
+// the tree that it keeps apart: when, at the partitioned table where the
+// trees of the two partitions part, the lowest above both, the key maps each
+// column of the partition key to itself, a row and the row that it
+// references have equal values there, and PostgreSQL routes them to the same
+// partition below that table. So the pair is left out, as in a table of each
+// tenant whose key holds the tenant. It is kept where that is not certain: a
+// partition key that is an expression, a column of it that the key does not
+// map to itself, a collation of the partition key that differs from that of
+// the column, on either side, and an equality of the key that is not the
+// equality of the operator family of the partition key, by which PostgreSQL
+// routes the rows, of B-tree for a partition by list or range, or of hash
+// (ADR-0054).
+//
 // A key NOT ENFORCED, of PostgreSQL 18 and later, has no triggers, so
 // PostgreSQL neither checks it nor runs its action: it comes marked
 // NotEnforced, and the order of an apply leaves it out (ADR-0049). Servers
@@ -101,10 +115,10 @@ func (s *Session) ForeignKeys(ctx context.Context, names []declaration.TableName
 			SELECT d.top, h.inhrelid FROM down AS d
 			JOIN pg_catalog.pg_class AS p ON p.oid = d.relid AND p.relkind = 'p'
 			JOIN pg_catalog.pg_inherits AS h ON h.inhparent = d.relid
-		), up(top, relid) AS (
-			SELECT oid, oid FROM named
+		), up(top, relid, depth) AS (
+			SELECT oid, oid, 0 FROM named
 			UNION
-			SELECT u.top, h.inhparent FROM up AS u
+			SELECT u.top, h.inhparent, u.depth + 1 FROM up AS u
 			JOIN pg_catalog.pg_class AS c ON c.oid = u.relid AND c.relispartition
 			JOIN pg_catalog.pg_inherits AS h ON h.inhrelid = u.relid
 		), span(top, relid) AS (
@@ -120,6 +134,24 @@ func (s *Session) ForeignKeys(ctx context.Context, names []declaration.TableName
 		JOIN pg_catalog.pg_class AS dc ON dc.oid = co.conrelid
 		JOIN pg_catalog.pg_namespace AS dn ON dn.oid = dc.relnamespace
 		WHERE co.contype = 'f' AND co.conparentid = 0
+			AND NOT (f.oid <> t.oid AND EXISTS (
+				SELECT FROM pg_catalog.pg_partitioned_table AS pt
+				WHERE pt.partrelid = (SELECT ua.relid FROM up AS ua JOIN up AS ub ON ub.top = t.oid AND ub.relid = ua.relid
+						WHERE ua.top = f.oid ORDER BY ua.depth LIMIT 1)
+					AND NOT EXISTS (
+						SELECT FROM ROWS FROM (pg_catalog.unnest(pt.partattrs::pg_catalog.int2[]), pg_catalog.unnest(pt.partcollation::pg_catalog.oid[]),
+								pg_catalog.unnest(pt.partclass::pg_catalog.oid[])) AS k(attnum, coll, opclass)
+						LEFT JOIN pg_catalog.pg_attribute AS pa ON pa.attrelid = pt.partrelid AND pa.attnum = k.attnum
+						WHERE pa.attname IS NULL OR pa.attcollation <> k.coll OR NOT EXISTS (
+							SELECT FROM ROWS FROM (pg_catalog.unnest(co.conkey), pg_catalog.unnest(co.confkey), pg_catalog.unnest(co.conpfeqop)) AS m(fk, pk, eqop)
+							JOIN pg_catalog.pg_attribute AS fa ON fa.attrelid = co.conrelid AND fa.attnum = m.fk
+							JOIN pg_catalog.pg_attribute AS ra ON ra.attrelid = co.confrelid AND ra.attnum = m.pk
+							JOIN pg_catalog.pg_opclass AS oc ON oc.oid = k.opclass
+							JOIN pg_catalog.pg_am AS am ON am.oid = oc.opcmethod
+							JOIN pg_catalog.pg_amop AS ao ON ao.amopfamily = oc.opcfamily AND ao.amopopr = m.eqop
+								AND ao.amopstrategy = CASE am.amname WHEN 'btree' THEN 3 WHEN 'hash' THEN 1 END
+							WHERE fa.attname = pa.attname AND ra.attname = pa.attname
+								AND fa.attcollation = pa.attcollation AND ra.attcollation = pa.attcollation))))
 		ORDER BY f.schema COLLATE pg_catalog."C", f.name COLLATE pg_catalog."C", co.conname COLLATE pg_catalog."C",
 			t.schema COLLATE pg_catalog."C", t.name COLLATE pg_catalog."C", dn.nspname COLLATE pg_catalog."C", dc.relname COLLATE pg_catalog."C"`,
 		schemas, tables)
