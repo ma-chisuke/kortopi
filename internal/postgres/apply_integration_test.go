@@ -1031,8 +1031,8 @@ func TestApplyNotesTheWarningsOfTheServer(t *testing.T) {
 // answers the commit: the apply has committed, and the note says that the
 // standby may lack the changes. When another session ends the session, as
 // a fast shutdown of the server does too, the server warns and closes the
-// connection: the error says that the changes are on the server, and still
-// matches apply.ErrUnknownOutcome, since kortopi got no answer. The setting
+// connection: the error is that of a commit whose outcome is not known, and
+// adds what the warning says, and what a plan does not show. The setting
 // is one of the whole server, so the test starts a server of its own for
 // each version.
 func TestApplyCommitWhoseStandbyWaitEnds(t *testing.T) {
@@ -1056,10 +1056,10 @@ func TestApplyCommitWhoseStandbyWaitEnds(t *testing.T) {
 				{
 					name: "an end of the session", end: "pg_terminate_backend",
 					notes: "note: the server warned: canceling the wait for synchronous replication and terminating connection due to administrator command " + detail + "\n",
-					wantErr: "commit the apply: the server warned during the commit that the transaction had committed on it, and no answer to the commit came after the warning, " +
-						"so the changes are on that server, as a plan of it shows, but its synchronous standbys may not have them, which a plan does not show: " +
-						"check the standbys that synchronous_standby_names names, as pg_stat_replication on that server shows them, before you rely on the changes there " +
-						"(cause: conn closed)",
+					wantErr: "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, " +
+						"although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: " +
+						"run kortopi plan to see whether the changes are on that server, and check the standbys that synchronous_standby_names names, " +
+						"as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: conn closed)",
 				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {

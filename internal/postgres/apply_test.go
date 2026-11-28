@@ -425,3 +425,40 @@ func TestCommitOutcome(t *testing.T) {
 		})
 	}
 }
+
+// After a warning that the wait of the commit for a synchronous standby
+// ended, which PostgreSQL sends only after it made the commit, any error of
+// the commit is one without an answer: also an ERROR that something between
+// kortopi and the server sends, which would otherwise read as a commit that
+// was refused, and so as nothing changed. The error says what the error of
+// such a commit says, that it is not known whether the changes were made.
+func TestCommitErrorAfterAStandbyWarning(t *testing.T) {
+	t.Parallel()
+	want := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, " +
+		"although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: " +
+		"run kortopi plan to see whether the changes are on that server, and check the standbys that synchronous_standby_names names, " +
+		"as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: "
+	refused := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
+	for _, tt := range []struct {
+		err   error
+		cause string
+	}{
+		{errors.New("conn closed"), "conn closed"},
+		{refused, "ERROR: query timeout (SQLSTATE 08P01)"},
+		{pgx.ErrTxCommitRollback, pgx.ErrTxCommitRollback.Error()},
+	} {
+		err := commitError(tt.err, true)
+		if err.Error() != want+tt.cause+")" || !errors.Is(err, apply.ErrUnknownOutcome) {
+			t.Errorf("commitError(%v) after the warning =\n%v\nwant\n%s%s)", tt.err, err, want, tt.cause)
+		}
+	}
+	unknown, _, _ := strings.Cut(apply.ErrUnknownOutcome.Error(), ":")
+	if !strings.HasPrefix(want, "commit the apply: "+unknown+",") {
+		t.Errorf("the error after the warning does not say what apply.ErrUnknownOutcome says: %q", unknown)
+	}
+	// Without the warning, the ERROR is a commit that PostgreSQL refused.
+	var refusedErr *writeError
+	if err := commitError(refused, false); !errors.As(err, &refusedErr) || errors.Is(err, apply.ErrUnknownOutcome) {
+		t.Errorf("commitError(%v) = %v, want a refused commit", refused, err)
+	}
+}

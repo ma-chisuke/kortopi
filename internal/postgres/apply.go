@@ -323,38 +323,41 @@ const inFailedTransaction = "25P02"
 //
 // standby is true when the server warned during the commit that its wait
 // for a synchronous standby ended (serverNotes.endCommit), which it does
-// after it made the commit: an end of the session or a fast shutdown of the
-// server then closes the connection with no answer to COMMIT. The error then
-// says that the changes are on the server, and that its standbys may lack
-// them, which a plan does not show (standbyError).
+// only after it made the commit: an end of the session or a fast shutdown of
+// the server then closes the connection with no answer to COMMIT. Whatever
+// error came after the warning, PostgreSQL did not refuse the commit then,
+// so the error is that of a commit without an answer, which also says what
+// the warning tells (standbyError).
 func commitError(err error, standby bool) error {
 	var pgErr *pgconn.PgError
 	switch {
+	case standby:
+		return &standbyError{cause: err}
 	case errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
 		// PostgreSQL answered with ROLLBACK: the transaction had failed.
 		return fmt.Errorf("commit the apply: PostgreSQL rolled the transaction back, so nothing was changed: %w", err)
 	case errors.As(err, &pgErr) && pgErr.SeverityUnlocalized != "FATAL" && pgErr.SeverityUnlocalized != "PANIC":
 		return &writeError{statement: "commit", err: pgErr, advice: adviceFor(pgErr, "commit", declaration.TableName{})}
-	case standby:
-		return &standbyError{cause: err}
 	}
 	return fmt.Errorf("commit the apply: %w (cause: %w)", apply.ErrUnknownOutcome, err)
 }
 
 // standbyError is the error of a commit that got no answer after the server
 // warned that its wait for a synchronous standby ended, after it made the
-// commit. kortopi has only the word of the warning, so the error still
-// matches apply.ErrUnknownOutcome, and an apply that ends with it exits as
-// one whose outcome is not known; what it says is what the warning tells.
+// commit. kortopi has no answer to the commit, only the word of the warning,
+// so the error is one of a commit whose outcome is not known: it matches
+// apply.ErrUnknownOutcome, and it says what that error says, that it is not
+// known whether the changes were made, and then what the warning tells, and
+// what a plan cannot show.
 type standbyError struct {
 	cause error
 }
 
 func (e *standbyError) Error() string {
-	return "commit the apply: the server warned during the commit that the transaction had committed on it, and no answer to the commit came after the warning, " +
-		"so the changes are on that server, as a plan of it shows, but its synchronous standbys may not have them, which a plan does not show: " +
-		"check the standbys that synchronous_standby_names names, as pg_stat_replication on that server shows them, before you rely on the changes there " +
-		"(cause: " + e.cause.Error() + ")"
+	return "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, " +
+		"although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: " +
+		"run kortopi plan to see whether the changes are on that server, and check the standbys that synchronous_standby_names names, " +
+		"as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: " + e.cause.Error() + ")"
 }
 
 // Unwrap returns apply.ErrUnknownOutcome and the error of the commit.
