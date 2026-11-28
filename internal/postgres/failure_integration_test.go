@@ -148,6 +148,69 @@ func TestApplyReadsAfterAFailure(t *testing.T) {
 					t.Errorf("lock: %v", err)
 				}
 			})
+			// A lock on a system catalog holds the reads up until their
+			// bound, or until an interrupt, which ends them at once.
+			for _, interrupted := range []bool{false, true} {
+				t.Run(fmt.Sprintf("a lock on a system catalog, interrupt %v", interrupted), func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, failureSchema(false))
+					ctx, interrupt := context.WithCancel(runContext(t))
+					defer interrupt()
+					s, req := failureSession(t, db, func(cfg *pgx.ConnConfig, opts Options) (*Session, error) {
+						return ConnectConfig(ctx, cfg, opts)
+					})
+					other, err := pgx.ConnectConfig(t.Context(), db.Config)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = other.Close(context.Background()) })
+					if _, err := other.Exec(t.Context(), "BEGIN; INSERT INTO m.pt VALUES ('abc', 1)"); err != nil {
+						t.Fatal(err)
+					}
+					inserted := make(chan error, 1)
+					go func() {
+						_, err := s.Insert(ctx, req)
+						inserted <- err
+					}()
+					waitForBackend(t, db, "wait_event = 'transactionid'")
+					locker, err := pgx.ConnectConfig(t.Context(), db.Config)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = locker.Close(context.Background()) })
+					if _, err := locker.Exec(t.Context(), "BEGIN; LOCK TABLE pg_catalog.pg_trigger IN ACCESS EXCLUSIVE MODE"); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := other.Exec(t.Context(), "COMMIT"); err != nil {
+						t.Fatal(err)
+					}
+					failed := time.Now()
+					if interrupted {
+						waitForBackend(t, db, "wait_event = 'relation'")
+						failed = time.Now()
+						interrupt()
+					}
+					select {
+					case err = <-inserted:
+					case <-time.After(time.Minute):
+						t.Fatal("the insert did not end")
+					}
+					elapsed := time.Since(failed)
+					if _, err := locker.Exec(context.Background(), "ROLLBACK"); err != nil {
+						t.Fatal(err)
+					}
+					var first *dialect.FailedBeforeInterruptError
+					if want := fmt.Sprintf(failureStart, "abc") + withTrigger; err == nil || err.Error() != want || errors.As(err, &first) != interrupted {
+						t.Errorf("insert:\n%v\nwant the error of the write, with the advice of facts not known\n%s", err, want)
+					}
+					switch {
+					case interrupted && elapsed > time.Second:
+						t.Errorf("the insert ended %s after the interrupt", elapsed)
+					case !interrupted && (elapsed < failureReadWait-time.Second || elapsed > failureReadWait+5*time.Second):
+						t.Errorf("the insert ended %s after the failure, want about the bound of the reads, %s", elapsed, failureReadWait)
+					}
+				})
+			}
 			t.Run("an interrupt after the failure", func(t *testing.T) {
 				db := database(t, srv)
 				db.Exec(t, failureSchema(false))
