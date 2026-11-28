@@ -191,9 +191,11 @@ func closeSession(ctx context.Context, s dialect.Session) error {
 // interrupted returns instead when ctx was cancelled by an interrupt, and
 // err otherwise: after an interrupt, the error of the database only says that
 // a statement was cancelled. When the database did not confirm that the
-// session ended, the error that says so follows instead (ADR-0043).
+// session ended, the error that says so follows instead (ADR-0043). An error
+// of a step that failed before the interrupt came stays (ADR-0055).
 func interrupted(ctx context.Context, err, instead error) error {
-	if ctx.Err() == nil {
+	var first *dialect.FailedBeforeInterruptError
+	if ctx.Err() == nil || errors.As(err, &first) {
 		return err
 	}
 	var notEnded *dialect.NotEndedError

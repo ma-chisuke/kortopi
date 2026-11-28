@@ -262,12 +262,12 @@ func referencesSQL(major int) string {
 // each with its file, from the newest catalogs, once the transaction of the
 // apply has ended. The file of a partitioned table is NULL. It finds no row
 // for a relation that is gone, and needs no privilege.
-const currentStorageSQL = `SELECT l.relid, pg_catalog.pg_relation_filenode(l.relid)
-	FROM (
-		SELECT c.oid AS relid FROM pg_catalog.pg_class AS c WHERE c.oid = $1
-		UNION
-		SELECT p.relid::pg_catalog.oid FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) AS p
-	) AS l`
+//
+// It runs after the rollback, without the settings that the session pins,
+// so it reads the partitions by pg_inherits, which locks nothing, and
+// qualifies its operators, as the reads of failureFacts do.
+var currentStorageSQL = partitionTreeSQL + `
+	SELECT tree.relid, pg_catalog.pg_relation_filenode(tree.relid) FROM tree`
 
 // readReferences reads, once, before the first write of an apply, the tables
 // that the foreign keys of the loaded tables reference, and how the snapshot

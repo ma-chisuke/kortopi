@@ -14,6 +14,7 @@ import (
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 )
 
@@ -455,8 +456,23 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 	}
 	pick, wrote, failed, isWrite, err := s.execWrite(ctx, prepare, batchStatement{what: verb + " table " + lt.meta.name.String(), sql: sql})
 	if err != nil {
-		facts := s.failureFacts(ctx, lt, verb, isWrite, err)
-		return apply.Count{}, s.referencedChange(ctx, lt.writeFailure(failed, isWrite, verb, err, facts), false)
+		// The reads that tell the cause of the error read the catalogs
+		// alone, so they wait for no lock, and they go on through an
+		// interrupt that comes after the failure, within closeTimeout. The
+		// error of the write is then the error of the apply, and not the
+		// interrupt (dialect.FailedBeforeInterruptError).
+		first := ctx.Err() == nil
+		if s.afterFailedWrite != nil {
+			s.afterFailedWrite()
+		}
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+		facts := s.failureFacts(readCtx, lt, verb, isWrite, err)
+		err = s.referencedChange(readCtx, lt.writeFailure(failed, isWrite, verb, err, facts), false)
+		if first && ctx.Err() != nil {
+			err = &dialect.FailedBeforeInterruptError{Err: err}
+		}
+		return apply.Count{}, err
 	}
 	return apply.Count{Picked: int(pick.RowsAffected()), Wrote: int(wrote.RowsAffected())}, nil
 }
@@ -506,8 +522,14 @@ type writeFacts struct {
 // key references it; for a foreign key that refused a deletion, its action ON
 // DELETE. The transaction has failed and can read nothing more, and the apply
 // stops on err, so it rolls the transaction back first (endFailed). It
-// returns no facts for another error, after an interrupt, or when the read
-// fails.
+// returns no facts for another error, or when the read fails, and the advice
+// then names every cause that the read would have told apart.
+//
+// The reads run after the rollback, without the settings that the session
+// pins, such as its search path and the lock_timeout of --lock-timeout, so
+// they qualify every operator (op), and read the catalogs alone, with no
+// function that locks a table: a schema change that holds a lock on the
+// table or a partition of it does not hold them up.
 func (s *Session) failureFacts(ctx context.Context, lt *loadedTable, verb string, isWrite bool, err error) writeFacts {
 	var pgErr *pgconn.PgError
 	if ctx.Err() != nil || !errors.As(err, &pgErr) {
@@ -554,30 +576,44 @@ func (s *Session) endFailed(ctx context.Context) bool {
 // The bits of pg_trigger.tgtype for a trigger of each statement of a write.
 var triggerTypes = map[string]int{"insert into": 4, "delete from": 8, "update": 16}
 
+// partitionTreeSQL is the table $1 and its partitions at every depth, as
+// relid, by pg_inherits, which locks nothing, where pg_partition_tree takes a
+// lock on each partition. It is the start of a query of a read after a
+// failure (failureFacts), so its operators are qualified.
+var partitionTreeSQL = `WITH RECURSIVE tree(relid) AS (
+		SELECT c.oid FROM pg_catalog.pg_class AS c WHERE c.oid` + op("=") + `$1::pg_catalog.oid
+		UNION
+		SELECT h.inhrelid FROM tree
+		JOIN pg_catalog.pg_class AS p ON p.oid` + op("=") + `tree.relid AND p.relkind` + op("=") + `'p'
+		JOIN pg_catalog.pg_inherits AS h ON h.inhparent` + op("=") + `tree.relid
+	)`
+
 // triggersSQL reports whether the table $1, or a partition of it at any
 // depth, has a trigger that fires on a statement of the kind of $2 in a
 // session whose session_replication_role is origin, as an apply needs.
-const triggersSQL = `SELECT EXISTS (SELECT FROM pg_catalog.pg_trigger AS t
-	WHERE (t.tgrelid = $1 OR t.tgrelid IN (SELECT p.relid FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) AS p))
-		AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A') AND (t.tgtype::pg_catalog.int4 & $2::pg_catalog.int4) <> 0)`
+var triggersSQL = partitionTreeSQL + `
+	SELECT EXISTS (SELECT FROM pg_catalog.pg_trigger AS t
+		JOIN tree ON t.tgrelid` + op("=") + `tree.relid
+		WHERE NOT t.tgisinternal AND (t.tgenabled` + op("=") + `'O' OR t.tgenabled` + op("=") + `'A')
+			AND (t.tgtype::pg_catalog.int4` + op("&") + `$2::pg_catalog.int4)` + op("<>") + `0)`
 
 // uniqueIndexSQL reads, for the index $2 of schema $1 of a unique key or an
 // exclusion constraint, which a violation of it names, whether it is
 // DEFERRABLE, and whether a foreign key references it.
-const uniqueIndexSQL = `SELECT NOT i.indimmediate,
-		EXISTS (SELECT FROM pg_catalog.pg_constraint AS f WHERE f.contype = 'f' AND f.conindid = i.indexrelid)
+var uniqueIndexSQL = `SELECT NOT i.indimmediate,
+		EXISTS (SELECT FROM pg_catalog.pg_constraint AS f WHERE f.contype` + op("=") + `'f' AND f.conindid` + op("=") + `i.indexrelid)
 	FROM pg_catalog.pg_index AS i
-	JOIN pg_catalog.pg_class AS ic ON ic.oid = i.indexrelid
-	JOIN pg_catalog.pg_namespace AS n ON n.oid = ic.relnamespace
-	WHERE n.nspname = $1 AND ic.relname = $2`
+	JOIN pg_catalog.pg_class AS ic ON ic.oid` + op("=") + `i.indexrelid
+	JOIN pg_catalog.pg_namespace AS n ON n.oid` + op("=") + `ic.relnamespace
+	WHERE n.nspname` + op("=") + `$1 AND ic.relname` + op("=") + `$2`
 
 // foreignKeyActionSQL reads the action ON DELETE of the foreign key $3 of
 // the table $2 of schema $1.
-const foreignKeyActionSQL = `SELECT co.confdeltype::pg_catalog.text
+var foreignKeyActionSQL = `SELECT co.confdeltype::pg_catalog.text
 	FROM pg_catalog.pg_constraint AS co
-	JOIN pg_catalog.pg_class AS c ON c.oid = co.conrelid
-	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-	WHERE n.nspname = $1 AND c.relname = $2 AND co.conname = $3 AND co.contype = 'f'`
+	JOIN pg_catalog.pg_class AS c ON c.oid` + op("=") + `co.conrelid
+	JOIN pg_catalog.pg_namespace AS n ON n.oid` + op("=") + `c.relnamespace
+	WHERE n.nspname` + op("=") + `$1 AND c.relname` + op("=") + `$2 AND co.conname` + op("=") + `$3 AND co.contype` + op("=") + `'f'`
 
 // advice says what to do about the error of PostgreSQL in the statement verb
 // on the table, as adviceFor does, with what the table and facts tell of

@@ -109,6 +109,24 @@ func (e *NotEndedError) Error() string {
 	return e.Message
 }
 
+// FailedBeforeInterruptError is the error of a step of a session that the
+// database refused before an interrupt came, which the session then
+// finished reporting, as a write of an apply whose error the session reads
+// the cause of: the interrupt did not stop the step, so the run reports this
+// error, and not the interrupt (ADR-0055).
+type FailedBeforeInterruptError struct {
+	Err error
+}
+
+func (e *FailedBeforeInterruptError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the error of the step.
+func (e *FailedBeforeInterruptError) Unwrap() error {
+	return e.Err
+}
+
 // ErrNoDialect is the error of Choose when the build holds no dialect: its
 // build tags left every database out (ADR-0036).
 var ErrNoDialect = errors.New("this build of kortopi supports no database: " +

@@ -152,6 +152,10 @@ type Session struct {
 	// so that a test can send it elsewhere.
 	beforeNewestClose func(peek *Session)
 	adjustNewest      func(cfg *pgx.ConnConfig, pinned string) string
+	// afterFailedWrite, when it is not nil, runs after a write of an apply
+	// failed and before the reads of its error, so that a test can
+	// interrupt the apply there.
+	afterFailedWrite func()
 	// deletesChecked is true after the privileges of the deletions were
 	// checked, and writtenBefore holds the counters of the rows that the
 	// transaction had deleted and updated then, by the partitioned table at
