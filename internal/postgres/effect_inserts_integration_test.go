@@ -51,14 +51,18 @@ INSERT INTO app.codes VALUES ('a', 'x'), ('a', 'y'), ('b', 'z');
 // deletion writes; an insertion that a block of a trigger rolled back; a
 // constraint trigger deferred to the commit; triggers of tables that SET
 // NULL and SET DEFAULT change; and a trigger that inserts into another
-// partition of a tree that the deletions reach. A table whose counts go back,
-// as after a TRUNCATE, stops the apply too. A table that the deletions do not
-// reach may gain rows, the inserts of the apply come before its first
-// deletion, a row that SET NULL moves to another partition is one insertion
-// that the plan explains, and a table of allow_unplanned_changes may gain
-// rows, which the apply returns. Every error is compared whole, so that the
-// advice to name a table shows only where naming it helps, and the cases
-// where it does not, with the table named, show that the apply still stops.
+// partition of a tree that the deletions reach. A table that they reach
+// whose counts go back, as after a TRUNCATE that hides a row put back, and a
+// materialized view of allow_unplanned_changes that a refresh sets back stop
+// the apply too, and so does a table that they reach and that a trigger
+// drops. A table that the deletions do not reach may gain rows, and be
+// emptied or dropped after it was written, the inserts of the apply come
+// before its first deletion, a row that SET NULL moves to another partition
+// is one insertion that the plan explains, and a table of
+// allow_unplanned_changes may gain rows, which the apply returns. Every error
+// is compared whole, so that the advice to name a table shows only where
+// naming it helps, and the cases where it does not, with the table named,
+// show that the apply still stops.
 func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -73,6 +77,37 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 			naming := func(table string) string {
 				return ", or, if it inserts rows into table " + table + " on purpose, name the table in allow_unplanned_changes of {settings}"
 			}
+			// wentBack is the error of a table whose counts went back.
+			wentBack := func(table string) string {
+				return "after its first deletion, the database counted fewer deletions, updates, or insertions in table " + table + " for the transaction than before it, " +
+					"which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: " +
+					"find the trigger, the rule, or the constraint trigger that empties table " + table + ", on that table or on another, and change it"
+			}
+			// welcome inserts orders when a plan is inserted, before the first
+			// deletion, so that the orders have counts then.
+			welcome := `CREATE FUNCTION app.welcome() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN INSERT INTO app.orders SELECT 100 + g, NEW.code, 'welcome' FROM pg_catalog.generate_series(1, 10) AS g; RETURN NEW; END $$;
+				CREATE TRIGGER welcome AFTER INSERT ON app.plans FOR EACH ROW EXECUTE FUNCTION app.welcome();`
+			// planList is a materialized view of the plans, which refresh
+			// refreshes after every statement that writes the plans.
+			planList := func(refresh string) string {
+				return `CREATE MATERIALIZED VIEW app.plan_list AS SELECT code FROM app.plans;
+					CREATE UNIQUE INDEX ON app.plan_list (code);
+					CREATE FUNCTION app.refresh() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ` + refresh + ` app.plan_list; RETURN NULL; END $$;
+					CREATE TRIGGER refresh AFTER INSERT OR UPDATE OR DELETE ON app.plans FOR EACH STATEMENT EXECUTE FUNCTION app.refresh();`
+			}
+			// logged writes a log when a plan is inserted, before the first
+			// deletion: an insertion and a deletion there.
+			logged := `CREATE TABLE app.log (what text); INSERT INTO app.log VALUES ('old');
+				CREATE FUNCTION app.log_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN INSERT INTO app.log VALUES ('inserted ' || NEW.code); DELETE FROM app.log WHERE what = 'old'; RETURN NEW; END $$;
+				CREATE TRIGGER log_insert AFTER INSERT ON app.plans FOR EACH ROW EXECUTE FUNCTION app.log_insert();`
+			// afterDelete runs body once after the deletion of the plans.
+			afterDelete := func(body string) string {
+				return `CREATE FUNCTION app.after_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ` + body + ` RETURN NULL; END $$;
+					CREATE TRIGGER after_delete AFTER DELETE ON app.plans FOR EACH STATEMENT EXECUTE FUNCTION app.after_delete();`
+			}
+			withPro := map[string]string{"app/plans.csv": "code\nbasic\npro\n"}
 			keepOrder := `CREATE TRIGGER keep_order AFTER DELETE ON app.orders FOR EACH ROW EXECUTE FUNCTION app.keep_order();`
 			shelves := `CREATE TABLE app.shelves (id int, plan_code text REFERENCES app.plans ON DELETE SET NULL) PARTITION BY LIST (plan_code);
 				CREATE TABLE app.shelves_basic PARTITION OF app.shelves FOR VALUES IN ('basic');
@@ -261,19 +296,78 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 					rows:   []string{"app.plans (basic)", `app.orders (1,basic,"")`, "app.audit (1,basic,created)"},
 				},
 				{
-					// The inserts of the apply give the orders counts before the
-					// first deletion, and the TRUNCATE sets them back.
-					name: "a TRUNCATE of a table that the deletions reach",
-					setUp: `CREATE FUNCTION app.welcome() RETURNS trigger LANGUAGE plpgsql AS $$
-						BEGIN INSERT INTO app.orders VALUES (100, NEW.code, 'welcome'); RETURN NEW; END $$;
-						CREATE TRIGGER welcome AFTER INSERT ON app.plans FOR EACH ROW EXECUTE FUNCTION app.welcome();
-						CREATE FUNCTION app.wipe() RETURNS trigger LANGUAGE plpgsql AS $$
-						BEGIN TRUNCATE app.orders; RETURN NULL; END $$;
+					// The trigger of the insert of a plan gives the orders 10
+					// insertions before the first deletion. The TRUNCATE sets
+					// them back, the trigger puts the orders back, the cascade
+					// deletes the order of legacy, and the trigger of issue 70
+					// puts it back: 3 insertions and 1 deletion, which, taken
+					// from the counts of the first deletion, would show no
+					// insertion and let the apply commit with the order back.
+					name: "a TRUNCATE of a table that the deletions reach, which hides a row put back",
+					setUp: welcome + keepOrder + `CREATE FUNCTION app.wipe() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN TRUNCATE app.orders; INSERT INTO app.orders VALUES (1, 'basic'), (2, 'legacy'); RETURN NULL; END $$;
 						CREATE TRIGGER wipe BEFORE DELETE ON app.plans FOR EACH STATEMENT EXECUTE FUNCTION app.wipe();`,
-					files: map[string]string{"app/plans.csv": "code\nbasic\npro\n"},
-					wantErr: "after its first deletion, the database counted fewer deletions, updates, or insertions in table app.orders for the transaction than before it, " +
-						"which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: " +
-						"find the trigger, the rule, or the constraint trigger that empties table app.orders, on that table or on another, and change it",
+					files:   withPro,
+					wantErr: wentBack("app.orders"),
+				},
+				{
+					// The deletions do not reach the log, whose counts the
+					// TRUNCATE sets back from an insertion and a deletion: out of
+					// sight, as a TRUNCATE without them is, and its counts are
+					// taken from zero, which the insertion after it leaves above.
+					name:   "a TRUNCATE of a table that the deletions do not reach, after it was written",
+					setUp:  logged + afterDelete("TRUNCATE app.log; INSERT INTO app.log VALUES ('emptied');"),
+					files:  withPro,
+					tables: []string{"app.log"},
+					rows:   []string{"app.plans (basic)", "app.plans (pro)", `app.orders (1,basic,"")`, "app.log (emptied)"},
+				},
+				{
+					name:  "a table that the deletions do not reach, which a trigger drops after it was written",
+					setUp: logged + afterDelete("DROP TABLE app.log;"),
+					files: withPro,
+					rows:  []string{"app.plans (basic)", "app.plans (pro)", `app.orders (1,basic,"")`},
+				},
+				{
+					// The comparison of the schema finds the table gone in the
+					// transaction, and says so rather than name its foreign key
+					// as added by another session.
+					name:  "a table that the deletions reach, which a trigger drops",
+					setUp: afterDelete("DROP TABLE app.orders;"),
+					wantErr: "table app.orders, whose schema decides what the deletions do, is gone from the transaction of the apply: " +
+						"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so nothing was written: " +
+						"find the trigger, the rule, or the constraint trigger that drops table app.orders, on that table or on another, and change it",
+				},
+				{
+					// A REFRESH MATERIALIZED VIEW without CONCURRENTLY sets the
+					// counts of the view back: the deletions do not reach it.
+					name:   "a materialized view that a trigger refreshes",
+					setUp:  planList("REFRESH MATERIALIZED VIEW"),
+					files:  withPro,
+					tables: []string{"app.plan_list"},
+					rows:   []string{"app.plans (basic)", "app.plans (pro)", `app.orders (1,basic,"")`, "app.plan_list (basic)", "app.plan_list (pro)"},
+				},
+				{
+					// The setting asks for the counts of the view, which the
+					// refresh sets back.
+					name:      "a materialized view that a trigger refreshes, which the setting names",
+					setUp:     planList("REFRESH MATERIALIZED VIEW"),
+					files:     withPro,
+					unplanned: []string{"app.plan_list"},
+					tables:    []string{"app.plan_list"},
+					wantErr: "after its first deletion, the database counted fewer deletions, updates, or insertions in materialized view app.plan_list for the transaction than before it, " +
+						"which a REFRESH MATERIALIZED VIEW without CONCURRENTLY in the transaction does, so the apply cannot return what the transaction did there, " +
+						"as allow_unplanned_changes of {settings} asks by naming the view, and nothing was written: take the view out of allow_unplanned_changes, " +
+						"which a refresh without CONCURRENTLY does not need, since the deletions do not reach a view and the database counts only insertions for such a refresh, " +
+						"or refresh the view with CONCURRENTLY, whose counts the apply reads",
+				},
+				{
+					name:      "a materialized view that a trigger refreshes with CONCURRENTLY, which the setting names",
+					setUp:     planList("REFRESH MATERIALIZED VIEW CONCURRENTLY"),
+					files:     withPro,
+					unplanned: []string{"app.plan_list"},
+					tables:    []string{"app.plan_list"},
+					want:      []apply.Unplanned{{Table: tn("app", "plan_list"), Deleted: 1}},
+					rows:      []string{"app.plans (basic)", "app.plans (pro)", `app.orders (1,basic,"")`, "app.plan_list (basic)", "app.plan_list (pro)"},
 				},
 				{
 					// A log of the deletions, in a table that they do not reach,

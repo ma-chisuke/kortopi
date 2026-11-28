@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
@@ -36,10 +37,12 @@ func (w written) since(before written) written {
 
 // relationCount is what the transaction wrote in one relation, with top,
 // the partitioned table at the top of the tree of the relation, or the
-// relation itself.
+// relation itself, its name, and whether it is a materialized view.
 type relationCount struct {
 	written
-	top uint32
+	top  uint32
+	name declaration.TableName
+	view bool
 }
 
 // relationCounts holds the counts of relations by their OIDs.
@@ -63,12 +66,14 @@ func (c relationCounts) byTop() map[uint32]written {
 // writtenRows returns the rows that the transaction deleted, updated, and
 // inserted so far in each relation that is not temporary, by relation, so
 // that a partition has its own counts, each with the partitioned table at
-// the top of its tree. A relation of no count is left out.
+// the top of its tree, its name, and its kind. A relation of no count is
+// left out.
 func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
 	rows, err := s.tx.Query(ctx, `SELECT t.relid, COALESCE(pg_catalog.pg_partition_root(t.relid)::pg_catalog.oid, t.relid),
-			t.n_tup_del, t.n_tup_upd, t.n_tup_ins
+			t.n_tup_del, t.n_tup_upd, t.n_tup_ins, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, c.relkind = 'm'
 		FROM pg_catalog.pg_stat_xact_user_tables AS t
 		JOIN pg_catalog.pg_class AS c ON c.oid = t.relid
+		JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
 		WHERE c.relpersistence <> 't' AND (t.n_tup_del > 0 OR t.n_tup_upd > 0 OR t.n_tup_ins > 0)`)
 	if err != nil {
 		return nil, fmt.Errorf("read the rows that the transaction deleted, updated, and inserted: %w", err)
@@ -78,7 +83,7 @@ func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
 	for rows.Next() {
 		var oid uint32
 		var r relationCount
-		if err := rows.Scan(&oid, &r.top, &r.deleted, &r.updated, &r.inserted); err != nil {
+		if err := rows.Scan(&oid, &r.top, &r.deleted, &r.updated, &r.inserted, &r.name.Schema, &r.name.Name, &r.view); err != nil {
 			return nil, fmt.Errorf("read the rows that the transaction deleted, updated, and inserted: %w", err)
 		}
 		out[oid] = r
@@ -111,9 +116,10 @@ func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
 //     changed row that moves to another partition counts as one deletion
 //     and one insertion instead of an update. A table with rows to delete,
 //     or whose rows Effects counted as deleted or changed, gained no
-//     insertion but those of such moves, and no relation has fewer counts
-//     than at the first deletion, as a TRUNCATE in the transaction leaves it
-//     (ADR-0053).
+//     insertion but those of such moves, and no relation of a tree that the
+//     deletions reach, or of a table of allow_unplanned_changes, has fewer
+//     counts than at the first deletion, as a TRUNCATE in the transaction
+//     leaves it, or a REFRESH MATERIALIZED VIEW without CONCURRENTLY (ADR-0053).
 //
 // The first finds a foreign key, a partition, a trigger, or a rule that
 // another session added, removed, or changed after the snapshot, which a
@@ -341,10 +347,6 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkCountsGoOn(ctx, nowRel); err != nil {
-		return nil, err
-	}
-	now, before := nowRel.byTop(), s.writtenBefore.byTop()
 	// expected holds the rows that the deletions delete and change in each
 	// table, by the partitioned table at the top of each relation.
 	expected := make(map[uint32]written)
@@ -376,6 +378,18 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 		w.deleted += int64(lt.deletes)
 		expected[lt.top] = w
 	}
+	// The counts must not go back in a tree that the deletions reach, whose
+	// rows they delete or change, nor in a table of tops, whose counts the
+	// apply returns (ADR-0053).
+	guarded := func(top uint32) bool {
+		_, named := tops[top]
+		return named || expected[top].deleted > 0 || expected[top].updated > 0
+	}
+	beforeRel, err := s.checkCountsGoOn(ctx, nowRel, guarded)
+	if err != nil {
+		return nil, err
+	}
+	now, before := nowRel.byTop(), beforeRel.byTop()
 
 	oids := make([]uint32, 0, len(now)+len(expected))
 	for oid := range now {
@@ -554,31 +568,58 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 	return beyond, nil
 }
 
-// checkCountsGoOn returns an error when a count of a relation of now, the
-// counts of the transaction by relation, is below what it was at the first
-// deletion: a TRUNCATE of the relation in the transaction sets its counts
-// back, so its deletions, updates, and insertions since then no longer show
-// in them, and the check after the deletions cannot tell what the deletions
-// did there. No table may change below its counts, also one of
-// allow_unplanned_changes (ADR-0053).
-func (s *Session) checkCountsGoOn(ctx context.Context, now relationCounts) error {
+// checkCountsGoOn returns the counts of the first deletion that the counts
+// of now, by relation, are taken from. A TRUNCATE of a relation in the
+// transaction sets its counts back, and so does a REFRESH MATERIALIZED VIEW
+// without CONCURRENTLY of a view, so its deletions, updates, and insertions
+// since the first deletion no longer show in them. Where guarded holds for
+// the partitioned table at the top of the relation, in a tree that the
+// deletions reach or a table of allow_unplanned_changes, the check after the
+// deletions cannot then tell what the deletions did, nor the apply count what
+// they did beyond the plan, so a count below that of the first deletion is an
+// error (ADR-0053). Any other relation is out of sight of the counts there,
+// as ADR-0039 has it for a TRUNCATE: its counts are taken from zero, the
+// counts since it went back, and a relation that the transaction dropped is
+// left out.
+func (s *Session) checkCountsGoOn(ctx context.Context, now relationCounts, guarded func(top uint32) bool) (relationCounts, error) {
+	before := make(relationCounts, len(s.writtenBefore))
 	for _, rel := range slices.Sorted(maps.Keys(s.writtenBefore)) {
-		b, n := s.writtenBefore[rel], now[rel]
-		if n.deleted >= b.deleted && n.updated >= b.updated && n.inserted >= b.inserted {
+		b := s.writtenBefore[rel]
+		n, counted := now[rel]
+		switch {
+		case n.deleted >= b.deleted && n.updated >= b.updated && n.inserted >= b.inserted:
+			before[rel] = b
+			continue
+		case !guarded(b.top):
 			continue
 		}
-		name, err := s.relationName(ctx, rel)
-		if err != nil {
-			return err
+		if !counted {
+			// A relation of no counts may be gone: the comparison of the
+			// schema names a dropped table of the walk first, and this, a
+			// partition of such a table.
+			if _, err := s.relationName(ctx, rel); errors.Is(err, pgx.ErrNoRows) {
+				return nil, droppedError(b.name)
+			} else if err != nil {
+				return nil, err
+			}
 		}
-		return fmt.Errorf("after its first deletion, the database counted fewer deletions, updates, or insertions in table %s for the transaction than before it, "+
+		if b.view {
+			settingsFile := filepath.Join(s.dir, config.FileName)
+			return nil, fmt.Errorf("after its first deletion, the database counted fewer deletions, updates, or insertions in materialized view %s for the transaction than before it, "+
+				"which a REFRESH MATERIALIZED VIEW without CONCURRENTLY in the transaction does, so the apply cannot return what the transaction did there, "+
+				"as %s of %s asks by naming the view, and nothing was written: take the view out of %s, which a refresh without CONCURRENTLY does not need, "+
+				"since the deletions do not reach a view and the database counts only insertions for such a refresh, "+
+				"or refresh the view with CONCURRENTLY, whose counts the apply reads", b.name, config.UnplannedKey, settingsFile, config.UnplannedKey)
+		}
+		return nil, fmt.Errorf("after its first deletion, the database counted fewer deletions, updates, or insertions in table %s for the transaction than before it, "+
 			"which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: "+
-			"find the trigger, the rule, or the constraint trigger that empties table %s, on that table or on another, and change it", name, name)
+			"find the trigger, the rule, or the constraint trigger that empties table %s, on that table or on another, and change it", b.name, b.name)
 	}
-	return nil
+	return before, nil
 }
 
-// relationName returns the name of the relation oid.
+// relationName returns the name of the relation oid, and pgx.ErrNoRows,
+// wrapped, when the transaction no longer sees it.
 func (s *Session) relationName(ctx context.Context, oid uint32) (declaration.TableName, error) {
 	var name declaration.TableName
 	if err := s.tx.QueryRow(ctx, `SELECT n.nspname::pg_catalog.text, c.relname::pg_catalog.text
