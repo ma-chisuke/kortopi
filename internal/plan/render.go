@@ -8,6 +8,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
@@ -340,15 +342,44 @@ func FormatTable(n declaration.TableName) string {
 	return FormatName(n.Schema) + "." + FormatName(n.Name)
 }
 
-// formatValue returns a value as a plan prints it.
+// formatValue returns a value as a plan prints it. A value that is not in
+// Unicode normalization form NFC, such as カ followed by the combining mark
+// U+3099, prints as one character in a terminal, the same as the value in
+// NFC, ガ, although the two differ: it prints in double quotes, with each
+// character that combines with the one before it as an escape, so that the
+// difference shows.
 func formatValue(v Value) string {
-	if v.Null {
+	switch {
+	case v.Null:
 		return "NULL"
-	}
-	if v.Text == "" || v.Text == "NULL" || needsQuotes(v.Text, " =\"'") {
+	case utf8.ValidString(v.Text) && !norm.NFC.IsNormalString(v.Text):
+		return quoteCombining(v.Text)
+	case v.Text == "" || v.Text == "NULL" || needsQuotes(v.Text, " =\"'"):
 		return strconv.Quote(v.Text)
 	}
 	return v.Text
+}
+
+// quoteCombining returns s in double quotes, as strconv.Quote does, but for
+// each character that combines in NFC with the one before it, which it
+// writes as an escape, \u and four hexadecimal digits, or \U and eight.
+func quoteCombining(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		if !norm.NFC.PropertiesString(string(r)).BoundaryBefore() {
+			if r > 0xFFFF {
+				fmt.Fprintf(&b, `\U%08x`, r)
+			} else {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			}
+			continue
+		}
+		q := strconv.Quote(string(r))
+		b.WriteString(q[1 : len(q)-1])
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 // FormatName returns the name of a schema, a table, or a column as a plan
