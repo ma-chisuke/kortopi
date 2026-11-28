@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -32,25 +33,40 @@ type LoadError struct {
 	context string
 	// hint is a hint of kortopi's own.
 	hint string
-	// table is the table that the load was for, when the error is not one of
-	// a row of the file (notOfARow), and the error names it in the place of
-	// the line and the column.
+	// table is the table that the load was for, when the error is one that
+	// no value of a row causes (ofTheSession), and the error names it in the
+	// place of the line and the column.
 	table declaration.TableName
 }
 
-// notOfARow reports whether err is an error that no row of the file causes:
-// a lack of resources, such as a full disk, an end of the statement by a
-// timeout, a cancel, or an administrator, an error of the system or of the
-// connection, a conflict with another transaction, an object in the wrong
-// state, such as a lock that is not available, or an internal error, by the
-// class of its SQLSTATE. COPY names the line that it had reached when such an
-// error came, which is not the cause.
-func notOfARow(err *pgconn.PgError) bool {
-	switch err.Code[:min(len(err.Code), 2)] {
-	case "08", "40", "53", "55", "57", "58", "XX":
-		return true
-	}
-	return false
+// sessionClasses are the classes of SQLSTATE of the errors that no value of
+// a row causes, but the session, the server, or another session: a
+// connection (08), the state of the transaction, such as its end by
+// transaction_timeout from PostgreSQL 17 (25), the authorization (28), a
+// serialization failure or a deadlock (40), insufficient resources, such as
+// a full disk or memory (53), an object in the wrong state, such as a lock
+// that lock_timeout ended the wait for (55), a statement that
+// statement_timeout, another session, or a shutdown ended (57), an error of
+// the system, such as one of input or output (58), a snapshot too old, in
+// PostgreSQL 15 and 16 (72), the configuration file (F0), and a foreign data
+// wrapper (HV).
+//
+// A value can cause an error of any other class: the input function of a
+// type gives a data exception (22), a domain a constraint violation (23), a
+// value too long for a tsvector or an array of too many dimensions a limit
+// of the program (54), and the input function of a type of an extension an
+// internal error (XX) for a value that it refuses; a function that the
+// constraint of a domain calls can raise any error, such as one of PL/pgSQL
+// (P0). The load of a file and the check of the values of on_insert both
+// tell the errors apart by these classes; on_insert adds a missing privilege
+// (refusesValue).
+var sessionClasses = []string{"08", "25", "28", "40", "53", "55", "57", "58", "72", "F0", "HV"}
+
+// ofTheSession reports whether no value of a row causes err, by the class of
+// its SQLSTATE (sessionClasses). COPY names the line that it had reached
+// when such an error came, which is not the cause.
+func ofTheSession(err *pgconn.PgError) bool {
+	return slices.Contains(sessionClasses, err.Code[:min(len(err.Code), 2)])
 }
 
 // Error returns the file and the line, then the message of PostgreSQL with
@@ -119,7 +135,7 @@ func (s *Session) csvError(table declaration.Table, err error) error {
 	}
 	e.context = strings.Join(context, "; ")
 	e.hint = fieldCountHint(pgErr, len(table.Columns))
-	if notOfARow(pgErr) {
+	if ofTheSession(pgErr) {
 		e.Line, e.Column, e.table = 0, "", table.Name
 	}
 	return e
@@ -164,7 +180,7 @@ func sqlError(file string, ins declaration.Insert, temp string, err error) error
 	switch {
 	case pgErr.Code == undefinedObject:
 		e.hint = missingTypeHint
-	case notOfARow(pgErr):
+	case ofTheSession(pgErr):
 		e.Line, e.table = 0, ins.Table
 	}
 	return e
