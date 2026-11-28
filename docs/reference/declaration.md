@@ -128,7 +128,9 @@ kortopi: data/facility/room_types.csv:3: column "capacity": invalid input syntax
 ```
 
 The line is the line of the file on which the row ends, also after a quoted value that holds a line break.
-COPY counts the lines otherwise in a file of CRLF whose quoted value holds an LF alone, so kortopi reads the file again to name the line of the file; when the size or the time of modification of the file changed since the load, it names the line that COPY counted.
+COPY counts the lines otherwise in a file of CRLF whose quoted value holds an LF alone, so kortopi reads the file again to name the line of the file, where LF, CRLF, and a CR alone each end a line, as for the line `\.` before PostgreSQL 18.
+A quoted value that the file does not close ends at the last line of the file.
+When kortopi cannot tell the line of the file, as when the size or the time of modification of the file changed since the load, it names the line that COPY counted, and says so: `data/facility/room_types.csv:3: (the line as COPY counts the lines) column "capacity": ...`.
 A value that an enum does not have gets a hint, because the schema change of the pull request may add it:
 
 ```text
@@ -532,7 +534,7 @@ The check covers every depth of partitioning: a partition of a partition and the
 ### A key that cannot match rows
 
 ```text
-kortopi: table facility.room_types has no key that can match rows: the unique key ("code") cannot, because its index uses another collation than column "code": give the table a primary key or a unique key whose index uses the collation of each column and its default operator class, and name it with key in [tables."facility.room_types"] of data/kortopi.toml if it is a unique key
+kortopi: table facility.room_types has no key that can match rows: the unique key ("code") cannot, because its index uses another collation than column "code": give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class, and name it with key in [tables."facility.room_types"] of data/kortopi.toml if it is a unique key
 kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code": name the columns of one of its keys, ("id")
 ```
 
@@ -546,7 +548,7 @@ kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key
 kortopi: data/kortopi.toml: key ("code") of table facility.rooms is neither the primary key nor a unique key of the table, so a match could be ambiguous, and the unique index "rooms_lower_code" on (lower(code)) cannot match rows, because it holds an expression, where a match key holds columns alone: name the columns of one of its keys, ("id")
 ```
 
-Without a primary key or another key that can match rows, the advice lists all that a unique key needs: a `UNIQUE` constraint that is not `DEFERRABLE`, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class.
+Without a primary key or another key that can match rows, the advice lists all that a unique key needs: columns that are `NOT NULL`, and a `UNIQUE` constraint that is not `DEFERRABLE`, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class.
 
 ### A table with a rule
 

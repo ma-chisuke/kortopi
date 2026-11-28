@@ -128,7 +128,9 @@ kortopi: data/facility/room_types.csv:3: column "capacity": invalid input syntax
 ```
 
 行の番号は、その行が終わるファイルの行であり、改行を含む引用符付きの値のあとでもずれない。
-CRLF のファイルで引用符付きの値が LF だけを含むと、COPY は行を違うように数える。そこで kortopi は、ファイルの行を挙げるためにファイルを読み直す。読み込みのあとでファイルの大きさか更新時刻が変わっていれば、COPY が数えた行を挙げる。
+CRLF のファイルで引用符付きの値が LF だけを含むと、COPY は行を違うように数える。そこで kortopi は、ファイルの行を挙げるためにファイルを読み直す。そこでは LF・CRLF・CR だけのそれぞれが行を終える。PostgreSQL 18 より前の行 `\.` でも同じである。
+ファイルが閉じない引用符付きの値は、ファイルの最後の行で終わる。
+ファイルの行が分からないときは、COPY が数えた行を挙げ、そう伝える。読み込みのあとでファイルの大きさか更新時刻が変わったときなどである。`data/facility/room_types.csv:3: (the line as COPY counts the lines) column "capacity": ...` となる。
 列挙型にない値にはヒントが付く。プルリクエストのスキーマの変更が、その値を足すかもしれないからである。
 
 ```text
@@ -534,7 +536,7 @@ kortopi: table facility.events_2026 is a partition of table facility.events, and
 ### 行を照合できないキー
 
 ```text
-kortopi: table facility.room_types has no key that can match rows: the unique key ("code") cannot, because its index uses another collation than column "code": give the table a primary key or a unique key whose index uses the collation of each column and its default operator class, and name it with key in [tables."facility.room_types"] of data/kortopi.toml if it is a unique key
+kortopi: table facility.room_types has no key that can match rows: the unique key ("code") cannot, because its index uses another collation than column "code": give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class, and name it with key in [tables."facility.room_types"] of data/kortopi.toml if it is a unique key
 kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code": name the columns of one of its keys, ("id")
 ```
 
@@ -548,7 +550,7 @@ kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key
 kortopi: data/kortopi.toml: key ("code") of table facility.rooms is neither the primary key nor a unique key of the table, so a match could be ambiguous, and the unique index "rooms_lower_code" on (lower(code)) cannot match rows, because it holds an expression, where a match key holds columns alone: name the columns of one of its keys, ("id")
 ```
 
-主キーも、行を照合できるほかのキーもないときは、助言は一意キーに要ることをすべて挙げる。それは、`DEFERRABLE` でない `UNIQUE` 制約か、有効で部分的でなく式を持たない一意インデックスであることと、そのインデックスが各列の照合順序とその型の既定の演算子クラスを使うことである。
+主キーも、行を照合できるほかのキーもないときは、助言は一意キーに要ることをすべて挙げる。それは、列が `NOT NULL` であること、`DEFERRABLE` でない `UNIQUE` 制約か、有効で部分的でなく式を持たない一意インデックスであること、そしてそのインデックスが各列の照合順序とその型の既定の演算子クラスを使うことである。
 
 ### ルールを持つテーブル
 
@@ -641,4 +643,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:30729e0d1be2130215b250c2378976366448cd5f3a2ceb7705153aa4d5d50a6f -->
+<!-- i18n-source: declaration.md sha256:f66fd4b5324fbbd02958b96f4db7e92c984dc0c3f5be57ec59db2ea3b4416002 -->
