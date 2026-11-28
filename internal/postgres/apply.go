@@ -74,15 +74,20 @@ var errNotApply = errors.New("the session is for a plan, which writes nothing: o
 // the tree that it keeps apart: when, at the partitioned table where the
 // trees of the two partitions part, the lowest above both, the key maps each
 // column of the partition key to itself, a row and the row that it
-// references have equal values there, and PostgreSQL routes them to the same
-// partition below that table. So the pair is left out, as in a table of each
-// tenant whose key holds the tenant. It is kept where that is not certain: a
-// partition key that is an expression, a column of it that the key does not
-// map to itself, a collation of the partition key that differs from that of
-// the column, on either side, and an equality of the key that is not the
-// equality of the operator family of the partition key, by which PostgreSQL
-// routes the rows, of B-tree for a partition by list or range, or of hash
-// (ADR-0054).
+// references have equal values there, by the equality of the key. Where that
+// equality is the one by which PostgreSQL routes the rows, it routes them to
+// the same partition below that table, so the pair is left out, as in a table
+// of each tenant whose key holds the tenant. That holds for the default
+// operator class of the type, B-tree for a partition by list or range and
+// hash for a partition by hash, whose comparison or hash agrees with its
+// equality, under a deterministic collation. It is kept where that is not
+// certain: a partition key that is an expression, a column of it that the
+// key does not map to itself, a collation of the partition key that differs
+// from that of the column, on either side, or that is not deterministic, an
+// operator class that is not the default one, whose comparison can differ
+// from the equality of its family, as text_pattern_ops compares bytes where
+// = compares by the collation, and an equality of the key that is not that of
+// the operator family of the partition key (ADR-0054).
 //
 // A key NOT ENFORCED, of PostgreSQL 18 and later, has no triggers, so
 // PostgreSQL neither checks it nor runs its action: it comes marked
@@ -142,11 +147,13 @@ func (s *Session) ForeignKeys(ctx context.Context, names []declaration.TableName
 						SELECT FROM ROWS FROM (pg_catalog.unnest(pt.partattrs::pg_catalog.int2[]), pg_catalog.unnest(pt.partcollation::pg_catalog.oid[]),
 								pg_catalog.unnest(pt.partclass::pg_catalog.oid[])) AS k(attnum, coll, opclass)
 						LEFT JOIN pg_catalog.pg_attribute AS pa ON pa.attrelid = pt.partrelid AND pa.attnum = k.attnum
-						WHERE pa.attname IS NULL OR pa.attcollation <> k.coll OR NOT EXISTS (
+						LEFT JOIN pg_catalog.pg_opclass AS oc ON oc.oid = k.opclass
+						LEFT JOIN pg_catalog.pg_collation AS kc ON kc.oid = k.coll
+						WHERE pa.attname IS NULL OR pa.attcollation <> k.coll OR NOT COALESCE(oc.opcdefault, false)
+							OR NOT COALESCE(kc.collisdeterministic, true) OR NOT EXISTS (
 							SELECT FROM ROWS FROM (pg_catalog.unnest(co.conkey), pg_catalog.unnest(co.confkey), pg_catalog.unnest(co.conpfeqop)) AS m(fk, pk, eqop)
 							JOIN pg_catalog.pg_attribute AS fa ON fa.attrelid = co.conrelid AND fa.attnum = m.fk
 							JOIN pg_catalog.pg_attribute AS ra ON ra.attrelid = co.confrelid AND ra.attnum = m.pk
-							JOIN pg_catalog.pg_opclass AS oc ON oc.oid = k.opclass
 							JOIN pg_catalog.pg_am AS am ON am.oid = oc.opcmethod
 							JOIN pg_catalog.pg_amop AS ao ON ao.amopfamily = oc.opcfamily AND ao.amopopr = m.eqop
 								AND ao.amopstrategy = CASE am.amname WHEN 'btree' THEN 3 WHEN 'hash' THEN 1 END

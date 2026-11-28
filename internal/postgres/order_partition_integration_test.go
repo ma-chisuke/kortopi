@@ -191,27 +191,50 @@ func TestForeignKeysThroughPartitions(t *testing.T) {
 	}
 }
 
+// crossSchema is a tree whose partitions, by a column of a collation that
+// holds 'A' and 'a' equal, take 'A' and 'a' apart by text_pattern_ops, which
+// compares bytes: a row of p_a_upper references a row of p_b_lower through
+// up_to_low, with the equality of the collation. The order must write
+// p_b_lower first.
+const crossSchema = `
+CREATE SCHEMA app;
+CREATE COLLATION app.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE TABLE app.p (tenant text COLLATE app.ci, id integer, parent_id integer) PARTITION BY LIST (tenant text_pattern_ops);
+CREATE TABLE app.p_a_upper PARTITION OF app.p FOR VALUES IN ('A');
+CREATE TABLE app.p_b_lower PARTITION OF app.p FOR VALUES IN ('a');
+ALTER TABLE app.p_b_lower ADD PRIMARY KEY (tenant, id);
+ALTER TABLE app.p_a_upper ADD PRIMARY KEY (tenant, id);
+ALTER TABLE app.p_a_upper ADD CONSTRAINT up_to_low FOREIGN KEY (tenant, parent_id) REFERENCES app.p_b_lower (tenant, id);
+`
+
 // A key of a tree of partitions to itself leaves out the pairs of declared
 // partitions that it keeps apart, where the trees of the two partitions part
 // at a partitioned table whose partition key the key maps to itself, with
-// the collation and the equality of the partition key: a list, a hash, and a
-// default partition, and a level below them by other columns. It keeps the
-// pair, on either side, for a key that maps another column to a column of the
-// partition key or that column to another, a partition key that is an
-// expression, a collation of the
-// partition key that differs from that of the column, and a partition key
-// whose operator family lacks the equality of the key (ADR-0054). The last
-// three need a key between partitions that have unique keys of their own:
-// PostgreSQL refuses a unique key on a partitioned table with any of them.
+// the collation and the equality of the partition key, by the default
+// operator class and a deterministic collation: a list, a hash, and a default
+// partition, and a level below them by other columns. It keeps the pair, on
+// either side, for a key that maps another column to a column of the
+// partition key or that column to another; a partition key
+// that is an expression; a collation of the partition key that differs from
+// that of the column, or that is not deterministic; an operator class that is
+// not the default one, text_pattern_ops and bpchar_pattern_ops, whose
+// comparison of bytes takes apart values that the equality of a collation
+// holds equal; and an equality of the key that its operator family lacks
+// (ADR-0054). The expression, the other collation, and the equality that the
+// family lacks need a key between partitions that have unique keys of their
+// own: PostgreSQL refuses a unique key on a partitioned table with any of
+// them.
 func TestForeignKeysOfATreeToItself(t *testing.T) {
 	tn := func(s string) declaration.TableName {
 		schema, name, _ := strings.Cut(s, ".")
 		return declaration.TableName{Schema: schema, Name: name}
 	}
 	// between is a key of a partition b of a tree to a partition a, each with
-	// a unique key of its own, under a partitioned table app.p by key.
+	// a unique key of its own, under a partitioned table app.p by key, with a
+	// collation app.ci that holds 'a' and 'A' equal.
 	between := func(column, key string) string {
 		return `CREATE SCHEMA app;
+			CREATE COLLATION app.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
 			CREATE TABLE app.p (tenant ` + column + `, id integer, parent_id integer) PARTITION BY LIST (` + key + `);
 			CREATE TABLE app.p_a PARTITION OF app.p FOR VALUES IN (` + "'a'" + `);
 			CREATE TABLE app.p_b PARTITION OF app.p FOR VALUES IN (` + "'b'" + `);
@@ -302,15 +325,43 @@ func TestForeignKeysOfATreeToItself(t *testing.T) {
 					want:   toA,
 				},
 				{
-					// The equality of the key is the = of the records, which the
-					// family of record_image_ops lacks: it compares by *=.
+					// The equality of the key is the *= of the unique index of
+					// record_image_ops, which the family of the default class of
+					// the records lacks: it compares by =.
 					name: "a partition key whose operator family lacks the equality of the key",
 					schema: `CREATE SCHEMA app; CREATE TYPE app.pair AS (a integer, b integer);
-						CREATE TABLE app.p (tenant app.pair, id integer, parent_id integer) PARTITION BY LIST (tenant record_image_ops);
+						CREATE TABLE app.p (tenant app.pair, id integer, parent_id integer) PARTITION BY LIST (tenant);
 						CREATE TABLE app.p_a PARTITION OF app.p FOR VALUES IN ('(1,1)');
 						CREATE TABLE app.p_b PARTITION OF app.p FOR VALUES IN ('(1,2)');
-						ALTER TABLE app.p_a ADD UNIQUE (tenant, id);
+						CREATE UNIQUE INDEX ON app.p_a (tenant record_image_ops, id);
 						ALTER TABLE app.p_b ADD CONSTRAINT b_to_a FOREIGN KEY (tenant, parent_id) REFERENCES app.p_a (tenant, id);`,
+					tables: []string{"app.p_a", "app.p_b"},
+					want:   toA,
+				},
+				{
+					// The class is safe here, but not the default one, which alone
+					// the rule trusts.
+					name:   "a partition key of an operator class that is not the default one",
+					schema: between("text", "tenant text_pattern_ops"),
+					tables: []string{"app.p_a", "app.p_b"},
+					want:   toA,
+				},
+				{
+					name:   "a partition key of the default operator class under a collation that is not deterministic",
+					schema: between("text COLLATE app.ci", "tenant"),
+					tables: []string{"app.p_a", "app.p_b"},
+					want:   toA,
+				},
+				{
+					// The rows of the two partitions do reference each other.
+					name:   "a partition key of text_pattern_ops under a collation that is not deterministic",
+					schema: crossSchema,
+					tables: []string{"app.p_a_upper", "app.p_b_lower"},
+					want:   []apply.ForeignKey{{Name: "up_to_low", Table: tn("app.p_a_upper"), References: tn("app.p_b_lower")}},
+				},
+				{
+					name:   "a partition key of bpchar_pattern_ops under a collation that is not deterministic",
+					schema: between("character(1) COLLATE app.ci", "tenant bpchar_pattern_ops"),
 					tables: []string{"app.p_a", "app.p_b"},
 					want:   toA,
 				},
@@ -515,6 +566,19 @@ func TestApplyOrderOfDeclaredPartitions(t *testing.T) {
 					first: `INSERT INTO "app"."nodes_2"`, then: `INSERT INTO "app"."nodes_3"`,
 				})
 			}
+			// The key does not keep the partitions apart, so its row of 'a'
+			// goes first, against the order of the names.
+			tests = append(tests, applyCase{
+				name:   "partitions that a key of text_pattern_ops under a collation that is not deterministic does not keep apart",
+				schema: crossSchema,
+				files: map[string]string{
+					"app/p_a_upper.csv": "tenant,id,parent_id\nA,2,1\n",
+					"app/p_b_lower.csv": "tenant,id,parent_id\na,1,\n",
+				},
+				rows:     `SELECT 'p ' || string_agg(tableoid::regclass || ':' || tenant || '/' || id || '/' || coalesce(parent_id::text, '-'), ' ' ORDER BY id) FROM app.p`,
+				wantRows: []string{"p app.p_b_lower:a/1/- app.p_a_upper:A/2/1"},
+				first:    `INSERT INTO "app"."p_b_lower"`, then: `INSERT INTO "app"."p_a_upper"`,
+			})
 			if srv.Major >= enforcedSince {
 				tests = append(tests, applyCase{
 					name:   "a cycle through a key of the partitioned table NOT ENFORCED",
