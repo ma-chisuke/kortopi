@@ -66,6 +66,7 @@ ADR-0039 は、apply が出力の伝えない状態を決してコミットし�
 削除が着くテーブル：
 
 - 検査がどのテーブルもそうするように、各リレーションの最上位のパーティションテーブルで数える（ADR-0039）。削除する行を持つテーブルと、たどる処理のステップが `CASCADE` で行を消すか、`SET NULL` か `SET DEFAULT` で行を変えるテーブルである。
+- したがって、そうしたパーティションテーブルのツリー全体を数え、削除が触れないパーティションも含める。宣言したパーティションの削除の記録を、そのツリーの別のパーティションに書くトリガーは apply を止める。設定が最上位のパーティションテーブルを挙げれば止めない。
 - ステップが `NO ACTION` か `RESTRICT` でしか着かないテーブルは含めない。そうした行が残る限り削除は失敗し、計画が消すか変えると示す行はそこにない。
 
 計画が説明する挿入：
@@ -77,13 +78,15 @@ ADR-0039 は、apply が出力の伝えない状態を決してコミットし�
 - それより多い挿入があれば、apply はコミットの前に止まり、何も変えない。
 
   ```text
-  kortopi: after its first deletion, the database counted 1 insertion in table app.orders for the transaction, and the plan counted 0: the deletions delete or change rows of the table, and a trigger or a rule that inserts rows into it when rows of it are deleted or changed, or a constraint trigger deferred to the commit, which the apply runs before this check, inserted rows that the plan does not show, which can put back a row that it shows as deleted, or attempted to in a block that it rolled back, which the count holds too, so nothing was written: check the triggers and the rules of the tables that the deletions reach, and the constraint triggers of the tables that the apply writes, for one that inserts rows into table app.orders, and change it, or, if it inserts rows into table app.orders on purpose, name the table in allow_unplanned_changes of data/kortopi.toml
+  kortopi: after its first deletion, the database counted 1 insertion in table app.orders for the transaction, and the plan counted 0: a trigger, a rule, or a constraint trigger deferred to the commit inserted rows into the table, which the deletions reach, or attempted to in a block that it rolled back, which the count holds too, so nothing was written: find the trigger, the rule, or the constraint trigger that inserts rows into table app.orders, on that table or on another, and change it, or, if it inserts rows into table app.orders on purpose, name the table in allow_unplanned_changes of data/kortopi.toml
   kortopi: nothing was changed
   ```
 
-- エラーは、ADR-0051 が数のエラーに定めた言い方でテーブルと数を挙げ、ありそうな原因を伝え、すべきことを伝える。すべきことは、トリガーを変えるか、挿入が意図したものなら `allow_unplanned_changes` にそのテーブルを挙げることである。
-- テーブルを挙げる助言は、挙げれば apply が通るところでだけ伝える。全体を宣言したモード `sync` のテーブルでは伝えない。
-  そこにトリガーが挿入する行は宣言にない行なので、挙げるかどうかによらず、コミット前の比較がそれで apply を止める（ADR-0042）。名前にドットを含むテーブルについては、ADR-0051 がほかの数でそうするように、代わりに `allow_unplanned_changes` がそれを挙げられないと伝える。
+- エラーは、ADR-0051 が数のエラーに定めた言い方でテーブルと数を挙げ、原因を伝え、すべきことを伝える。すべきことは、トリガー・ルール・制約トリガーを変えるか、挿入が意図したものなら `allow_unplanned_changes` にそのテーブルを挙げることである。
+  挿入するものはどこにでもありうる。そのテーブル、削除が着く別のテーブル（計画が行を削除するテーブルの `AFTER DELETE` のトリガーなど）、削除が着かず、別のトリガーが書くテーブルである。そのため助言は、そのテーブルでもほかのテーブルでも、そのテーブルに挿入するものを探すよう伝える。
+- テーブルを挙げる助言は、挙げれば apply が通るところでだけ伝える。`pg_stat_xact_user_tables` では各パーティションが自分の数を持ち、apply はそれをリレーションごとに読む。
+  そのため、モード `sync` の宣言したテーブル、モード `sync` の宣言したパーティション、その下のパーティションへの挿入を、ツリーのほかのパーティションへの挿入と見分けられる。前者には助言を伝えない。
+  そこにトリガーが挿入する行は宣言にない行なので、挙げるかどうかによらず、コミット前の比較がそれで apply を止める（ADR-0042）。エラーは、挿入するものを変えるようにだけ伝える。名前にドットを含むテーブルについては、ADR-0051 がほかの数でそうするように、代わりに `allow_unplanned_changes` がそれを挙げられないと伝える。
 - テーブルの削除と更新を先に確かめる。それらも計画を超えるときは、今までどおり削除か更新のエラーになる。行が別のパーティションへ動きうるテーブルでは、挿入は今までどおり移動と一緒に確かめ、エラーも移動のエラーのままである。
 
 数：
@@ -91,10 +94,20 @@ ADR-0039 は、apply が出力の伝えない状態を決してコミットし�
 - 数は、トリガーのブロックが試みてからロールバックしたものも含む（ADR-0051）。そのため、この検査は止める側に倒れる。
   `EXCEPTION` を持つブロックでそうしたテーブルへの挿入を試み、それをロールバックするトリガーは、行が戻らなくても apply を止める。エラーは「or attempted to in a block that it rolled back, which the count holds too」でそう伝える。
 - コミットまで遅らせた制約トリガーは検査の前に動く（ADR-0048）ので、その挿入は数える。削除のトリガーのものも、apply の挿入や更新の制約トリガーのものも数える。後者は削除のあとで動くからである。
+- トランザクションの中の `TRUNCATE` は、トランザクションがそのテーブルに書かなかったかのように、テーブルの数を戻す。
+  そのため、検査のときの削除・更新・挿入の数が最初の削除のときより少ないリレーションは、どのテーブルのものでも apply を止める。設定が挙げるテーブルでも同じであり、エラーは次のとおりである。
+
+  ```text
+  kortopi: after its first deletion, the database counted fewer deletions, updates, or insertions in table app.orders for the transaction than before it, which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: find the trigger, the rule, or the constraint trigger that empties table app.orders, on that table or on another, and change it
+  kortopi: nothing was changed
+  ```
+
+- 数が最初の削除のときと同じかそれ以上になり、しかも計画の範囲に収まる `TRUNCATE` は見えない。これは分かっている制限である。
+  削除が着くテーブルを空にしてから、計画が数えるだけの行をそこに挿入して削除するトリガーは通る。最初の削除の前にトランザクションが書かなかったテーブルの数はそのとき0なので、その `TRUNCATE` が数を戻すことはない。
 
 そのままのもの：
 
-- 削除が着かないテーブル。その挿入は読まないので、ほかのテーブルに削除の記録を書くトリガーは今までどおり動く。
+- 削除が着くテーブルのツリーの外にある、削除が着かないテーブル。その挿入は読まないので、そうしたテーブルに削除の記録を書くトリガーは今までどおり動く。
 - `allow_unplanned_changes` のテーブルは、ほかの数と同じくこの決まりから外れる（ADR-0051）。その挿入は今までどおり返され、コミットのあとに行 `Unplanned changes in <table>, by the counts of the database: ...` が伝える。
   削除の `SET NULL` か `SET DEFAULT` が行を別のパーティションへ動かしうる挙げたテーブルは、今までどおり計画に合わせる。
 - `--allow-delete` のない apply が削除する行を残すテーブルの検査（ADR-0042）は、そのままである。これは最初の書き込みから数え、挿入を apply の挿入のものと比べる。実行が残す行に書き込みがすることを守るからである。
@@ -110,28 +123,39 @@ ADR-0039 は、apply が出力の伝えない状態を決してコミットし�
   その結果の「削除のトリガーがモード `sync` の宣言したテーブルに挿入する行は、削除のあとの検査が見ないが、今は apply を止める」。削除が着くテーブルでは削除のあとの検査が止め、`allow_unplanned_changes` がそのテーブルを挙げるときは今もコミット前の比較が止める。
 - ADR-0051 の「テーブルを挙げて手放すもの」の「設定が挙げないテーブルは、ADR-0039 の検査と、そこで見えないとされるものを保つ。そこでも、（略）トリガーが行をもう一度挿入すれば、数えた行が残りうる」。設定が挙げないテーブルでは、行をもう一度挿入するトリガーが、今は apply を止める。
   その「ADR-0039 を細かくする」の「見えないもののうち『削除の間にトリガーやルールが挿入する行』。挙げたテーブルでは、そうした挿入を数えて伝える」。削除が着き、設定が挙げないテーブルでは、それは apply を止める。
-- ADR-0051 の「削除のあとの検査」で、テーブルを挙げる助言は「挙げても通らないところでは伝えない。数が計画を下回るときと、削除が行をパーティションの間で動かしうるテーブルである」。挿入については、モード `sync` の宣言したテーブルでも伝えない。
+- ADR-0051 の「削除のあとの検査」で、テーブルを挙げる助言は「挙げても通らないところでは伝えない。数が計画を下回るときと、削除が行をパーティションの間で動かしうるテーブルである」。挿入については、モード `sync` の宣言したテーブルやパーティションへのものでも伝えない。
+- ADR-0039 の見えないものの1つ「`TRUNCATE` でトリガーがテーブルから空にする行。PostgreSQL はそれを削除した行として数えない。波及が着かないテーブルのものである」。
+  どのテーブルでも、数を最初の削除のときより下に戻す `TRUNCATE` は、今は apply を止める。同じかそれ以上に数を残すものは、どのテーブルでも見えないままである。
 
 ### 結果
 
-- 良い点：トリガーやルールが、出力が削除したと示す行を戻すとき、apply はもうコミットしない。コミット前の比較が読まない、宣言が持たないテーブルでも同じである。
-- 良い点：検査は、すでに読んでいた数を読む。新しい問い合わせも権限もオブジェクトも要らない。
+- 良い点：トリガーやルールが、出力が削除したと示す行を戻すとき、apply はもうコミットしない。コミット前の比較が読まない、宣言が持たないテーブルでも同じである。ただし、削除の間の `TRUNCATE` が、計画に合う数をテーブルに残すときは別である。
+- 良い点：検査は、すでに読んでいた数を、同じ1つの問い合わせでリレーションごとに読む。新しい問い合わせも権限もオブジェクトも要らない。
 - 良い点：削除が着かないテーブルへの削除の記録はそのまま動く。意図して挿入するトリガーを持つチームはそのテーブルを挙げ、データベースがそこで数えた挿入をコミットのあとに読める。
 - 悪い点：これは互換性を壊す変更である。以前はコミットした `--allow-delete` の apply が、データベースが削除の着くテーブルへの挿入を数えたとき、今はコミットの前に止まり、何も変えない。
   - そうしたテーブルの行やほかのテーブルの行が削除されるか変わるとき、そのテーブルに行を挿入するトリガーやルール。削除した行を戻す行、削除した行の代わりの行、`SET NULL` が行を変えるテーブルの履歴の行がこれに当たる；
   - そうしたテーブルに行を挿入する、コミットまで遅らせた制約トリガー。apply の挿入や更新の制約トリガーも、削除のあとで動くので含む；
-  - そうした挿入を、ロールバックするブロックの中で試みるトリガー。
+  - そうした挿入を、ロールバックするブロックの中で試みるトリガー；
+  - 宣言したパーティションの削除の記録を、そのツリーの別のパーティションに書くトリガー；
+  - トランザクションがテーブルに書いたあとで、トランザクションの中でそのテーブルの数を戻す `TRUNCATE`。
 
   既存の利用者がすること：トリガーを変えて削除が着かないテーブルに挿入させる。挿入が意図したものなら、`kortopi.toml` の先頭の `allow_unplanned_changes` にそのテーブルを挙げる（ADR-0051）。すると apply はコミットし、その挿入をコミットのあとに伝える。
-  モード `sync` の宣言したテーブルは宣言にない行を持たないので、挙げても通らない。そうしたトリガーを変えるか、テーブルをモード `upsert` にする。記録のように、削除が着かないテーブルに行を挿入する削除のトリガーには、何も要らない。
+  モード `sync` の宣言したテーブルやパーティションは宣言にない行を持たないので、そこへの挿入については、そのツリーを挙げても通らない。そうしたトリガーを変える。削除の間の `TRUNCATE` はやめる。記録のように、削除が着かないテーブルに行を挿入する削除のトリガーには、何も要らない。
 - 悪い点：数はデータベースの数なので、トリガーのブロックがロールバックした挿入も、行が戻らないのに apply を止める。
 - 悪い点：削除した行を戻す行と、履歴の行のように、トリガーがそのテーブルに挿入するほかの行を、検査は見分けられない。設定がそのテーブルを挙げない限り、どちらも apply を止める。
 - 悪い点：`SET NULL` か `SET DEFAULT` が行を別のパーティションへ動かしうるテーブルでは、挿入と移動を数だけで見分ける。ADR-0039 のとおり、そこで行を削除して別の行を挿入するトリガーは、更新の幅が残るところでは通る。
+- 悪い点：上のとおり、数を最初の削除のときと同じかそれ以上に、計画の範囲で残す `TRUNCATE` は、削除がそのテーブルにしたことを今も隠す。
 
 ### 確認の方法
 
 - `make check-all` での PostgreSQL 15〜18 に対する結合テスト。`internal/postgres` で次を確かめる。
-  - `TestApplyEffectOfInsertionsWhereTheDeletionsReach`。どのエラーも全体で比べる。issue 70 のトリガーを、設定なしとありで確かめる。削除が着かないテーブルへの削除の記録も確かめる。
+  - `TestApplyEffectOfInsertionsWhereTheDeletionsReach`。どのエラーも全体で比べる。issue 70 のトリガーを、設定なしとありで確かめる。
+    計画が行を削除するテーブルの、トリガーと削除した行を使う文単位のトリガー、削除のトリガーが書く記録のテーブルのトリガー、`DO ALSO INSERT` のルールが、カスケードの着くテーブルに挿入する場合を確かめる。
+    削除が着くツリーの別のパーティションに挿入するトリガーを、ツリーを挙げない場合と挙げる場合で確かめる。
+    削除した行をトリガーが戻す、モード `sync` の宣言したパーティションを確かめる。そのエラーは設定を勧めず、ツリーを挙げるとコミット前の比較が止める。
+    別のパーティションに記録を書くトリガーを持つ宣言したパーティションを、ツリーを挙げない場合と挙げる場合で確かめる。
+    `SET NULL` と `SET DEFAULT` が着くテーブルへの削除の記録と、`SET DEFAULT` が変える行を確かめる。テーブルの数を戻す `TRUNCATE` も確かめる。
+    削除が着かないテーブルへの削除の記録も確かめる。
     1回の apply で挿入と削除をする宣言したテーブルと、その挿入のトリガーが削除の着くテーブルに挿入する場合を確かめる。apply の挿入と削除の、コミットまで遅らせた制約トリガーを確かめる。
     ロールバックするブロックの中の挿入と、`SET NULL` の変更のトリガーが変わったテーブルに挿入する場合を確かめる。`SET NULL` が別のパーティションへ動かす行を、それだけの場合と、もう1行挿入するトリガーがある場合で確かめる。
     名前にドットを含むテーブルと、削除した行をトリガーが戻すモード `sync` の宣言したテーブルも確かめる。後者のエラーは設定を勧めない；
@@ -170,4 +194,4 @@ ADR-0039 は、apply が出力の伝えない状態を決してコミットし�
 - [Overview of trigger behavior](https://www.postgresql.org/docs/current/trigger-definition.html)：行を書く `AFTER DELETE` のトリガーについて
 - 利用者向けのリファレンス：[docs/reference/apply.ja.md](../reference/apply.ja.md#削除が着くテーブルにトリガーが挿入する行)
 
-<!-- i18n-source: ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.md sha256:5966d94a5a4e3deeee77e8a7cf3ad466fda67213ba9012273089143fd117d7a2 -->
+<!-- i18n-source: ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.md sha256:0c6ca4e30125ea0eededf10f3f66d576d053f65a38b61d5e30a012586bd2dc1d -->
