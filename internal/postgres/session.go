@@ -361,9 +361,32 @@ func connectError(err error, password bool) error {
 		plain = plain || f.TLSConfig == nil
 	}
 	lines := attemptCauses(attemptsOf(connectErr.Unwrap()), password, plain)
+	for i, a := range attemptsAfterCauses(connectErr.Unwrap(), lines) {
+		if timeout := connectErr.Config.ConnectTimeout; timeout > 0 && errors.Is(a, context.DeadlineExceeded) {
+			// The driver says that a deadline passed, and not whose.
+			lines[i] += fmt.Sprintf(": the attempt did not end within %s, the time that PGCONNECT_TIMEOUT, or connect_timeout of the service, allows: "+
+				"check that the server runs at this host and port, and that the network lets kortopi reach it, or allow more time with PGCONNECT_TIMEOUT", timeout)
+		}
+	}
 	msg := fmt.Sprintf("cannot connect to database %q as user %q:\n  %s",
 		connectErr.Config.Database, connectErr.Config.User, strings.Join(lines, "\n  "))
 	return &connectFailure{msg: msg, err: err}
+}
+
+// attemptsAfterCauses returns, for each line of attemptCauses, the attempt
+// of err whose text the line starts with, or nil.
+func attemptsAfterCauses(err error, lines []string) []error {
+	attempts := attemptsOf(err)
+	out := make([]error, len(lines))
+	for i, line := range lines {
+		for _, a := range attempts {
+			if strings.HasPrefix(line, strings.ReplaceAll(a.Error(), "\n", " ")) {
+				out[i] = a
+				break
+			}
+		}
+	}
+	return out
 }
 
 // attemptsOf returns the attempts of a connection that failed, each as an

@@ -321,6 +321,48 @@ func TestConnectErrorOfAPortWithoutAServer(t *testing.T) {
 	}
 }
 
+// A server that does not answer within connect_timeout, which PGCONNECT_TIMEOUT
+// sets, ends the attempt with an error of the driver that names neither, and
+// the line of the attempt names the timeout and what to check.
+func TestConnectErrorOfATimeout(t *testing.T) {
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	// The listener accepts connections and never answers.
+	go func() {
+		var held []net.Conn
+		defer func() {
+			for _, c := range held {
+				_ = c.Close()
+			}
+		}()
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			held = append(held, c)
+		}
+	}()
+	_, port, err := net.SplitHostPort(l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pgx.ParseConfig("host=127.0.0.1 port=" + port + " user=app dbname=app sslmode=disable connect_timeout=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ConnectConfig(t.Context(), cfg, Options{})
+	want := "cannot connect to database \"app\" as user \"app\":\n  127.0.0.1:" + port + " (127.0.0.1): "
+	suffix := ": the attempt did not end within 1s, the time that PGCONNECT_TIMEOUT, or connect_timeout of the service, allows: " +
+		"check that the server runs at this host and port, and that the network lets kortopi reach it, or allow more time with PGCONNECT_TIMEOUT"
+	if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), suffix) || strings.Count(err.Error(), "\n") != 1 {
+		t.Errorf("ConnectConfig() =\n%v\nwant two lines that start with\n%s\nand end with\n%s", err, want, suffix)
+	}
+}
+
 func TestTemporaryError(t *testing.T) {
 	for _, tt := range []struct {
 		apply bool
