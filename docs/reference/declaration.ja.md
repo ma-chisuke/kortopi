@@ -353,6 +353,12 @@ kortopi: data/room_types.csv: a CSV file must be at <schema>/<table>.csv in the 
 
 ファイルを、そのスキーマのディレクトリに移す。
 
+`--dir` のない実行は、カレントディレクトリを読む。宣言が `data/` にあるリポジトリの最上位でそう実行すると、どのファイルも1段深すぎる。そのためエラーは、その下のディレクトリを挙げる。
+
+```text
+kortopi: data/facility/room_types.csv: a CSV file must be at <schema>/<table>.csv in the data directory, as in facility/room_types.csv, and the data directory is the current directory: if data holds the directories of the schemas, give it with --dir data; otherwise move the file, or declare its rows in a .sql file
+```
+
 ### 大文字の拡張子
 
 ```text
@@ -633,4 +639,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:87a5d184fdb41079e962796e4e7f8c3aae61c56df80949bb8aafe4460fe4176d -->
+<!-- i18n-source: declaration.md sha256:f4a573cdd3374f8b43588462145bbb010116855002fb8e8d16e6847738607af0 -->

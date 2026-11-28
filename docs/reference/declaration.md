@@ -351,6 +351,12 @@ kortopi: data/room_types.csv: a CSV file must be at <schema>/<table>.csv in the 
 
 Move the file into the directory of its schema.
 
+A run without `--dir` reads the current directory. Run there from the root of a repository whose declaration is in `data/`, and every file is one directory too deep, so the error names the directory below:
+
+```text
+kortopi: data/facility/room_types.csv: a CSV file must be at <schema>/<table>.csv in the data directory, as in facility/room_types.csv, and the data directory is the current directory: if data holds the directories of the schemas, give it with --dir data; otherwise move the file, or declare its rows in a .sql file
+```
+
 ### An extension in capitals
 
 ```text

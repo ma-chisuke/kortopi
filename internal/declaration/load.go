@@ -174,7 +174,7 @@ func (l *loader) find() ([]string, error) {
 func (l *loader) loadCSV(p string) error {
 	schema, file, ok := strings.Cut(p, "/")
 	if !ok || strings.Contains(file, "/") {
-		return fmt.Errorf("%s: a CSV file must be at <schema>/<table>.csv in the data directory, as in facility/room_types.csv: move the file, or declare its rows in a .sql file", l.display(p))
+		return l.misplacedCSV(p)
 	}
 	name := TableName{Schema: schema, Name: strings.TrimSuffix(file, ".csv")}
 	if err := checkDots(name); err != nil {
@@ -189,6 +189,26 @@ func (l *loader) loadCSV(p string) error {
 	}
 	l.tables[name] = &Table{Name: name, Columns: columns, Format: CSV, File: p}
 	return nil
+}
+
+// misplacedCSV is the error of the CSV file at path p, which is not at
+// <schema>/<table>.csv. A file deeper than that, as data/facility/rooms.csv
+// in the current directory, may be in a data directory below the one that
+// the run reads, and the error says how to name that one, with the flag
+// --dir of the commands that read a data directory.
+func (l *loader) misplacedCSV(p string) error {
+	start := l.display(p) + ": a CSV file must be at <schema>/<table>.csv in the data directory, as in facility/room_types.csv"
+	parts := strings.Split(p, "/")
+	if len(parts) < 3 {
+		return errors.New(start + ": move the file, or declare its rows in a .sql file")
+	}
+	dir := "the current directory"
+	if filepath.Clean(l.dir) != "." {
+		dir = l.dir
+	}
+	below := l.display(path.Join(parts[:len(parts)-2]...))
+	return fmt.Errorf("%s, and the data directory is %s: if %s holds the directories of the schemas, give it with --dir %s; "+
+		"otherwise move the file, or declare its rows in a .sql file", start, dir, below, below)
 }
 
 // loadSQL adds the tables that the INSERT statements of the SQL file at path
