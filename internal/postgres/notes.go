@@ -21,14 +21,22 @@ import (
 // standard error. It counts the warnings that it does not show, and says how
 // many when its session closes (finish). A warning that comes during the
 // commit waits for the outcome of the commit, so that the note can say that
-// the commit was made, and is always shown, once for each text, also when
-// the same text came before the commit or after maxNotes different ones.
+// the commit was made. The warnings of the commit have a bound of their own,
+// the first maxNotes different texts, beyond which they are counted, and a
+// warning of the wait for a synchronous standby is always shown. When the
+// commit was made, each that the bound keeps is shown as a note of the
+// commit, also with a text that came before it, since that note says what
+// came of the commit; when it was not, the rule of the other warnings
+// applies.
 type serverNotes struct {
 	w io.Writer
 
 	mu         sync.Mutex
 	committing bool
-	held       []*pgconn.Notice
+	// held holds the warnings of the commit that the bound of the commit
+	// keeps, and heldTexts their texts.
+	held      []*pgconn.Notice
+	heldTexts map[string]bool
 	// shown holds the texts of the warnings that the run showed. repeated
 	// counts the warnings not shown because their text was, and beyond those
 	// not shown because maxNotes different ones were.
@@ -49,10 +57,32 @@ func (n *serverNotes) receive(_ *pgconn.PgConn, notice *pgconn.Notice) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.committing {
-		n.held = append(n.held, notice)
+		n.hold(notice)
 		return
 	}
 	n.show(notice, warningNote(notice), false)
+}
+
+// hold keeps a warning of the commit until endCommit, unless the commit has
+// sent one of the same text, or maxNotes different ones and the warning is
+// not one of the wait for a synchronous standby: it counts such a warning
+// instead.
+func (n *serverNotes) hold(notice *pgconn.Notice) {
+	text := noticeText(notice)
+	switch {
+	case standbyWarning(notice):
+	case n.heldTexts[text]:
+		n.repeated++
+		return
+	case len(n.heldTexts) >= maxNotes:
+		n.beyond++
+		return
+	}
+	if n.heldTexts == nil {
+		n.heldTexts = make(map[string]bool)
+	}
+	n.heldTexts[text] = true
+	n.held = append(n.held, notice)
 }
 
 // startCommit holds the warnings that come from now on until endCommit.
@@ -79,17 +109,20 @@ func (n *serverNotes) endCommit(committed bool) (standby bool) {
 	for _, notice := range n.held {
 		waited := standbyWarning(notice)
 		standby = standby || waited
-		line := warningNote(notice)
-		if committed {
-			line = "note: the commit was made, and the server warned during it: " + noticeText(notice)
-			if waited {
-				line += ": the changes may not be on a synchronous standby yet: " +
-					"check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there"
-			}
+		if !committed {
+			n.show(notice, warningNote(notice), waited)
+			continue
 		}
-		n.show(notice, line, true)
+		line := "note: the commit was made, and the server warned during it: " + noticeText(notice)
+		if waited {
+			line += ": the changes may not be on a synchronous standby yet: " +
+				"check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there"
+		}
+		if n.w != nil {
+			n.write(line)
+		}
 	}
-	n.held = nil
+	n.held, n.heldTexts = nil, nil
 	return standby
 }
 
@@ -107,29 +140,25 @@ func standbyWarning(notice *pgconn.Notice) bool {
 }
 
 // show writes line, the note of notice, unless the run has shown a warning
-// of the same text, as one of the commit when commit is true, or else
-// maxNotes different ones and commit is false: it counts such a warning
-// instead.
-func (n *serverNotes) show(notice *pgconn.Notice, line string, commit bool) {
+// of the same text, or maxNotes different ones and always is false: it
+// counts such a warning instead.
+func (n *serverNotes) show(notice *pgconn.Notice, line string, always bool) {
 	if n.w == nil {
 		return
 	}
-	key := noticeText(notice)
-	if commit {
-		key = "commit\x00" + key
-	}
+	text := noticeText(notice)
 	switch {
-	case n.shown[key]:
+	case n.shown[text]:
 		n.repeated++
 		return
-	case len(n.shown) >= maxNotes && !commit:
+	case len(n.shown) >= maxNotes && !always:
 		n.beyond++
 		return
 	}
 	if n.shown == nil {
 		n.shown = make(map[string]bool)
 	}
-	n.shown[key] = true
+	n.shown[text] = true
 	n.write(line)
 }
 

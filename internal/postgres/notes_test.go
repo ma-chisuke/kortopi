@@ -105,8 +105,9 @@ func TestServerNotes(t *testing.T) {
 }
 
 // A run shows each text of a warning once, and the first maxNotes different
-// ones, and says at its end how many it did not show; a warning of the
-// commit is shown beyond them, also when its text came before the commit.
+// ones, and says when its session closes how many it did not show; a warning
+// of a commit that was made is shown beyond them, also when its text came
+// before the commit.
 func TestServerNotesBound(t *testing.T) {
 	var b strings.Builder
 	n := &serverNotes{w: &b}
@@ -157,5 +158,52 @@ func TestServerNotesBound(t *testing.T) {
 		if got := notShownNote(tt.repeated, tt.beyond); got != tt.want {
 			t.Errorf("notShownNote(%d, %d) = %q, want %q", tt.repeated, tt.beyond, got, tt.want)
 		}
+	}
+}
+
+// The warnings of the commit have a bound of their own, and are counted
+// beyond it, as a deferred trigger that warns for each row makes them; the
+// warning of the wait for a synchronous standby is shown beyond it. The
+// notice of the commit holds no more of them than it shows. A commit that
+// was not made shows its warnings by the rule of the other warnings, so a
+// text shown before the commit is not shown again.
+func TestServerNotesOfTheCommit(t *testing.T) {
+	var b strings.Builder
+	n := &serverNotes{w: &b}
+	n.startCommit()
+	for i := range 2000 {
+		n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: fmt.Sprintf("row %d checked", i)})
+	}
+	n.receive(nil, standbyCancelled)
+	if len(n.held) != maxNotes+1 {
+		t.Errorf("the commit holds %d warnings, want %d", len(n.held), maxNotes+1)
+	}
+	n.endCommit(true)
+	n.finish()
+	var want strings.Builder
+	for i := range maxNotes {
+		fmt.Fprintf(&want, "note: the commit was made, and the server warned during it: row %d checked\n", i)
+	}
+	want.WriteString("note: the commit was made, and the server warned during it: " + noticeText(standbyCancelled) + ": " +
+		"the changes may not be on a synchronous standby yet: " +
+		"check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there\n")
+	want.WriteString("note: the server sent 1990 more warnings after the first 10 different ones, which kortopi did not show\n")
+	if b.String() != want.String() {
+		t.Errorf("notes =\n%s\nwant\n%s", b.String(), want.String())
+	}
+
+	b.Reset()
+	n = &serverNotes{w: &b}
+	audited := &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: "box rows are audited"}
+	n.receive(nil, audited)
+	n.startCommit()
+	n.receive(nil, audited)
+	n.endCommit(false)
+	n.finish()
+	want.Reset()
+	want.WriteString("note: the server warned: box rows are audited\n" +
+		"note: the server sent 1 more warning that repeated a warning above, which kortopi did not show\n")
+	if b.String() != want.String() {
+		t.Errorf("notes of a commit that was not made =\n%s\nwant\n%s", b.String(), want.String())
 	}
 }
