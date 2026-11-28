@@ -57,8 +57,8 @@ type LoadError struct {
 // of the program (54), and the input function of a type of an extension an
 // internal error (XX) for a value that it refuses; a function that the
 // constraint of a domain calls can raise any error, such as one of PL/pgSQL
-// (P0). The load of a file and the check of the values of on_insert both
-// tell the errors apart by these classes; on_insert adds a missing privilege
+// (P0). The load of a file tells the errors apart by these classes, and the
+// check of the values of on_insert too, which adds three of its own
 // (refusesValue).
 var sessionClasses = []string{"08", "25", "28", "40", "53", "55", "57", "58", "72", "F0", "HV"}
 

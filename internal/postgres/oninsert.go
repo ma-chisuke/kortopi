@@ -137,14 +137,29 @@ func (s *Session) readValue(ctx context.Context, name declaration.TableName, col
 // plan reports with the other mistakes.
 //
 // An error of the session would repeat for every value, so it stops the
-// plan at once. A missing privilege (42501) is one here too, unlike in the
-// load of a file, whose error keeps the line and the column of the row that
-// met it: the statement names nothing but the column and the literal, so
-// the privilege that is missing is one that every value needs, such as that
-// of a function that the constraint of a domain calls.
+// plan at once, with the error of PostgreSQL. Three more stop it here, which
+// the load of a file treats as errors of a row (sessionClasses), and the
+// difference is in what each reports. The load keeps the error of
+// PostgreSQL in either case, and names the line of the row that met it,
+// which is true whether the row caused it or not. A refused value of
+// on_insert is reported as a value to write again, without the SQLSTATE,
+// which would be false for an error that does not come from the value:
+//
+//   - a missing privilege (42501): the statement names nothing but the
+//     column and the literal, so the privilege is one that every value
+//     needs, such as that of a function that the constraint of a domain
+//     calls;
+//   - a limit of the program (54) and an internal error (XX): a value can
+//     cause them, as one too long for a tsvector, or one that the input
+//     function of a type of an extension refuses, but so can the server, as
+//     a lookup in a cache that failed, and the plan cannot tell them apart.
 func refusesValue(err *pgconn.PgError) bool {
-	return !ofTheSession(err) && err.Code != insufficientPrivilege
+	return !ofTheSession(err) && err.Code != insufficientPrivilege && !slices.Contains(alsoOfTheSession, err.Code[:min(len(err.Code), 2)])
 }
+
+// alsoOfTheSession are the classes of SQLSTATE that stop the check of the
+// values of on_insert besides sessionClasses (refusesValue).
+var alsoOfTheSession = []string{"54", "XX"}
 
 // refusal returns what PostgreSQL says about a value that it refuses: the
 // message, with the detail and the hint.
