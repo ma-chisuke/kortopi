@@ -349,6 +349,58 @@ func SetAsidePhrase(keys []SetAsideKey) string {
 	return strings.Join(phrases, ", and ")
 }
 
+// UniqueKeyAdvice says which unique key of a table without a primary key to
+// name with key in the settings file, for a plan, which refuses a key column
+// that may be NULL, and for an export, whose note says what a plan needs. It
+// returns the unique keys whose columns are all NOT NULL and the advice to
+// name one of them, or, when every unique key has a column that may be NULL,
+// no key and the advice that says so, or nothing for a table without unique
+// keys.
+func UniqueKeyAdvice(info TableInfo, table declaration.TableName, settingsFile string) ([][]string, string) {
+	notNull := make(map[string]bool, len(info.Columns))
+	for _, c := range info.Columns {
+		notNull[c.Name] = c.NotNull
+	}
+	var keys [][]string
+	var nullable []string
+	nullColumns := 0
+	for _, k := range info.UniqueKeys {
+		var columns []string
+		for _, name := range k {
+			if !notNull[name] {
+				columns = append(columns, strconv.Quote(name))
+			}
+		}
+		if len(columns) == 0 {
+			keys = append(keys, k)
+			continue
+		}
+		which := "column " + columns[0] + " may"
+		if len(columns) > 1 {
+			which = "columns " + joinWords(columns) + " may"
+		}
+		nullable, nullColumns = append(nullable, fmt.Sprintf("its unique key (%s) cannot match rows while %s be NULL", quoteAll(k), which)), len(columns)
+	}
+	section := fmt.Sprintf("[tables.%s] of %s", strconv.Quote(table.String()), settingsFile)
+	switch {
+	case len(keys) == 1:
+		return keys, fmt.Sprintf("name its unique key %s with key in %s", KeyChoices(keys), section)
+	case len(keys) > 1:
+		return keys, fmt.Sprintf("name one of its unique keys, %s, with key in %s", KeyChoices(keys), section)
+	case len(nullable) == 1:
+		columns := "the column"
+		if nullColumns > 1 {
+			columns = "the columns"
+		}
+		return nil, nullable[0] + fmt.Sprintf(": make %s NOT NULL in the schema, and name the key with key in %s, or give the table a primary key",
+			columns, section)
+	case len(nullable) > 1:
+		return nil, strings.Join(nullable, ", and ") +
+			fmt.Sprintf(": make the columns of one of them NOT NULL in the schema, and name that key with key in %s, or give the table a primary key", section)
+	}
+	return nil, ""
+}
+
 // KeyChoices returns keys as a message names them: the columns of each key
 // in parentheses, as in ("code") or ("country", "zip").
 func KeyChoices(keys [][]string) string {
@@ -622,13 +674,10 @@ func (c *check) primaryKey() ([]string, []error) {
 			return nil, []error{fmt.Errorf("table %s has no key that can match rows: %s: %s, and name it with key in [tables.%s] of %s if it is a unique key",
 				c.table.Name, SetAsidePhrase(c.info.SetAsideKeys), keyThatCanMatch, strconv.Quote(c.table.Name.String()), c.settingsFile)}
 		}
-		if len(c.info.UniqueKeys) > 0 {
-			which := "its unique key " + KeyChoices(c.info.UniqueKeys)
-			if len(c.info.UniqueKeys) > 1 {
-				which = "one of its unique keys, " + KeyChoices(c.info.UniqueKeys) + ","
-			}
-			return nil, []error{fmt.Errorf("table %s has no primary key: name %s with key in [tables.%s] of %s",
-				c.table.Name, which, strconv.Quote(c.table.Name.String()), c.settingsFile)}
+		if keys, advice := UniqueKeyAdvice(c.info, c.table.Name, c.settingsFile); len(keys) > 0 {
+			return nil, []error{fmt.Errorf("table %s has no primary key: %s", c.table.Name, advice)}
+		} else if advice != "" {
+			return nil, []error{fmt.Errorf("table %s has no primary key, and %s", c.table.Name, advice)}
 		}
 		return nil, []error{fmt.Errorf("table %s has neither a primary key nor a unique key, and a match key must be one of them: "+
 			"give the table a primary key in the schema, or a unique key that you name with key in [tables.%s] of %s",

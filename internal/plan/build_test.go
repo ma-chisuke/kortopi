@@ -440,6 +440,29 @@ func TestBuildErrors(t *testing.T) {
 			want:  `table a.t has no primary key: name one of its unique keys, ("code") or ("id"), with key in [tables."a.t"] of data/kortopi.toml`,
 		},
 		{
+			// A plan refuses a key that may be NULL, so the advice names
+			// only a key that can match rows.
+			name:  "no primary key, and a unique key with a column that may be NULL",
+			table: csvTable(tableT, "a", "b"),
+			info:  with(with(existing(nil, "a", "b"), unique([]string{"a", "b"})), nullable("b")),
+			want: `table a.t has no primary key, and its unique key ("a", "b") cannot match rows while column "b" may be NULL: ` +
+				`make the column NOT NULL in the schema, and name the key with key in [tables."a.t"] of data/kortopi.toml, or give the table a primary key`,
+		},
+		{
+			name:  "no primary key, and two unique keys with columns that may be NULL",
+			table: csvTable(tableT, "a", "b", "c"),
+			info:  with(with(with(existing(nil, "a", "b", "c"), unique([]string{"a", "b"}, []string{"c"})), nullable("b")), nullable("c")),
+			want: `table a.t has no primary key, and its unique key ("a", "b") cannot match rows while column "b" may be NULL, ` +
+				`and its unique key ("c") cannot match rows while column "c" may be NULL: ` +
+				`make the columns of one of them NOT NULL in the schema, and name that key with key in [tables."a.t"] of data/kortopi.toml, or give the table a primary key`,
+		},
+		{
+			name:  "no primary key, a unique key that may be NULL, and one that cannot",
+			table: csvTable(tableT, "a", "b"),
+			info:  with(with(existing(nil, "a", "b"), unique([]string{"a", "b"}, []string{"a"})), nullable("b")),
+			want:  `table a.t has no primary key: name its unique key ("a") with key in [tables."a.t"] of data/kortopi.toml`,
+		},
+		{
 			name:     "chosen key of a table without keys",
 			table:    csvTable(tableT, "label"),
 			info:     existing(nil, "label"),

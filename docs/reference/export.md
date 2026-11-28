@@ -221,6 +221,12 @@ When the table has a unique key, the note names it, and a plan of the table work
 note: table misc.labels has no primary key, so its rows are sorted by all their columns, and a plan of it needs a key: name its unique key ("label") with key in [tables."misc.labels"] of data/kortopi.toml
 ```
 
+A match key is `NOT NULL` too, so a unique key with a column that may be NULL is named with what the schema needs, and a plan says the same:
+
+```text
+note: table misc.pairs has no primary key, so its rows are sorted by all their columns, and a plan of it fails: its unique key ("a", "b") cannot match rows while column "b" may be NULL: make the column NOT NULL in the schema, and name the key with key in [tables."misc.pairs"] of data/kortopi.toml, or give the table a primary key
+```
+
 When the table has neither, no setting helps: a plan of the table fails until the schema gives the table a primary key or a unique key.
 
 ```text

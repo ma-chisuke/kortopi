@@ -221,6 +221,12 @@ kortopi: insert into table m.room: insert or update on table "room" violates for
 note: table misc.labels has no primary key, so its rows are sorted by all their columns, and a plan of it needs a key: name its unique key ("label") with key in [tables."misc.labels"] of data/kortopi.toml
 ```
 
+照合キーは `NOT NULL` でもなければならない。そのため、NULL になりうる列を持つ一意キーは、スキーマに要ることとともに挙がり、計画も同じことを伝える。
+
+```text
+note: table misc.pairs has no primary key, so its rows are sorted by all their columns, and a plan of it fails: its unique key ("a", "b") cannot match rows while column "b" may be NULL: make the column NOT NULL in the schema, and name the key with key in [tables."misc.pairs"] of data/kortopi.toml, or give the table a primary key
+```
+
 テーブルにどちらのキーもなければ、設定では解決しない。スキーマがテーブルに主キーか一意キーを与えるまで、テーブルの計画は失敗する。
 
 ```text
@@ -551,4 +557,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:77dfbd3fed8d38ac2794fe68066eefd63c9579684149097942fed0fdd49c2719 -->
+<!-- i18n-source: export.md sha256:13f80f215dd882c44e2f58c9d660fbe297886a557bd0c65db45029e13d614268 -->
