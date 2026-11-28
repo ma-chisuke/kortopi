@@ -140,7 +140,11 @@ func TestWriteError(t *testing.T) {
 	}{
 		{"missing referenced row", &pgconn.PgError{Code: "23503", TableName: "t"}, "insert into", "a row refers to a row that does not exist"},
 		{"update of a row that refers", &pgconn.PgError{Code: "23503", TableName: "t"}, "update", "a row refers to a row that does not exist"},
-		{"update of a referenced row", &pgconn.PgError{Code: "23503", TableName: "other"}, "update", "the row is still referenced"},
+		{
+			"update of a referenced row", &pgconn.PgError{Code: "23503", SchemaName: "s", TableName: "other", ConstraintName: "other_t_fkey"}, "update",
+			`the update changes the values of a row that rows of table s.other still reference through foreign key "other_t_fkey": ` +
+				"change or remove those rows first, or declare the row with the values that they reference",
+		},
 		{"row to delete", &pgconn.PgError{Code: "23503", TableName: "other"}, "delete from", "the row is still referenced"},
 		{"deferred at the commit", &pgconn.PgError{Code: "23503"}, "commit", "a deferred foreign key failed at the commit"},
 		{"deferred before the moves", &pgconn.PgError{Code: "23503"}, checkDeferredVerb, "a deferred foreign key failed before the moves of the sequences, as it would at the commit"},
@@ -235,7 +239,7 @@ func TestWriteFailure(t *testing.T) {
 	if !errors.Is(err, ErrConflict) || !strings.HasPrefix(err.Error(), "pick the rows to delete from table s.t: could not serialize access: ") {
 		t.Errorf("writeFailure of a serialization failure in a pick = %v, want ErrConflict", err)
 	}
-	key := &pgconn.PgError{Code: "23505", Message: "duplicate key value", ConstraintName: "t_pkey"}
+	key := &pgconn.PgError{Code: "23505", Message: "duplicate key value", SchemaName: "s", TableName: "t", ConstraintName: "t_pkey"}
 	// The row that holds the key came from another transaction, or from a
 	// trigger of the write, which kortopi cannot tell apart.
 	err = lt.writeFailure("insert into table s.t", true, "insert into", key, writeFacts{})
@@ -273,6 +277,14 @@ func TestWriteFailure(t *testing.T) {
 	}
 	if err := lt.writeFailure("read the values of on_insert of table s.t", false, "insert into", key, writeFacts{}); errors.Is(err, ErrConflict) {
 		t.Errorf("writeFailure of the match key around the write = %v, want no ErrConflict", err)
+	}
+	// An index of another table with the name of the index of the match key,
+	// as the primary key of a table of another schema, into which ON DELETE
+	// SET DEFAULT writes, is not the match key.
+	other := &pgconn.PgError{Code: "23505", Message: "duplicate key value", SchemaName: "y", TableName: "t", ConstraintName: "t_pkey"}
+	if err := lt.writeFailure("delete from table s.t", true, "delete from", other, writeFacts{known: true}); errors.Is(err, ErrConflict) ||
+		!strings.Contains(err.Error(), "the deletion wrote a value of a unique key that another row holds") {
+		t.Errorf("writeFailure of an index of another table with the name of the match key = %v, want the advice of a unique key", err)
 	}
 	broken := lt.writeFailure("set the settings of the session to update table s.t", false, "update", io.ErrUnexpectedEOF, writeFacts{})
 	if !errors.Is(broken, io.ErrUnexpectedEOF) || broken.Error() != "set the settings of the session to update table s.t: unexpected EOF" {
@@ -482,85 +494,132 @@ func TestWriteFailureOfACheck(t *testing.T) {
 	}
 }
 
-// A unique key other than the match key and an exclusion constraint say
-// where the other row may come from, which depends on the statement, the mode
-// of the table, and the facts that the catalogs gave after the failure: an
-// insert runs before the updates and the deletions, mode sync deletes with
-// --allow-delete and the other modes delete nothing, and an update checks a
-// constraint that is not DEFERRABLE row by row, so that rows cannot swap
-// their values. A key that is DEFERRABLE cannot be a match key, and a key that
-// a foreign key references cannot be made DEFERRABLE.
+// The advice of a unique key or an exclusion constraint names the causes
+// that the plan and the catalogs leave, and only the ways out that they show
+// to work: an insert runs before the updates and the deletions, the rows to
+// update and to delete, and the stored rows that the declaration lacks, are
+// those that the plan counted, mode sync deletes with --allow-delete and the
+// other modes delete nothing, and an update checks a constraint that is not
+// DEFERRABLE row by row, so that rows cannot swap their values. Rows match
+// by a unique key whose columns are declared and NOT NULL, of an index that
+// can match rows; such a key can become DEFERRABLE when no foreign key
+// references it. A value that the declaration does not give comes from
+// on_insert, or from the default of its column.
 func TestUniqueAndExclusionAdvice(t *testing.T) {
-	sync := &loadedTable{meta: testMeta(), updating: true, sync: true}
-	upsert := &loadedTable{meta: testMeta(), updating: true}
-	insert := &loadedTable{meta: testMeta()}
+	op := equality{kind: compareOperator, schema: "pg_catalog", op: "="}
+	meta := testMeta()
+	meta.columns = append(meta.columns, columnMeta{name: "slug", notNull: true, typ: 25, eq: op}, columnMeta{name: "tag", notNull: true, typ: 25, eq: op})
+	// t_name_key holds a column that may be NULL, t_slug_key a declared one
+	// that is NOT NULL, and t_tag_key and t_ident_key columns that the
+	// declaration does not name; t_expr_key is set aside, as an index of an
+	// expression is.
+	meta.keyIndexes = map[string][]string{"t_name_key": {"name"}, "t_slug_key": {"slug"}, "t_tag_key": {"tag"}, "t_ident_key": {"ident"}}
+	c := &comparison{
+		key: []column{{name: "id", eq: op}}, compare: []column{{name: "name", eq: op}, {name: "slug", eq: op}},
+		onInsert: []insertColumn{{name: "tag", literal: "'x'"}},
+	}
+	table := func(lt loadedTable) *loadedTable {
+		lt.meta, lt.c, lt.settingsFile = meta, c, "data/kortopi.toml"
+		return &lt
+	}
+	sync := table(loadedTable{updating: true, sync: true, updates: 1, deletes: 1})
+	syncNone := table(loadedTable{updating: true, sync: true})
+	upsert := table(loadedTable{updating: true, updates: 1, undeclared: true})
+	upsertNone := table(loadedTable{updating: true})
+	insert := table(loadedTable{undeclared: true})
 	plain := writeFacts{known: true}
 	deferrable := writeFacts{known: true, deferrable: true}
 	referenced := writeFacts{known: true, referenced: true}
 	const unique = "another row already holds the value of a unique key other than the match key: the row may be "
 	const exclusion = "another row already holds values that conflict with the row under the exclusion constraint: the row may be "
+	const updateLater = "one that this apply updates later, since an apply inserts before it updates, "
 	const deleteSync = "one that this apply deletes later, with --allow-delete, or leaves in place, without it"
 	const changeSync = "change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete)"
 	const changeUpsert = "change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own)"
 	const swap = "a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, "
 	const twoApplies = "change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds"
+	const deferNow = "create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement"
 	for _, tt := range []struct {
 		name  string
 		lt    *loadedTable
 		code  string
+		index string
 		verb  string
 		facts writeFacts
 		want  string
 	}{
 		{
-			name: "insert, sync", lt: sync, code: uniqueViolation, verb: "insert into", facts: plain,
-			want: unique + "one that this apply updates later, since an apply inserts before it updates, " + deleteSync + ", or another declared row: " +
+			name: "insert, sync, a declared key that is NOT NULL", lt: sync, code: uniqueViolation, index: "t_slug_key", verb: "insert into", facts: plain,
+			want: unique + updateLater + deleteSync + ", or another declared row: " +
 				"change the declared value, match the rows by that key, or " + changeSync + ", and then declare the new row",
 		},
 		{
-			name: "insert, upsert, a key that is DEFERRABLE", lt: upsert, code: uniqueViolation, verb: "insert into", facts: deferrable,
-			want: unique + "one that this apply updates later, since an apply inserts before it updates, " +
-				"a stored row that the declaration lacks, which mode upsert leaves in place, or another declared row: " +
+			name: "insert, sync, nothing to update or to delete", lt: syncNone, code: uniqueViolation, index: "t_slug_key", verb: "insert into", facts: plain,
+			want: unique + "another declared row: change the declared value, match the rows by that key, or " + changeSync + ", and then declare the new row",
+		},
+		{
+			name: "insert, upsert, a key whose column may be NULL", lt: upsert, code: uniqueViolation, index: "t_name_key", verb: "insert into", facts: plain,
+			want: unique + updateLater + "a stored row that the declaration lacks, which mode upsert leaves in place, or another declared row: " +
 				"change the declared value or " + changeUpsert + ", and then declare the new row",
 		},
 		{
-			name: "insert, mode insert", lt: insert, code: uniqueViolation, verb: "insert into", facts: writeFacts{},
-			want: unique + "a stored row that the declaration lacks, which mode insert leaves in place or another declared row: " +
-				"change the declared value, match the rows by that key, or change or delete that row first, with a statement of your own, and then declare the new row",
+			name: "insert, upsert, every stored row declared", lt: upsertNone, code: uniqueViolation, index: "t_slug_key", verb: "insert into", facts: plain,
+			want: unique + "another declared row: change the declared value, match the rows by that key, or " + changeUpsert + ", and then declare the new row",
 		},
 		{
-			name: "update, sync, a key that is not DEFERRABLE", lt: sync, code: uniqueViolation, verb: "update", facts: plain,
+			name: "insert, a value of on_insert", lt: insert, code: uniqueViolation, index: "t_tag_key", verb: "insert into", facts: plain,
+			want: unique + "a stored row that the declaration lacks, which mode insert leaves in place, another declared row, " +
+				`or another row to insert, which gets the same value of on_insert of [tables."s.t"] in data/kortopi.toml for column "tag": ` +
+				`declare column "tag" with a value of its own in each row or change or delete that row first, with a statement of your own, and then declare the new row`,
+		},
+		{
+			name: "insert, a default", lt: syncNone, code: uniqueViolation, index: "t_ident_key", verb: "insert into", facts: plain,
+			want: unique + `another declared row or another row to insert, which gets the same default of column "ident", which the declaration does not name: ` +
+				`declare column "ident" with a value of its own in each row or ` + changeSync + ", and then declare the new row",
+		},
+		{
+			name: "insert, an index that cannot match rows", lt: syncNone, code: uniqueViolation, index: "t_expr_key", verb: "insert into", facts: plain,
+			want: unique + "another declared row or another row to insert, with a declared value, a value of on_insert, or the default of a column " +
+				"that the declaration does not name: change the value that the rows give the key or " + changeSync + ", and then declare the new row",
+		},
+		{
+			name: "update, sync, a key that is not DEFERRABLE", lt: sync, code: uniqueViolation, index: "t_slug_key", verb: "update", facts: plain,
 			want: unique + "another declared row that holds the same value, " + swap +
 				"which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or " + deleteSync + ": " +
-				"give each declared row a value of its own, " + twoApplies + ", " +
-				"create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, or " + changeSync,
+				"give each declared row a value of its own, " + twoApplies + ", " + deferNow + ", or " + changeSync,
 		},
 		{
-			name: "update, upsert, a key that a foreign key references", lt: upsert, code: uniqueViolation, verb: "update", facts: referenced,
+			name: "update, an index that cannot be a constraint", lt: syncNone, code: uniqueViolation, index: "t_expr_key", verb: "update", facts: plain,
+			want: unique + "another declared row that holds the same value or " + swap +
+				"which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it: " +
+				"give each declared row a value of its own, " + twoApplies + ", or " + changeSync,
+		},
+		{
+			name: "update, upsert, a key that a foreign key references", lt: upsert, code: uniqueViolation, index: "t_slug_key", verb: "update", facts: referenced,
 			want: unique + "another declared row that holds the same value, " + swap +
 				"which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, " +
 				"or a stored row that the declaration lacks, which mode upsert leaves in place: " +
 				"give each declared row a value of its own, " + twoApplies + ", or " + changeUpsert,
 		},
 		{
-			name: "update, a key that is DEFERRABLE", lt: sync, code: uniqueViolation, verb: "update", facts: deferrable,
+			name: "update, a key that is DEFERRABLE", lt: sync, code: uniqueViolation, index: "t_slug_key", verb: "update", facts: deferrable,
 			want: unique + "another declared row that holds the same value or " + deleteSync + ": give each declared row a value of its own or " + changeSync,
 		},
 		{
-			name: "update, facts not known", lt: sync, code: uniqueViolation, verb: "update", facts: writeFacts{},
+			name: "update, facts not known", lt: sync, code: uniqueViolation, index: "t_slug_key", verb: "update", facts: writeFacts{},
 			want: unique + "another declared row that holds the same value, " + swap +
 				"which fails when the key is not DEFERRABLE, as PostgreSQL then checks it for each row as the update writes it, or " + deleteSync + ": " +
 				"give each declared row a value of its own, " + twoApplies + ", or " + changeSync,
 		},
 		{
-			name: "deletion", lt: sync, code: uniqueViolation, verb: "delete from", facts: plain,
+			name: "deletion", lt: sync, code: uniqueViolation, index: "t_slug_key", verb: "delete from", facts: plain,
 			want: "the deletion wrote a value of a unique key that another row holds: ON DELETE SET NULL or SET DEFAULT of a foreign key " +
 				"set a column of the key in a row that references a row to delete, or a trigger of the deletion wrote the row: " +
 				"change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration",
 		},
 		{
 			name: "exclusion, insert, sync", lt: sync, code: exclusionViolation, verb: "insert into", facts: plain,
-			want: exclusion + "one that this apply updates later, since an apply inserts before it updates, " + deleteSync + ", or another declared row: " +
+			want: exclusion + updateLater + deleteSync + ", or another declared row: " +
 				"change the declared values or change or delete that row in an earlier apply (declare its new values, or remove it from the declaration " +
 				"and apply with --allow-delete), and then declare the new row",
 		},
@@ -581,7 +640,7 @@ func TestUniqueAndExclusionAdvice(t *testing.T) {
 				"change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration",
 		},
 	} {
-		if got := tt.lt.advice(&pgconn.PgError{Code: tt.code}, tt.verb, tt.facts); got != tt.want {
+		if got := tt.lt.advice(&pgconn.PgError{Code: tt.code, ConstraintName: tt.index}, tt.verb, tt.facts); got != tt.want {
 			t.Errorf("%s: advice =\n%s\nwant\n%s", tt.name, got, tt.want)
 		}
 	}
