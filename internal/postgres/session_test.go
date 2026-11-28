@@ -389,7 +389,7 @@ func TestConnectErrorOfATimeout(t *testing.T) {
 			want: "cannot connect to database \"app\" as user \"app\":\n  127.0.0.1:" + port + " (127.0.0.1): tls error: timeout: context deadline exceeded: " +
 				"a connection was made, but the server did not finish the start of the session within 1s, the time that PGCONNECT_TIMEOUT" + check + "PGCONNECT_TIMEOUT\n" +
 				"  127.0.0.1:" + port + " (127.0.0.1): dial error: timeout: context deadline exceeded: " +
-				"the attempts to this address share the 1s that PGCONNECT_TIMEOUT allows, and the attempt before this one used them up, so this one had no time left",
+				"the attempts to this address share the 1s that PGCONNECT_TIMEOUT allows, and an earlier attempt to this address used them up, so this one had no time left",
 		},
 		{
 			name: "the service", service: "deploy", environment: "5",
@@ -453,10 +453,24 @@ func TestTimeoutText(t *testing.T) {
 	}
 }
 
-// Only the deadline of the context of an attempt is its connect timeout:
-// the dialer of a session gives that error when the deadline has passed,
-// also when the dialer said "i/o timeout" first, and another timeout, as
-// that of the system for a TCP connect, is not one.
+// lateContext is a context whose deadline has passed and whose Done is not
+// closed yet, as for a dial that the poller of Go ended at the deadline
+// before the timer of the context fired.
+type lateContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c lateContext) Deadline() (time.Time, bool) { return c.deadline, true }
+func (lateContext) Done() <-chan struct{}         { return nil }
+func (lateContext) Err() error                    { return nil }
+
+// Only the deadline of the context of an attempt is its connect timeout,
+// and another timeout, as that of the system for a TCP connect, is not one.
+// A dial that the poller ended at the deadline, with "i/o timeout", before
+// the context said that its deadline passed, gets the error of the deadline
+// (deadlineError): Go's dialer gives it by itself only once the context
+// says so, or when the deadline had passed before the dial began.
 func TestConnectTimedOut(t *testing.T) {
 	t.Parallel()
 	if !connectTimedOut(fmt.Errorf("dial error: %w", context.DeadlineExceeded)) {
@@ -464,6 +478,15 @@ func TestConnectTimedOut(t *testing.T) {
 	}
 	if connectTimedOut(fmt.Errorf("dial error: %w", &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded})) {
 		t.Error("connectTimedOut(a timeout of the system) = true")
+	}
+	poller := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	late := lateContext{Context: t.Context(), deadline: time.Now().Add(-time.Millisecond)}
+	if errors.Is(poller, context.DeadlineExceeded) || !errors.Is(deadlineError(late, poller), context.DeadlineExceeded) {
+		t.Errorf("deadlineError(the deadline of the poller) = %v, want the deadline of the context", deadlineError(late, poller))
+	}
+	if early := (lateContext{Context: t.Context(), deadline: time.Now().Add(time.Minute)}); !errors.Is(deadlineError(early, poller), os.ErrDeadlineExceeded) ||
+		errors.Is(deadlineError(early, poller), context.DeadlineExceeded) {
+		t.Errorf("deadlineError(a timeout before the deadline) = %v, want it as it is", deadlineError(early, poller))
 	}
 	dial := (&guard{}).dial(time.Minute)
 	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))

@@ -460,7 +460,7 @@ func (t timeoutSource) text(timeout time.Duration, line string, spent bool) stri
 	case t.gave == "" || timeout <= 0:
 		return ""
 	case spent:
-		return fmt.Sprintf(": the attempts to this address share the %s that %s allows, and the attempt before this one used them up, so this one had no time left",
+		return fmt.Sprintf(": the attempts to this address share the %s that %s allows, and an earlier attempt to this address used them up, so this one had no time left",
 			timeout, t.gave)
 	}
 	if strings.Contains(line, "): dial error: ") {
