@@ -214,7 +214,8 @@ ALTER TABLE app.p_a_upper ADD CONSTRAINT up_to_low FOREIGN KEY (tenant, parent_i
 // operator class and a deterministic collation: a list, a hash, and a default
 // partition, and a level below them by other columns. It keeps the pair, on
 // either side, for a key that maps another column to a column of the
-// partition key or that column to another; a partition key
+// partition key or that column to another, also below the partitioned table
+// where the two part, which the lowest such table decides; a partition key
 // that is an expression; a collation of the partition key that differs from
 // that of the column, or that is not deterministic; an operator class that is
 // not the default one, text_pattern_ops and bpchar_pattern_ops, whose
@@ -249,13 +250,17 @@ func TestForeignKeysOfATreeToItself(t *testing.T) {
 		}
 		return keys
 	}
-	// eachPair links app.n_1 and app.n_2 both ways, and each to itself.
-	eachPair := []apply.ForeignKey{
-		{Name: "n_parent_fkey", Table: tn("app.n_1"), References: tn("app.n_1"), On: tn("app.n")},
-		{Name: "n_parent_fkey", Table: tn("app.n_1"), References: tn("app.n_2"), On: tn("app.n")},
-		{Name: "n_parent_fkey", Table: tn("app.n_2"), References: tn("app.n_1"), On: tn("app.n")},
-		{Name: "n_parent_fkey", Table: tn("app.n_2"), References: tn("app.n_2"), On: tn("app.n")},
+	// pairs links two partitions of app.n, sorted, both ways, and each to
+	// itself.
+	pairs := func(a, b string) []apply.ForeignKey {
+		return []apply.ForeignKey{
+			{Name: "n_parent_fkey", Table: tn(a), References: tn(a), On: tn("app.n")},
+			{Name: "n_parent_fkey", Table: tn(a), References: tn(b), On: tn("app.n")},
+			{Name: "n_parent_fkey", Table: tn(b), References: tn(a), On: tn("app.n")},
+			{Name: "n_parent_fkey", Table: tn(b), References: tn(b), On: tn("app.n")},
+		}
 	}
+	eachPair := pairs("app.n_1", "app.n_2")
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			for _, tt := range []struct {
@@ -284,6 +289,21 @@ func TestForeignKeysOfATreeToItself(t *testing.T) {
 						ALTER TABLE app.n ADD CONSTRAINT n_parent_fkey FOREIGN KEY (tenant, parent_id) REFERENCES app.n (tenant, id);`,
 					tables: []string{"app.n_0", "app.n_1"},
 					want:   self("app.n_0", "app.n_1"),
+				},
+				{
+					// The two part at app.n_1, by the region, which the key maps
+					// from parent_region; the tenant above, which it maps to
+					// itself, does not decide.
+					name: "two partitions below a partitioned table whose partition key the key does not map to itself",
+					schema: `CREATE SCHEMA app;
+						CREATE TABLE app.n (tenant text, region integer, id integer, parent_id integer, parent_region integer,
+							PRIMARY KEY (tenant, id, region)) PARTITION BY LIST (tenant);
+						CREATE TABLE app.n_1 PARTITION OF app.n FOR VALUES IN ('one') PARTITION BY RANGE (region);
+						CREATE TABLE app.n_1_low PARTITION OF app.n_1 FOR VALUES FROM (0) TO (10);
+						CREATE TABLE app.n_1_high PARTITION OF app.n_1 FOR VALUES FROM (10) TO (20);
+						ALTER TABLE app.n ADD CONSTRAINT n_parent_fkey FOREIGN KEY (tenant, parent_id, parent_region) REFERENCES app.n (tenant, id, region);`,
+					tables: []string{"app.n_1_low", "app.n_1_high"},
+					want:   pairs("app.n_1_high", "app.n_1_low"),
 				},
 				{
 					name: "a key that maps another column to the partition key",
