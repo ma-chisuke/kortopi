@@ -122,11 +122,11 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
   a connection was made, but the server did not finish the start of the session within 3s, the time that PGCONNECT_TIMEOUT allows: check that this host and port are those of the server, that the server, or a connection pooler in front of it, is not too busy to take a new connection, and that its authentication answers, or allow more time with PGCONNECT_TIMEOUT
   ```
 
-  The attempts to one address share the time, as with `sslmode` `prefer`, the default, the attempt with TLS and the one without it that follows.
-  When the first uses it up, as with a server that takes the connection and does not answer, the one that follows fails at once, and its line says so instead:
+  An attempt gets a time of its own, unless it goes to the address of the attempt just before it, whose time it then shares: so does, with `sslmode` `prefer`, the default, the attempt without TLS that follows the one with TLS to a host of one address. To a host of several addresses, the driver tries each with TLS, and then each without it, each attempt with the whole time.
+  When an attempt uses up the time that it shares, as with a server that takes the connection and does not answer, the one that follows fails at once, and its line says so instead:
 
   ```text
-  the attempts to this address share the 3s that PGCONNECT_TIMEOUT allows, and the attempt before this one used them up, so this one had no time left
+  the attempts to this address share the 3s that PGCONNECT_TIMEOUT allows, and an earlier attempt to this address used them up, so this one had no time left
   ```
 
 ### Connection settings
