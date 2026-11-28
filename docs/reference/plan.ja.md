@@ -107,7 +107,7 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 
 - ドライバーは、各ホストのアドレスごとに接続を試みる。既定の `sslmode` である `prefer` では、まず TLS で試み、次に TLS なしで試みる。設定が TLS なしの試みを許すときは、同じホストへのあとの試みが別の理由で失敗していれば、TLS の拒否は示さない。原因はその試みが示すからである。`sslmode` が `require` なら、TLS の拒否はすべて示す。前の試みと同じことを述べる試みも示さない。
 - サーバーがパスワードを拒んだとき、`PGPASSWORD`・パスワードファイル・サービスのどれでもパスワードを渡していなければ、その試みの行の終わりに `: no password was given: ...` を足す。続きは、パスワードを `PGPASSWORD` かパスワードファイル（`~/.pgpass` か `PGPASSFILE` が指すファイル）で渡すよう告げる。サーバーはパスワードがないときも誤っているときも同じに答える。そのため、この追記がなければ、パスワードは渡されたが誤っているか、そのユーザーがそれでログインできない。
-- 接続のタイムアウトが終わらせた試みのうち、ドライバーが期限切れのエラーを出すものは、そう伝える。その時間と、それを与えた設定と、確かめることも挙げる。
+- 接続のタイムアウトが終わらせた試みは、そう伝える。そうした試みのエラーは、過ぎた試みの期限を表す `context deadline exceeded` で終わる。その時間と、それを与えた設定と、確かめることも挙げる。別の種類のタイムアウトは、ドライバーのエラー以上のことを伝えない。応答のない TCP の接続をシステムがあきらめたときなどである。
   サービスがなければ、その設定は `PGCONNECT_TIMEOUT` である。`PGSERVICE` の挙げるサービスがあれば、サービスは環境に勝つので、その設定はサービスの `connect_timeout` になる。`PGCONNECT_TIMEOUT` が同じ時間を持つときは、そのどちらかとして両方を挙げる。
   サーバーに届かなかった試み（`dial error`）は、サーバー・ホストとポート・ネットワークを確かめるよう伝える。
 
@@ -120,6 +120,13 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 
   ```text
   a connection was made, but the server did not finish the start of the session within 3s, the time that PGCONNECT_TIMEOUT allows: check that this host and port are those of the server, that the server, or a connection pooler in front of it, is not too busy to take a new connection, and that its authentication answers, or allow more time with PGCONNECT_TIMEOUT
+  ```
+
+  1つのアドレスへの試みは、その時間を分け合う。既定の `sslmode` である `prefer` での、TLS の試みとそれに続く TLS なしの試みがそうである。
+  接続を受けて答えないサーバーなどで最初の試みがそれを使い切ると、続く試みはすぐに失敗し、その行は代わりにそう伝える。
+
+  ```text
+  the attempts to this address share the 3s that PGCONNECT_TIMEOUT allows, and the attempt before this one used them up, so this one had no time left
   ```
 
 ### 接続の設定
@@ -919,4 +926,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:163589a4564ddef06afa6862d8a5ecc03180740deea691aea601c1b802886756 -->
+<!-- i18n-source: plan.md sha256:322362fea8965bd4ed744ca8098dc93d0e6ab6ef2005732ef84e68cc10746715 -->

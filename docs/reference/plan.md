@@ -107,7 +107,7 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 
 - The driver makes an attempt for each address of each host, and with `sslmode` `prefer`, the default, tries TLS first and then a host without it. When the settings allow an attempt without TLS, a refusal of TLS is left out if a later attempt to the same host failed for another reason, because that attempt gives the cause. With `sslmode` `require`, every refusal of TLS stays. An attempt that repeats an earlier one is left out.
 - When the server refuses the password and no password was given, in `PGPASSWORD`, in the password file, or in the service, the line of that attempt ends with `: no password was given: give it in PGPASSWORD, or in the password file, ~/.pgpass or the file that PGPASSFILE names`. The server answers a missing password and a wrong one alike, so without that ending, the password was given and is wrong, or the user cannot log in with it.
-- An attempt that the connect timeout ended, whose error the driver gives as a deadline that passed, says so, with the time, the setting that gave it, and what to check.
+- An attempt that the connect timeout ended, whose error ends with `context deadline exceeded`, the deadline of the attempt that passed, says so, with the time, the setting that gave it, and what to check. A timeout of another kind, as of the system when it gives up a TCP connect that gets no answer, says no more than the error of the driver.
   Without a service, the setting is `PGCONNECT_TIMEOUT`. With the service that `PGSERVICE` names, which wins over the environment, it is `connect_timeout` of the service, or either of the two when `PGCONNECT_TIMEOUT` holds the same time.
   An attempt that did not reach the server, a `dial error`, says to check the server, the host and the port, and the network:
 
@@ -120,6 +120,13 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 
   ```text
   a connection was made, but the server did not finish the start of the session within 3s, the time that PGCONNECT_TIMEOUT allows: check that this host and port are those of the server, that the server, or a connection pooler in front of it, is not too busy to take a new connection, and that its authentication answers, or allow more time with PGCONNECT_TIMEOUT
+  ```
+
+  The attempts to one address share the time, as with `sslmode` `prefer`, the default, the attempt with TLS and the one without it that follows.
+  When the first uses it up, as with a server that takes the connection and does not answer, the one that follows fails at once, and its line says so instead:
+
+  ```text
+  the attempts to this address share the 3s that PGCONNECT_TIMEOUT allows, and the attempt before this one used them up, so this one had no time left
   ```
 
 ### Connection settings
