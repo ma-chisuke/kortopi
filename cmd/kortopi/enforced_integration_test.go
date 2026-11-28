@@ -22,7 +22,7 @@ ALTER TABLE app.teams ADD CONSTRAINT teams_lead_id_fkey FOREIGN KEY (lead_id) RE
 // enforcedSchema are enforced.
 const enforcedCycle = `kortopi: tables app.members and app.teams reference each other through foreign keys that are not deferrable, ` +
 	`"members_team_id_fkey" of app.members and "teams_lead_id_fkey" of app.teams, and tables app.members and app.teams have rows to write, ` +
-	"so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE\n" +
+	"so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE\n" +
 	"kortopi: nothing was changed\n"
 
 // enforcedFiles declares a row of each table of enforcedSchema, which

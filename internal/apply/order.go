@@ -27,31 +27,57 @@ type Order struct {
 
 // Cycle is a cycle of foreign keys that the database enforces and that are
 // not deferrable, two or more of whose tables have rows to write. Their
-// statements depend on each other in both directions, so no order of them
-// can be right for every row.
+// statements can depend on each other in both directions, so no order of
+// them can be right for every row.
 type Cycle struct {
 	// Tables are the tables of the cycle, sorted.
 	Tables []declaration.TableName
 	// Keys are the foreign keys of the cycle, sorted by the referencing
-	// table and then by name.
+	// table and then by name. One constraint can hold several of them,
+	// between the partitions of the tables that it links.
 	Keys []ForeignKey
 	// Writing are the tables of the cycle that have rows to write.
 	Writing []declaration.TableName
 }
 
-// Error says what the cycle is and what to change.
+// Error says what the cycle is and what to change. The rows of the tables
+// can need each other in turn, which no order serves: whether they do is not
+// checked, so the cycle is refused for all of them.
 func (c Cycle) Error() string {
-	return fmt.Sprintf("tables %s reference each other through foreign keys that are not deferrable, %s, and tables %s have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE",
-		joinAnd(tableNames(c.Tables)), joinAnd(c.KeyNames()), joinAnd(tableNames(c.Writing)))
+	names := c.KeyNames()
+	keys, these := "foreign keys that are not deferrable", "one of these foreign keys"
+	if len(names) == 1 {
+		keys, these = "a foreign key that is not deferrable", "this foreign key"
+	}
+	return fmt.Sprintf("tables %s reference each other through %s, %s, and tables %s have rows to write, "+
+		"so their rows can need each other in turn, which no order of these tables can serve: declare %s DEFERRABLE",
+		joinAnd(tableNames(c.Tables)), keys, joinAnd(names), joinAnd(tableNames(c.Writing)), these)
 }
 
-// KeyNames returns each foreign key of the cycle as its quoted name and the
-// table that defines it, such as "a_b" of a.a, or "p_b" of a.p (for the rows
-// of a.p_1) for a key that a declared partition holds (ForeignKey.RowsOf).
+// KeyNames returns each constraint of the cycle once, as its quoted name and
+// the table that defines it, such as "a_b" of a.a, and, for a constraint
+// that declared partitions hold through a partitioned table above them, or
+// a declared partitioned table through a partition below it, those tables,
+// each once, as in "p_b" of a.p (for the rows of a.p_1 and a.p_2).
 func (c Cycle) KeyNames() []string {
-	names := make([]string, len(c.Keys))
-	for i, k := range c.Keys {
-		names[i] = strconv.Quote(k.Name) + " of " + k.Constraint().String() + k.RowsOf()
+	var first []ForeignKey
+	var rowsOf [][]string
+	for _, k := range c.Keys {
+		i := slices.IndexFunc(first, func(f ForeignKey) bool { return sameConstraint(f, k) })
+		if i < 0 {
+			first, rowsOf = append(first, k), append(rowsOf, nil)
+			i = len(first) - 1
+		}
+		if k.RowsOf() != "" && !slices.Contains(rowsOf[i], k.Table.String()) {
+			rowsOf[i] = append(rowsOf[i], k.Table.String())
+		}
+	}
+	names := make([]string, len(first))
+	for i, k := range first {
+		names[i] = strconv.Quote(k.Name) + " of " + k.Constraint().String()
+		if len(rowsOf[i]) > 0 {
+			names[i] += " (for the rows of " + joinAnd(rowsOf[i]) + ")"
+		}
 	}
 	return names
 }

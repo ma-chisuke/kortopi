@@ -164,7 +164,7 @@ func TestOrder(t *testing.T) {
 			tables:  []string{"a.a", "a.b", "a.c"},
 			keys:    []ForeignKey{fk("a_b", "a.a", "a.b"), fk("b_a", "a.b", "a.a"), fk("c_a", "a.c", "a.a")},
 			writes:  []string{"a.c", "a.a", "a.b"},
-			wantErr: `tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE`,
+			wantErr: `tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE`,
 		},
 		{
 			name:   "cycle of two without a deferrable key, in which one table writes",
@@ -186,7 +186,7 @@ func TestOrder(t *testing.T) {
 			tables:  []string{"s.one", "s.two", "s.three"},
 			keys:    []ForeignKey{fk("one_two", "s.one", "s.two"), fk("two_three", "s.two", "s.three"), fk("three_one", "s.three", "s.one")},
 			writes:  []string{"s.two", "s.one"},
-			wantErr: `tables s.one, s.three, and s.two reference each other through foreign keys that are not deferrable, "one_two" of s.one, "three_one" of s.three, and "two_three" of s.two, and tables s.one and s.two have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE`,
+			wantErr: `tables s.one, s.three, and s.two reference each other through foreign keys that are not deferrable, "one_two" of s.one, "three_one" of s.three, and "two_three" of s.two, and tables s.one and s.two have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE`,
 		},
 		{
 			name:   "cycle of three without a deferrable key, in which one table writes",
@@ -287,7 +287,7 @@ func TestOrder(t *testing.T) {
 			keys:   []ForeignKey{fk("a_b", "a.a", "a.b"), fk("b_a", "a.b", "a.a"), notEnforced(fk("b_a_old", "a.b", "a.a"))},
 			writes: []string{"a.a", "a.b"},
 			wantErr: `tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, ` +
-				`so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE`,
+				`so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE`,
 		},
 		{
 			name:   "two cycles without a deferrable key",
@@ -297,7 +297,7 @@ func TestOrder(t *testing.T) {
 				fk("a_to_b", "b.a", "b.b"), fk("b_to_a", "b.b", "b.a"),
 			},
 			writes: []string{"a.a", "a.b", "b.a", "b.b"},
-			wantErr: `tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_to_b" of a.a and "b_to_a" of a.b, and tables a.a and a.b have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE` + "\n" +
+			wantErr: `tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_to_b" of a.a and "b_to_a" of a.b, and tables a.a and a.b have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE` + "\n" +
 				`tables b.a and b.b reference each other`,
 		},
 	}
@@ -373,9 +373,24 @@ func TestOrderOfKeysOfPartitions(t *testing.T) {
 		notDeferrable[i] = k
 	}
 	_, _, err := order(tns("app.nodes_1", "app.nodes_2"), notDeferrable, writing("app.nodes_1", "app.nodes_2"))
-	want := "tables app.nodes_1 and app.nodes_2 reference each other through foreign keys that are not deferrable, " +
-		`"nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_1) and "nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_2), ` +
-		"and tables app.nodes_1 and app.nodes_2 have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE"
+	want := "tables app.nodes_1 and app.nodes_2 reference each other through a foreign key that is not deferrable, " +
+		`"nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_1 and app.nodes_2), ` +
+		"and tables app.nodes_1 and app.nodes_2 have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare this foreign key DEFERRABLE"
+	if err == nil || err.Error() != want {
+		t.Errorf("order() error =\n%v\nwant\n%s", err, want)
+	}
+
+	// A constraint that a table defines for its references to two declared
+	// partitions of another table is named once, as is the constraint of the
+	// other way.
+	toParts := []ForeignKey{
+		fk("t_q_fkey", "app.t", "app.q_1"), fk("t_q_fkey", "app.t", "app.q_2"),
+		on(fk("q_t_fkey", "app.q_1", "app.t"), "app.q"), on(fk("q_t_fkey", "app.q_2", "app.t"), "app.q"),
+	}
+	_, _, err = order(tns("app.t", "app.q_1", "app.q_2"), toParts, writing("app.t", "app.q_1", "app.q_2"))
+	want = "tables app.q_1, app.q_2, and app.t reference each other through foreign keys that are not deferrable, " +
+		`"q_t_fkey" of app.q (for the rows of app.q_1 and app.q_2) and "t_q_fkey" of app.t, ` +
+		"and tables app.q_1, app.q_2, and app.t have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE"
 	if err == nil || err.Error() != want {
 		t.Errorf("order() error =\n%v\nwant\n%s", err, want)
 	}

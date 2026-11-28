@@ -211,7 +211,7 @@ const ratesAndRegions = ratesSchema + `ALTER TABLE app.regions ADD CONSTRAINT re
 func TestApplyOrderOfDeclaredPartitions(t *testing.T) {
 	cycle := func(keys, writing string) string {
 		return "tables app.rates_low and app.regions reference each other through foreign keys that are not deferrable, " + keys +
-			", and tables " + writing + " have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE"
+			", and tables " + writing + " have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE"
 	}
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -316,9 +316,9 @@ func TestApplyOrderOfDeclaredPartitions(t *testing.T) {
 					name: "a partitioned table that references itself, not deferrable", schema: nodes + ";",
 					files: map[string]string{"app/nodes_1.csv": "id,parent_id\n1,101\n", "app/nodes_2.csv": "id,parent_id\n101,\n"},
 					rows:  nodeRows,
-					wantErr: "tables app.nodes_1 and app.nodes_2 reference each other through foreign keys that are not deferrable, " +
-						`"nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_1) and "nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_2), ` +
-						"and tables app.nodes_1 and app.nodes_2 have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE",
+					wantErr: "tables app.nodes_1 and app.nodes_2 reference each other through a foreign key that is not deferrable, " +
+						`"nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_1 and app.nodes_2), ` +
+						"and tables app.nodes_1 and app.nodes_2 have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare this foreign key DEFERRABLE",
 				},
 				applyCase{
 					name: "a partitioned table that references itself, with one partition to write", schema: nodes + "; INSERT INTO app.nodes VALUES (101, NULL);",
