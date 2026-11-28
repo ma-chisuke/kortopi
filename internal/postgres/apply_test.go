@@ -149,8 +149,6 @@ func TestWriteError(t *testing.T) {
 		{"check", &pgconn.PgError{Code: "23514"}, "update", "breaks a CHECK constraint"},
 		{"not null", &pgconn.PgError{Code: "23502", ColumnName: "c"}, "insert into", `column "c" gets no value`},
 		{"privilege", &pgconn.PgError{Code: "42501"}, "insert into", "grant it to the role"},
-		{"serialization", &pgconn.PgError{Code: "40001"}, "update", "run the apply again"},
-		{"deadlock", &pgconn.PgError{Code: "40P01"}, "delete from", "run the apply again"},
 		{"other", &pgconn.PgError{Code: "22012"}, "update", ""},
 	}
 	for _, tt := range tests {
@@ -159,12 +157,36 @@ func TestWriteError(t *testing.T) {
 			t.Errorf("%s: adviceFor = %q, want %q in it", tt.name, got, tt.advice)
 		}
 	}
+	// A serialization failure and a deadlock each say what happened.
+	for code, want := range map[string]string{
+		"40001": "another transaction changed the rows while the apply ran, so nothing was written: run the apply again",
+		"40P01": "the apply and another transaction waited for each other's locks, directly or through other transactions, " +
+			"a deadlock, which PostgreSQL broke by ending the apply, so nothing was written: run the apply again",
+	} {
+		if got := adviceFor(&pgconn.PgError{Code: code}, "delete from", table); got != want {
+			t.Errorf("adviceFor(%s) =\n%s\nwant\n%s", code, got, want)
+		}
+	}
 
 	e := &writeError{statement: "update table s.t", err: &pgconn.PgError{
 		Code: "40001", Message: "could not serialize access", Detail: "d", Hint: "h", ConstraintName: "c",
 	}, advice: "a"}
 	if want := "update table s.t: could not serialize access (detail: d) (hint: h) (constraint: c): a"; e.Error() != want {
 		t.Errorf("Error = %s, want %s", e, want)
+	}
+	// A detail on several lines, as a deadlock gives it, stays on one line.
+	deadlock := &writeError{statement: "update table m.status", err: &pgconn.PgError{
+		Code: "40P01", Message: "deadlock detected",
+		Detail: "Process 6365 waits for ShareLock on transaction 1394; blocked by process 6364.\n" +
+			"Process 6364 waits for ShareLock on transaction 1395; blocked by process 6365.",
+		Hint: "See server log for query details.",
+	}, advice: deadlockAdvice}
+	want := "update table m.status: deadlock detected (detail: Process 6365 waits for ShareLock on transaction 1394; blocked by process 6364. " +
+		"Process 6364 waits for ShareLock on transaction 1395; blocked by process 6365.) (hint: See server log for query details.): " +
+		"the apply and another transaction waited for each other's locks, directly or through other transactions, " +
+		"a deadlock, which PostgreSQL broke by ending the apply, so nothing was written: run the apply again"
+	if deadlock.Error() != want || !errors.Is(deadlock, ErrConflict) {
+		t.Errorf("Error of a deadlock =\n%s\nwant\n%s", deadlock, want)
 	}
 	var pgErr *pgconn.PgError
 	if !errors.Is(e, ErrConflict) || !errors.As(e, &pgErr) {
@@ -197,8 +219,23 @@ func TestWriteFailure(t *testing.T) {
 		t.Errorf("writeFailure of a serialization failure in a pick = %v, want ErrConflict", err)
 	}
 	key := &pgconn.PgError{Code: "23505", Message: "duplicate key value", ConstraintName: "t_pkey"}
-	if err := lt.writeFailure("insert into table s.t", true, "insert into", key); !errors.Is(err, ErrConflict) {
-		t.Errorf("writeFailure of the match key in the write = %v, want ErrConflict", err)
+	// The row that holds the key came from another transaction, or from a
+	// trigger of the write, which kortopi cannot tell apart.
+	err = lt.writeFailure("insert into table s.t", true, "insert into", key)
+	want = "insert into table s.t: duplicate key value (constraint: t_pkey): " +
+		"another transaction inserted a row with the key of a row to insert after the apply read table s.t, " +
+		"or a trigger of the insert changed the key of a row to insert to the key of a row that the table holds, so nothing was written: " +
+		"run the apply again, and if it fails again, check the triggers of table s.t"
+	if !errors.Is(err, ErrConflict) || err.Error() != want {
+		t.Errorf("writeFailure of the match key in the write =\n%v\nwant ErrConflict and\n%s", err, want)
+	}
+	err = lt.writeFailure("update table s.t", true, "update", key)
+	want = "update table s.t: duplicate key value (constraint: t_pkey): " +
+		"a trigger of the update changed the key of a row to the key of another row of table s.t, " +
+		"or another transaction changed the rows while the apply ran, so nothing was written: " +
+		"run the apply again, and if it fails again, check the triggers of table s.t"
+	if !errors.Is(err, ErrConflict) || err.Error() != want {
+		t.Errorf("writeFailure of the match key in an update =\n%v\nwant ErrConflict and\n%s", err, want)
 	}
 	if err := lt.writeFailure("read the values of on_insert of table s.t", false, "insert into", key); errors.Is(err, ErrConflict) {
 		t.Errorf("writeFailure of the match key around the write = %v, want no ErrConflict", err)

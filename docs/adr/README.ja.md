@@ -58,5 +58,6 @@
 | [ADR-0050](ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md) | 同じ外部キーを繰り返す段を、計画の1行にまとめる | accepted | 2026-11-23 |
 | [ADR-0051](ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) | apply の削除が計画を超えて変えてよいテーブルを設定で挙げられるようにし、そこでしたことを報告し、上限に数える | accepted | 2026-11-23 |
 | [ADR-0052](ADR-0052-run-the-tests-of-the-command-in-parallel-with-the-settings-of-the-connection-given-through-the-dialect.ja.md) | コマンドのテストを並列に実行し、接続の設定は DB ごとの部品を通して渡す | accepted | 2026-11-23 |
+| [ADR-0053](ADR-0053-say-what-each-error-of-a-concurrent-change-is-and-what-kortopi-cannot-tell-apart.ja.md) | 同時の変更の各エラーが何であるかと、kortopi が見分けられないことを伝える | accepted | 2026-11-28 |
 
-<!-- i18n-source: README.md sha256:233bc9e3a8bb601b491d7663011f2c674025c693f913f045e8986f7bd6d6dfb6 -->
+<!-- i18n-source: README.md sha256:65c0126f458700d4ec7fbfa35d6c780aa68a1be1fb6bcc465dd37765bfc6905b -->

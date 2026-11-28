@@ -163,6 +163,8 @@ apply がコミットするのは、残ったものが出力の報告するも�
 参照されるキーを先に自分の文で変える。参照される行の `UPDATE` であり、カスケードがそれに従う。そのあとで適用すれば、apply は行を宣言のとおりに見つける。
 
 宣言した値を書き換えるトリガーを持つテーブル、たとえばどのラベルも小文字にして書くテーブルでは、そうした値を書く apply がどれも失敗する。トリガーを通したあとに保存される値を宣言するか、列をファイルから外す。新しい行にその列の値が要るなら、`kortopi.toml` の `on_insert` で値を与える（[宣言のファイル](declaration.ja.md#kortopitoml)）。`on_insert` は新しい行だけに列を設定し、比べることはない。
+宣言したキーを書き換えるトリガー（どのコードも大文字にして書くトリガーなど）があると、挿入のあとのテーブルに宣言したキーがない。そのため挿入する行が残り、助言は、各行をテーブルが保存するとおりのキーで宣言するよう伝える。
+テーブルがトリガーの書くキーをすでに持つと、挿入そのものが照合キーで失敗する（[同時の変更](#同時の変更)）。
 
 何も書かない apply は、もう一度比べることもしない。何も違わないときと、省く削除だけが違うときである。
 比べている途中の Ctrl-C は、apply をロールバックする。比較の問い合わせのエラーは、コミット前の確認から来たことと、apply が止まり、何も変わらなかったことを伝える。`statement_timeout` がその例である。
@@ -876,6 +878,23 @@ apply のスナップショットが `NOT ENFORCED` と見せる外部キーが�
 kortopi: update table app.t: could not serialize access due to concurrent update: another transaction changed the rows while the apply ran, so nothing was written: run the apply again
 ```
 
+デッドロックはそうと伝え、その詳細の行は1行にまとまる。
+
+```text
+kortopi: update table m.status: deadlock detected (detail: Process 6365 waits for ShareLock on transaction 1394; blocked by process 6364. Process 6364 waits for ShareLock on transaction 1395; blocked by process 6365.) (hint: See server log for query details.): the apply and another transaction waited for each other's locks, directly or through other transactions, a deadlock, which PostgreSQL broke by ending the apply, so nothing was written: run the apply again
+```
+
+挿入のときにテーブルがすでにそのキーを持つ行は、照合キーで失敗する。
+
+```text
+kortopi: insert into table s.ucode: duplicate key value violates unique constraint "ucode_pkey" (detail: Key (code)=(ABC) already exists.) (constraint: ucode_pkey): another transaction inserted a row with the key of a row to insert after the apply read table s.ucode, or a trigger of the insert changed the key of a row to insert to the key of a row that the table holds, so nothing was written: run the apply again, and if it fails again, check the triggers of table s.ucode
+```
+
+apply が挿入するのは、そのスナップショットでテーブルにキーがなかった宣言した行である。したがって、そのキーの行はスナップショットのあとに来たか、トリガーが行にそのキーを与えたかのどちらかである。
+別のトランザクションの行は次の apply のスナップショットにあるので、次の apply は挿入するものを見つけない。
+トリガーは毎回働く。上の例では、トリガー `BEFORE INSERT` がコード `abc` を大文字にして書くので、宣言した `abc` の挿入が保存された `ABC` とぶつかる。
+キーはテーブルが保存するとおり、`ABC` と宣言する。
+
 ### 書き込みのあとに残った違い
 
 ```text
@@ -1085,4 +1104,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:c05dbcdf996a4a2008a61f9f85be2bfad19b233651e6422af0c97eb118ab4007 -->
+<!-- i18n-source: apply.md sha256:741da92c41396fea0407b44d94610d707dbae9c35b223c3441d07bf58e0add08 -->

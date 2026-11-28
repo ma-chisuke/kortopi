@@ -186,8 +186,10 @@ func deferredError(failed string, pgErr *pgconn.PgError) error {
 	after := "deferred to the commit failed when the apply checked it after every write, its deletions among them: "
 	var advice string
 	switch pgErr.Code {
-	case "40001", "40P01":
+	case "40001":
 		advice = ErrConflict.Error()
+	case deadlockDetected:
+		advice = deadlockAdvice
 	case foreignKeyViolation:
 		advice = "a foreign key " + after + "a row refers to a row that does not exist, or a row that the apply deleted is still referenced: " +
 			"declare the referenced row, or keep in the declaration a row that other rows reference"

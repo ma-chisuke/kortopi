@@ -97,7 +97,11 @@ func leftLines(file, settingsFile string, t *plan.Table, left plan.TableDiff, al
 		var kinds, advice []string
 		if len(d.Inserts) > 0 {
 			kinds = append(kinds, rowsTo(len(d.Inserts), KindInsert))
-			advice = append(advice, "declare only rows that the table keeps after the writes, or change what takes them away")
+			// A trigger BEFORE INSERT that changes the key, as one that writes
+			// it in capitals, leaves the row with another key than the
+			// declared one, so the row is missing all the same.
+			advice = append(advice, "declare only rows that the table keeps after the writes, each with its key as the table stores it, "+
+				"or change what takes the rows away or changes their keys")
 		}
 		if len(d.Updates) > 0 {
 			kinds = append(kinds, rowsTo(len(d.Updates), KindUpdate))

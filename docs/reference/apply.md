@@ -162,6 +162,8 @@ With both in one schema, no apply can make the change, neither in one run nor in
 Change the referenced key with a statement of your own first, an `UPDATE` of the referenced row, which the cascade follows, and then apply, which finds the rows as declared.
 
 A table whose trigger rewrites a declared value, such as one that writes every label in lower case, makes every apply that writes such a value fail. Declare the value as the table stores it after the trigger, or leave the column out of the file, and give it a value in `on_insert` of `kortopi.toml` if new rows need one ([Declaration files](declaration.md#kortopitoml)): `on_insert` sets a column in new rows only and never compares it.
+A trigger that rewrites a declared key, such as one that writes every code in capitals, leaves the table without the declared key after the insert, so the row to insert is left, and the advice says to declare each row with its key as the table stores it.
+Once the table holds the key that the trigger writes, the insert itself fails on the match key ([A concurrent change](#a-concurrent-change)).
 
 An apply that writes nothing, because nothing differs or only deletions that it leaves out differ, compares nothing again.
 Ctrl-C during the comparison rolls the apply back, and an error of one of its queries, such as a `statement_timeout`, says that it came from the check before the commit, that the apply stops, and that nothing was changed:
@@ -865,6 +867,23 @@ When another session also rewrote the table that the key references, the error n
 ```text
 kortopi: update table app.t: could not serialize access due to concurrent update: another transaction changed the rows while the apply ran, so nothing was written: run the apply again
 ```
+
+A deadlock says so, and the lines of its detail stay on one line:
+
+```text
+kortopi: update table m.status: deadlock detected (detail: Process 6365 waits for ShareLock on transaction 1394; blocked by process 6364. Process 6364 waits for ShareLock on transaction 1395; blocked by process 6365.) (hint: See server log for query details.): the apply and another transaction waited for each other's locks, directly or through other transactions, a deadlock, which PostgreSQL broke by ending the apply, so nothing was written: run the apply again
+```
+
+A row to insert whose key the table holds when the insert runs fails on the match key:
+
+```text
+kortopi: insert into table s.ucode: duplicate key value violates unique constraint "ucode_pkey" (detail: Key (code)=(ABC) already exists.) (constraint: ucode_pkey): another transaction inserted a row with the key of a row to insert after the apply read table s.ucode, or a trigger of the insert changed the key of a row to insert to the key of a row that the table holds, so nothing was written: run the apply again, and if it fails again, check the triggers of table s.ucode
+```
+
+The apply inserts the declared rows whose keys the table lacked in its snapshot, so the row with the key came after the snapshot, or a trigger gave it the key.
+A row of another transaction is in the snapshot of the next apply, which then finds nothing to insert.
+A trigger comes back every time: above, a trigger `BEFORE INSERT` writes the code `abc` in capitals, so the insert of the declared `abc` meets the stored `ABC`.
+Declare the key as the table stores it, `ABC`.
 
 ### A difference that is left after the writes
 

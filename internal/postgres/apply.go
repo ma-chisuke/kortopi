@@ -41,11 +41,49 @@ type loadedTable struct {
 	top       uint32
 }
 
-// ErrConflict is the error of an apply whose rows another transaction
-// changed after the apply read them: PostgreSQL reports a serialization
-// failure or a deadlock, and the apply rolls back. Running it again compares
-// with the new rows.
+// ErrConflict is the error of an apply that another transaction may have got
+// in the way of: PostgreSQL reports a serialization failure, a deadlock, or a
+// violation of the index of the match key in a write, and the apply rolls
+// back. Running it again compares with the new rows. Its text is the advice
+// of a serialization failure; a deadlock and a violation of the match key
+// say what they are (deadlockAdvice, keyConflictAdvice).
 var ErrConflict = errors.New("another transaction changed the rows while the apply ran, so nothing was written: run the apply again")
+
+// deadlockAdvice is the advice of a deadlock, which PostgreSQL ends by
+// cancelling one of the transactions that wait for each other: here, the
+// apply.
+const deadlockAdvice = "the apply and another transaction waited for each other's locks, directly or through other transactions, " +
+	"a deadlock, which PostgreSQL broke by ending the apply, so nothing was written: run the apply again"
+
+// keyConflictAdvice is the advice of a violation of the index of the match
+// key of table in the write verb. The write picked the rows that the table
+// lacked by their keys, in the snapshot of the apply, so either another
+// transaction added such a row after the snapshot, which a second run sees,
+// or a trigger of the write gave a row the key of a row that the table
+// holds, which a second run meets again. kortopi cannot tell the two apart
+// once the transaction has failed.
+func keyConflictAdvice(verb string, table declaration.TableName) string {
+	if verb == "insert into" {
+		return fmt.Sprintf("another transaction inserted a row with the key of a row to insert after the apply read table %s, "+
+			"or a trigger of the insert changed the key of a row to insert to the key of a row that the table holds, so nothing was written: "+
+			"run the apply again, and if it fails again, check the triggers of table %s", table, table)
+	}
+	return fmt.Sprintf("a trigger of the %s changed the key of a row to the key of another row of table %s, "+
+		"or another transaction changed the rows while the apply ran, so nothing was written: "+
+		"run the apply again, and if it fails again, check the triggers of table %s", verbNoun(verb), table, table)
+}
+
+// verbNoun names the statement of the verb of a write, for messages: the
+// insert, the update, or the deletion.
+func verbNoun(verb string) string {
+	switch verb {
+	case "insert into":
+		return "insert"
+	case "delete from":
+		return "deletion"
+	}
+	return verb
+}
 
 // errNotApply is the error of a write on a session of a plan.
 var errNotApply = errors.New("the session is for a plan, which writes nothing: open it with Options.Apply")
@@ -397,9 +435,9 @@ func (lt *loadedTable) writeFailure(failed string, isWrite bool, verb string, er
 		return fmt.Errorf("%s: %w", failed, err)
 	}
 	e := &writeError{statement: failed, err: pgErr, advice: adviceFor(pgErr, verb, lt.meta.name)}
-	if isWrite && pgErr.Code == "23505" && lt.matchKeyIndex(pgErr.ConstraintName) {
+	if isWrite && pgErr.Code == uniqueViolation && lt.matchKeyIndex(pgErr.ConstraintName) {
 		e.conflict = true
-		e.advice = ErrConflict.Error()
+		e.advice = keyConflictAdvice(verb, lt.meta.name)
 	}
 	return e
 }
@@ -416,15 +454,18 @@ type writeError struct {
 	conflict bool
 }
 
-// Error returns the statement, what PostgreSQL said, and the advice.
+// Error returns the statement, what PostgreSQL said, and the advice, on one
+// line: a detail or a hint that PostgreSQL writes on several lines, as the
+// detail of a deadlock names each process on a line of its own, has its
+// lines joined with spaces.
 func (e *writeError) Error() string {
 	var b strings.Builder
 	b.WriteString(e.statement + ": " + e.err.Message)
 	if e.err.Detail != "" {
-		b.WriteString(" (detail: " + e.err.Detail + ")")
+		b.WriteString(" (detail: " + oneLine(e.err.Detail) + ")")
 	}
 	if e.err.Hint != "" {
-		b.WriteString(" (hint: " + e.err.Hint + ")")
+		b.WriteString(" (hint: " + oneLine(e.err.Hint) + ")")
 	}
 	if e.err.ConstraintName != "" {
 		b.WriteString(" (constraint: " + e.err.ConstraintName + ")")
@@ -433,6 +474,14 @@ func (e *writeError) Error() string {
 		b.WriteString(": " + e.advice)
 	}
 	return b.String()
+}
+
+// lineBreaks replaces each line break of a text with a space.
+var lineBreaks = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
+
+// oneLine returns s with each of its line breaks replaced by a space.
+func oneLine(s string) string {
+	return lineBreaks.Replace(s)
 }
 
 // Unwrap returns the error of PostgreSQL, and ErrConflict for a
@@ -446,8 +495,11 @@ func (e *writeError) Unwrap() []error {
 
 // conflict reports whether err is a serialization failure or a deadlock.
 func conflict(err *pgconn.PgError) bool {
-	return err.Code == "40001" || err.Code == "40P01"
+	return err.Code == "40001" || err.Code == deadlockDetected
 }
+
+// deadlockDetected is the SQLSTATE of PostgreSQL for a deadlock.
+const deadlockDetected = "40P01"
 
 // deferredForeignKey says what a foreign key that fails when its deferred
 // check runs found.
@@ -461,8 +513,10 @@ const checkDeferredVerb = "check the deferred constraints"
 // verb on table, for the common cases.
 func adviceFor(err *pgconn.PgError, verb string, table declaration.TableName) string {
 	switch err.Code {
-	case "40001", "40P01":
+	case "40001":
 		return ErrConflict.Error()
+	case deadlockDetected:
+		return deadlockAdvice
 	case foreignKeyViolation:
 		// The table of the error is the referencing table: for a row to
 		// delete, or for an update of a referenced value, it is another table.

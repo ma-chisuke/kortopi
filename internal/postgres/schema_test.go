@@ -463,7 +463,12 @@ func TestDeferredError(t *testing.T) {
 			want: "a constraint trigger deferred to the commit failed when the apply ran it after every write, its deletions among them: " +
 				"check the constraint triggers of the tables that the apply writes, and what their functions read and write",
 		},
-		{code: "40P01", want: ErrConflict.Error()},
+		{code: "40001", want: "another transaction changed the rows while the apply ran, so nothing was written: run the apply again"},
+		{
+			code: "40P01",
+			want: "the apply and another transaction waited for each other's locks, directly or through other transactions, " +
+				"a deadlock, which PostgreSQL broke by ending the apply, so nothing was written: run the apply again",
+		},
 	} {
 		t.Run(tt.code, func(t *testing.T) {
 			pgErr := &pgconn.PgError{Code: tt.code, Message: "m"}

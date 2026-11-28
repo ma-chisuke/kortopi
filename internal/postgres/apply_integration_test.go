@@ -777,8 +777,33 @@ func TestApplyConcurrentChange(t *testing.T) {
 			if !errors.Is(err, ErrConflict) {
 				t.Fatalf("Insert: %v, want ErrConflict", err)
 			}
-			wantError(t, err, `insert into table app.t: duplicate key value violates unique constraint "t_pkey"`,
-				"(constraint: t_pkey): another transaction changed the rows while the apply ran, so nothing was written: run the apply again")
+			wantKeyConflict := func(t *testing.T, err error, key string) {
+				t.Helper()
+				want := `insert into table app.t: duplicate key value violates unique constraint "t_pkey" (detail: Key (id)=(` + key + `) already exists.) ` +
+					"(constraint: t_pkey): another transaction inserted a row with the key of a row to insert after the apply read table app.t, " +
+					"or a trigger of the insert changed the key of a row to insert to the key of a row that the table holds, so nothing was written: " +
+					"run the apply again, and if it fails again, check the triggers of table app.t"
+				if !errors.Is(err, ErrConflict) || err.Error() != want {
+					t.Errorf("Insert:\n%v\nwant ErrConflict and\n%s", err, want)
+				}
+			}
+			wantKeyConflict(t, err, "2")
+			if err := s.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			// A trigger that gives a row to insert the key of a stored row
+			// fails the insert alike, on every run.
+			db.Exec(t, `CREATE FUNCTION app.shift() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN NEW.id := NEW.id - 1; RETURN NEW; END$$;
+				CREATE TRIGGER shift BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.shift();`)
+			dir = writeFiles(t, map[string]string{"app/t.csv": "id,v\n1,other\n2,theirs\n3,new\n"})
+			s = db.applySession(t, db.Config, dir)
+			req = request(t, s, csvTable("app", "t", "id", "v"), nil, config.ModeSync)
+			if _, err := s.Diff(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			_, err = s.Insert(t.Context(), req)
+			wantKeyConflict(t, err, "2")
 		})
 	}
 }
