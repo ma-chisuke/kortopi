@@ -228,6 +228,10 @@ type Session struct {
 	pid         int32
 	// commitSent is true once the commit has gone to the server.
 	commitSent bool
+	// failedEnded is true once the transaction of a statement that failed
+	// has been rolled back, so that the session could read the catalogs for
+	// its error (endFailed).
+	failedEnded bool
 	// beforeCount, when it is not nil, runs in the savepoint of the count of
 	// the stored rows that the declaration lacks, before the count, so that
 	// a test can make PostgreSQL end the count (countUndeclared).

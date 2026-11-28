@@ -367,10 +367,8 @@ func (s *Session) referencedChange(ctx context.Context, err error, ended bool) e
 // nothing when the table is as the snapshot shows it, or when the session
 // cannot tell. It rolls the transaction back first unless it has ended.
 func (s *Session) referencedStorageChange(ctx context.Context, ref readTable, ended bool) string {
-	if !ended {
-		if err := s.tx.Rollback(ctx); err != nil {
-			return ""
-		}
+	if !ended && !s.endFailed(ctx) {
+		return ""
 	}
 	rows, err := s.conn.Query(ctx, currentStorageSQL, ref.oid)
 	if err != nil {

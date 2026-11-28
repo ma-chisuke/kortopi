@@ -806,7 +806,7 @@ kortopi: insert into table app.child: insert or update on table "child" violates
 参照されるテーブルを宣言していても、それを別のキーで照合し、外部キーの参照する列（データベースの生成する ID など）を宣言に持たないことがある。そのときエラーは、宣言した参照が別のデータベースの値を持ちうることを伝える（[kortopi export](export.ja.md#生成される-id-の代わりの自然キー)）。
 
 ```text
-kortopi: insert into table app.rate: insert or update on table "rate" violates foreign key constraint "rate_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-5b1e-4f1a-9a57-3c1f0e2d7a10) is not present in table "room_type".) (constraint: rate_room_type_id_fkey): a row refers to a row that does not exist: table app.room_type, which foreign key "rate_room_type_id_fkey" references, is declared, but not its column "id", which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: declare column "id" for table app.room_type too, with the values that the references hold, make the key reference the match key of table app.room_type, which the declaration holds, or correct the reference
+kortopi: insert into table app.rate: insert or update on table "rate" violates foreign key constraint "rate_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-5b1e-4f1a-9a57-3c1f0e2d7a10) is not present in table "room_type".) (constraint: rate_room_type_id_fkey): a row refers to a row that does not exist: table app.room_type, which foreign key "rate_room_type_id_fkey" references, is declared, but not its column "id", which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: declare the referenced row too, if it is missing, declare column "id" for table app.room_type, with the values that the references hold, make the key reference the match key of table app.room_type, which the declaration holds, or correct the reference
 ```
 
 外部キー `MATCH FULL` は、その列の一部にだけ NULL を持つ行も拒む。そのエラーは、それも挙げる。
@@ -825,40 +825,67 @@ kortopi: delete from table app.method: update or delete on table "method" violat
 PostgreSQL は、外部キーが参照する列（生成された ID など）でその行を挙げ、計画は照合キーで行を挙げる。そこでエラーは、テーブルの削除する行を計画と同じく挙げる。その行か、削除する行がいくつもあるテーブルなら、最初の5行とほかの行の数である。
 まだ参照されている行は、削除が `ON DELETE CASCADE` を通して続けて削除する行や、削除のトリガーが削除する行のこともある。
 
+外部キー `ON DELETE SET DEFAULT` は、削除する行を参照する行の列を既定値にする。そしてその外部キーは、存在しない行を参照する既定値を拒む。apply は失敗のあとでその外部キーの動作を読み、エラーはそう伝える。
+
+```text
+kortopi: delete from table app.fdp: insert or update on table "fdc" violates foreign key constraint "fdc_p_fkey" (detail: Key (p)=(99) is not present in table "fdp".) (constraint: fdc_p_fkey): the deletion set the columns of foreign key "fdc_p_fkey" in rows of table app.fdc that reference a row that it deletes to their defaults, through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
+```
+
 ### 別の一意キーの値
 
 ```text
-kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be one that this apply updates or deletes later, since an apply inserts before it updates and deletes, one that it leaves in place without --allow-delete, or another declared row: change the declared value, match the rows by that key, or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row
+kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be one that this apply updates later, since an apply inserts before it updates, one that this apply deletes later, with --allow-delete, or leaves in place, without it, or another declared row: change the declared value, match the rows by that key, or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row
 ```
 
 apply は、テーブルの行を挿入してから更新し、最後に削除する。そのため、その値を持つ行は、apply のあとの文が変えるはずの行であることがある。
+助言はテーブルのモードで変わる。削除するのはモード `sync` だけで、それも `--allow-delete` があるときだけである。そのためモード `upsert` と `insert` ではもう1つの行は残り、前の apply か自分の文で変えるか削除する。
+
+```text
+kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be one that this apply updates later, since an apply inserts before it updates, a stored row that the declaration lacks, which mode upsert leaves in place, or another declared row: change the declared value, match the rows by that key, or change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own), and then declare the new row
+```
+
 更新で一意キーの値を入れ替える2つの行も失敗する。ここでは `id` 1 と 2 の行が、互いのコード `a`・`b` を入れ替える。
 
 ```text
-kortopi: update table app.plan: duplicate key value violates unique constraint "plan_code_key" (detail: Key (code)=(b) already exists.) (constraint: plan_code_key): another row already holds the value of a unique key other than the match key: PostgreSQL checks a unique key that is not DEFERRABLE for each row as the update writes it, so declared rows that swap their values of the key, or pass them on, fail although the result would be unique: make the key DEFERRABLE, which PostgreSQL then checks at the end of the statement, or change the rows in two applies, the first of which gives them values that no row holds; otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: change the declared value, delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete), or match the rows by that key
+kortopi: update table app.plan: duplicate key value violates unique constraint "plan_code_key" (detail: Key (code)=(b) already exists.) (constraint: plan_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or one that this apply deletes later, with --allow-delete, or leaves in place, without it: give each declared row a value of its own, change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds, create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, or change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete)
 ```
 
 PostgreSQL は、`DEFERRABLE` でない一意キーを各行を書くときに確かめ、`DEFERRABLE` の一意キーを文の終わりに確かめる。apply は、テーブルごとに1つの文で書く。
-キーを `DEFERRABLE` にするか、2回の apply で値を入れ替える。1回目は、行の1つに、どの行も持たない値（`b_old` など）を与え、2回目で望む値を宣言する。
+失敗のあと、apply は、キーが `DEFERRABLE` かどうかと、外部キーがそれを参照するかどうかを読む。外部キーが参照するキーは `DEFERRABLE` にできない。
+外部キーが参照しないなら、キーを `DEFERRABLE` として作り直す（`ALTER CONSTRAINT` では一意キーを変えられない）。または、2回の apply で値を入れ替える。1回目は、行の1つに、どの行も持たない値（`b_old` など）を与え、2回目で望む値を宣言する。
+`DEFERRABLE` のキーは行を照合できない（[宣言のファイル](declaration.ja.md#行を照合できないキー)）。そのため更新の助言は、それで行を照合することを勧めない。
+すでに `DEFERRABLE` のキーでは、入れ替えは原因にならず、助言はほかの原因だけを挙げる。
+
+```text
+kortopi: update table app.dkey: duplicate key value violates unique constraint "dkey_code_key" (detail: Key (code)=(c) already exists.) (constraint: dkey_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value or a stored row that the declaration lacks, which mode upsert leaves in place: give each declared row a value of its own or change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own)
+```
+
 排他制約も同じように確かめられ、そのエラーはそう伝える。
 
 ```text
-kortopi: update table app.slot: conflicting key value violates exclusion constraint "slot_during_excl" (detail: Key (during)=([5,10)) conflicts with existing key (during)=([5,10)).) (constraint: slot_during_excl): another row already holds values that conflict with the row under the exclusion constraint: PostgreSQL checks an exclusion constraint that is not DEFERRABLE for each row as the update writes it, so declared rows that swap their values, or pass them on, fail although the result would not conflict: make the constraint DEFERRABLE, which PostgreSQL then checks at the end of the statement, or change the rows in two applies, the first of which gives them values that conflict with no row; otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: change the declared values, or delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete)
+kortopi: update table app.slot: conflicting key value violates exclusion constraint "slot_during_excl" (detail: Key (during)=([5,10)) conflicts with existing key (during)=([5,10)).) (constraint: slot_during_excl): another row already holds values that conflict with the row under the exclusion constraint: the row may be another declared row whose values conflict with it, a declared row whose values the update changes too, as when declared rows swap their values or pass them on, which fails because the constraint is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or one that this apply deletes later, with --allow-delete, or leaves in place, without it: give the declared rows values that do not conflict, change rows that swap or pass on their values in two applies, the first of which gives them values that conflict with no row, create the constraint again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, or change or delete that row in an earlier apply (declare its new values, or remove it from the declaration and apply with --allow-delete)
+```
+
+削除は自分では値を書かない。しかし、外部キーの `ON DELETE SET NULL` や `SET DEFAULT`、削除のトリガーは値を書くことがある。
+
+```text
+kortopi: delete from table app.sdp: duplicate key value violates unique constraint "sdc_p_key" (detail: Key (p)=(0) already exists.) (constraint: sdc_p_key): the deletion wrote a value of a unique key that another row holds: ON DELETE SET NULL or SET DEFAULT of a foreign key set a column of the key in a row that references a row to delete, or a trigger of the deletion wrote the row: change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration
 ```
 
 ### `CHECK` 制約
 
 ```text
-kortopi: insert into table app.b: new row for relation "b" violates check constraint "b_n_check" (detail: Failing row contains (2, -5).) (constraint: b_n_check): a declared value breaks a CHECK constraint of the table: change the value
+kortopi: insert into table app.b: new row for relation "b" violates check constraint "b_n_check" (detail: Failing row contains (2, -5).) (constraint: b_n_check): a row to insert breaks a CHECK constraint of the table with a declared value, the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it
 ```
 
 テーブルの設定が `on_insert` で列に値を与えるときは、挿入する行はその値も持つ。そのため挿入のエラーは、その値も挙げる。
 
 ```text
-kortopi: insert into table facility.items: new row for relation "items" violates check constraint "items_weight_check" (detail: Failing row contains (heavy, 11).) (constraint: items_weight_check): a row to insert breaks a CHECK constraint of the table with a declared value or a value of on_insert of [tables."facility.items"] in data/kortopi.toml: change the value
+kortopi: insert into table facility.items: new row for relation "items" violates check constraint "items_weight_check" (detail: Failing row contains (heavy, 11).) (constraint: items_weight_check): a row to insert breaks a CHECK constraint of the table with a declared value, a value of on_insert of [tables."facility.items"] in data/kortopi.toml, the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it
 ```
 
 PostgreSQL の詳細は行を示し、制約の定義はそれが確かめる列を挙げる。
+更新のエラーは宣言した値とトリガーを挙げる。ほかの文、たとえば `ON DELETE SET DEFAULT` を通した削除のエラーは、apply の書く行が制約に反すると伝える。
 
 ### 挿入する行が値を得られない列
 
@@ -939,6 +966,12 @@ kortopi: insert into table s.ucode: duplicate key value violates unique constrai
 ```
 
 apply が挿入するのは、そのスナップショットでテーブルにキーがなかった宣言した行である。したがって、そのキーの行はスナップショットのあとに来たか、トリガーが行にそのキーを与えたかのどちらかである。
+失敗のあと、apply は、テーブルかそのパーティションが挿入のトリガーを持つかどうかを読む。持たなければ、エラーは別のトランザクションだけを挙げる。
+
+```text
+kortopi: insert into table app.t: duplicate key value violates unique constraint "t_pkey" (detail: Key (id)=(2) already exists.) (constraint: t_pkey): another transaction inserted a row with the key of a row to insert after the apply read table app.t, so nothing was written: run the apply again
+```
+
 別のトランザクションの行は次の apply のスナップショットにあるので、次の apply は挿入するものを見つけない。
 トリガーは毎回働く。上の例では、トリガー `BEFORE INSERT` がコード `abc` を大文字にして書くので、宣言した `abc` の挿入が保存された `ABC` とぶつかる。
 キーはテーブルが保存するとおり、`ABC` と宣言する。
@@ -1152,4 +1185,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:aa9befd97a6237c24e02ee597973e3cb05196826d5c8bf96fc587509a2e50275 -->
+<!-- i18n-source: apply.md sha256:a96ca0e05ecfeac22d76305bf1062781891bf7fbed4719e340b482b46ea57a34 -->

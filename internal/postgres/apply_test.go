@@ -144,7 +144,7 @@ func TestWriteError(t *testing.T) {
 		{"row to delete", &pgconn.PgError{Code: "23503", TableName: "other"}, "delete from", "the row is still referenced"},
 		{"deferred at the commit", &pgconn.PgError{Code: "23503"}, "commit", "a deferred foreign key failed at the commit"},
 		{"deferred before the moves", &pgconn.PgError{Code: "23503"}, checkDeferredVerb, "a deferred foreign key failed before the moves of the sequences, as it would at the commit"},
-		{"check", &pgconn.PgError{Code: "23514"}, "update", "breaks a CHECK constraint"},
+		{"check", &pgconn.PgError{Code: "23514"}, "commit", "a row that the apply writes breaks a CHECK constraint of the table: change the value that breaks it"},
 		{"not null", &pgconn.PgError{Code: "23502", ColumnName: "c"}, "insert into", `column "c" gets no value`},
 		{"privilege", &pgconn.PgError{Code: "42501"}, "insert into", "grant it to the role"},
 		{"other", &pgconn.PgError{Code: "22012"}, "update", ""},
@@ -155,54 +155,14 @@ func TestWriteError(t *testing.T) {
 			t.Errorf("%s: adviceFor = %q, want %q in it", tt.name, got, tt.advice)
 		}
 	}
-	// A unique key and an exclusion constraint say where the other row may
-	// come from, which depends on the statement: an insert runs before the
-	// updates and the deletions, and an update checks a constraint that is
-	// not deferrable row by row, so rows cannot swap their values.
+	// A constraint deferred to the commit fails after every write.
 	for _, tt := range []struct {
 		code, verb, want string
 	}{
 		{
-			code: "23505", verb: "insert into",
-			want: "another row already holds the value of a unique key other than the match key: " +
-				"the row may be one that this apply updates or deletes later, since an apply inserts before it updates and deletes, " +
-				"one that it leaves in place without --allow-delete, or another declared row: " +
-				"change the declared value, match the rows by that key, or change or delete that row in an earlier apply " +
-				"(declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row",
-		},
-		{
-			code: "23505", verb: "update",
-			want: "another row already holds the value of a unique key other than the match key: " +
-				"PostgreSQL checks a unique key that is not DEFERRABLE for each row as the update writes it, " +
-				"so declared rows that swap their values of the key, or pass them on, fail although the result would be unique: " +
-				"make the key DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
-				"or change the rows in two applies, the first of which gives them values that no row holds; " +
-				"otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: " +
-				"change the declared value, delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete), " +
-				"or match the rows by that key",
-		},
-		{
 			code: "23505", verb: "commit",
 			want: "two rows hold the same value of a unique key that is deferred to the commit, after the writes of the apply: " +
 				"change the declared value, or the row of the database that holds it",
-		},
-		{
-			code: "23P01", verb: "insert into",
-			want: "another row already holds values that conflict with the row under the exclusion constraint: " +
-				"the row may be one that this apply updates or deletes later, since an apply inserts before it updates and deletes, " +
-				"one that it leaves in place without --allow-delete, or another declared row: " +
-				"change the declared values, or change or delete that row in an earlier apply " +
-				"(declare its new values, or remove it from the declaration and apply with --allow-delete), and then declare the new row",
-		},
-		{
-			code: "23P01", verb: "update",
-			want: "another row already holds values that conflict with the row under the exclusion constraint: " +
-				"PostgreSQL checks an exclusion constraint that is not DEFERRABLE for each row as the update writes it, " +
-				"so declared rows that swap their values, or pass them on, fail although the result would not conflict: " +
-				"make the constraint DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
-				"or change the rows in two applies, the first of which gives them values that conflict with no row; " +
-				"otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: " +
-				"change the declared values, or delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete)",
 		},
 		{
 			code: "23P01", verb: checkDeferredVerb,
@@ -264,21 +224,21 @@ func TestWriteFailure(t *testing.T) {
 	op := equality{kind: compareOperator, schema: "pg_catalog", op: "="}
 	lt := &loadedTable{meta: meta, c: &comparison{key: []column{{name: "id", eq: op}}}}
 	rls := &pgconn.PgError{Code: "42501", Message: `query would be affected by row-level security policy for table "t"`, Detail: "d", Hint: "h", ConstraintName: "c"}
-	err := lt.writeFailure("pick the rows to update in table s.t", false, "update", rls)
+	err := lt.writeFailure("pick the rows to update in table s.t", false, "update", rls, writeFacts{})
 	want := `pick the rows to update in table s.t: query would be affected by row-level security policy for table "t" (detail: d) (hint: h) (constraint: c): ` +
 		"the role lacks a privilege that the statement needs: grant it to the role"
 	if err == nil || err.Error() != want {
 		t.Errorf("writeFailure of a pick =\n%v\nwant\n%s", err, want)
 	}
 	serialization := &pgconn.PgError{Code: "40001", Message: "could not serialize access"}
-	err = lt.writeFailure("pick the rows to delete from table s.t", false, "delete from", serialization)
+	err = lt.writeFailure("pick the rows to delete from table s.t", false, "delete from", serialization, writeFacts{})
 	if !errors.Is(err, ErrConflict) || !strings.HasPrefix(err.Error(), "pick the rows to delete from table s.t: could not serialize access: ") {
 		t.Errorf("writeFailure of a serialization failure in a pick = %v, want ErrConflict", err)
 	}
 	key := &pgconn.PgError{Code: "23505", Message: "duplicate key value", ConstraintName: "t_pkey"}
 	// The row that holds the key came from another transaction, or from a
 	// trigger of the write, which kortopi cannot tell apart.
-	err = lt.writeFailure("insert into table s.t", true, "insert into", key)
+	err = lt.writeFailure("insert into table s.t", true, "insert into", key, writeFacts{})
 	want = "insert into table s.t: duplicate key value (constraint: t_pkey): " +
 		"another transaction inserted a row with the key of a row to insert after the apply read table s.t, " +
 		"or a trigger of the insert changed the key of a row to insert to the key of a row that the table holds, so nothing was written: " +
@@ -286,7 +246,7 @@ func TestWriteFailure(t *testing.T) {
 	if !errors.Is(err, ErrConflict) || err.Error() != want {
 		t.Errorf("writeFailure of the match key in the write =\n%v\nwant ErrConflict and\n%s", err, want)
 	}
-	err = lt.writeFailure("update table s.t", true, "update", key)
+	err = lt.writeFailure("update table s.t", true, "update", key, writeFacts{})
 	want = "update table s.t: duplicate key value (constraint: t_pkey): " +
 		"a trigger of the update changed the key of a row to the key of another row of table s.t, " +
 		"or another transaction changed the rows while the apply ran, so nothing was written: " +
@@ -294,10 +254,27 @@ func TestWriteFailure(t *testing.T) {
 	if !errors.Is(err, ErrConflict) || err.Error() != want {
 		t.Errorf("writeFailure of the match key in an update =\n%v\nwant ErrConflict and\n%s", err, want)
 	}
-	if err := lt.writeFailure("read the values of on_insert of table s.t", false, "insert into", key); errors.Is(err, ErrConflict) {
+	// A table without a trigger of the statement cannot have given a row the
+	// key: another transaction did.
+	err = lt.writeFailure("insert into table s.t", true, "insert into", key, writeFacts{known: true})
+	want = "insert into table s.t: duplicate key value (constraint: t_pkey): " +
+		"another transaction inserted a row with the key of a row to insert after the apply read table s.t, so nothing was written: run the apply again"
+	if !errors.Is(err, ErrConflict) || err.Error() != want {
+		t.Errorf("writeFailure of the match key without triggers =\n%v\nwant ErrConflict and\n%s", err, want)
+	}
+	err = lt.writeFailure("update table s.t", true, "update", key, writeFacts{known: true})
+	want = "update table s.t: duplicate key value (constraint: t_pkey): " + ErrConflict.Error()
+	if !errors.Is(err, ErrConflict) || err.Error() != want {
+		t.Errorf("writeFailure of the match key in an update without triggers =\n%v\nwant ErrConflict and\n%s", err, want)
+	}
+	err = lt.writeFailure("insert into table s.t", true, "insert into", key, writeFacts{known: true, triggers: true})
+	if err == nil || !strings.HasSuffix(err.Error(), "run the apply again, and if it fails again, check the triggers of table s.t") {
+		t.Errorf("writeFailure of the match key with triggers = %v, want the advice to check the triggers", err)
+	}
+	if err := lt.writeFailure("read the values of on_insert of table s.t", false, "insert into", key, writeFacts{}); errors.Is(err, ErrConflict) {
 		t.Errorf("writeFailure of the match key around the write = %v, want no ErrConflict", err)
 	}
-	broken := lt.writeFailure("set the settings of the session to update table s.t", false, "update", io.ErrUnexpectedEOF)
+	broken := lt.writeFailure("set the settings of the session to update table s.t", false, "update", io.ErrUnexpectedEOF, writeFacts{})
 	if !errors.Is(broken, io.ErrUnexpectedEOF) || broken.Error() != "set the settings of the session to update table s.t: unexpected EOF" {
 		t.Errorf("writeFailure of a broken connection = %v", broken)
 	}
@@ -468,7 +445,7 @@ func TestWriteFailureOfADomain(t *testing.T) {
 			if tt.columns != nil {
 				lt.meta.columns = tt.columns
 			}
-			err := lt.writeFailure(tt.verb+" table s.t", true, tt.verb, tt.err)
+			err := lt.writeFailure(tt.verb+" table s.t", true, tt.verb, tt.err, writeFacts{})
 			if err == nil || err.Error() != tt.want {
 				t.Errorf("writeFailure =\n%v\nwant\n%s", err, tt.want)
 			}
@@ -476,29 +453,137 @@ func TestWriteFailureOfADomain(t *testing.T) {
 	}
 }
 
-// A CHECK constraint that an insert breaks may come from a value of
-// on_insert, which the advice names when the table has such values.
+// A CHECK constraint that an insert breaks may come from a declared value, a
+// value of on_insert, which the advice names when the table has such values,
+// a default, or a trigger; one that an update breaks from a declared value or
+// a trigger.
 func TestWriteFailureOfACheck(t *testing.T) {
 	op := equality{kind: compareOperator, schema: "pg_catalog", op: "="}
 	lt := &loadedTable{meta: testMeta(), c: &comparison{key: []column{{name: "id", eq: op}}}, settingsFile: "d14/kortopi.toml"}
 	check := &pgconn.PgError{Code: "23514", Message: `new row for relation "t" violates check constraint "t_x_check"`, ConstraintName: "t_x_check"}
-	want := `insert into table s.t: new row for relation "t" violates check constraint "t_x_check" (constraint: t_x_check): ` +
-		"a declared value breaks a CHECK constraint of the table: change the value"
-	if err := lt.writeFailure("insert into table s.t", true, "insert into", check); err == nil || err.Error() != want {
+	start := `new row for relation "t" violates check constraint "t_x_check" (constraint: t_x_check): `
+	want := "insert into table s.t: " + start + "a row to insert breaks a CHECK constraint of the table with a declared value, " +
+		"the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it"
+	if err := lt.writeFailure("insert into table s.t", true, "insert into", check, writeFacts{}); err == nil || err.Error() != want {
 		t.Errorf("writeFailure without on_insert =\n%v\nwant\n%s", err, want)
 	}
 	lt.c.onInsert = []insertColumn{{name: "x", literal: "'11'"}}
-	want = `insert into table s.t: new row for relation "t" violates check constraint "t_x_check" (constraint: t_x_check): ` +
-		`a row to insert breaks a CHECK constraint of the table with a declared value or a value of on_insert of [tables."s.t"] in d14/kortopi.toml: ` +
-		"change the value"
-	if err := lt.writeFailure("insert into table s.t", true, "insert into", check); err == nil || err.Error() != want {
+	want = "insert into table s.t: " + start + "a row to insert breaks a CHECK constraint of the table with a declared value, " +
+		`a value of on_insert of [tables."s.t"] in d14/kortopi.toml, the default of a column that the declaration does not name, ` +
+		"or a value that a trigger writes: change the value that breaks it"
+	if err := lt.writeFailure("insert into table s.t", true, "insert into", check, writeFacts{}); err == nil || err.Error() != want {
 		t.Errorf("writeFailure with on_insert =\n%v\nwant\n%s", err, want)
 	}
-	// An update writes no value of on_insert.
-	want = `update table s.t: new row for relation "t" violates check constraint "t_x_check" (constraint: t_x_check): ` +
-		"a declared value breaks a CHECK constraint of the table: change the value"
-	if err := lt.writeFailure("update table s.t", true, "update", check); err == nil || err.Error() != want {
+	// An update writes no value of on_insert, and no default.
+	want = "update table s.t: " + start +
+		"a row to update breaks a CHECK constraint of the table with a declared value, or a value that a trigger writes: change the value that breaks it"
+	if err := lt.writeFailure("update table s.t", true, "update", check, writeFacts{}); err == nil || err.Error() != want {
 		t.Errorf("writeFailure of an update =\n%v\nwant\n%s", err, want)
+	}
+}
+
+// A unique key other than the match key and an exclusion constraint say
+// where the other row may come from, which depends on the statement, the mode
+// of the table, and the facts that the catalogs gave after the failure: an
+// insert runs before the updates and the deletions, mode sync deletes with
+// --allow-delete and the other modes delete nothing, and an update checks a
+// constraint that is not DEFERRABLE row by row, so that rows cannot swap
+// their values. A key that is DEFERRABLE cannot be a match key, and a key that
+// a foreign key references cannot be made DEFERRABLE.
+func TestUniqueAndExclusionAdvice(t *testing.T) {
+	sync := &loadedTable{meta: testMeta(), updating: true, sync: true}
+	upsert := &loadedTable{meta: testMeta(), updating: true}
+	insert := &loadedTable{meta: testMeta()}
+	plain := writeFacts{known: true}
+	deferrable := writeFacts{known: true, deferrable: true}
+	referenced := writeFacts{known: true, referenced: true}
+	const unique = "another row already holds the value of a unique key other than the match key: the row may be "
+	const exclusion = "another row already holds values that conflict with the row under the exclusion constraint: the row may be "
+	const deleteSync = "one that this apply deletes later, with --allow-delete, or leaves in place, without it"
+	const changeSync = "change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete)"
+	const changeUpsert = "change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own)"
+	const swap = "a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, "
+	const twoApplies = "change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds"
+	for _, tt := range []struct {
+		name  string
+		lt    *loadedTable
+		code  string
+		verb  string
+		facts writeFacts
+		want  string
+	}{
+		{
+			name: "insert, sync", lt: sync, code: uniqueViolation, verb: "insert into", facts: plain,
+			want: unique + "one that this apply updates later, since an apply inserts before it updates, " + deleteSync + ", or another declared row: " +
+				"change the declared value, match the rows by that key, or " + changeSync + ", and then declare the new row",
+		},
+		{
+			name: "insert, upsert, a key that is DEFERRABLE", lt: upsert, code: uniqueViolation, verb: "insert into", facts: deferrable,
+			want: unique + "one that this apply updates later, since an apply inserts before it updates, " +
+				"a stored row that the declaration lacks, which mode upsert leaves in place, or another declared row: " +
+				"change the declared value or " + changeUpsert + ", and then declare the new row",
+		},
+		{
+			name: "insert, mode insert", lt: insert, code: uniqueViolation, verb: "insert into", facts: writeFacts{},
+			want: unique + "a stored row that the declaration lacks, which mode insert leaves in place or another declared row: " +
+				"change the declared value, match the rows by that key, or change or delete that row first, with a statement of your own, and then declare the new row",
+		},
+		{
+			name: "update, sync, a key that is not DEFERRABLE", lt: sync, code: uniqueViolation, verb: "update", facts: plain,
+			want: unique + "another declared row that holds the same value, " + swap +
+				"which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or " + deleteSync + ": " +
+				"give each declared row a value of its own, " + twoApplies + ", " +
+				"create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, or " + changeSync,
+		},
+		{
+			name: "update, upsert, a key that a foreign key references", lt: upsert, code: uniqueViolation, verb: "update", facts: referenced,
+			want: unique + "another declared row that holds the same value, " + swap +
+				"which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, " +
+				"or a stored row that the declaration lacks, which mode upsert leaves in place: " +
+				"give each declared row a value of its own, " + twoApplies + ", or " + changeUpsert,
+		},
+		{
+			name: "update, a key that is DEFERRABLE", lt: sync, code: uniqueViolation, verb: "update", facts: deferrable,
+			want: unique + "another declared row that holds the same value or " + deleteSync + ": give each declared row a value of its own or " + changeSync,
+		},
+		{
+			name: "update, facts not known", lt: sync, code: uniqueViolation, verb: "update", facts: writeFacts{},
+			want: unique + "another declared row that holds the same value, " + swap +
+				"which fails when the key is not DEFERRABLE, as PostgreSQL then checks it for each row as the update writes it, or " + deleteSync + ": " +
+				"give each declared row a value of its own, " + twoApplies + ", or " + changeSync,
+		},
+		{
+			name: "deletion", lt: sync, code: uniqueViolation, verb: "delete from", facts: plain,
+			want: "the deletion wrote a value of a unique key that another row holds: ON DELETE SET NULL or SET DEFAULT of a foreign key " +
+				"set a column of the key in a row that references a row to delete, or a trigger of the deletion wrote the row: " +
+				"change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration",
+		},
+		{
+			name: "exclusion, insert, sync", lt: sync, code: exclusionViolation, verb: "insert into", facts: plain,
+			want: exclusion + "one that this apply updates later, since an apply inserts before it updates, " + deleteSync + ", or another declared row: " +
+				"change the declared values or change or delete that row in an earlier apply (declare its new values, or remove it from the declaration " +
+				"and apply with --allow-delete), and then declare the new row",
+		},
+		{
+			name: "exclusion, update, upsert", lt: upsert, code: exclusionViolation, verb: "update", facts: plain,
+			want: exclusion + "another declared row whose values conflict with it, a declared row whose values the update changes too, " +
+				"as when declared rows swap their values or pass them on, which fails because the constraint is not DEFERRABLE, " +
+				"so PostgreSQL checks it for each row as the update writes it, or a stored row that the declaration lacks, which mode upsert leaves in place: " +
+				"give the declared rows values that do not conflict, change rows that swap or pass on their values in two applies, " +
+				"the first of which gives them values that conflict with no row, create the constraint again as DEFERRABLE, " +
+				"which PostgreSQL then checks at the end of the statement, or change or delete that row first " +
+				"(declare its new values in an earlier apply, or delete it with a statement of your own)",
+		},
+		{
+			name: "exclusion, deletion", lt: upsert, code: exclusionViolation, verb: "delete from", facts: writeFacts{},
+			want: "the deletion wrote values that conflict with another row under an exclusion constraint: ON DELETE SET NULL or SET DEFAULT of a foreign key " +
+				"set a column of the constraint in a row that references a row to delete, or a trigger of the deletion wrote the row: " +
+				"change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration",
+		},
+	} {
+		if got := tt.lt.advice(&pgconn.PgError{Code: tt.code}, tt.verb, tt.facts); got != tt.want {
+			t.Errorf("%s: advice =\n%s\nwant\n%s", tt.name, got, tt.want)
+		}
 	}
 }
 
@@ -538,7 +623,7 @@ func TestWriteFailureOfADeletion(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			lt := &loadedTable{meta: testMeta(), c: &comparison{key: []column{{name: "code", eq: op}}}, deletes: tt.deletes, deleteKeys: tt.keys}
-			err := lt.writeFailure("delete from table s.t", true, "delete from", refused)
+			err := lt.writeFailure("delete from table s.t", true, "delete from", refused, writeFacts{})
 			if want := start + tt.want; err == nil || err.Error() != want {
 				t.Errorf("writeFailure =\n%v\nwant\n%s", err, want)
 			}

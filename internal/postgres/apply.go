@@ -86,9 +86,20 @@ const deadlockAdvice = "the apply and another transaction waited for each other'
 // lacked by their keys, in the snapshot of the apply, so either another
 // transaction added such a row after the snapshot, which a second run sees,
 // or a trigger of the write gave a row the key of a row that the table
-// holds, which a second run meets again. kortopi cannot tell the two apart
-// once the transaction has failed.
-func keyConflictAdvice(verb string, table declaration.TableName) string {
+// holds, which a second run meets again. When facts show that the table has
+// no trigger of the statement, the advice names another transaction alone;
+// otherwise kortopi cannot tell the two apart, since the key that the error
+// names is only in the detail of PostgreSQL, whose words depend on the
+// language of the server (ADR-0055).
+func keyConflictAdvice(verb string, table declaration.TableName, facts writeFacts) string {
+	if facts.known && !facts.triggers {
+		// No trigger of the statement can have changed a key.
+		if verb == "insert into" {
+			return fmt.Sprintf("another transaction inserted a row with the key of a row to insert after the apply read table %s, so nothing was written: "+
+				"run the apply again", table)
+		}
+		return ErrConflict.Error()
+	}
 	if verb == "insert into" {
 		return fmt.Sprintf("another transaction inserted a row with the key of a row to insert after the apply read table %s, "+
 			"or a trigger of the insert changed the key of a row to insert to the key of a row that the table holds, so nothing was written: "+
@@ -444,7 +455,8 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 	}
 	pick, wrote, failed, isWrite, err := s.execWrite(ctx, prepare, batchStatement{what: verb + " table " + lt.meta.name.String(), sql: sql})
 	if err != nil {
-		return apply.Count{}, s.referencedChange(ctx, lt.writeFailure(failed, isWrite, verb, err), false)
+		facts := s.failureFacts(ctx, lt, verb, isWrite, err)
+		return apply.Count{}, s.referencedChange(ctx, lt.writeFailure(failed, isWrite, verb, err, facts), false)
 	}
 	return apply.Count{Picked: int(pick.RowsAffected()), Wrote: int(wrote.RowsAffected())}, nil
 }
@@ -452,37 +464,167 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 // writeFailure returns the error of a statement of the batch of a write
 // that failed, which failed names. An error of PostgreSQL keeps its message,
 // detail, hint, and constraint, and gets the advice of its kind, whichever
-// statement of the batch it comes from (ADR-0026); a violation of the index
-// of the match key in the write itself means that another transaction
-// added a row with the key after the apply read the table.
-func (lt *loadedTable) writeFailure(failed string, isWrite bool, verb string, err error) error {
+// statement of the batch it comes from (ADR-0026), with what facts tell of
+// its cause. A violation of the index of the match key in the write itself
+// is a conflict: another transaction added a row with the key after the
+// apply read the table, or a trigger of the write gave a row such a key.
+func (lt *loadedTable) writeFailure(failed string, isWrite bool, verb string, err error, facts writeFacts) error {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
 		return fmt.Errorf("%s: %w", failed, err)
 	}
-	e := &writeError{statement: failed, err: pgErr, advice: lt.advice(pgErr, verb), refers: refersToMissing(pgErr, verb, lt.meta.name)}
+	e := &writeError{statement: failed, err: pgErr, advice: lt.advice(pgErr, verb, facts), refers: lt.refersToMissing(pgErr, verb)}
 	if isWrite && pgErr.Code == uniqueViolation && lt.matchKeyIndex(pgErr.ConstraintName) {
 		e.conflict = true
-		e.advice = keyConflictAdvice(verb, lt.meta.name)
+		e.advice = keyConflictAdvice(verb, lt.meta.name, facts)
 	}
 	return e
 }
 
+// writeFacts is what the catalogs tell of the cause of a write that failed,
+// read once the transaction has been rolled back (failureFacts). known is
+// false when kortopi did not read them.
+type writeFacts struct {
+	known bool
+	// deferrable is true for a unique key or an exclusion constraint that
+	// is DEFERRABLE, and referenced for a unique key that a foreign key
+	// references, which keeps it from being DEFERRABLE.
+	deferrable, referenced bool
+	// triggers is true when the table or a partition of it has a trigger
+	// that fires on the statement.
+	triggers bool
+	// action is the action ON DELETE of the foreign key that refused a
+	// deletion, as pg_constraint.confdeltype holds it.
+	action string
+}
+
+// failureFacts reads what the catalogs tell of the cause of err, the error
+// of the write verb on lt, which isWrite says came from the write itself:
+// for a violation of the match key, whether the table has triggers of the
+// statement, which can give a row the key of another; for another unique key
+// or an exclusion constraint, whether it is DEFERRABLE, and whether a foreign
+// key references it; for a foreign key that refused a deletion, its action ON
+// DELETE. The transaction has failed and can read nothing more, and the apply
+// stops on err, so it rolls the transaction back first (endFailed). It
+// returns no facts for another error, after an interrupt, or when the read
+// fails.
+func (s *Session) failureFacts(ctx context.Context, lt *loadedTable, verb string, isWrite bool, err error) writeFacts {
+	var pgErr *pgconn.PgError
+	if ctx.Err() != nil || !errors.As(err, &pgErr) {
+		return writeFacts{}
+	}
+	facts := writeFacts{known: true}
+	var row func() pgx.Row
+	var dest []any
+	switch {
+	case isWrite && pgErr.Code == uniqueViolation && lt.matchKeyIndex(pgErr.ConstraintName):
+		row = func() pgx.Row { return s.conn.QueryRow(ctx, triggersSQL, lt.meta.oid, triggerTypes[verb]) }
+		dest = []any{&facts.triggers}
+	case pgErr.Code == uniqueViolation || pgErr.Code == exclusionViolation:
+		row = func() pgx.Row { return s.conn.QueryRow(ctx, uniqueIndexSQL, pgErr.SchemaName, pgErr.ConstraintName) }
+		dest = []any{&facts.deferrable, &facts.referenced}
+	case pgErr.Code == foreignKeyViolation && verb == "delete from":
+		row = func() pgx.Row {
+			return s.conn.QueryRow(ctx, foreignKeyActionSQL, pgErr.SchemaName, pgErr.TableName, pgErr.ConstraintName)
+		}
+		dest = []any{&facts.action}
+	default:
+		return writeFacts{}
+	}
+	if !s.endFailed(ctx) || row().Scan(dest...) != nil {
+		return writeFacts{}
+	}
+	return facts
+}
+
+// endFailed rolls back the transaction of an apply whose statement failed,
+// once, so that the session can read the newest catalogs for the error: the
+// transaction can read nothing more, and the apply stops. It reports whether
+// the transaction has ended.
+func (s *Session) endFailed(ctx context.Context) bool {
+	if !s.failedEnded {
+		if err := s.tx.Rollback(ctx); err != nil {
+			return false
+		}
+		s.failedEnded = true
+	}
+	return true
+}
+
+// The bits of pg_trigger.tgtype for a trigger of each statement of a write.
+var triggerTypes = map[string]int{"insert into": 4, "delete from": 8, "update": 16}
+
+// triggersSQL reports whether the table $1, or a partition of it at any
+// depth, has a trigger that fires on a statement of the kind of $2 in a
+// session whose session_replication_role is origin, as an apply needs.
+const triggersSQL = `SELECT EXISTS (SELECT FROM pg_catalog.pg_trigger AS t
+	WHERE (t.tgrelid = $1 OR t.tgrelid IN (SELECT p.relid FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) AS p))
+		AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A') AND (t.tgtype::pg_catalog.int4 & $2::pg_catalog.int4) <> 0)`
+
+// uniqueIndexSQL reads, for the index $2 of schema $1 of a unique key or an
+// exclusion constraint, which a violation of it names, whether it is
+// DEFERRABLE, and whether a foreign key references it.
+const uniqueIndexSQL = `SELECT NOT i.indimmediate,
+		EXISTS (SELECT FROM pg_catalog.pg_constraint AS f WHERE f.contype = 'f' AND f.conindid = i.indexrelid)
+	FROM pg_catalog.pg_index AS i
+	JOIN pg_catalog.pg_class AS ic ON ic.oid = i.indexrelid
+	JOIN pg_catalog.pg_namespace AS n ON n.oid = ic.relnamespace
+	WHERE n.nspname = $1 AND ic.relname = $2`
+
+// foreignKeyActionSQL reads the action ON DELETE of the foreign key $3 of
+// the table $2 of schema $1.
+const foreignKeyActionSQL = `SELECT co.confdeltype::pg_catalog.text
+	FROM pg_catalog.pg_constraint AS co
+	JOIN pg_catalog.pg_class AS c ON c.oid = co.conrelid
+	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+	WHERE n.nspname = $1 AND c.relname = $2 AND co.conname = $3 AND co.contype = 'f'`
+
 // advice says what to do about the error of PostgreSQL in the statement verb
-// on the table, as adviceFor does, with what the table tells about the
-// cause.
-func (lt *loadedTable) advice(err *pgconn.PgError, verb string) string {
+// on the table, as adviceFor does, with what the table and facts tell of
+// the cause.
+func (lt *loadedTable) advice(err *pgconn.PgError, verb string, facts writeFacts) string {
 	switch {
 	case err.Code == notNullViolation && err.ColumnName == "" && err.DataTypeName != "":
 		return lt.domainNullAdvice(err, verb)
+	case err.Code == foreignKeyViolation && verb == "delete from" && facts.action == "d":
+		return fmt.Sprintf("the deletion set the columns of foreign key %q in rows of table %s that reference a row that it deletes to their defaults, "+
+			"through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, "+
+			"change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration",
+			err.ConstraintName, declaration.TableName{Schema: err.SchemaName, Name: err.TableName})
 	case err.Code == foreignKeyViolation && verb == "delete from" && len(lt.deleteKeys) > 0:
 		return lt.stillReferencedAdvice()
-	case err.Code == checkViolation && verb == "insert into" && len(lt.c.onInsert) > 0:
-		// The constraint may check a column that on_insert sets.
-		return fmt.Sprintf("a row to insert breaks a CHECK constraint of the table with a declared value or a value of on_insert of [tables.%s] in %s: "+
-			"change the value", strconv.Quote(lt.meta.name.String()), lt.settingsFile)
+	case err.Code == foreignKeyViolation && verb == "update":
+		// The table of the error is the referencing table, or a partition of
+		// it.
+		if lt.owns(err) {
+			return "a row refers to a row that does not exist: declare the referenced row too, or correct the reference"
+		}
+		return "the row is still referenced by other rows: change or remove those rows first, or keep the row in the declaration"
+	case err.Code == uniqueViolation && (verb == "insert into" || verb == "update" || verb == "delete from"):
+		return lt.uniqueAdvice(verb, facts)
+	case err.Code == exclusionViolation && (verb == "insert into" || verb == "update" || verb == "delete from"):
+		return lt.exclusionAdvice(verb, facts)
+	case err.Code == checkViolation && verb == "insert into":
+		onInsert := ""
+		if len(lt.c.onInsert) > 0 {
+			onInsert = fmt.Sprintf(" a value of on_insert of [tables.%s] in %s,", strconv.Quote(lt.meta.name.String()), lt.settingsFile)
+		}
+		return "a row to insert breaks a CHECK constraint of the table with a declared value," + onInsert +
+			" the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it"
+	case err.Code == checkViolation && verb == "update":
+		return "a row to update breaks a CHECK constraint of the table with a declared value, or a value that a trigger writes: change the value that breaks it"
 	}
 	return adviceFor(err, verb, lt.meta.name)
+}
+
+// owns reports whether the table of err, which PostgreSQL names by its
+// schema and its name, is the table or one of its partitions.
+func (lt *loadedTable) owns(err *pgconn.PgError) bool {
+	name := declaration.TableName{Schema: err.SchemaName, Name: err.TableName}
+	if err.SchemaName == "" {
+		name.Schema = lt.meta.name.Schema
+	}
+	return name == lt.meta.name || slices.Contains(lt.meta.partitions, name)
 }
 
 // stillReferencedAdvice says what to do about a deletion that a foreign key
@@ -580,11 +722,12 @@ type writeError struct {
 }
 
 // refersToMissing reports whether err is a foreign key that refuses a row
-// that the write verb on table writes, for a reference that finds no row,
-// rather than a row that the write deletes or changes while other rows
-// reference it. The table of the error is the referencing table.
-func refersToMissing(err *pgconn.PgError, verb string, table declaration.TableName) bool {
-	return err.Code == foreignKeyViolation && (verb == "insert into" || verb == "update" && err.TableName == table.Name)
+// that the write verb on the table writes, for a reference that finds no
+// row, rather than a row that the write deletes or changes while other rows
+// reference it. The table of the error is the referencing table, or a
+// partition of it.
+func (lt *loadedTable) refersToMissing(err *pgconn.PgError, verb string) bool {
+	return err.Code == foreignKeyViolation && (verb == "insert into" || verb == "update" && lt.owns(err))
 }
 
 // Error returns the statement, what PostgreSQL said, and the advice, on one
@@ -670,7 +813,7 @@ func (s *Session) refersAdvice(we *writeError, ref readTable) string {
 	}
 	return fmt.Sprintf("a row refers to a row that does not exist: table %s, which foreign key %s references, is declared, but not %s, "+
 		"which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: "+
-		"declare %s for table %s too, with the values that the references hold, "+
+		"declare the referenced row too, if it is missing, declare %s for table %s, with the values that the references hold, "+
 		"make the key reference the match key of table %s, which the declaration holds, or correct the reference",
 		ref.name, key, columns, strings.TrimPrefix(columns, "its "), ref.name, ref.name)
 }
@@ -705,11 +848,11 @@ func adviceFor(err *pgconn.PgError, verb string, table declaration.TableName) st
 		}
 		return "a row refers to a row that does not exist: declare the referenced row too, or correct the reference"
 	case uniqueViolation:
-		return uniqueAdvice(verb)
+		return deferredUniqueAdvice()
 	case exclusionViolation:
-		return exclusionAdvice(verb)
+		return deferredExclusionAdvice()
 	case checkViolation:
-		return "a declared value breaks a CHECK constraint of the table: change the value"
+		return "a row that the apply writes breaks a CHECK constraint of the table: change the value that breaks it"
 	case notNullViolation:
 		return fmt.Sprintf("column %q gets no value: declare the column, or give it a default", err.ColumnName)
 	case "42501":
@@ -718,61 +861,148 @@ func adviceFor(err *pgconn.PgError, verb string, table declaration.TableName) st
 	return ""
 }
 
-// uniqueAdvice says where the other row of a violation of a unique key other
-// than the match key may come from, in the statement verb, and what to do.
-// An apply inserts the rows of a table before it updates them, and deletes
-// last. PostgreSQL checks a unique key that is not DEFERRABLE as each row is
-// written, so two rows of an update cannot swap its values, and one that is
-// DEFERRABLE at the end of the statement, or at the commit when it is
-// deferred.
-func uniqueAdvice(verb string) string {
-	switch verb {
-	case "insert into":
-		return "another row already holds the value of a unique key other than the match key: " + otherRowOfInsert +
-			"change the declared value, match the rows by that key, or change or delete that row in an earlier apply " +
-			"(declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row"
-	case "update":
-		return "another row already holds the value of a unique key other than the match key: " +
-			"PostgreSQL checks a unique key that is not DEFERRABLE for each row as the update writes it, " +
-			"so declared rows that swap their values of the key, or pass them on, fail although the result would be unique: " +
-			"make the key DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
-			"or change the rows in two applies, the first of which gives them values that no row holds; " + otherRowOfUpdate +
-			"change the declared value, delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete), " +
-			"or match the rows by that key"
-	}
+// deferredUniqueAdvice says what to do about a violation of a unique key
+// other than the match key in a statement that is not a write of the apply,
+// such as the commit, after every write of the apply.
+func deferredUniqueAdvice() string {
 	return "two rows hold the same value of a unique key that is deferred to the commit, after the writes of the apply: " +
 		"change the declared value, or the row of the database that holds it"
 }
 
-// exclusionAdvice says where the other row of a violation of an exclusion
-// constraint may come from, in the statement verb, and what to do. PostgreSQL
-// checks an exclusion constraint as it checks a unique key.
-func exclusionAdvice(verb string) string {
-	switch verb {
-	case "insert into":
-		return "another row already holds values that conflict with the row under the exclusion constraint: " + otherRowOfInsert +
-			"change the declared values, or change or delete that row in an earlier apply " +
-			"(declare its new values, or remove it from the declaration and apply with --allow-delete), and then declare the new row"
-	case "update":
-		return "another row already holds values that conflict with the row under the exclusion constraint: " +
-			"PostgreSQL checks an exclusion constraint that is not DEFERRABLE for each row as the update writes it, " +
-			"so declared rows that swap their values, or pass them on, fail although the result would not conflict: " +
-			"make the constraint DEFERRABLE, which PostgreSQL then checks at the end of the statement, " +
-			"or change the rows in two applies, the first of which gives them values that conflict with no row; " + otherRowOfUpdate +
-			"change the declared values, or delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete)"
-	}
+// deferredExclusionAdvice is deferredUniqueAdvice for an exclusion
+// constraint.
+func deferredExclusionAdvice() string {
 	return "two rows conflict under an exclusion constraint that is deferred to the commit, after the writes of the apply: " +
 		"change the declared values, or the row of the database that conflicts with them"
 }
 
-// otherRowOfInsert says which rows can hold the value that an insert writes,
-// for uniqueAdvice and exclusionAdvice.
-const otherRowOfInsert = "the row may be one that this apply updates or deletes later, since an apply inserts before it updates and deletes, " +
-	"one that it leaves in place without --allow-delete, or another declared row: "
+// uniqueAdvice says where the other row of a violation of a unique key other
+// than the match key in the write verb may come from, and what to do, by the
+// mode of the table and what facts tell of the key. An apply inserts the rows
+// of a table before it updates them, and deletes last. PostgreSQL checks a
+// unique key that is not DEFERRABLE as each row is written, so two rows of an
+// update cannot swap its values, and one that is DEFERRABLE at the end of the
+// statement. A key that is DEFERRABLE cannot be a match key, and a key that a
+// foreign key references cannot become DEFERRABLE.
+func (lt *loadedTable) uniqueAdvice(verb string, facts writeFacts) string {
+	if verb == "delete from" {
+		return "the deletion wrote a value of a unique key that another row holds: ON DELETE SET NULL or SET DEFAULT of a foreign key " +
+			"set a column of the key in a row that references a row to delete, or a trigger of the deletion wrote the row: " +
+			"change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration"
+	}
+	head := "another row already holds the value of a unique key other than the match key: the row may be "
+	if verb == "insert into" {
+		ways := []string{"change the declared value"}
+		if !facts.known || !facts.deferrable {
+			ways = append(ways, "match the rows by that key")
+		}
+		ways = append(ways, lt.changeFirst("value")+", and then declare the new row")
+		return head + joinOr(append(lt.laterRows(verb), "another declared row")) + ": " + joinOr(ways)
+	}
+	causes := []string{"another declared row that holds the same value"}
+	ways := []string{"give each declared row a value of its own"}
+	if !facts.known || !facts.deferrable {
+		causes = append(causes, "a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, "+
+			lt.rowByRow(facts, "the key"))
+		ways = append(ways, "change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds")
+		if facts.known && !facts.referenced {
+			ways = append(ways, "create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement")
+		}
+	}
+	ways = append(ways, lt.changeFirst("value"))
+	return head + joinOr(append(causes, lt.laterRows(verb)...)) + ": " + joinOr(ways)
+}
 
-// otherRowOfUpdate says which rows other than the declared rows of the update
-// can hold the value that it writes.
-const otherRowOfUpdate = "otherwise the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete: "
+// exclusionAdvice is uniqueAdvice for an exclusion constraint, which no
+// foreign key references.
+func (lt *loadedTable) exclusionAdvice(verb string, facts writeFacts) string {
+	if verb == "delete from" {
+		return "the deletion wrote values that conflict with another row under an exclusion constraint: ON DELETE SET NULL or SET DEFAULT of a foreign key " +
+			"set a column of the constraint in a row that references a row to delete, or a trigger of the deletion wrote the row: " +
+			"change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration"
+	}
+	head := "another row already holds values that conflict with the row under the exclusion constraint: the row may be "
+	if verb == "insert into" {
+		ways := []string{"change the declared values", lt.changeFirst("values") + ", and then declare the new row"}
+		return head + joinOr(append(lt.laterRows(verb), "another declared row")) + ": " + joinOr(ways)
+	}
+	causes := []string{"another declared row whose values conflict with it"}
+	ways := []string{"give the declared rows values that do not conflict"}
+	if !facts.known || !facts.deferrable {
+		causes = append(causes, "a declared row whose values the update changes too, as when declared rows swap their values or pass them on, "+
+			lt.rowByRow(facts, "the constraint"))
+		ways = append(ways, "change rows that swap or pass on their values in two applies, the first of which gives them values that conflict with no row")
+		if facts.known {
+			ways = append(ways, "create the constraint again as DEFERRABLE, which PostgreSQL then checks at the end of the statement")
+		}
+	}
+	ways = append(ways, lt.changeFirst("values"))
+	return head + joinOr(append(causes, lt.laterRows(verb)...)) + ": " + joinOr(ways)
+}
+
+// rowByRow says why an update fails on rows that swap their values of what,
+// a unique key or an exclusion constraint: PostgreSQL checks it for each row
+// as the update writes it, when it is not DEFERRABLE, which facts tell or do
+// not.
+func (lt *loadedTable) rowByRow(facts writeFacts, what string) string {
+	if facts.known {
+		return "which fails because " + what + " is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it"
+	}
+	return "which fails when " + what + " is not DEFERRABLE, as PostgreSQL then checks it for each row as the update writes it"
+}
+
+// laterRows names the rows besides the declared rows of the write verb that
+// can hold a value that it writes: those that a later statement of the apply
+// changes, and those that the mode of the table leaves in place.
+func (lt *loadedTable) laterRows(verb string) []string {
+	var rows []string
+	if verb == "insert into" && lt.updating {
+		rows = append(rows, "one that this apply updates later, since an apply inserts before it updates")
+	}
+	if lt.sync {
+		return append(rows, "one that this apply deletes later, with --allow-delete, or leaves in place, without it")
+	}
+	return append(rows, fmt.Sprintf("a stored row that the declaration lacks, which mode %s leaves in place", lt.mode()))
+}
+
+// changeFirst says how to change or delete, before the apply, the other row
+// that holds what, the value or the values, by the mode of the table: an
+// apply of mode sync deletes it with --allow-delete, one of mode upsert can
+// only change it, and one of mode insert can do neither.
+func (lt *loadedTable) changeFirst(what string) string {
+	switch {
+	case lt.sync:
+		return fmt.Sprintf("change or delete that row in an earlier apply (declare its new %s, or remove it from the declaration and apply with --allow-delete)", what)
+	case lt.updating:
+		return fmt.Sprintf("change or delete that row first (declare its new %s in an earlier apply, or delete it with a statement of your own)", what)
+	}
+	return "change or delete that row first, with a statement of your own"
+}
+
+// mode names the mode of the table.
+func (lt *loadedTable) mode() string {
+	switch {
+	case lt.sync:
+		return "sync"
+	case lt.updating:
+		return "upsert"
+	}
+	return "insert"
+}
+
+// joinOr joins items with commas and a last "or": "a", "a or b", or "a, b,
+// or c".
+func joinOr(items []string) string {
+	switch len(items) {
+	case 0:
+		return ""
+	case 1:
+		return items[0]
+	case 2:
+		return items[0] + " or " + items[1]
+	}
+	return strings.Join(items[:len(items)-1], ", ") + ", or " + items[len(items)-1]
+}
 
 // checkWrites returns an error when the role may not insert into or update
 // the columns that the plan of the table needs to write: the declared
