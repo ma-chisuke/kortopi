@@ -32,6 +32,11 @@ func TestScanCSVRecords(t *testing.T) {
 		{"empty lines", "a\nx\n\n\ny\n\n", []string{`2-2/2: "x"`, `3-3/3: NULL`, `4-4/4: NULL`, `5-5/5: "y"`, `6-6/6: NULL`}},
 		{"a quote inside a field", "a,b\n1,x\"y,z\"w\n", []string{`2-2/2: "1" "xy,zw"!`}},
 		{"header only", "a,b\n", nil},
+		// A quoted field that the file does not close ends at the last line
+		// of the file, also after the line break of that line.
+		{"a quote that the file does not close", "a,b\n1,x\n2,\"y\n", []string{`2-2/2: "1" "x"`, `3-3/4: "2" "y\n"!`}},
+		{"a quote that a file of CRLF does not close", "a,b\r\n1,x\r\n2,\"y\r\n", []string{`2-2/2: "1" "x"`, `3-3/4: "2" "y\r\n"!`}},
+		{"a quote that the last line does not close", "a,b\n1,\"x\ny", []string{`2-3/3: "1" "x\ny"!`}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

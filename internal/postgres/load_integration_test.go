@@ -98,6 +98,15 @@ func TestLoadErrorsCSV(t *testing.T) {
 					code: "22P04",
 				},
 				{
+					// The field runs to the end of the file, whose last line
+					// is line 4.
+					name:    "a quote that a file of CRLF does not close",
+					columns: []string{"id", "n"},
+					csv:     "id,n\r\n1,1\r\n2,2\r\n3,\"x\r\n",
+					want:    []string{"s/t.csv:4: unterminated CSV quoted field"},
+					code:    "22P04",
+				},
+				{
 					name:    "an empty line",
 					columns: []string{"id", "n"},
 					csv:     "id,n\n1,1\n\n",
@@ -425,10 +434,14 @@ func TestEndMarkerLine(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			db := database(t, srv)
-			db.Exec(t, `CREATE SCHEMA s; CREATE TABLE s.k (code text COLLATE "C" PRIMARY KEY);`)
+			db.Exec(t, `CREATE SCHEMA s; CREATE TABLE s.k (code text COLLATE "C" PRIMARY KEY);
+				CREATE TABLE s.kv (code text COLLATE "C" PRIMARY KEY, n integer);`)
 			dir := writeFiles(t, map[string]string{
 				"s/k.csv":      "code\na\n\\.\nb\n",
 				"s/quoted.csv": "code\na\n\"\\.\"\nb\n",
+				// A CR alone inside quotes ends a line of the file, so the
+				// line \. is line 4, before 18 and from 18 on.
+				"s/kv.csv": "code,n\n\"x\ry\",1\n\\.\n",
 			})
 			s := db.session(t, dir)
 			req := plan.DiffRequest{Table: csvTable("s", "k", "code"), Key: []string{"code"}}
@@ -450,6 +463,15 @@ func TestEndMarkerLine(t *testing.T) {
 			quoted.Table = csvTable("s", "k", "code")
 			quoted.Table.File = "s/quoted.csv"
 			checkDiff(t, s, quoted, `+ "\\." |`, `+ "a" |`, `+ "b" |`)
+			kv := filepath.Join(dir, "s", "kv.csv") + ":4: "
+			want := kv + `missing data for column "n" (hint: the row has fewer fields than the header, which names 2 columns: ` +
+				"give the row a field for every column, an empty one for NULL)"
+			if srv.Major < 18 {
+				want = kv + `the line \. ends the data of COPY on PostgreSQL before 18, so the rows after it would be lost: write the value in quotes, as "\."`
+			}
+			if err := diffError(t, s, plan.DiffRequest{Table: csvTable("s", "kv", "code", "n"), Key: []string{"code"}, Compare: []string{"n"}}); err == nil || err.Error() != want {
+				t.Errorf("Diff of a file with a CR alone inside quotes:\n%v\nwant\n%s", err, want)
+			}
 		})
 	}
 }

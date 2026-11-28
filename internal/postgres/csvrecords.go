@@ -53,7 +53,9 @@ func (r csvRecord) empty() bool {
 // one for each line break inside quotes of the kind that ends the first line
 // of the file, so in a file of CRLF, an LF alone inside quotes is no line for
 // it. It is for the errors of a plan, which name lines: PostgreSQL reads the
-// rows of a plan (ADR-0009), and a file that it loaded is valid CSV.
+// rows of a plan (ADR-0009). A file whose load failed need not be valid CSV:
+// a quoted field that the file does not close ends at the last line of the
+// file, as the end of the file ends it.
 func scanCSVRecords(r io.Reader, f func(csvRecord)) error {
 	br := bufio.NewReader(r)
 	line, copyLine := 1, 1
@@ -62,7 +64,8 @@ func scanCSVRecords(r io.Reader, f func(csvRecord)) error {
 	var eol byte
 	rec := csvRecord{line: line, copyLine: copyLine, header: true}
 	var field []byte
-	var quoted, inQuotes, pending bool
+	// broke is true after a line break inside quotes, until the next byte.
+	var quoted, inQuotes, pending, broke bool
 	endField := func() {
 		rec.fields = append(rec.fields, csvField{text: string(field), quoted: quoted})
 		field, quoted = field[:0], false
@@ -87,6 +90,10 @@ func scanCSVRecords(r io.Reader, f func(csvRecord)) error {
 				rec.copyLine = copyLine
 				endField()
 				rec.end = line
+				if broke {
+					// The file ends with the line break of its last line.
+					rec.end--
+				}
 				f(rec)
 			}
 			return nil
@@ -94,6 +101,7 @@ func scanCSVRecords(r io.Reader, f func(csvRecord)) error {
 		if err != nil {
 			return err
 		}
+		broke = false
 		switch {
 		case inQuotes && c == '"' && next('"'):
 			_, _ = br.ReadByte()
@@ -103,6 +111,7 @@ func scanCSVRecords(r io.Reader, f func(csvRecord)) error {
 		case inQuotes:
 			if c == '\n' || c == '\r' && !next('\n') {
 				line++
+				broke = true
 			}
 			if c == eol {
 				copyLine++

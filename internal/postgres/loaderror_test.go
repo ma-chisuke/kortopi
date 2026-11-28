@@ -89,9 +89,9 @@ func TestCSVError(t *testing.T) {
 		where string
 		want  string
 	}{
-		{"line and column", `COPY kortopi_1, line 4, column n: "x"`, file + `:4: column "n": bad`},
-		{"line without a column", `COPY kortopi_1, line 2: "1,a"`, file + `:2: bad`},
-		{"context before the line", "JSON data, line 1: {x...\nCOPY kortopi_1, line 2, column doc: \"{x}\"", file + `:2: column "doc": bad (context: JSON data, line 1: {x...)`},
+		{"line and column", `COPY kortopi_1, line 4, column n: "x"`, file + `:4: (the line as COPY counts the lines) column "n": bad`},
+		{"line without a column", `COPY kortopi_1, line 2: "1,a"`, file + `:2: (the line as COPY counts the lines) bad`},
+		{"context before the line", "JSON data, line 1: {x...\nCOPY kortopi_1, line 2, column doc: \"{x}\"", file + `:2: (the line as COPY counts the lines) column "doc": bad (context: JSON data, line 1: {x...)`},
 		{"no context", "", file + `: bad`},
 		{"context of another language", `COPIER kortopi_1, ligne 3`, file + `: bad (context: COPIER kortopi_1, ligne 3)`},
 		{"line out of range", `COPY kortopi_1, line 99999999999999999999`, file + `: bad (context: COPY kortopi_1, line 99999999999999999999)`},
@@ -126,21 +126,21 @@ func TestCSVErrorFieldCount(t *testing.T) {
 	}{
 		{
 			three, "extra data after last expected column", `COPY kortopi_1, line 2: "1,a,b,c"`,
-			file + ":2: extra data after last expected column (hint: the row has more fields than the header, which names 3 columns: " +
+			file + ":2: (the line as COPY counts the lines) extra data after last expected column (hint: the row has more fields than the header, which names 3 columns: " +
 				"remove the extra fields, or write a value that holds a comma in double quotes)",
 		},
 		{
 			one, "extra data after last expected column", `COPY kortopi_1, line 3: "1,a"`,
-			file + ":3: extra data after last expected column (hint: the row has more fields than the header, which names 1 column: " +
+			file + ":3: (the line as COPY counts the lines) extra data after last expected column (hint: the row has more fields than the header, which names 1 column: " +
 				"remove the extra fields, or write a value that holds a comma in double quotes)",
 		},
 		{
 			three, `missing data for column "m"`, `COPY kortopi_1, line 4: "1,a"`,
-			file + `:4: missing data for column "m" (hint: the row has fewer fields than the header, which names 3 columns: ` +
+			file + `:4: (the line as COPY counts the lines) missing data for column "m" (hint: the row has fewer fields than the header, which names 3 columns: ` +
 				"give the row a field for every column, an empty one for NULL)",
 		},
-		{three, "unterminated CSV quoted field", `COPY kortopi_1, line 5: "1,""a"`, file + ":5: unterminated CSV quoted field"},
-		{three, `données manquantes pour la colonne « m »`, `COPY kortopi_1, line 4: "1,a"`, file + `:4: données manquantes pour la colonne « m »`},
+		{three, "unterminated CSV quoted field", `COPY kortopi_1, line 5: "1,""a"`, file + ":5: (the line as COPY counts the lines) unterminated CSV quoted field"},
+		{three, `données manquantes pour la colonne « m »`, `COPY kortopi_1, line 4: "1,a"`, file + `:4: (the line as COPY counts the lines) données manquantes pour la colonne « m »`},
 	}
 	for _, tt := range tests {
 		err := s.csvError(tt.table, &pgconn.PgError{Code: badCopyFileFormat, Message: tt.message, Where: tt.where})
@@ -163,28 +163,28 @@ func TestCSVErrorValueHints(t *testing.T) {
 	}{
 		{
 			"22P02", `invalid input value for enum s.mood: "happy"`,
-			file + `:2: column "n": invalid input value for enum s.mood: "happy" ` +
+			file + `:2: (the line as COPY counts the lines) column "n": invalid input value for enum s.mood: "happy" ` +
 				"(hint: if the schema change adds the value to the enum, apply the schema first, or correct the value)",
 		},
 		{
 			"22P02", `invalid input syntax for type numeric: ""`,
-			file + `:2: column "n": invalid input syntax for type numeric: "" ` +
+			file + `:2: (the line as COPY counts the lines) column "n": invalid input syntax for type numeric: "" ` +
 				`(hint: "" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: ` +
 				"leave the field empty for NULL, or write a value)",
 		},
 		{
 			"22007", `invalid input syntax for type date: ""`,
-			file + `:2: column "n": invalid input syntax for type date: "" ` +
+			file + `:2: (the line as COPY counts the lines) column "n": invalid input syntax for type date: "" ` +
 				`(hint: "" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: ` +
 				"leave the field empty for NULL, or write a value)",
 		},
 		{
 			"22P02", `invalid input value for enum s.mood: ""`,
-			file + `:2: column "n": invalid input value for enum s.mood: "" ` +
+			file + `:2: (the line as COPY counts the lines) column "n": invalid input value for enum s.mood: "" ` +
 				`(hint: "" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: ` +
 				"leave the field empty for NULL, or write a value)",
 		},
-		{"22P02", `invalid input syntax for type integer: "abc"`, file + `:2: column "n": invalid input syntax for type integer: "abc"`},
+		{"22P02", `invalid input syntax for type integer: "abc"`, file + `:2: (the line as COPY counts the lines) column "n": invalid input syntax for type integer: "abc"`},
 	}
 	for _, tt := range tests {
 		err := s.csvError(table, &pgconn.PgError{Code: tt.code, Message: tt.message, Where: `COPY kortopi_1, line 2, column n: ""`})
@@ -247,11 +247,12 @@ func TestCSVErrorEmptyLine(t *testing.T) {
 	if err, want := missing(s, table, 3), path+`:5: missing data for column "n"`+fewer; err.Error() != want {
 		t.Errorf("csvError of a file of CRLF =\n%s\nwant\n%s", err, want)
 	}
-	// A file that changed since the load keeps the line of COPY.
+	// A file that changed since the load keeps the line of COPY, and says
+	// that it is.
 	if err := os.WriteFile(path, []byte("id,n,m\n\n\n\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err, want := missing(s, table, 3), path+`:3: missing data for column "n"`+fewer; err.Error() != want {
+	if err, want := missing(s, table, 3), path+`:3: (the line as COPY counts the lines) missing data for column "n"`+fewer; err.Error() != want {
 		t.Errorf("csvError of a file that changed =\n%s\nwant\n%s", err, want)
 	}
 }
@@ -277,6 +278,9 @@ func TestEndMarkerGuard(t *testing.T) {
 	}{
 		{"line feed", "a\n\\.\nb\n", 2},
 		{"carriage return and line feed", "a\r\n1\r\n\\.\r\nb\r\n", 3},
+		// A CR alone ends a line too, as scanCSVRecords counts the lines.
+		{"carriage return", "a\r1\r\\.\rb\r", 3},
+		{"a carriage return inside quotes", "a,b\r1,\"x\ry\"\r\\.\r", 4},
 		{"end of the file", "a\n\\.", 2},
 		{"first line", "\\.\na\n", 1},
 		{"after a quoted line break", "a,b\n1,\"x\ny\"\n\\.\n", 4},
