@@ -590,3 +590,21 @@ func TestRunPlanWriteError(t *testing.T) {
 		t.Errorf("kortopi plan stderr = %q, want %q", stderr.String(), want)
 	}
 }
+
+// A CSV file one directory too deep under the directory that --dir names
+// gets the advice to name the directory below with --dir, before the plan
+// connects.
+func TestRunPlanCSVFileInADirectoryBelow(t *testing.T) {
+	t.Parallel()
+
+	dir := writeFiles(t, map[string]string{"data/facility/rooms.csv": "code\n"})
+	fd := &fakeDialect{session: &fakeSession{}}
+	code, stdout, stderr := runTest(t, []string{"plan", "--dir", dir}, fd.registry(t))
+	below := filepath.Join(dir, "data")
+	want := "kortopi: " + filepath.Join(below, "facility", "rooms.csv") + ": a CSV file must be at <schema>/<table>.csv in the data directory, " +
+		"as in facility/room_types.csv, and the data directory is " + dir + ": if " + below + " holds the directories of the schemas, " +
+		"give it with --dir " + below + "; otherwise move the file, or declare its rows in a .sql file\n"
+	if code != exitError || stdout != "" || stderr != want || fd.calls != 0 {
+		t.Errorf("kortopi plan = %d, %q, %q, %d connections, want %d, no output, %q, and no connection", code, stdout, stderr, fd.calls, exitError, want)
+	}
+}
