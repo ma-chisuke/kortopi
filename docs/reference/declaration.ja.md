@@ -535,7 +535,7 @@ kortopi: table facility.events_2026 is a partition of table facility.events, and
 
 ```text
 kortopi: table facility.room_types has no key that can match rows: the unique key ("code") cannot, because its index uses another collation than column "code": give the table a primary key or a unique key whose index uses the collation of each column and its default operator class, and name it with key in [tables."facility.room_types"] of data/kortopi.toml if it is a unique key
-kortopi: data/kortopi.toml: key ("code") of table facility.room_types is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code": name the columns of the primary key or of another unique key
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code": name the columns of one of its keys, ("id")
 ```
 
 列とは違う照合順序や、既定でない演算子クラスを使う一意インデックスは、計画が比べるとおりには行を照合できない。列そのものに一意インデックスを作るか、別のキーを指定する。
@@ -543,8 +543,8 @@ kortopi: data/kortopi.toml: key ("code") of table facility.room_types is a uniqu
 部分的な一意インデックス、式を持つ一意インデックス、有効でない一意インデックス、`DEFERRABLE` の `UNIQUE` 制約も、キーにならない。エラーは、テーブルの持つものがどれかと、その理由を伝える。
 
 ```text
-kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index is partial, so it holds only the rows that its WHERE clause selects: name the columns of the primary key or of another unique key
-kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because it is DEFERRABLE, so PostgreSQL can let two rows hold the same key until it checks the key: name the columns of the primary key or of another unique key
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index is partial, so it holds only the rows that its WHERE clause selects: name the columns of one of its keys, ("id")
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because it is DEFERRABLE, so PostgreSQL can let two rows hold the same key until it checks the key: name the columns of one of its keys, ("id")
 kortopi: data/kortopi.toml: key ("code") of table facility.rooms is neither the primary key nor a unique key of the table, so a match could be ambiguous, and the unique index "rooms_lower_code" on (lower(code)) cannot match rows, because it holds an expression, where a match key holds columns alone: name the columns of one of its keys, ("id")
 ```
 
@@ -641,4 +641,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:c5255bc8b518d52887ebe80c9fd9643699fd08cf33c95c803ab2f6a1eafde132 -->
+<!-- i18n-source: declaration.md sha256:de4cf30c5cbf52656fd481731dd16938cc9a74eef96780f89960e076f84abe06 -->

@@ -758,15 +758,21 @@ func (c *check) chosenKey(key []string) ([]string, []error) {
 	}
 
 	if !c.isKey(key) {
-		for _, k := range c.info.SetAsideKeys {
-			if k.Expression == "" && sameColumns(key, k.Columns) {
-				return nil, []error{fmt.Errorf("%s: key (%s) of table %s is a unique key that cannot match rows, because %s: name the columns of the primary key or of another unique key",
-					c.settingsFile, quoteAll(key), c.table.Name, k.Reason)}
-			}
-		}
 		keys := c.info.UniqueKeys
 		if len(c.info.PrimaryKey) > 0 {
 			keys = append([][]string{c.info.PrimaryKey}, keys...)
+		}
+		for _, k := range c.info.SetAsideKeys {
+			if k.Expression == "" && sameColumns(key, k.Columns) {
+				if len(keys) == 0 {
+					// No key of the table can match rows: say what one needs.
+					return nil, []error{fmt.Errorf("%s: key (%s) of table %s is a unique key that cannot match rows, because %s, and the table has no other key: "+
+						"%s, and name it with key in [tables.%s] of %s if it is a unique key",
+						c.settingsFile, quoteAll(key), c.table.Name, k.Reason, KeyThatCanMatch(c.info.SetAsideKeys), strconv.Quote(c.table.Name.String()), c.settingsFile)}
+				}
+				return nil, []error{fmt.Errorf("%s: key (%s) of table %s is a unique key that cannot match rows, because %s: name the columns of one of its keys, %s",
+					c.settingsFile, quoteAll(key), c.table.Name, k.Reason, KeyChoices(keys))}
+			}
 		}
 		if len(keys) == 0 && len(c.info.SetAsideKeys) > 0 {
 			return nil, []error{fmt.Errorf("%s: key (%s) of table %s is neither the primary key nor a unique key of the table, and the table has no key that can match rows: %s: %s",

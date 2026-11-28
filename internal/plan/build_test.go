@@ -449,6 +449,13 @@ func TestBuildErrors(t *testing.T) {
 				`make the column NOT NULL in the schema, and name the key with key in [tables."a.t"] of data/kortopi.toml, or give the table a primary key`,
 		},
 		{
+			name:  "no primary key, and a unique key with two columns that may be NULL",
+			table: csvTable(tableT, "a", "b"),
+			info:  with(with(with(existing(nil, "a", "b"), unique([]string{"a", "b"})), nullable("a")), nullable("b")),
+			want: `table a.t has no primary key, and its unique key ("a", "b") cannot match rows while columns "a" and "b" may be NULL: ` +
+				`make the columns NOT NULL in the schema, and name the key with key in [tables."a.t"] of data/kortopi.toml, or give the table a primary key`,
+		},
+		{
 			name:  "no primary key, and two unique keys with columns that may be NULL",
 			table: csvTable(tableT, "a", "b", "c"),
 			info:  with(with(with(existing(nil, "a", "b", "c"), unique([]string{"a", "b"}, []string{"c"})), nullable("b")), nullable("c")),
@@ -522,7 +529,10 @@ func TestBuildErrors(t *testing.T) {
 				i.SetAsideKeys = []SetAsideKey{{Columns: []string{"code"}, Reason: "its index is partial", Structural: true}}
 			}),
 			settings: config.Table{Key: []string{"code"}},
-			want:     `data/kortopi.toml: key ("code") of table a.t is a unique key that cannot match rows, because its index is partial: name the columns of the primary key or of another unique key`,
+			want: `data/kortopi.toml: key ("code") of table a.t is a unique key that cannot match rows, because its index is partial, and the table has no other key: ` +
+				`give the table a primary key, or a unique key that can match rows: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, ` +
+				`and name it with key in [tables."a.t"] of data/kortopi.toml if it is a unique key`,
 		},
 		{
 			// An index of an expression holds no column of its own, so the
@@ -618,7 +628,7 @@ func TestBuildErrors(t *testing.T) {
 				}
 			}),
 			settings: config.Table{Key: []string{"code", "name"}},
-			want:     `data/kortopi.toml: key ("code", "name") of table a.t is a unique key that cannot match rows, because its index uses another collation than the column: name the columns of the primary key or of another unique key`,
+			want:     `data/kortopi.toml: key ("code", "name") of table a.t is a unique key that cannot match rows, because its index uses another collation than the column: name the columns of one of its keys, ("id")`,
 		},
 		{
 			name:     "chosen key that is part of a unique key",
