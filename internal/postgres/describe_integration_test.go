@@ -97,7 +97,8 @@ func TestDescribe(t *testing.T) {
 					SetAsideKeys: []plan.SetAsideKey{
 						{Columns: []string{"z"}, Reason: "it is DEFERRABLE, so PostgreSQL can let two rows hold the same key until it checks the key", Structural: true},
 						{Index: "keys_expression", Expression: "lower(w)", Reason: "it holds an expression, where a match key holds columns alone", Structural: true},
-						{Columns: []string{"z", "w"}, Reason: "its index is not valid, as CREATE INDEX CONCURRENTLY leaves an index that it did not finish", Structural: true},
+						{Columns: []string{"z", "w"}, Reason: "its index is not valid, as an index that CREATE INDEX CONCURRENTLY did not finish is, " +
+							"or one of a partitioned table that CREATE INDEX ON ONLY made before every partition has its own", Structural: true},
 						{Index: "keys_mixed", Expression: "x, lower(w)", Reason: "it holds an expression, where a match key holds columns alone", Structural: true},
 						{Columns: []string{"x"}, Reason: "its index is partial, so it holds only the rows that its WHERE clause selects", Structural: true},
 					},

@@ -457,7 +457,7 @@ func tableNames(pairs [][]string) []declaration.TableName {
 // unusableIndexes says, for each kind of unique index that a key cannot use
 // (ADR-0023), why, for the error of a key.
 var unusableIndexes = map[string]string{
-	"invalid":    "its index is not valid, as CREATE INDEX CONCURRENTLY leaves an index that it did not finish",
+	"invalid":    "its index is not valid, as an index that CREATE INDEX CONCURRENTLY did not finish is, or one of a partitioned table that CREATE INDEX ON ONLY made before every partition has its own",
 	"deferrable": "it is DEFERRABLE, so PostgreSQL can let two rows hold the same key until it checks the key",
 	"expression": "it holds an expression, where a match key holds columns alone",
 	"partial":    "its index is partial, so it holds only the rows that its WHERE clause selects",
