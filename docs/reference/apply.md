@@ -796,10 +796,12 @@ kortopi: insert into table app.child: insert or update on table "child" violates
 ### A row to delete that is still referenced
 
 ```text
-kortopi: delete from table app.parent: update or delete on table "parent" violates foreign key constraint "child_parent_fkey" on table "child" (detail: Key (id)=(1) is still referenced from table "child".) (constraint: child_parent_fkey): the row is still referenced by other rows: change or remove those rows first, or keep the row in the declaration
+kortopi: delete from table app.method: update or delete on table "method" violates foreign key constraint "reservation_method_id_fkey" on table "reservation" (detail: Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is still referenced from table "reservation".) (constraint: reservation_method_id_fkey): the row is still referenced by other rows: it is code=qr_test, the row to delete of table app.method, or a row that the deletion deletes with it, through ON DELETE CASCADE or a trigger: change or remove the rows that reference it first, or keep code=qr_test in the declaration
 ```
 
 The plan shows such references after the counts of the table, before the apply runs.
+PostgreSQL names the row by the columns that the foreign key references, such as a generated ID, and the plan names it by the match key, so the error names the rows to delete of the table as the plan does: the row, or, for a table with several rows to delete, each of the first five and the number of the others.
+The row that is still referenced can also be one that the deletion deletes in turn, through `ON DELETE CASCADE`, or that a trigger of the deletion deletes.
 
 ### A value of another unique key
 

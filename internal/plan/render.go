@@ -309,6 +309,13 @@ func rowLine(mark byte, fields []string) string {
 	return string(mark) + " " + strings.Join(fields, "  ")
 }
 
+// KeyText returns the key of a row as the line of the row in a plan prints
+// it, without its mark: column=value pairs that two spaces separate, as in
+// code=twin. A message names a row so, by the columns of the match key.
+func KeyText(columns []string, key []Value) string {
+	return strings.Join(pairs(columns, key), "  ")
+}
+
 // pairs returns each column with its value, as column=value.
 func pairs(names []string, values []Value) []string {
 	fields := make([]string, len(names))

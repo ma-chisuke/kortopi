@@ -502,6 +502,50 @@ func TestWriteFailureOfACheck(t *testing.T) {
 	}
 }
 
+// A row that a deletion fails on is named by PostgreSQL with its own columns,
+// such as a generated ID; the advice names the rows to delete by the match
+// key, as the plan shows them.
+func TestWriteFailureOfADeletion(t *testing.T) {
+	op := equality{kind: compareOperator, schema: "pg_catalog", op: "="}
+	refused := &pgconn.PgError{
+		Code: "23503", Message: `update or delete on table "t" violates foreign key constraint "r_t_fkey" on table "r"`,
+		Detail: `Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is still referenced from table "r".`, TableName: "r", ConstraintName: "r_t_fkey",
+	}
+	start := `delete from table s.t: update or delete on table "t" violates foreign key constraint "r_t_fkey" on table "r" ` +
+		`(detail: Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is still referenced from table "r".) (constraint: r_t_fkey): ` +
+		"the row is still referenced by other rows: "
+	for _, tt := range []struct {
+		name    string
+		deletes int
+		keys    []string
+		want    string
+	}{
+		{
+			name: "one row", deletes: 1, keys: []string{"code=qr_test"},
+			want: "it is code=qr_test, the row to delete of table s.t, or a row that the deletion deletes with it, through ON DELETE CASCADE or a trigger: " +
+				"change or remove the rows that reference it first, or keep code=qr_test in the declaration",
+		},
+		{
+			name: "three rows", deletes: 3, keys: []string{"code=a", "code=b", "code=c"},
+			want: "it is one of the 3 rows to delete of table s.t, code=a, code=b, and code=c, or a row that the deletion deletes with them, " +
+				"through ON DELETE CASCADE or a trigger: change or remove the rows that reference it first, or keep the row to delete in the declaration",
+		},
+		{
+			name: "more rows than are named", deletes: 12, keys: []string{"code=a", "code=b", "code=c", "code=d", "code=e"},
+			want: "it is one of the 12 rows to delete of table s.t, code=a, code=b, code=c, code=d, code=e, and 7 more, or a row that the deletion deletes with them, " +
+				"through ON DELETE CASCADE or a trigger: change or remove the rows that reference it first, or keep the row to delete in the declaration",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lt := &loadedTable{meta: testMeta(), c: &comparison{key: []column{{name: "code", eq: op}}}, deletes: tt.deletes, deleteKeys: tt.keys}
+			err := lt.writeFailure("delete from table s.t", true, "delete from", refused)
+			if want := start + tt.want; err == nil || err.Error() != want {
+				t.Errorf("writeFailure =\n%v\nwant\n%s", err, want)
+			}
+		})
+	}
+}
+
 // commitTx is a transaction whose Commit returns err.
 type commitTx struct {
 	pgx.Tx

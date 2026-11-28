@@ -953,6 +953,10 @@ func TestApplyErrors(t *testing.T) {
 				CREATE TABLE app.slot (id integer PRIMARY KEY, during int4range NOT NULL, EXCLUDE USING gist (during WITH &&));
 				INSERT INTO app.slot VALUES (1, '[1,5)'), (2, '[5,10)');
 				CREATE TABLE app.item (code text PRIMARY KEY, weight integer NOT NULL CHECK (weight <= 10));
+				CREATE TABLE app.method (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), code text NOT NULL UNIQUE);
+				INSERT INTO app.method (id, code) VALUES ('56583e77-12aa-4a9a-bfd7-a4d7cd5e3977', 'qr_test'), (DEFAULT, 'card');
+				CREATE TABLE app.reservation (id integer PRIMARY KEY, method_id uuid REFERENCES app.method);
+				INSERT INTO app.reservation VALUES (1, '56583e77-12aa-4a9a-bfd7-a4d7cd5e3977');
 			`)
 			tests := []struct {
 				name  string
@@ -966,6 +970,8 @@ func TestApplyErrors(t *testing.T) {
 				want, part string
 				keys       []string
 				onInsert   []config.InsertValue
+				// key is the match key, the primary key when it is nil.
+				key []string
 			}{
 				{
 					name:  "missing referenced row",
@@ -981,7 +987,22 @@ func TestApplyErrors(t *testing.T) {
 					table: csvTable("app", "parent", "id"),
 					want: `delete from table app.parent: update or delete on table "parent" violates foreign key constraint "child_parent_fkey" on table "child" ` +
 						`(detail: Key (id)=(1) is still referenced from table "child".) (constraint: child_parent_fkey): ` +
-						`the row is still referenced by other rows: change or remove those rows first, or keep the row in the declaration`,
+						"the row is still referenced by other rows: it is id=1, the row to delete of table app.parent, " +
+						"or a row that the deletion deletes with it, through ON DELETE CASCADE or a trigger: " +
+						"change or remove the rows that reference it first, or keep id=1 in the declaration",
+				},
+				{
+					// PostgreSQL names the row by the ID that the key
+					// references, and the advice by the match key.
+					name:  "row to delete with a generated ID that is still referenced",
+					files: map[string]string{"app/method.csv": "code\ncard\n"},
+					table: csvTable("app", "method", "code"),
+					key:   []string{"code"},
+					want: `delete from table app.method: update or delete on table "method" violates foreign key constraint "reservation_method_id_fkey" ` +
+						`on table "reservation" (detail: Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is still referenced from table "reservation".) ` +
+						"(constraint: reservation_method_id_fkey): the row is still referenced by other rows: it is code=qr_test, the row to delete of table app.method, " +
+						"or a row that the deletion deletes with it, through ON DELETE CASCADE or a trigger: " +
+						"change or remove the rows that reference it first, or keep code=qr_test in the declaration",
 				},
 				{
 					name:  "unique key other than the match key",
@@ -1063,7 +1084,7 @@ func TestApplyErrors(t *testing.T) {
 				t.Run(tt.name, func(t *testing.T) {
 					dir := writeFiles(t, tt.files)
 					s := db.applySession(t, db.Config, dir)
-					req := request(t, s, tt.table, nil, config.ModeSync)
+					req := request(t, s, tt.table, tt.key, config.ModeSync)
 					req.OnInsert = tt.onInsert
 					_, err := applyAll(t.Context(), s, []plan.DiffRequest{req}, true)
 					switch {

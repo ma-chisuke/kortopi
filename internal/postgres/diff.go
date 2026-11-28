@@ -116,6 +116,7 @@ func (s *Session) Diff(ctx context.Context, req plan.DiffRequest) (_ plan.TableD
 	lt := &loadedTable{
 		meta: meta, c: c, inserts: len(diff.Inserts), updates: len(diff.Updates), deletes: len(diff.Deletes),
 		updating: req.Updates, sync: req.Deletes, settingsFile: filepath.Join(s.dir, config.FileName),
+		deleteKeys: firstKeys(c.key, diff.Deletes),
 	}
 	if s.apply {
 		if err := s.checkWrites(lt, table); err != nil {

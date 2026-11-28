@@ -43,6 +43,28 @@ type loadedTable struct {
 	// settingsFile is the settings file of the data directory, which the
 	// advice of an error names.
 	settingsFile string
+	// deleteKeys holds the keys of the first rows to delete of the plan, at
+	// most maxNamedRows of them, as the plan prints them, for the error of a
+	// deletion that a foreign key refuses.
+	deleteKeys []string
+}
+
+// maxNamedRows is the number of rows that an error names at most, before it
+// counts the others.
+const maxNamedRows = 5
+
+// firstKeys returns the keys of the first rows of rows, at most maxNamedRows
+// of them, by the columns of key, as the plan prints them.
+func firstKeys(key []column, rows []plan.Row) []string {
+	names := make([]string, len(key))
+	for i, k := range key {
+		names[i] = k.name
+	}
+	keys := make([]string, 0, min(len(rows), maxNamedRows))
+	for _, r := range rows[:min(len(rows), maxNamedRows)] {
+		keys = append(keys, plan.KeyText(names, r.Key))
+	}
+	return keys
 }
 
 // ErrConflict is the error of an apply that another transaction may have got
@@ -453,12 +475,36 @@ func (lt *loadedTable) advice(err *pgconn.PgError, verb string) string {
 	switch {
 	case err.Code == notNullViolation && err.ColumnName == "" && err.DataTypeName != "":
 		return lt.domainNullAdvice(err, verb)
+	case err.Code == foreignKeyViolation && verb == "delete from" && len(lt.deleteKeys) > 0:
+		return lt.stillReferencedAdvice()
 	case err.Code == checkViolation && verb == "insert into" && len(lt.c.onInsert) > 0:
 		// The constraint may check a column that on_insert sets.
 		return fmt.Sprintf("a row to insert breaks a CHECK constraint of the table with a declared value or a value of on_insert of [tables.%s] in %s: "+
 			"change the value", strconv.Quote(lt.meta.name.String()), lt.settingsFile)
 	}
 	return adviceFor(err, verb, lt.meta.name)
+}
+
+// stillReferencedAdvice says what to do about a deletion that a foreign key
+// refuses. PostgreSQL names the row that is still referenced by the columns
+// that the key references, such as a generated ID, and the plan names the
+// rows to delete by the match key, so the advice names those: the row is one
+// of them, or a row that the deletion of one deletes in turn.
+func (lt *loadedTable) stillReferencedAdvice() string {
+	table := lt.meta.name
+	if lt.deletes == 1 {
+		key := lt.deleteKeys[0]
+		return fmt.Sprintf("the row is still referenced by other rows: it is %s, the row to delete of table %s, "+
+			"or a row that the deletion deletes with it, through ON DELETE CASCADE or a trigger: "+
+			"change or remove the rows that reference it first, or keep %s in the declaration", key, table, key)
+	}
+	keys := slices.Clone(lt.deleteKeys)
+	if more := lt.deletes - len(keys); more > 0 {
+		keys = append(keys, strconv.Itoa(more)+" more")
+	}
+	return fmt.Sprintf("the row is still referenced by other rows: it is one of the %d rows to delete of table %s, %s, "+
+		"or a row that the deletion deletes with them, through ON DELETE CASCADE or a trigger: "+
+		"change or remove the rows that reference it first, or keep the row to delete in the declaration", lt.deletes, table, joinAnd(keys))
 }
 
 // checkViolation is the SQLSTATE of PostgreSQL for a row that breaks a CHECK
