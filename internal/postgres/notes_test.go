@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -94,9 +95,60 @@ func TestServerNotes(t *testing.T) {
 	if !quiet.endCommit(false) {
 		t.Error("endCommit without a writer did not report the warning of the wait")
 	}
+	quiet.finish()
 	// Without notes, nothing happens.
 	var none *serverNotes
 	none.receive(nil, standbyCancelled)
 	none.startCommit()
 	none.endCommit(true)
+	none.finish()
+}
+
+// A run shows each text of a warning once, and the first maxNotes different
+// ones, and says at its end how many it did not show; a warning of the wait
+// for a synchronous standby is shown beyond them.
+func TestServerNotesBound(t *testing.T) {
+	var b strings.Builder
+	n := &serverNotes{w: &b}
+	var want strings.Builder
+	for i := range maxNotes + 3 {
+		warning := &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: fmt.Sprintf("row %d written", i)}
+		n.receive(nil, warning)
+		n.receive(nil, warning)
+		if i < maxNotes {
+			fmt.Fprintf(&want, "note: the server warned: row %d written\n", i)
+		}
+	}
+	n.startCommit()
+	n.receive(nil, standbyCancelled)
+	n.endCommit(true)
+	n.finish()
+	want.WriteString("note: the commit was made, and the server warned during it: " + noticeText(standbyCancelled) + ": " +
+		"the changes may not be on a synchronous standby yet: " +
+		"check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there\n")
+	want.WriteString("note: the server sent 16 more warnings, which kortopi did not show: 10 that repeated a warning above, and 6 after the first 10 different ones\n")
+	if b.String() != want.String() {
+		t.Errorf("notes =\n%s\nwant\n%s", b.String(), want.String())
+	}
+	// The count is written once.
+	b.Reset()
+	n.finish()
+	if b.Len() != 0 {
+		t.Errorf("a second finish wrote %q", b.String())
+	}
+	for _, tt := range []struct {
+		repeated, beyond int
+		want             string
+	}{
+		{0, 0, ""},
+		{1, 0, "note: the server sent 1 more warning that repeated a warning above, which kortopi did not show"},
+		{2, 0, "note: the server sent 2 more warnings that repeated a warning above, which kortopi did not show"},
+		{0, 1, "note: the server sent 1 more warning after the first 10 different ones, which kortopi did not show"},
+		{0, 4, "note: the server sent 4 more warnings after the first 10 different ones, which kortopi did not show"},
+		{1, 1, "note: the server sent 2 more warnings, which kortopi did not show: 1 that repeated a warning above, and 1 after the first 10 different ones"},
+	} {
+		if got := notShownNote(tt.repeated, tt.beyond); got != tt.want {
+			t.Errorf("notShownNote(%d, %d) = %q, want %q", tt.repeated, tt.beyond, got, tt.want)
+		}
+	}
 }

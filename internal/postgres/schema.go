@@ -270,7 +270,7 @@ func (s *Session) openNewest(ctx context.Context) (*Session, error) {
 	if s.adjustNewest != nil {
 		pinned = s.adjustNewest(cfg, pinned)
 	}
-	return ConnectConfig(ctx, cfg, Options{LockTimeout: lock, GiveUp: s.giveUp, cancelWait: s.guard.wait, newest: true, pinned: pinned})
+	return ConnectConfig(ctx, cfg, Options{LockTimeout: lock, GiveUp: s.giveUp, cancelWait: s.guard.wait, newest: true, pinned: pinned, notes: s.notes})
 }
 
 // newestConfig returns the configuration of the second session of an apply

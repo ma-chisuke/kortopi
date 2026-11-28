@@ -62,9 +62,11 @@ type Options struct {
 	// Wait gets one line when an apply waits for another apply to finish. It
 	// may be nil.
 	Wait io.Writer
-	// Notes gets a line, "note: ...", for each warning that the server sends
+	// Notes gets a line, "note: ...", for the warnings that the server sends
 	// during the run, such as the warning of a commit whose wait for a
-	// synchronous standby was cancelled, after the commit. It may be nil.
+	// synchronous standby ended early, after the commit: each text once, a
+	// bounded number of different ones, and, at the end of the run, a line
+	// that says how many more came. It may be nil.
 	Notes io.Writer
 	// LockTimeout is the longest time that a statement of the session waits
 	// for a lock that another session holds, from --lock-timeout: the wait

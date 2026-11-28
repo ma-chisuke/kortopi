@@ -70,6 +70,10 @@ type Options struct {
 	// that of the connection of the apply.
 	newest bool
 	pinned string
+	// notes, when it is not nil, are the notes of the session that opens
+	// this one, the second session of an apply, which writes its warnings
+	// with them (serverNotes); Notes is then not used.
+	notes *serverNotes
 	// timeout names the settings that gave the connect timeout, for the line
 	// of an attempt that the timeout ended (connectTimeoutSource). Connect
 	// sets it; without it, the line names no setting.
@@ -121,8 +125,11 @@ type Session struct {
 	conn *pgx.Conn
 	tx   pgx.Tx
 	dir  string
-	// notes writes the warnings of the server (Options.Notes).
-	notes *serverNotes
+	// notes writes the warnings of the server (Options.Notes), and ownNotes
+	// is true when the session made them, rather than the session that
+	// opened it: the end of its run is then its Close.
+	notes    *serverNotes
+	ownNotes bool
 	// apply is true for a session of an apply. loaded holds the declared
 	// rows that Diff loaded, in a plan too, and committed is true after
 	// Commit.
@@ -600,14 +607,17 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 	// connect_timeout; guard.dial dials as it does.
 	cfg.DialFunc = g.dial(cfg.ConnectTimeout)
 	cfg.BuildContextWatcherHandler = g.handler
-	notes := &serverNotes{w: opts.Notes}
+	notes, ownNotes := opts.notes, opts.notes == nil
+	if ownNotes {
+		notes = &serverNotes{w: opts.Notes}
+	}
 	cfg.OnNotice = notes.receive
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return nil, connectError(err, cfg.Password != "", opts.timeout)
 	}
 	s := &Session{
-		conn: conn, dir: opts.Dir, notes: notes, tables: make(map[declaration.TableName]*tableMeta), major: serverMajor(conn),
+		conn: conn, dir: opts.Dir, notes: notes, ownNotes: ownNotes, tables: make(map[declaration.TableName]*tableMeta), major: serverMajor(conn),
 		apply: opts.Apply, export: opts.Export, newest: opts.newest, loaded: make(map[declaration.TableName]*loadedTable),
 		lockTimeout: opts.LockTimeout, guard: g, application: cfg.RuntimeParams["application_name"],
 		config: config, giveUp: opts.GiveUp,
@@ -853,12 +863,18 @@ func (s *Session) needs() string {
 // session read the catalogs closes that session after its own, each with a
 // wait of its own, and names the second session in a line of its own after
 // its own (ADR-0048).
+//
+// The session that made the notes of the run writes the last of them, how
+// many warnings the run did not show (serverNotes.finish).
 func (s *Session) Close(ctx context.Context) error {
 	err := s.closeOwn(ctx)
 	check := s.newestNotEnded
 	if s.peek != nil {
 		check = s.peek.Close(ctx)
 		s.peek = nil
+	}
+	if s.ownNotes {
+		s.notes.finish()
 	}
 	return joinNotEnded(err, check)
 }
