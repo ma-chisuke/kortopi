@@ -76,8 +76,8 @@ This refines the rule of ADR-0026 quoted above: each of these is one error that 
 
 ### Confirmation
 
-- `TestWriteError`, `TestWriteFailure`, `TestUniqueAndExclusionAdvice`, `TestWriteFailureOfACheck`, and `TestDeferredError` in `internal/postgres` pin the advice of each error for each mode and set of facts, and the error of a deadlock on one line.
-- `TestApplyConcurrentChange`, `TestApplyConcurrentInsertIntoAPartition`, `TestApplyErrors`, and `TestApplyErrorsOfAReference` in `internal/postgres` pin the errors against each version, in `make check-all`: a key that another transaction inserts, with and without a trigger, swaps, declared rows that share a value, a key that is `DEFERRABLE`, mode `upsert`, deletions through `ON DELETE SET DEFAULT`, and references of an update and of a partition.
+- The unit tests `TestWriteError`, `TestWriteFailure`, `TestUniqueAndExclusionAdvice`, `TestWriteFailureOfACheck`, and `TestDeferredError` in `internal/postgres` pin the advice of each error for each mode and set of facts, and the error of a deadlock on one line.
+- The integration tests `TestApplyConcurrentChange`, `TestApplyConcurrentInsertIntoAPartition`, `TestApplyErrors`, and `TestApplyErrorsOfAReference` in `internal/postgres` pin the errors against each version, in `make check-all`: a key that another transaction inserts, with and without a trigger, swaps, declared rows that share a value, a key that is `DEFERRABLE`, mode `upsert`, deletions through `ON DELETE SET DEFAULT`, and references of an update and of a partition.
 - `TestScanCSVRecords`, `TestCSVErrorEmptyLine`, `TestLoadErrorsCSV`, `TestDiffDuplicateKeys`, and `TestDiffNullKey` pin the lines, among them a file of CRLF with an LF alone inside quotes, and a file that changed since the load.
 
 ## Pros and Cons of the Options

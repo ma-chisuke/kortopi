@@ -105,4 +105,4 @@ kortopi は原因を見分けるために何を読めるのか。そして、そ
 
 - PostgreSQL の文書の[トランザクションの分離](https://www.postgresql.org/docs/current/transaction-iso.html)・[デッドロック](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-DEADLOCKS)・[`COPY`](https://www.postgresql.org/docs/current/sql-copy.html)
 
-<!-- i18n-source: ADR-0055-tell-the-cause-of-an-error-from-what-kortopi-can-read-after-it.md sha256:1656ddf3ebacbc64eb13b8a393746a7872ac0bfe5081a1a5fa4de66dd100a0b8 -->
+<!-- i18n-source: ADR-0055-tell-the-cause-of-an-error-from-what-kortopi-can-read-after-it.md sha256:99966cd325cb7c45bf5eebdb42844bb9314ccf4d35a958167abab71c1acc5bf5 -->
