@@ -254,7 +254,7 @@ func TestRun(t *testing.T) {
 			wantOut: "wrote DIR/misc/slugs.csv (2 rows)\nExported 1 table with 2 rows.\n",
 			wantNotes: `note: table misc.slugs has no key that can match rows, so its rows are sorted by all their columns, and a plan of it fails: ` +
 				`the unique key ("slug") cannot, because its index uses another collation than column "slug": ` +
-				`give the table a primary key or a unique key whose index uses the collation of each column and its default operator class` + "\n",
+				`give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class` + "\n",
 		},
 		{
 			name: "a table with a unique key and without a primary key",

@@ -488,7 +488,7 @@ func TestBuildErrors(t *testing.T) {
 			}),
 			want: `table a.t has no key that can match rows: the unique key ("id") cannot, because its index uses another collation than the column, ` +
 				`and the unique key ("code", "id") cannot, because its index is partial: ` +
-				`give the table a primary key or a unique key whose index uses the collation of each column and its default operator class, ` +
+				`give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class, ` +
 				`and name it with key in [tables."a.t"] of data/kortopi.toml if it is a unique key`,
 		},
 		{
@@ -508,7 +508,7 @@ func TestBuildErrors(t *testing.T) {
 			settings: config.Table{Key: []string{"label"}},
 			want: `data/kortopi.toml: key ("label") of table a.t is neither the primary key nor a unique key of the table, and the table has no key that can match rows: ` +
 				`the unique key ("code") cannot, because its index uses an operator class that is not the default for column "code": ` +
-				`give the table a primary key or a unique key whose index uses the collation of each column and its default operator class`,
+				`give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class`,
 		},
 		{
 			// A partial index holds a part of the rows.
@@ -518,7 +518,7 @@ func TestBuildErrors(t *testing.T) {
 				i.SetAsideKeys = []SetAsideKey{{Columns: []string{"code"}, Reason: "its index is partial", Structural: true}}
 			}),
 			want: `table a.t has no key that can match rows: the unique key ("code") cannot, because its index is partial: ` +
-				`give the table a primary key, or a unique key that can match rows: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`give the table a primary key, or a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
 				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, ` +
 				`and name it with key in [tables."a.t"] of data/kortopi.toml if it is a unique key`,
 		},
@@ -530,7 +530,7 @@ func TestBuildErrors(t *testing.T) {
 			}),
 			settings: config.Table{Key: []string{"code"}},
 			want: `data/kortopi.toml: key ("code") of table a.t is a unique key that cannot match rows, because its index is partial, and the table has no other key: ` +
-				`give the table a primary key, or a unique key that can match rows: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`give the table a primary key, or a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
 				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, ` +
 				`and name it with key in [tables."a.t"] of data/kortopi.toml if it is a unique key`,
 		},
@@ -556,7 +556,7 @@ func TestBuildErrors(t *testing.T) {
 			settings: config.Table{Key: []string{"code"}},
 			want: `data/kortopi.toml: key ("code") of table a.t is neither the primary key nor a unique key of the table, and the table has no key that can match rows: ` +
 				`the unique index "t_lower_code" on (lower(code)) cannot, because it holds an expression: ` +
-				`give the table a primary key, or a unique key that can match rows: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`give the table a primary key, or a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
 				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class`,
 		},
 		{

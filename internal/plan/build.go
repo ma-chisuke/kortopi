@@ -339,13 +339,13 @@ func (c *check) nearColumns(name string) []string {
 // keys show it: an index that uses the collation of each column and its
 // default operator class, and, when a key is set aside for what its index
 // holds or when it checks the rows, all that a unique key needs to match
-// rows (ADR-0023).
+// rows (ADR-0023), its columns NOT NULL among them.
 func KeyThatCanMatch(keys []SetAsideKey) string {
 	if slices.ContainsFunc(keys, func(k SetAsideKey) bool { return k.Structural }) {
-		return "give the table a primary key, or a unique key that can match rows: a UNIQUE constraint that is not DEFERRABLE, " +
+		return "give the table a primary key, or a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, " +
 			"or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class"
 	}
-	return "give the table a primary key or a unique key whose index uses the collation of each column and its default operator class"
+	return "give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class"
 }
 
 // SetAsidePhrase names the keys that cannot match rows, each with the
