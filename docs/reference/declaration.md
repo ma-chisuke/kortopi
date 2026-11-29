@@ -532,11 +532,13 @@ The two print the same in a terminal, but PostgreSQL holds them as two names, so
 A table, a schema, or a column that the database lacks is a mistake, not a name that waits for a schema change, when its name equals a name of the database once both are in NFC, alone or together with the white space and the case of [A name in another case](#a-name-in-another-case).
 The error prints the name that is not in NFC in double quotes, with each character that NFC would replace as an escape, as a plan prints such a value ([kortopi plan](plan.md#values-and-names)), and says in which form each name is written.
 
-- Rename the file, or the directory of its schema, so that its name is that of the database. `ls | od -c` shows the bytes of a name.
-- A file system that stores every name in one form cannot hold a file whose name is in the other: declare the rows of such a table in a SQL file, whose `INSERT` names the table.
+- Rename the file, or the directory of its schema, so that its name is that of the database. `ls | od -c` shows the bytes of a name. When a file of that name declares the table already, the error names it: declare the rows of both in that file.
+- A file system that stores every name in one form cannot hold a file whose name is in the other: declare the rows of such a table in a SQL file, whose `INSERT` names the table. A table without rows cannot be declared in a file there.
 - The same holds for a name in an `INSERT` of a SQL file, and for the columns of `key` and `on_insert` in `kortopi.toml`.
+- A table of a schema that exists as it is written waits for the schema change, as above, unless the schema whose name differs from it only in its form holds a table of its name: the two schemas print the same, so that is the same mistake.
 - Settings for a table that no file declares, the schemas of `--schema`, and the tables of `allow_unplanned_changes` name the table or the schema of the declaration or of the database whose name differs from them only in their form.
-- PostgreSQL normalizes the names of tables and schemas only in a database in the encoding `UTF8`. In another one, such as `SQL_ASCII`, a table or a schema in another form still waits for the schema change. The names of columns are compared in NFC in every encoding.
+- PostgreSQL normalizes the names of tables and schemas only in a database in the encoding `UTF8`. In `SQL_ASCII`, a table or a schema in another form still waits for the schema change. In an encoding that lacks a character of a declared name, such as `LATIN1` or `EUC_JP` for a combining mark, the plan stops with the error of PostgreSQL, which names no file: `character with byte sequence 0xcc 0x81 in encoding "UTF8" has no equivalent in encoding "LATIN1"`. The names of columns are compared in NFC in every encoding.
+- The server normalizes with the Unicode of its version: 14.0 for PostgreSQL 15, 15.0 for 16, 15.1 for 17, and 16.0 for 18. A name with a character that a later version added may not be found on an older server, and then waits for the schema change. It is never taken for another name.
 
 ### A misspelled name
 
