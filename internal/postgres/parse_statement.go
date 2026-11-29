@@ -96,10 +96,12 @@ type parseSetting struct {
 }
 
 // parseSettings are the settings that a skipped statement must not change,
-// because each changes what a value of the file means: those that kortopi
-// pins for reading the values (ADR-0023, ADR-0037), but extra_float_digits
-// and bytea_output, which change how a value prints, not how it reads, and
-// row_security, which changes which rows a query sees (ADR-0058).
+// because each can make a value of the file mean another value than kortopi
+// reads: those that kortopi pins for reading the values (ADR-0023,
+// ADR-0037), but extra_float_digits and bytea_output, which change how a
+// value prints, not how it reads, row_security, which changes which rows a
+// query sees, and xmloption, which can only make PostgreSQL refuse an xml
+// value that kortopi reads as content (ADR-0058).
 var parseSettings = []parseSetting{
 	{
 		name: "standard_conforming_strings", pinned: "on", accepts: parseOne(parseIsOn),
@@ -132,10 +134,6 @@ var parseSettings = []parseSetting{
 	{
 		name: "lc_monetary", pinned: "C", accepts: parseOne(parseIsCLocale), names: []string{"C", "POSIX"},
 		todo: "write money in the form of the C locale, such as '1234.56', and remove the statement",
-	},
-	{
-		name: "xmloption", pinned: "content", accepts: parseOne(parseIsContent),
-		todo: "remove the statement: kortopi reads every xml value as content, which accepts a whole document as well as a fragment",
 	},
 	{
 		name: "search_path", rule: "must name no schema before pg_catalog", accepts: parseNoSchemaBeforeCatalog, sessionValue: true,
@@ -421,13 +419,6 @@ func parseIsDefaultAbbreviations(value *pg.Node) bool {
 func parseIsCLocale(value *pg.Node) bool {
 	s, ok := parseStringConst(value)
 	return ok && (s == "C" || s == "POSIX")
-}
-
-// parseIsContent reports whether a value of xmloption is content, in any
-// case, as SET xmloption and SET XML OPTION write it.
-func parseIsContent(value *pg.Node) bool {
-	s, ok := parseStringConst(value)
-	return ok && strings.EqualFold(s, "content")
 }
 
 // parseNoSchemaBeforeCatalog reports whether the values of search_path name

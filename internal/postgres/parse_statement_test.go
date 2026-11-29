@@ -60,6 +60,13 @@ func TestParseInsertsSkipsSettings(t *testing.T) {
 		"SET xmloption TO 'CONTENT';",
 		"SET XML OPTION CONTENT;",
 		"SELECT pg_catalog.set_config('xmloption', 'content', false);",
+		// xmloption can only make PostgreSQL refuse an xml value that kortopi
+		// reads as content, so the reader skips it, as it skips
+		// backslash_quote.
+		"SET xmloption = document;",
+		"SET XML OPTION DOCUMENT;",
+		"SET LOCAL xmloption TO DEFAULT;",
+		"SELECT pg_catalog.set_config('xmloption', 'document', false);",
 		"SELECT pg_catalog.set_config('search_path', NULL, false);",
 		`SELECT pg_catalog.set_config('search_path', '""', false);`,
 		// Settings that do not change what a value of the file means.
@@ -124,7 +131,6 @@ func TestParseInsertsRejectsSettings(t *testing.T) {
 	const arrays = `seed.sql:2: array_nulls must stay on, but this statement sets it %s: write an element that is the text NULL in double quotes, as in '{a,"NULL"}', and remove the statement`
 	const abbreviations = "seed.sql:2: timezone_abbreviations must stay Default, but this statement sets it %s: write the offset in each value instead of an abbreviation of a time zone, as in '2026-01-01 00:00:00+10', and remove the statement"
 	const money = "seed.sql:2: lc_monetary must stay C, but this statement sets it %s: write money in the form of the C locale, such as '1234.56', and remove the statement"
-	const xml = "seed.sql:2: xmloption must stay content, but this statement sets it %s: remove the statement: kortopi reads every xml value as content, which accepts a whole document as well as a fragment"
 	const moneyName = "seed.sql:2: lc_monetary must stay C, but this statement sets it %s: write the name in quotes, as 'C', or remove the statement"
 	const posixName = "seed.sql:2: lc_monetary must stay C, but this statement sets it %s: write the name in quotes, as 'POSIX', or remove the statement"
 	const setName = "seed.sql:2: timezone_abbreviations must stay Default, but this statement sets it %s: write the name in quotes, as 'Default', or remove the statement"
@@ -210,10 +216,6 @@ func TestParseInsertsRejectsSettings(t *testing.T) {
 		{"SET lc_monetary TO de_DE;", money, "to de_DE without quotes, which PostgreSQL folds to de_de"},
 		{"SET SESSION lc_monetary = '';", money, "to ''"},
 		{"SELECT pg_catalog.set_config('lc_monetary', 'en_US.utf8', false);", money, "to 'en_US.utf8'"},
-		{"SET xmloption = document;", xml, "to document"},
-		{"SET XML OPTION DOCUMENT;", xml, "to DOCUMENT"},
-		{"SET LOCAL xmloption TO DEFAULT;", xml, "to DEFAULT"},
-		{"SELECT pg_catalog.set_config('xmloption', 'document', false);", xml, "to 'document'"},
 		{"SET search_path = public, pg_catalog;", path, "to public, pg_catalog"},
 		{`SET LOCAL search_path TO "$user", "PG_CATALOG", pg_catalog;`, path, `to "$user", "PG_CATALOG", pg_catalog`},
 		{"SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', false);", path, "to 'public, pg_catalog'"},
