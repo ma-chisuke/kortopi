@@ -530,7 +530,7 @@ kortopi: data/shop/rates.csv: column "カ\u3099ス" is not a column of table sho
 A file system or an archive that stores names in the decomposed form, NFD, writes ガス as カ, the voiced sound mark `U+3099`, and ス, while a schema change writes it in the composed form, NFC, as ガ and ス.
 The two print the same in a terminal, but PostgreSQL holds them as two names, so kortopi takes neither for the other.
 A table, a schema, or a column that the database lacks is a mistake, not a name that waits for a schema change, when its name equals a name of the database once both are in NFC, alone or together with the white space and the case of [A name in another case](#a-name-in-another-case).
-The error prints the name that is not in NFC in double quotes, with each character that NFC would replace as an escape, as a plan prints such a value ([kortopi plan](plan.md#values-and-names)), and says in which form each name is written.
+The error prints the name or the path that is not in NFC in double quotes, with each character that NFC would replace as an escape, as a plan prints such a value ([kortopi plan](plan.md#values-and-names)), and says in which form each name is written.
 
 - Rename the file, or the directory of its schema, so that its name is that of the database. `ls | od -c` shows the bytes of a name. When a file of that name declares the table already, the error names it: declare the rows of both in that file.
 - A file system that stores every name in one form cannot hold a file whose name is in the other: declare the rows of such a table in a SQL file, whose `INSERT` names the table. A table without rows cannot be declared in a file there.

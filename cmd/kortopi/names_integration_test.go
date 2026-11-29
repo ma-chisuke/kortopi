@@ -4,6 +4,7 @@ package main
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -42,7 +43,8 @@ func TestNamesInAnotherForm(t *testing.T) {
 			e := connect(t, db)
 
 			file := writeFiles(t, map[string]string{deNFC + "/" + gasNFD + ".csv": "id\n1\n"})
-			fileErr := "kortopi: " + filepath.Join(file, deNFC, gasNFD+".csv") + ": table " + deNFC + "." + gasPrinted + " does not exist, but table " + deNFC + "." + gasNFC + " does, " +
+			// The path, which is not in NFC, prints with its escapes, as the name does.
+			fileErr := "kortopi: " + `"` + filepath.Join(file, deNFC, strings.Trim(gasPrinted, `"`)+".csv") + `"` + ": table " + deNFC + "." + gasPrinted + " does not exist, but table " + deNFC + "." + gasNFC + " does, " +
 				"whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: " +
 				"rename the file, or, on a file system that stores names in another form, declare the rows in a SQL file\n"
 			for _, args := range [][]string{{"plan"}, {"plan", "--no-pending"}} {

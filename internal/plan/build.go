@@ -335,19 +335,19 @@ func nearTable(dir, file string, t *declaration.Table, info TableInfo, declared 
 		// The table of the database is declared too, in a file of its
 		// name, where a rename would collide: the rows of both belong there.
 		for _, n := range info.NearNames {
-			if d := declared[n]; d != nil {
-				advice = "write the name as the database has it: " + d.Path(dir) + " declares table " + FormatTable(n) + " already, so declare the rows of both in that file"
+			if d := declared[n]; d != nil && d.File != t.File {
+				advice = "write the name as the database has it: " + pathText(d.Path(dir)) + " declares table " + FormatTable(n) + " already, so declare the rows of both in that file"
 				break
 			}
 		}
-		return fmt.Errorf("%s: table %s does not exist, but %s: %s", file, FormatTable(name), near, advice)
+		return fmt.Errorf("%s: table %s does not exist, but %s: %s", pathText(file), FormatTable(name), near, advice)
 	case len(info.NearSchemas) > 0:
 		kind := 0
 		for _, s := range info.NearSchemas {
 			kind |= difference(name.Schema, s)
 		}
 		return fmt.Errorf("%s: schema %s of table %s does not exist, but %s does, whose name differs only in %s: %s",
-			file, declaration.QuoteName(name.Schema), FormatTable(name), alternatives("schema", info.NearSchemas),
+			pathText(file), declaration.QuoteName(name.Schema), FormatTable(name), alternatives("schema", info.NearSchemas),
 			nearPhrase(kind, declaration.Forms(name.Schema, declaredIn(t), info.NearSchemas, "the database")), renameAdvice(t, kind, true, false))
 	}
 	return nil
@@ -374,6 +374,16 @@ func nearTables(name declaration.TableName, near []declaration.TableName, in str
 	}
 	text = strings.Join(tables, " or ") + " does, whose name differs only in " + nearPhrase(kind, declaration.TableForms(name, in, near, "the database"))
 	return text, kind, schemaDiffers, nameDiffers
+}
+
+// pathText returns a path as such a message names it: as it is, or, when it
+// is not in NFC, in double quotes with each character that NFC would replace
+// as an escape, so that it shows apart from the path in NFC.
+func pathText(p string) string {
+	if declaration.NotNFC(p) {
+		return declaration.QuoteNFC(p)
+	}
+	return p
 }
 
 // The ways in which a declared name differs from a name of the database that

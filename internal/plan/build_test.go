@@ -1102,7 +1102,7 @@ func TestBuildNearNamesInAnotherForm(t *testing.T) {
 			name:  "a file name in NFD",
 			table: csvTable(tbl(deNFC, gasNFD), "id"),
 			info:  TableInfo{NearNames: []declaration.TableName{tbl(deNFC, gasNFC)}},
-			want: `data/` + deNFC + `/` + gasNFD + `.csv: table ` + deNFC + `.` + gasPrinted + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
+			want: `"data/` + deNFC + `/` + "\u30ab" + `\u3099` + "\u30b9" + `.csv": table ` + deNFC + `.` + gasPrinted + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
 				`whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it` + rename,
 		},
 		{
@@ -1116,7 +1116,7 @@ func TestBuildNearNamesInAnotherForm(t *testing.T) {
 			name:  "the directory of the schema in NFD",
 			table: csvTable(tbl(deNFD, gasNFC), "id"),
 			info:  TableInfo{NearNames: []declaration.TableName{tbl(deNFC, gasNFC)}},
-			want: `data/` + deNFD + `/` + gasNFC + `.csv: table ` + dePrinted + `.` + gasNFC + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
+			want: `"data/` + "\u30c6" + `\u3099/` + gasNFC + `.csv": table ` + dePrinted + `.` + gasNFC + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
 				`whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: ` +
 				`rename the directory of the schema, or, on a file system that stores names in another form, declare the rows in a SQL file`,
 		},
@@ -1124,7 +1124,7 @@ func TestBuildNearNamesInAnotherForm(t *testing.T) {
 			name:  "both in NFD",
 			table: csvTable(tbl(deNFD, gasNFD), "id"),
 			info:  TableInfo{NearNames: []declaration.TableName{tbl(deNFC, gasNFC)}},
-			want: `data/` + deNFD + `/` + gasNFD + `.csv: table ` + dePrinted + `.` + gasPrinted + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
+			want: `"data/` + "\u30c6" + `\u3099/` + "\u30ab" + `\u3099` + "\u30b9" + `.csv": table ` + dePrinted + `.` + gasPrinted + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
 				`whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: ` +
 				`rename the directory of the schema and the file, or, on a file system that stores names in another form, declare the rows in a SQL file`,
 		},
@@ -1132,7 +1132,7 @@ func TestBuildNearNamesInAnotherForm(t *testing.T) {
 			name:  "a schema alone in NFD",
 			table: csvTable(tbl(deNFD, "t"), "id"),
 			info:  TableInfo{NearSchemas: []string{deNFC}},
-			want: `data/` + deNFD + `/t.csv: schema ` + dePrinted + ` of table ` + dePrinted + `.t does not exist, but schema "` + deNFC + `" does, ` +
+			want: `"data/` + "\u30c6" + `\u3099/t.csv": schema ` + dePrinted + ` of table ` + dePrinted + `.t does not exist, but schema "` + deNFC + `" does, ` +
 				`whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: ` +
 				`rename the directory of the schema, or, on a file system that stores names in another form, declare the rows in a SQL file`,
 		},
@@ -1150,7 +1150,7 @@ func TestBuildNearNamesInAnotherForm(t *testing.T) {
 			name:  "a name in another case and form",
 			table: csvTable(tbl("a", "Cafe\u0301"), "id"),
 			info:  TableInfo{NearNames: []declaration.TableName{tbl("a", "café")}},
-			want: `data/a/` + "Cafe\u0301" + `.csv: table a."Cafe\u0301" does not exist, but table a.` + "café" + ` does, ` +
+			want: `"data/a/Cafe\u0301.csv": table a."Cafe\u0301" does not exist, but table a.` + "café" + ` does, ` +
 				`whose name differs only in white space or case and in its Unicode normalization form (NFD in the path of the file, NFC in the database): ` +
 				`write the name as the database has it` + rename,
 		},
@@ -1208,11 +1208,20 @@ func TestBuildNearNameDeclaredToo(t *testing.T) {
 	db := &fakeDB{infos: map[declaration.TableName]TableInfo{nfc: existing([]string{"id"}, "id"), nfd: {NearNames: []declaration.TableName{nfc}}}}
 	decl := &declaration.Declaration{Dir: "data", Tables: []declaration.Table{csvTable(nfd, "id"), csvTable(nfc, "id")}}
 	_, err := Build(t.Context(), decl, nil, db, Options{})
-	want := filepath.FromSlash(`data/` + deNFC + `/` + gasNFD + `.csv: table ` + deNFC + `.` + gasPrinted + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
+	want := filepath.FromSlash(`"data/` + deNFC + `/` + "\u30ab" + `\u3099` + "\u30b9" + `.csv": table ` + deNFC + `.` + gasPrinted + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
 		`whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: ` +
 		`data/` + deNFC + `/` + gasNFC + `.csv declares table ` + deNFC + `.` + gasNFC + ` already, so declare the rows of both in that file`)
 	if err == nil || err.Error() != want {
 		t.Errorf("Build() = %v, want\n%s", err, want)
+	}
+
+	// One SQL file that names both: the rows are in that file already.
+	decl.Tables = []declaration.Table{inSeedSQL(csvTable(nfd, "id")), inSeedSQL(csvTable(nfc, "id"))}
+	_, err = Build(t.Context(), decl, nil, db, Options{})
+	want = filepath.FromSlash(`data/seed.sql: table `+deNFC+`.`+gasPrinted+` does not exist, but table `+deNFC+`.`+gasNFC+` does, `) +
+		`whose name differs only in its Unicode normalization form (NFD in the file, NFC in the database): write the name as the database has it`
+	if err == nil || err.Error() != want {
+		t.Errorf("Build() of one SQL file = %v, want\n%s", err, want)
 	}
 }
 
