@@ -292,5 +292,6 @@
 | replay（スタンバイでのプライマリの変更の）, lag（スタンバイの） | 再生、遅れ |
 | conflict（スタンバイでの再生と読み込みの） | 競合 |
 | copy（PostgreSQL がパーティションのために作る制約の） | 写し |
+| operator（デプロイで kortopi を動かし、そのエラーを読む人） | 運用者 |
 
-<!-- i18n-source: translation.md sha256:86c9ad099dc2b39081dbd9fc87aee7fe66459c30a889f46a62bc197a35372b0a -->
+<!-- i18n-source: translation.md sha256:73a6fd073473b2c0b2cac03ac56f5370aa4a9a6e6b5a914e9ab620957af5e363 -->

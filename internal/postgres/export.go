@@ -132,18 +132,19 @@ func (s *Session) Write(ctx context.Context, w io.Writer, req export.Request) (_
 		return 0, fmt.Errorf("table %s: unknown format %d", req.Table, req.Format)
 	}
 	// The read runs in a savepoint, so that the check below can run after a
-	// read that failed too.
+	// read that failed too. It names the columns that the catalogs of the
+	// export show, as the temporary table of a plan does (columnChange).
 	var n int
 	err = s.savepoint(ctx, true, func(tx pgx.Tx) error {
 		if req.Format == declaration.SQL {
 			var err error
 			n, err = s.writeInserts(ctx, w, meta, req, from, order)
-			return err
+			return s.columnChange(req.Table, err)
 		}
 		sql := "COPY (SELECT " + quoteColumns("", req.Columns) + " FROM " + from + order + ") TO STDOUT WITH (FORMAT csv, HEADER)"
 		tag, err := tx.Conn().PgConn().CopyTo(ctx, w, sql)
 		if err != nil {
-			return readError(req.Table, err)
+			return s.columnChange(req.Table, readError(req.Table, err))
 		}
 		n = int(tag.RowsAffected())
 		return nil

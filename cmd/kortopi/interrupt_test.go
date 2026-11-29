@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -265,6 +266,34 @@ func TestCommitInterrupted(t *testing.T) {
 				t.Error("kortopi apply did not close the session")
 			}
 		})
+	}
+}
+
+// A note of the server that the session writes during the commit, which
+// says what came of the commit, comes after the line of an interrupt that
+// came during it, also when the session wrote the note first.
+func TestCommitNoteAfterTheInterrupt(t *testing.T) {
+	t.Parallel()
+
+	dir := writeFiles(t, twoTables)
+	ctx, cancel := context.WithCancel(t.Context())
+	notice := "kortopi: " + errCommitStarted.Error() + "\n"
+	note := "note: the commit was made, and the server warned during it: a deferred trigger warns\n"
+	var stdout, stderr lockedBuffer
+	fd := &fakeDialect{}
+	fd.session = &fakeSession{diffs: newPlan, after: func(call string) {
+		if call == "Commit" {
+			if _, err := io.WriteString(fd.opts.Notes, note); err != nil {
+				t.Error(err)
+			}
+			cancel()
+			stderr.waitFor(t, notice)
+		}
+	}}
+	code := run(ctx, []string{"apply", "--dir", dir}, env{stdout: &stdout, stderr: &stderr, dialects: fd.registry(t)})
+
+	if want := notice + note; code != exitOK || stderr.String() != want {
+		t.Errorf("kortopi apply = %d, stderr\n%s\nwant %d, stderr\n%s", code, stderr.String(), exitOK, want)
 	}
 }
 

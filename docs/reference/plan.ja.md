@@ -107,6 +107,27 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 
 - ドライバーは、各ホストのアドレスごとに接続を試みる。既定の `sslmode` である `prefer` では、まず TLS で試み、次に TLS なしで試みる。設定が TLS なしの試みを許すときは、同じホストへのあとの試みが別の理由で失敗していれば、TLS の拒否は示さない。原因はその試みが示すからである。`sslmode` が `require` なら、TLS の拒否はすべて示す。前の試みと同じことを述べる試みも示さない。
 - サーバーがパスワードを拒んだとき、`PGPASSWORD`・パスワードファイル・サービスのどれでもパスワードを渡していなければ、その試みの行の終わりに `: no password was given: ...` を足す。続きは、パスワードを `PGPASSWORD` かパスワードファイル（`~/.pgpass` か `PGPASSFILE` が指すファイル）で渡すよう告げる。サーバーはパスワードがないときも誤っているときも同じに答える。そのため、この追記がなければ、パスワードは渡されたが誤っているか、そのユーザーがそれでログインできない。
+- 接続のタイムアウトが終わらせた試みは、そう伝える。そうした試みのエラーは、過ぎた試みの期限を表す `context deadline exceeded` で終わる。その時間と、それを与えた設定と、確かめることも挙げる。別の種類のタイムアウトは、ドライバーのエラー以上のことを伝えない。応答のない TCP の接続をシステムがあきらめたときなどである。
+  サービスがなければ、その設定は `PGCONNECT_TIMEOUT` である。`PGSERVICE` の挙げるサービスがあれば、サービスは環境に勝つので、その設定はサービスの `connect_timeout` になる。`PGCONNECT_TIMEOUT` が同じ時間を持つときは、そのどちらかとして両方を挙げる。
+  サーバーに届かなかった試み（`dial error`）は、サーバー・ホストとポート・ネットワークを確かめるよう伝える。
+
+  ```text
+  kortopi: cannot connect to database "app" as user "planner":
+  kortopi:   192.0.2.1:5432 (192.0.2.1): dial error: timeout: context deadline exceeded: the attempt to reach the server did not end within 3s, the time that PGCONNECT_TIMEOUT allows: check that the server runs at this host and port, and that the network lets kortopi reach it, or allow more time with PGCONNECT_TIMEOUT
+  ```
+
+  サーバーに届いたがセッションの始まらなかった試みは、代わりに次の文面を伝える。`failed to receive message` で終わる試みなどである。
+
+  ```text
+  a connection was made, but the server did not finish the start of the session within 3s, the time that PGCONNECT_TIMEOUT allows: check that this host and port are those of the server, that the server, or a connection pooler in front of it, is not too busy to take a new connection, and that its authentication answers, or allow more time with PGCONNECT_TIMEOUT
+  ```
+
+  試みは自分の時間を得る。ただし、すぐ前の試みと同じアドレスへ行く試みは、その時間を分け合う。既定の `sslmode` である `prefer` では、アドレスが1つのホストへの TLS の試みに続く、TLS なしの試みがそうである。アドレスがいくつもあるホストでは、ドライバーは各アドレスを TLS で試み、次に TLS なしで試み、どの試みも時間をすべて得る。
+  接続を受けて答えないサーバーなどで試みが分け合う時間を使い切ると、続く試みはすぐに失敗し、その行は代わりにそう伝える。
+
+  ```text
+  the attempts to this address share the 3s that PGCONNECT_TIMEOUT allows, and an earlier attempt to this address used them up, so this one had no time left
+  ```
 
 ### 接続の設定
 
@@ -230,7 +251,15 @@ kortopi はこれらをカタログの上で書き換えと区別できないの
 
 テーブルのストレージを変えない変更は、kortopi は確かめない。
 
-- スナップショットのあとに削除された列は、PostgreSQL のエラー、たとえば `column s.lat does not exist` で読み取りを失敗させる。
+- 宣言したテーブルの列が、スナップショットのあと、実行がカタログを読む前に削除されると、削除されたテーブルと同じく、カタログを読むときに実行を止める。宣言した列でもそうでなくても同じである。エラーはその列を挙げる。`another session dropped column "lat" of table geo.postal_codes while the plan read the catalogs` となる。
+- 実行が読む列を、実行がカタログを読んだあとにほかのセッションが削除したり名前を変えたりすると、読み取りは失敗する。実行が読む列とは、計画や apply の宣言した列と、書き出しが書く列である。それは、テーブルを初めて読むときに実行が変更のロックを待つ間に起きる。エラーは、ほかのセッションがその列を変えたことを伝える。
+
+  ```text
+  kortopi: create the temporary table of table geo.postal_codes: ERROR: column s.lat does not exist (SQLSTATE 42703): another session dropped or renamed a column of table geo.postal_codes after the plan began, which the catalogs that the plan read still show: nothing was changed: run the plan again, and make schema changes before a run of kortopi, not during one
+  ```
+
+  その読み取りのあとの検査が、ほかのセッションによるテーブルの置き換えを見つけたときは、その検査のエラーが列の代わりにそれを伝える。新しいテーブルにはその列がないかもしれないからである。実行が読まない列は、実行がカタログを読んだあとに削除されても何も変えない。
+
 - スナップショットのあとに追加された、宣言した列は、スナップショットのテーブルのとおりに、スキーマの適用後に決まるものとして示される（[スキーマの変更を待つテーブルと列](#スキーマの変更を待つテーブルと列)）。`--exit-code` では終了コード 2 になる。
 
 スキーマの変更は kortopi の実行の前にし、実行の間にはしない。
@@ -906,4 +935,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:9e0bb6c7746d20f73ce8da63aa7cecf06e8a2ce57f8eade1242fc85e7725c19d -->
+<!-- i18n-source: plan.md sha256:640455050843c18205e882fbeb44bf70975eabb8804a1b0c3240204755ed6e7d -->

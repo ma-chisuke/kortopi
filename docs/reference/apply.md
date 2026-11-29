@@ -565,6 +565,24 @@ It changes no exit status.
   Each sequence that the apply left behind then gets a note that gives its move, for the case that the commit was made: `note: if the commit was made, sequence ...`.
 
 - After a commit, each sequence that the apply left behind the values of its column, or whose position it does not know, gets a note on standard error, after the lines on standard output: `note: sequence ...` with where it stands, why, and what to do ([Sequences](#sequences)).
+- Each warning that the server sends during the run, as a trigger can with `RAISE WARNING`, gets a note on standard error as it comes: `note: the server warned: ...`, with its detail and its hint.
+  A run shows the text of a warning once, and the first 10 different warnings. When its session closes, before the apply prints what it wrote, a note then says how many more the server sent: `note: the server sent 16 more warnings, which kortopi did not show: 10 that repeated a warning above, and 6 after the first 10 different ones`.
+  A warning of the commit waits until the outcome of the commit is known. The warnings of the commit have a bound of their own, the first 10 different ones, and the warning of the wait for a synchronous standby is always shown. When the commit was made, each is a note that says so, also with a text that came before the commit; when it was not, it is shown as the other warnings are. It comes after the line of an interrupt that came during the commit.
+- When the wait of the commit for a synchronous standby ends before the standby confirms the commit, the server has made the commit, and warns. kortopi tells this warning by the function of PostgreSQL that sends it, which the server names in any language, and always shows it.
+  When another session cancels the wait, as `pg_cancel_backend` does, the server answers the commit, and the apply exits with 0, but the standby may not have the changes, and the note says what to check:
+
+  ```text
+  note: the commit was made, and the server warned during it: canceling wait for synchronous replication due to user request (detail: The transaction has already committed locally, but might not have been replicated to the standby.): the changes may not be on a synchronous standby yet: check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there
+  ```
+
+  When another session ends the session during the wait, as `pg_terminate_backend` does, or the server shuts down fast, the connection closes after the warning with no answer to the commit.
+  The error is that of a commit whose outcome is not known, and adds what the warning says and what a plan does not show. The apply exits with 1, and the sequences that it had moved before the commit stay moved, as after any such commit:
+
+  ```text
+  note: the server warned: canceling the wait for synchronous replication and terminating connection due to administrator command (detail: The transaction has already committed locally, but might not have been replicated to the standby.)
+  kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: run kortopi plan to see whether the changes are on that server, and check the standbys that synchronous_standby_names names, as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: conn closed)
+  kortopi: whether or not the commit was made, the sequences that the apply had moved before it stay moved, which only skips values: billing.fees_id_seq to next value 4
+  ```
 
 ## Interrupt an apply
 

@@ -129,13 +129,27 @@ func (g *guard) dial(timeout time.Duration) pgconn.DialFunc {
 		}
 		conn, err := d.DialContext(ctx, network, addr)
 		if err != nil {
-			return nil, err
+			return nil, deadlineError(ctx, err)
 		}
 		if tcp, ok := conn.(*net.TCPConn); ok {
 			tuneKeepAlive(tcp, g.keepAlive)
 		}
 		return conn, nil
 	}
+}
+
+// deadlineError returns the error of a dial that failed with err: the error
+// of the deadline of ctx, when that has passed, and err otherwise. The
+// deadline of the context of an attempt is its connect timeout. The poller
+// of Go can end the dial at that deadline before the timer of the context
+// fires, with an "i/o timeout" that is not the error of the context, and the
+// driver would then give it alone, as for a timeout of the system
+// (connectTimedOut).
+func deadlineError(ctx context.Context, err error) error {
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return err
 }
 
 // tuneKeepAlive sets the keepalive of conn to ka, as far as the system lets

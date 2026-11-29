@@ -1477,6 +1477,147 @@ func TestApplyErrorsOfAReference(t *testing.T) {
 	}
 }
 
+// The warnings that the server sends are notes: a warning of a write at once,
+// and one of the commit once the commit was made. A deferred constraint
+// trigger that warns at the commit with the words of the warning of a wait
+// for a synchronous standby gets no advice: the advice goes by the function
+// of PostgreSQL that sent the warning (TestApplyCommitWhoseStandbyWaitEnds).
+func TestApplyNotesTheWarningsOfTheServer(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, `CREATE SCHEMA app;
+				CREATE TABLE app.t (id integer PRIMARY KEY, v text);
+				CREATE FUNCTION app.warn() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					RAISE WARNING 'row % written', NEW.id USING DETAIL = E'two\nlines';
+					RETURN NEW;
+				END$$;
+				CREATE TRIGGER warn BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.warn();
+				CREATE FUNCTION app.at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					RAISE WARNING 'canceling wait for synchronous replication due to user request'
+						USING DETAIL = 'The transaction has already committed locally, but might not have been replicated to the standby.';
+					RETURN NULL;
+				END$$;
+				CREATE CONSTRAINT TRIGGER at_commit AFTER INSERT ON app.t DEFERRABLE INITIALLY DEFERRED
+					FOR EACH ROW EXECUTE FUNCTION app.at_commit();`)
+			dir := writeFiles(t, map[string]string{"app/t.csv": "id,v\n1,a\n"})
+			var notes strings.Builder
+			s, err := ConnectConfig(runContext(t), db.Config, Options{Dir: dir, Apply: true, Notes: &notes})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
+			req := request(t, s, csvTable("app", "t", "id", "v"), nil, config.ModeSync)
+			if _, err := s.Diff(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Insert(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if want := "note: the server warned: row 1 written (detail: two lines)\n"; notes.String() != want {
+				t.Errorf("notes of the insert =\n%s\nwant\n%s", notes.String(), want)
+			}
+			notes.Reset()
+			if err := s.Commit(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			want := "note: the commit was made, and the server warned during it: canceling wait for synchronous replication due to user request " +
+				"(detail: The transaction has already committed locally, but might not have been replicated to the standby.)\n"
+			if notes.String() != want {
+				t.Errorf("notes of the commit =\n%s\nwant\n%s", notes.String(), want)
+			}
+		})
+	}
+}
+
+// A commit waits for a synchronous standby that synchronous_standby_names
+// names, here one that does not exist, after it made the commit on the
+// server. When another session cancels the wait, the server warns and
+// answers the commit: the apply has committed, and the note says that the
+// standby may lack the changes. When another session ends the session, as
+// a fast shutdown of the server does too, the server warns and closes the
+// connection: the error is that of a commit whose outcome is not known, and
+// adds what the warning says, and what a plan does not show. The setting
+// is one of the whole server, so the test starts a server of its own for
+// each version.
+func TestApplyCommitWhoseStandbyWaitEnds(t *testing.T) {
+	for _, base := range eachServer(t) {
+		t.Run(base.Name, func(t *testing.T) {
+			t.Parallel()
+			srv := base.Start(t, "-c", "synchronous_standby_names=nobody")
+			detail := "(detail: The transaction has already committed locally, but might not have been replicated to the standby.)"
+			for _, tt := range []struct {
+				name, end string
+				// notes and wantErr are what the apply says: wantErr is
+				// empty for a commit that was made.
+				notes, wantErr string
+			}{
+				{
+					name: "a cancel", end: "pg_cancel_backend",
+					notes: "note: the commit was made, and the server warned during it: canceling wait for synchronous replication due to user request " + detail + ": " +
+						"the changes may not be on a synchronous standby yet: " +
+						"check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there\n",
+				},
+				{
+					name: "an end of the session", end: "pg_terminate_backend",
+					notes: "note: the server warned: canceling the wait for synchronous replication and terminating connection due to administrator command " + detail + "\n",
+					wantErr: "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, " +
+						"although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: " +
+						"run kortopi plan to see whether the changes are on that server, and check the standbys that synchronous_standby_names names, " +
+						"as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: conn closed)",
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					t.Parallel()
+					db := testDB{srv.Database(t)}
+					db.Exec(t, `CREATE SCHEMA m;
+						CREATE TABLE m.status (code text PRIMARY KEY, label text NOT NULL);
+						INSERT INTO m.status VALUES ('paid', 'Paid')`)
+					dir := writeFiles(t, map[string]string{"m/status.csv": "code,label\npaid,Paid in full\n"})
+					// The session asks for the wait, which the servers of the
+					// tests leave off.
+					cfg := db.Config.Copy()
+					cfg.RuntimeParams["synchronous_commit"] = "on"
+					var notes strings.Builder
+					s, err := ConnectConfig(runContext(t), cfg, Options{Dir: dir, Apply: true, Notes: &notes})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = s.Close(context.Background()) })
+					req := request(t, s, csvTable("m", "status", "code", "label"), nil, config.ModeSync)
+					if _, err := s.Diff(t.Context(), req); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := s.Update(t.Context(), req); err != nil {
+						t.Fatal(err)
+					}
+					committed := make(chan error, 1)
+					go func() { committed <- s.Commit(context.Background()) }()
+					pid := waitForBackend(t, db, "wait_event = 'SyncRep'")
+					db.Exec(t, fmt.Sprintf("SELECT %s(%d)", tt.end, pid))
+					select {
+					case err = <-committed:
+					case <-time.After(time.Minute):
+						t.Fatal("the commit did not end")
+					}
+					if tt.wantErr == "" && err != nil || tt.wantErr != "" && (err == nil || err.Error() != tt.wantErr || !errors.Is(err, apply.ErrUnknownOutcome)) {
+						t.Errorf("commit = %v\nwant %s", err, cmp.Or(tt.wantErr, "nil"))
+					}
+					if notes.String() != tt.notes {
+						t.Errorf("notes =\n%s\nwant\n%s", notes.String(), tt.notes)
+					}
+					// The server made the commit either way.
+					if got := db.Query(t, "SELECT label FROM m.status"); len(got) != 1 || got[0][0] != "Paid in full" {
+						t.Errorf("rows after the commit: %v, want the declared label", got)
+					}
+				})
+			}
+		})
+	}
+}
+
 // A connection that the server ends before the commit gives no answer to
 // COMMIT, so Commit reports that the outcome is not known. Here the outcome
 // is in fact "not committed": the server ended the session, and its

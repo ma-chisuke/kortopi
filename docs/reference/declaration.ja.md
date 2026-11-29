@@ -137,6 +137,14 @@ CRLF のファイルで引用符付きの値が LF だけを含むと、COPY は
 kortopi: data/facility/rooms.csv:2: column "mood": invalid input value for enum facility.mood: "happy" (hint: if the schema change adds the value to the enum, apply the schema first, or correct the value)
 ```
 
+行のどの値も原因でないエラーは、それが来たときに読み込みが着いていた行ではなく、テーブルを挙げる。`statement_timeout` や `transaction_timeout` による読み込みの終わり、サーバーのディスクがいっぱいになったとき、切れた接続などである。
+
+```text
+kortopi: data/m/item.csv: load the rows of table m.item: canceling statement due to statement timeout: the statement was cancelled, by statement_timeout or by another session, often while it waited for a lock that another session holds: nothing was changed: run the plan again once that session has released the lock, or allow the statement more time
+```
+
+値が原因になりうるエラーは、行と列を挙げる。内部エラーもそうであり、拡張の型の入力関数は、拒む値にそれを出す。
+
 ## SQL ファイル
 
 ```sql
@@ -643,4 +651,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:eecf3d4b78fa13794aeeba3eafd803e5afd49407666a51de08b7a11cda75ea61 -->
+<!-- i18n-source: declaration.md sha256:e7c095eb965d95bac1ef4ecf302de67dd08c0fb99f4ebc80e8d4bb5b5981a13c -->

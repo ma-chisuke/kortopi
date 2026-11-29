@@ -6,7 +6,7 @@ kortopi が人の手を離れて動く場所は3つある。デプロイのと�
 
 ## スクリプトが頼れること
 
-- 標準出力には、`kortopi plan` と `kortopi apply` の計画と、apply が書いたものの行が出る。標準エラー出力には、`kortopi: <message>` の形のエラーが1行ずつ出る。例外は接続の失敗で、接続の試みごとにも1行を出す（[kortopi plan](plan.ja.md#データベースへの接続)）。`note: <message>` の形の注記、別の apply を待つ apply の行、コミットが始まったあとに来た割り込みの行もここに出る。
+- 標準出力には、`kortopi plan` と `kortopi apply` の計画と、apply が書いたものの行が出る。標準エラー出力には、`kortopi: <message>` の形のエラーが1行ずつ出る。例外は接続の失敗で、接続の試みごとにも1行を出す（[kortopi plan](plan.ja.md#データベースへの接続)）。`note: <message>` の形の注記（実行中にサーバーが送る警告を含む）、別の apply を待つ apply の行、コミットが始まったあとに来た割り込みの行もここに出る。
 - 計画はデータベースを変えない。そのため、何度でも実行できる。
 - 適用済みの宣言の apply は何も変えず、空の計画を出す。失敗した apply は何も変えていない。例外は、コミットの結果が分からないとエラーが告げる場合で、そのときは `kortopi plan` で状態を確かめる。データベースやファイルでのエラーのあとは、標準エラー出力の最後の行が `kortopi: nothing was changed` になる。apply がシーケンスを進めたあとでコミットが失敗したときは、その行に `but the sequences that the apply had moved before its commit, ...` が続く。ロールバックはシーケンスを戻さないからである（[kortopi apply](apply.ja.md#シーケンス)）。フラグの誤りのあとは、代わりにコマンドの使い方が出力の最後に来る。そのため、apply はどんな失敗のあとでも、もう一度実行できる。
 - 接続の設定は、libpq の環境変数から読む（[kortopi plan](plan.ja.md#データベースへの接続)）。パスワードのフラグはない。パイプラインのシークレットから `PGPASSWORD` に渡すか、パスワードファイルに書く。
@@ -22,7 +22,7 @@ kortopi が人の手を離れて動く場所は3つある。デプロイのと�
 
 - `kortopi plan --exit-code` の 2：計画が空でない。計画をレビューに見せるか、ずれを報告する。
 - 1 で、最後の行が `kortopi: nothing was changed` か、それにシーケンスを挙げたもの：エラーが示すものを直して、もう一度実行する。
-- 1 で、コミットの結果が分からないというメッセージ：`kortopi plan` でコミットされたかどうかを確かめ、されていなければもう一度 apply する（[kortopi apply](apply.ja.md#出力の読み方)）。
+- 1 で、コミットの結果が分からないというメッセージ：`kortopi plan` でコミットされたかどうかを確かめ、されていなければもう一度 apply する（[kortopi apply](apply.ja.md#出力の読み方)）。メッセージが、トランザクションがサーバーでコミットされたとサーバーが警告したと足すこともある。そのときの計画は、変更がそのサーバーにあるかどうかを示すが、スタンバイが持つものは示さない。メッセージのとおりにスタンバイを確かめる。
 - 1 で、最後がコマンドの使い方：フラグを直す。
 - `kortopi export` の 1：エラーは、書き出しが書いたファイルを挙げるか、何も書かなかったと告げるか、何かを書く前に書き出しが見つけた誤りである。ロールバックのエラー（`roll back the transaction of the export: ...`）だけが出たときは、すべてのファイルを書いたあとである（[kortopi export](export.ja.md#出力とエラー)）。
 - 128 より大きい値（SIGKILL なら 137）：kortopi が自分のセッションを終える前に、シグナルが kortopi を終わらせた。そのセッションはサーバーに残り、ロックを持ち続けることがある（[途中で途切れた実行](#途中で途切れた実行)）。kortopi は SIGINT と SIGTERM を受け止め、そのあとは 1 で終わる。
@@ -224,4 +224,4 @@ Linux の PostgreSQL 18.7 に対する試験で、サーバーの設定を既定
 - そうしたセッションは、手で終わらせることもできる。`pg_stat_activity` で `application_name` が `kortopi` のセッションを見つけ、`pg_terminate_backend` で終わらせる。`PGAPPNAME` がほかの名前を挙げていれば、その名前で探す。
 - 応答しなくなったサーバーには、kortopi 自身が自分のプローブで気付く（[接続の設定](plan.ja.md#接続の設定)）。
 
-<!-- i18n-source: automation.md sha256:a4e23b1b57fb8c5e17e22a8db89ee9b416003428541fbc2b2a9ea8a506c284e4 -->
+<!-- i18n-source: automation.md sha256:2d52390797ca79a0336279056aaa131e9278ac077be105a6c48a008e97e6576d -->

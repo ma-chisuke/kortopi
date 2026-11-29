@@ -137,6 +137,14 @@ A value that an enum does not have gets a hint, because the schema change of the
 kortopi: data/facility/rooms.csv:2: column "mood": invalid input value for enum facility.mood: "happy" (hint: if the schema change adds the value to the enum, apply the schema first, or correct the value)
 ```
 
+An error that no value of a row causes, such as the end of the load by `statement_timeout` or `transaction_timeout`, a disk of the server that is full, or a broken connection, names the table instead of the line that the load had reached when it came:
+
+```text
+kortopi: data/m/item.csv: load the rows of table m.item: canceling statement due to statement timeout: the statement was cancelled, by statement_timeout or by another session, often while it waited for a lock that another session holds: nothing was changed: run the plan again once that session has released the lock, or allow the statement more time
+```
+
+An error that a value can cause keeps its line and its column, also an internal error, which the input function of a type of an extension gives for a value that it refuses.
+
 ## SQL files
 
 ```sql

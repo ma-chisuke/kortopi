@@ -558,6 +558,13 @@ func (s *Session) savepoint(ctx context.Context, keep bool, f func(tx pgx.Tx) er
 }
 
 // create runs the statement that creates the temporary table of table.
+//
+// The statement names the columns of the table that the catalogs of the run
+// show, which the run read in its snapshot, without a lock on the table. A
+// column that another session dropped or renamed after the snapshot is gone
+// from the newest catalogs, which the statement reads: it leaves the storage
+// of the table as it is (ADR-0047), and the statement fails on the name
+// (columnChange).
 func (s *Session) create(ctx context.Context, tx pgx.Tx, table declaration.Table, sql string) error {
 	if _, err := tx.Exec(ctx, sql); err != nil {
 		var pgErr *pgconn.PgError
@@ -565,7 +572,7 @@ func (s *Session) create(ctx context.Context, tx pgx.Tx, table declaration.Table
 			// read_only_sql_transaction: checkTemporary did not see it coming.
 			return s.temporaryError("the transaction is read-only")
 		}
-		return fmt.Errorf("create the temporary table of table %s: %w", table.Name, err)
+		return s.columnChange(table.Name, fmt.Errorf("create the temporary table of table %s: %w", table.Name, err))
 	}
 	return nil
 }

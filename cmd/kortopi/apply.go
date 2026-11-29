@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/dialect"
@@ -213,11 +215,12 @@ func makeApply(ctx context.Context, o applyOptions, e env) (r *apply.Result, clo
 	if err != nil {
 		return nil, nil, err
 	}
-	db, err := o.open(ctx, d, dialect.Options{Dir: decl.Dir, Apply: true, Wait: e.stderr}, e)
+	notes := &heldNotes{w: e.stderr}
+	db, err := o.open(ctx, d, dialect.Options{Dir: decl.Dir, Apply: true, Wait: e.stderr, Notes: notes}, e)
 	if err != nil {
 		return nil, nil, err
 	}
-	r, err = apply.Run(ctx, decl, settings, committing{Session: db, run: ctx, stderr: e.stderr}, apply.Options{
+	r, err = apply.Run(ctx, decl, settings, committing{Session: db, run: ctx, stderr: e.stderr, notes: notes}, apply.Options{
 		AllowDelete: o.allowDelete,
 		MaxDelete:   o.maxDelete,
 		Planned: func(p *plan.Plan) error {
@@ -246,11 +249,19 @@ type committing struct {
 	// run is the context of the run, which the first interrupt cancels.
 	run    context.Context
 	stderr io.Writer
+	// notes are the notes of the server, which the session writes, and
+	// which wait during the commit (heldNotes).
+	notes *heldNotes
 }
 
 // Commit commits, and writes errCommitStarted as soon as the first
-// interrupt comes, also when it came just before the commit started.
+// interrupt comes, also when it came just before the commit started. The
+// notes that the session writes during the commit, such as of a warning of
+// the commit, come after that line, as the outcome that they say comes
+// after the interrupt.
 func (c committing) Commit(ctx context.Context) error {
+	c.notes.hold()
+	defer c.notes.release()
 	done := make(chan struct{})
 	exited := make(chan struct{})
 	go func() {
@@ -274,6 +285,50 @@ func (c committing) Commit(ctx context.Context) error {
 		return &commitFailure{err: err}
 	}
 	return nil
+}
+
+// heldNotes writes the notes of the server to w, and holds those that come
+// between hold and release, so that the line of an interrupt during the
+// commit comes before them (committing.Commit).
+type heldNotes struct {
+	w io.Writer
+
+	mu      sync.Mutex
+	holding bool
+	held    bytes.Buffer
+}
+
+func (h *heldNotes) Write(p []byte) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.holding {
+		return h.held.Write(p)
+	}
+	return h.w.Write(p)
+}
+
+// hold holds the notes from now on.
+func (h *heldNotes) hold() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.holding = true
+}
+
+// release writes the notes that it held, and no longer holds them.
+func (h *heldNotes) release() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.holding = false
+	if h.held.Len() > 0 {
+		_, _ = h.w.Write(h.held.Bytes())
+		h.held.Reset()
+	}
 }
 
 // commitFailure is the error of a commit that started. An interrupt did not

@@ -493,14 +493,17 @@ func (s *Session) Commit(ctx context.Context) (err error) {
 	// The transaction commits with commitSQL, which sets the settings of
 	// the session first: the deferred constraints and triggers of the
 	// writes run with them, as the writes do (ADR-0037).
-	if err := s.tx.Commit(ctx); err != nil {
+	s.notes.startCommit()
+	err = s.tx.Commit(ctx)
+	standby := s.notes.endCommit(err == nil)
+	if err != nil {
 		var pgErr *pgconn.PgError
 		if s.gaveUp() && !errors.As(err, &pgErr) && !errors.Is(err, pgx.ErrTxCommitRollback) {
 			err = errGaveUp
 		}
 		// A deferred foreign key that the commit refused ended the
 		// transaction.
-		return s.referencedChange(ctx, commitError(err), true)
+		return s.referencedChange(ctx, commitError(err, standby), true)
 	}
 	s.committed = true
 	return nil
@@ -522,9 +525,19 @@ const inFailedTransaction = "25P02"
 // alone gets the answer ROLLBACK then; the statement that sets the settings
 // of the session before COMMIT (commitSQL) gets the error of a failed
 // transaction instead, and COMMIT does not run.
-func commitError(err error) error {
+//
+// standby is true when the server warned during the commit that its wait
+// for a synchronous standby ended (serverNotes.endCommit), which it does
+// only after it made the commit: an end of the session or a fast shutdown of
+// the server then closes the connection with no answer to COMMIT. Whatever
+// error came after the warning, PostgreSQL did not refuse the commit then,
+// so the error is that of a commit without an answer, which also says what
+// the warning tells (standbyError).
+func commitError(err error, standby bool) error {
 	var pgErr *pgconn.PgError
 	switch {
+	case standby:
+		return &standbyError{cause: err}
 	case errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
 		// PostgreSQL answered with ROLLBACK: the transaction had failed.
 		return fmt.Errorf("commit the apply: PostgreSQL rolled the transaction back, so nothing was changed: %w", err)
@@ -532,6 +545,29 @@ func commitError(err error) error {
 		return &writeError{statement: "commit", err: pgErr, advice: adviceFor(pgErr, "commit", declaration.TableName{})}
 	}
 	return fmt.Errorf("commit the apply: %w (cause: %w)", apply.ErrUnknownOutcome, err)
+}
+
+// standbyError is the error of a commit that got no answer after the server
+// warned that its wait for a synchronous standby ended, after it made the
+// commit. kortopi has no answer to the commit, only the word of the warning,
+// so the error is one of a commit whose outcome is not known: it matches
+// apply.ErrUnknownOutcome, and it says what that error says, that it is not
+// known whether the changes were made, and then what the warning tells, and
+// what a plan cannot show.
+type standbyError struct {
+	cause error
+}
+
+func (e *standbyError) Error() string {
+	return "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, " +
+		"although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: " +
+		"run kortopi plan to see whether the changes are on that server, and check the standbys that synchronous_standby_names names, " +
+		"as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: " + e.cause.Error() + ")"
+}
+
+// Unwrap returns apply.ErrUnknownOutcome and the error of the commit.
+func (e *standbyError) Unwrap() []error {
+	return []error{apply.ErrUnknownOutcome, e.cause}
 }
 
 // loadedFor returns the rows that Diff loaded for the table of req, in a

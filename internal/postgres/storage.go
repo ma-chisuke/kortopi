@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
 
@@ -127,8 +129,10 @@ func (s *Session) checkStorage(ctx context.Context, tables []readTable) error {
 // check. After a step that failed, the error of the step stays, and when the
 // check finds that another session changed a table, the error says both:
 // the change may be why the step failed, as a type of a column that a
-// rewrite changed, or a table that is gone, makes a read fail. An interrupt
-// is not followed by the check.
+// rewrite changed, or a table that is gone, makes a read fail. The change
+// then takes the place of a column that the step says another session
+// dropped or renamed (columnError): a table that another session replaced
+// may lack a column too. An interrupt is not followed by the check.
 func (s *Session) checkAfter(ctx context.Context, err error, tables []readTable) error {
 	if err != nil && ctx.Err() != nil {
 		return err
@@ -141,9 +145,64 @@ func (s *Session) checkAfter(ctx context.Context, err error, tables []readTable)
 	case serr == nil || !errors.As(serr, &changed):
 		return err
 	}
+	var column *columnError
+	if errors.As(err, &column) {
+		column.tableChanged = true
+	}
 	changed.failed = err
 	return changed
 }
+
+// columnError is the error of a statement of a run that names a column of
+// a table that the catalogs of the run show, and that the newest catalogs,
+// which the statement reads, do not: another session dropped or renamed the
+// column after the run read the catalogs, and the error says so after the
+// error of the statement.
+type columnError struct {
+	// err is the error of the statement, with what the statement was for.
+	err   error
+	table declaration.TableName
+	// work is what the session is for, and apply is true for an apply, whose
+	// last line says that nothing was changed.
+	work  string
+	apply bool
+	// tableChanged is true when the check after the step found that another
+	// session changed the table, which the error of the check says in the
+	// place of the column (checkAfter).
+	tableChanged bool
+}
+
+func (e *columnError) Error() string {
+	if e.tableChanged {
+		return e.err.Error()
+	}
+	unchanged := ": nothing was changed"
+	if e.apply {
+		unchanged = ""
+	}
+	return fmt.Sprintf("%v: another session dropped or renamed a column of table %s after the %s began, which the catalogs that the %s read still show%s: "+
+		"run the %s again, and make schema changes before a run of kortopi, not during one", e.err, e.table, e.work, e.work, unchanged, e.work)
+}
+
+// Unwrap returns the error of the statement.
+func (e *columnError) Unwrap() error {
+	return e.err
+}
+
+// columnChange returns err, the error of a statement that names columns of
+// table as the catalogs of the run show them, as a columnError when
+// PostgreSQL says that a column does not exist.
+func (s *Session) columnChange(table declaration.TableName, err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == undefinedColumn {
+		return &columnError{err: err, table: table, work: s.work(), apply: s.apply}
+	}
+	return err
+}
+
+// undefinedColumn is the SQLSTATE of PostgreSQL for a column that does not
+// exist.
+const undefinedColumn = "42703"
 
 // readStorage runs storageSQL for tables in the transaction of s, and returns
 // what it found for each table, in their order.

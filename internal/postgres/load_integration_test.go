@@ -4,6 +4,7 @@ package postgres
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -532,6 +533,35 @@ func TestCastToMissingType(t *testing.T) {
 			want = start + `: write the cast with the schema of the type that the value means, or remove the cast)`
 			if err == nil || !strings.HasSuffix(err.Error(), string(filepath.Separator)+want) {
 				t.Errorf("error of a cast without a schema, to a column of another type:\n%v\nwant\n.../%s", err, want)
+			}
+		})
+	}
+}
+
+// An error that no row causes, as the end of the load by statement_timeout,
+// names the table, not the line that the load had reached.
+func TestLoadEndedByStatementTimeout(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, `CREATE SCHEMA m;
+				CREATE DOMAIN m.slow_text AS text CHECK (pg_sleep(0.05) IS NOT NULL);
+				CREATE TABLE m.item (id integer PRIMARY KEY, name m.slow_text NOT NULL);`)
+			var b strings.Builder
+			b.WriteString("id,name\n")
+			for i := range 1000 {
+				fmt.Fprintf(&b, "%d,n%d\n", i, i)
+			}
+			dir := writeFiles(t, map[string]string{"m/item.csv": b.String()})
+			cfg := db.Config.Copy()
+			cfg.RuntimeParams["options"] = "-c statement_timeout=5s"
+			s := db.sessionWith(t, cfg, dir)
+			err := diffError(t, s, plan.DiffRequest{Table: csvTable("m", "item", "id", "name"), Key: []string{"id"}, Compare: []string{"name"}})
+			want := filepath.Join(dir, "m", "item.csv") + ": load the rows of table m.item: canceling statement due to statement timeout: " +
+				"the statement was cancelled, by statement_timeout or by another session, often while it waited for a lock that another session holds: " +
+				"nothing was changed: run the plan again once that session has released the lock, or allow the statement more time"
+			if err.Error() != want {
+				t.Errorf("Diff:\n%v\nwant\n%s", err, want)
 			}
 		})
 	}

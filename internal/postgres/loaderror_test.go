@@ -257,6 +257,67 @@ func TestCSVErrorEmptyLine(t *testing.T) {
 	}
 }
 
+// An error that no value of a row causes, such as the end of a statement by
+// statement_timeout, or a disk that is full, names the table and not the line
+// that the load had reached when it came. An error that a value can cause
+// keeps its line, also an internal error, which the input function of a type
+// of an extension gives for a value that it refuses.
+func TestLoadErrorOfTheSession(t *testing.T) {
+	s := &Session{dir: "data"}
+	file := filepath.Join("data", "s", "t.csv")
+	table := declaration.Table{Name: declaration.TableName{Schema: "s", Name: "t"}, Format: declaration.CSV, File: "s/t.csv", Columns: []string{"id", "name"}}
+	where := `COPY kortopi_1, line 437, column name: "n437"`
+	for _, tt := range []struct {
+		err  *pgconn.PgError
+		want string
+	}{
+		{
+			&pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout", Where: where},
+			file + ": load the rows of table s.t: canceling statement due to statement timeout",
+		},
+		{
+			&pgconn.PgError{Code: "53100", Message: `could not extend file "base/1/2": No space left on device`, Hint: "Check free disk space.", Where: where},
+			file + `: load the rows of table s.t: could not extend file "base/1/2": No space left on device (hint: Check free disk space.)`,
+		},
+		{
+			&pgconn.PgError{Code: "25P04", Message: "terminating connection due to transaction timeout", Where: where},
+			file + ": load the rows of table s.t: terminating connection due to transaction timeout",
+		},
+		{
+			&pgconn.PgError{Code: "72000", Message: "snapshot too old", Where: where},
+			file + ": load the rows of table s.t: snapshot too old",
+		},
+		{
+			// A value of the row is the cause. The test has no file to read
+			// again, so the line is the one that COPY counted (fileLine).
+			&pgconn.PgError{Code: "22P02", Message: `invalid input syntax for type integer: "x"`, Where: where},
+			file + `:437: (the line as COPY counts the lines) column "name": invalid input syntax for type integer: "x"`,
+		},
+		{
+			&pgconn.PgError{Code: "XX000", Message: `invalid input syntax for type ext: "n437"`, Where: where},
+			file + `:437: (the line as COPY counts the lines) column "name": invalid input syntax for type ext: "n437"`,
+		},
+		{
+			&pgconn.PgError{Code: "54000", Message: "string is too long for tsvector (1048577 bytes, max 1048575 bytes)", Where: where},
+			file + `:437: (the line as COPY counts the lines) column "name": string is too long for tsvector (1048577 bytes, max 1048575 bytes)`,
+		},
+		{
+			// The row names the column whose domain calls the function.
+			&pgconn.PgError{Code: "42501", Message: "permission denied for function check_name", Where: where},
+			file + `:437: (the line as COPY counts the lines) column "name": permission denied for function check_name`,
+		},
+	} {
+		if err := s.csvError(table, tt.err); err.Error() != tt.want {
+			t.Errorf("csvError(%s) =\n%s\nwant\n%s", tt.err.Code, err, tt.want)
+		}
+	}
+	ins := declaration.Insert{Table: table.Name, SQL: "INSERT INTO s.t (a) VALUES\n(1)", Line: 4, TableStart: 12, TableEnd: 15}
+	err := sqlError("data.sql", ins, "pg_temp.x", &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout", Position: 36})
+	if want := "data.sql: load the rows of table s.t: canceling statement due to statement timeout"; err.Error() != want {
+		t.Errorf("sqlError = %s, want %s", err, want)
+	}
+}
+
 func TestSQLError(t *testing.T) {
 	ins := declaration.Insert{SQL: "INSERT INTO s.t (a) VALUES\n(1)", Line: 4, TableStart: 12, TableEnd: 15}
 	// "(1)" is the 36th character of "INSERT INTO  pg_temp.x  (a) VALUES\n(1)".
