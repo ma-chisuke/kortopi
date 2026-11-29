@@ -2,6 +2,11 @@
 # that people and agents run, so CI and a local run cannot disagree.
 # The ruleset of main requires the job `check` alone; it waits for every other
 # job, so adding a job never changes the ruleset.
+#
+# The caches (ADR-0061): every job restores the newest cache that a run on main
+# saved. Only a run on main saves one, under a key of its own, so the newest
+# cache comes from the last run on main that was not cancelled. A pull request
+# saves none.
 name: CI
 
 on:
@@ -9,12 +14,19 @@ on:
   push:
     branches:
       - main
+  # Every day, so that main saves new caches when nothing is pushed to it: the
+  # go command removes the entries of its build cache that were not used for
+  # five days (ADR-0061).
+  schedule:
+    - cron: 13 4 * * *
 
 permissions: {}
 
-# A new run on the same branch or pull request cancels the older one.
+# A new run of the same event on the same branch or pull request cancels the
+# older one. A scheduled run has a group of its own, so it neither cancels the
+# run of a push to main nor is cancelled by one.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -41,8 +53,11 @@ jobs:
         uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
           version: ${{ env.MISE_VERSION }}
+      # The cache that the job `full` saved last on main. The key of a run
+      # exists only once the run saves it, so the restore takes the newest cache
+      # of the same lockfiles, or else the newest of any. This job saves none.
       - name: Restore the dependency and build caches
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.local/share/pnpm/store
@@ -50,8 +65,10 @@ jobs:
             ~/.cache/go-build
             ~/.cache/golangci-lint
             ~/go/pkg/mod
-          key: deps-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}
-          restore-keys: deps-${{ runner.os }}-
+          key: deps-v2-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            deps-v2-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-
+            deps-v2-${{ runner.os }}-
       - name: make setup
         run: make setup
       - name: make check
@@ -94,8 +111,10 @@ jobs:
         uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
           version: ${{ env.MISE_VERSION }}
+      # The same restore as in the job `fast`.
       - name: Restore the dependency and build caches
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.local/share/pnpm/store
@@ -103,8 +122,10 @@ jobs:
             ~/.cache/go-build
             ~/.cache/golangci-lint
             ~/go/pkg/mod
-          key: deps-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}
-          restore-keys: deps-${{ runner.os }}-
+          key: deps-v2-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            deps-v2-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-
+            deps-v2-${{ runner.os }}-
       - name: make setup
         run: make setup
       - name: make check-all
@@ -115,6 +136,22 @@ jobs:
           # lychee follows links to GitHub, and anonymous requests from a
           # shared runner are rate-limited.
           GITHUB_TOKEN: ${{ github.token }}
+      # On main, a new cache for each run, under the key of the run. On main
+      # this job runs every check on every file, so its cache holds what the
+      # job `fast` needs as well. A check that failed leaves the caches as
+      # good as one that passed, and a check that fails for days must not let
+      # them go stale, so only a cancelled job saves none.
+      - name: Save the dependency and build caches
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.local/share/pnpm/store
+            ~/.cache/uv
+            ~/.cache/go-build
+            ~/.cache/golangci-lint
+            ~/go/pkg/mod
+          key: ${{ steps.restore.outputs.cache-primary-key }}
 
   # Test coverage, reported in the job summary and, on a pull request, in a
   # comment. A pull request from a fork gets a read-only token from GitHub, so
@@ -136,14 +173,18 @@ jobs:
         with:
           version: ${{ env.MISE_VERSION }}
           install_args: go aqua:k1LoW/octocov
+      # The cache that this job saved last on main, as in the job `fast`.
       - name: Restore the Go caches
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: go-${{ runner.os }}-${{ hashFiles('mise.lock', '**/go.sum') }}
-          restore-keys: go-${{ runner.os }}-
+          key: go-v2-${{ runner.os }}-${{ hashFiles('mise.lock', '**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            go-v2-${{ runner.os }}-${{ hashFiles('mise.lock', '**/go.sum') }}-
+            go-v2-${{ runner.os }}-
       # The tests run without the token; only octocov gets it.
       - name: make coverage
         run: make coverage
@@ -151,6 +192,15 @@ jobs:
         run: make coverage-report
         env:
           GITHUB_TOKEN: ${{ github.token }}
+      # On main, a new cache for each run, as in the job `full`.
+      - name: Save the Go caches
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ steps.restore.outputs.cache-primary-key }}
 
   # The one required status check.
   check:
