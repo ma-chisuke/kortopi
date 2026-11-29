@@ -6,8 +6,8 @@
 SET LOCAL settings;
 
 -- Tables geo.cities and geo.regions reference each other through foreign keys that are not deferrable, "cities_region" of geo.cities and "regions_capital" of geo.regions, and tables geo.cities and geo.regions have rows to write.
--- An apply refuses this. Here their statements stand in the order of their names, and some of them may fail on
--- these foreign keys whatever the order. Declare one of these foreign keys DEFERRABLE.
+-- An apply refuses this. Here their statements stand in the order of their names, and when the rows of the tables
+-- need each other in turn, some of them fail on these foreign keys whatever the order. Declare one of these foreign keys DEFERRABLE.
 
 -- geo.cities: 1 to insert
 INSERT INTO geo.cities (10, n10);

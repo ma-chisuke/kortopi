@@ -51,15 +51,48 @@ var ErrConflict = errors.New("another transaction changed the rows while the app
 var errNotApply = errors.New("the session is for a plan, which writes nothing: open it with Options.Apply")
 
 // ForeignKeys returns the foreign keys from one named table to another named
-// table, also from a table to itself, sorted by the referencing table and
-// then by the name of the constraint. It reads only the keys that a table
-// defines itself (conparentid = 0): a key that a partition holds because its
-// partitioned table defines it is not read, so it orders nothing when the
-// partition is declared without its partitioned table. A key NOT ENFORCED, of
-// PostgreSQL 18 and later, has no triggers, so PostgreSQL neither checks it
-// nor runs its action: it comes marked NotEnforced, and the order of an
-// apply leaves it out (ADR-0049). Servers before enforcedSince have no such
-// keys, and no column conenforced.
+// table, also from a table to itself, sorted by the referencing table, the
+// name of the constraint, and the referenced table.
+//
+// A named table can be a partition, or a partitioned table, whose rows are
+// rows of the tables above and below it in its tree. So a constraint links
+// two named tables when the table that defines it is the first named table,
+// a partitioned table above it, or a partition below it, and the table that
+// it references is the second, a partitioned table above it, or a partition
+// below it: a declared partition holds the key of its partitioned table at
+// every depth, and a key to a partitioned table references the rows of a
+// declared partition of it (ADR-0054). Each constraint is read once, where it
+// is defined (conparentid = 0): the constraints that PostgreSQL makes from it
+// for the partitions on either side, which readReferences reads for the
+// errors of the writes, are copies of it, with its deferrability and its
+// enforcement. A key that a named table holds through another table comes
+// with that table, apply.ForeignKey.On. The keys are sorted by that table
+// too, last, so that two constraints of one name between the same tables
+// keep their order.
+//
+// A key of a tree of partitions to itself links no two named partitions of
+// the tree that it keeps apart: when, at the partitioned table where the
+// trees of the two partitions part, the lowest above both, the key maps each
+// column of the partition key to itself, a row and the row that it
+// references have equal values there, by the equality of the key. Where that
+// equality is the one by which PostgreSQL routes the rows, it routes them to
+// the same partition below that table, so the pair is left out, as in a table
+// of each tenant whose key holds the tenant. That holds for the default
+// operator class of the type, B-tree for a partition by list or range and
+// hash for a partition by hash, whose comparison or hash agrees with its
+// equality, under a deterministic collation. It is kept where that is not
+// certain: a partition key that is an expression, a column of it that the
+// key does not map to itself, a collation of the partition key that differs
+// from that of the column, on either side, or that is not deterministic, an
+// operator class that is not the default one, whose comparison can differ
+// from the equality of its family, as text_pattern_ops compares bytes where
+// = compares by the collation, and an equality of the key that is not that of
+// the operator family of the partition key (ADR-0054).
+//
+// A key NOT ENFORCED, of PostgreSQL 18 and later, has no triggers, so
+// PostgreSQL neither checks it nor runs its action: it comes marked
+// NotEnforced, and the order of an apply leaves it out (ADR-0049). Servers
+// before enforcedSince have no such keys, and no column conenforced.
 func (s *Session) ForeignKeys(ctx context.Context, names []declaration.TableName) (_ []apply.ForeignKey, err error) {
 	defer s.explainWait(ctx, &err)
 	schemas := make([]string, len(names))
@@ -71,18 +104,63 @@ func (s *Session) ForeignKeys(ctx context.Context, names []declaration.TableName
 	if s.major >= enforcedSince {
 		notEnforced = "NOT co.conenforced"
 	}
-	rows, err := s.tx.Query(ctx, `WITH named AS (
+	// span holds, for each named table, the relations whose rows are among
+	// its rows or hold them: the table, its partitions at every depth, and
+	// the partitioned tables above it, by pg_inherits, as readReferences
+	// reads the partitions. A table that inherits from another is no
+	// partition, and links only itself.
+	rows, err := s.tx.Query(ctx, `WITH RECURSIVE named AS (
 			SELECT c.oid, n.nspname::pg_catalog.text AS schema, c.relname::pg_catalog.text AS name
 			FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) AS r(nspname, relname)
 			JOIN pg_catalog.pg_namespace AS n ON n.nspname = r.nspname
 			JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relname = r.relname
+		), down(top, relid) AS (
+			SELECT oid, oid FROM named
+			UNION
+			SELECT d.top, h.inhrelid FROM down AS d
+			JOIN pg_catalog.pg_class AS p ON p.oid = d.relid AND p.relkind = 'p'
+			JOIN pg_catalog.pg_inherits AS h ON h.inhparent = d.relid
+		), up(top, relid, depth) AS (
+			SELECT oid, oid, 0 FROM named
+			UNION
+			SELECT u.top, h.inhparent, u.depth + 1 FROM up AS u
+			JOIN pg_catalog.pg_class AS c ON c.oid = u.relid AND c.relispartition
+			JOIN pg_catalog.pg_inherits AS h ON h.inhrelid = u.relid
+		), span(top, relid) AS (
+			SELECT top, relid FROM down UNION SELECT top, relid FROM up
 		)
-		SELECT co.conname::pg_catalog.text, f.schema, f.name, t.schema, t.name, co.condeferrable, `+notEnforced+`
+		SELECT co.conname::pg_catalog.text, f.schema, f.name, t.schema, t.name, dn.nspname::pg_catalog.text, dc.relname::pg_catalog.text,
+			co.condeferrable, `+notEnforced+`
 		FROM pg_catalog.pg_constraint AS co
-		JOIN named AS f ON f.oid = co.conrelid
-		JOIN named AS t ON t.oid = co.confrelid
+		JOIN span AS fs ON fs.relid = co.conrelid
+		JOIN named AS f ON f.oid = fs.top
+		JOIN span AS ts ON ts.relid = co.confrelid
+		JOIN named AS t ON t.oid = ts.top
+		JOIN pg_catalog.pg_class AS dc ON dc.oid = co.conrelid
+		JOIN pg_catalog.pg_namespace AS dn ON dn.oid = dc.relnamespace
 		WHERE co.contype = 'f' AND co.conparentid = 0
-		ORDER BY f.schema COLLATE pg_catalog."C", f.name COLLATE pg_catalog."C", co.conname COLLATE pg_catalog."C"`,
+			AND NOT (f.oid <> t.oid AND EXISTS (
+				SELECT FROM pg_catalog.pg_partitioned_table AS pt
+				WHERE pt.partrelid = (SELECT ua.relid FROM up AS ua JOIN up AS ub ON ub.top = t.oid AND ub.relid = ua.relid
+						WHERE ua.top = f.oid ORDER BY ua.depth LIMIT 1)
+					AND NOT EXISTS (
+						SELECT FROM ROWS FROM (pg_catalog.unnest(pt.partattrs::pg_catalog.int2[]), pg_catalog.unnest(pt.partcollation::pg_catalog.oid[]),
+								pg_catalog.unnest(pt.partclass::pg_catalog.oid[])) AS k(attnum, coll, opclass)
+						LEFT JOIN pg_catalog.pg_attribute AS pa ON pa.attrelid = pt.partrelid AND pa.attnum = k.attnum
+						LEFT JOIN pg_catalog.pg_opclass AS oc ON oc.oid = k.opclass
+						LEFT JOIN pg_catalog.pg_collation AS kc ON kc.oid = k.coll
+						WHERE pa.attname IS NULL OR pa.attcollation <> k.coll OR NOT COALESCE(oc.opcdefault, false)
+							OR NOT COALESCE(kc.collisdeterministic, true) OR NOT EXISTS (
+							SELECT FROM ROWS FROM (pg_catalog.unnest(co.conkey), pg_catalog.unnest(co.confkey), pg_catalog.unnest(co.conpfeqop)) AS m(fk, pk, eqop)
+							JOIN pg_catalog.pg_attribute AS fa ON fa.attrelid = co.conrelid AND fa.attnum = m.fk
+							JOIN pg_catalog.pg_attribute AS ra ON ra.attrelid = co.confrelid AND ra.attnum = m.pk
+							JOIN pg_catalog.pg_am AS am ON am.oid = oc.opcmethod
+							JOIN pg_catalog.pg_amop AS ao ON ao.amopfamily = oc.opcfamily AND ao.amopopr = m.eqop
+								AND ao.amopstrategy = CASE am.amname WHEN 'btree' THEN 3 WHEN 'hash' THEN 1 END
+							WHERE fa.attname = pa.attname AND ra.attname = pa.attname
+								AND fa.attcollation = pa.attcollation AND ra.attcollation = pa.attcollation))))
+		ORDER BY f.schema COLLATE pg_catalog."C", f.name COLLATE pg_catalog."C", co.conname COLLATE pg_catalog."C",
+			t.schema COLLATE pg_catalog."C", t.name COLLATE pg_catalog."C", dn.nspname COLLATE pg_catalog."C", dc.relname COLLATE pg_catalog."C"`,
 		schemas, tables)
 	if err != nil {
 		return nil, fmt.Errorf("read the foreign keys of the tables: %w", err)
@@ -91,8 +169,12 @@ func (s *Session) ForeignKeys(ctx context.Context, names []declaration.TableName
 	var keys []apply.ForeignKey
 	for rows.Next() {
 		var k apply.ForeignKey
-		if err := rows.Scan(&k.Name, &k.Table.Schema, &k.Table.Name, &k.References.Schema, &k.References.Name, &k.Deferrable, &k.NotEnforced); err != nil {
+		if err := rows.Scan(&k.Name, &k.Table.Schema, &k.Table.Name, &k.References.Schema, &k.References.Name,
+			&k.On.Schema, &k.On.Name, &k.Deferrable, &k.NotEnforced); err != nil {
 			return nil, fmt.Errorf("read the foreign keys of the tables: %w", err)
+		}
+		if k.On == k.Table {
+			k.On = declaration.TableName{}
 		}
 		keys = append(keys, k)
 	}
@@ -112,21 +194,64 @@ func (s *Session) Defer(ctx context.Context, keys []apply.ForeignKey) (err error
 	if len(keys) == 0 {
 		return nil
 	}
-	names := make([]string, len(keys))
-	for i, k := range keys {
+	for _, k := range keys {
 		if !k.Deferrable {
-			return fmt.Errorf("foreign key %q of table %s is not DEFERRABLE, so its check cannot wait for the commit", k.Name, k.Table)
+			return fmt.Errorf("foreign key %q of table %s%s is not DEFERRABLE, so its check cannot wait for the commit", k.Name, k.Constraint(), k.RowsOf())
 		}
-		// A constraint lives in the schema of its table.
-		names[i] = quoteIdent(k.Table.Schema) + "." + quoteIdent(k.Name)
 	}
 	if err := s.checkConstraintNames(ctx, keys); err != nil {
 		return err
 	}
+	if err := s.checkConstraintSchemas(ctx, keys); err != nil {
+		return err
+	}
+	names := constraintNames(keys)
 	if _, err := s.tx.Exec(ctx, "SET CONSTRAINTS "+strings.Join(names, ", ")+" DEFERRED"); err != nil {
 		return fmt.Errorf("defer the foreign keys %s: %w", strings.Join(names, ", "), err)
 	}
 	return nil
+}
+
+// constraintNames returns the names of the constraints of keys for SET
+// CONSTRAINTS, each once: a constraint lives in the schema of the table that
+// defines it, and SET CONSTRAINTS defers with it the constraints that
+// PostgreSQL made from it for the partitions on either side, at every depth,
+// in whatever schema they are (ADR-0054).
+func constraintNames(keys []apply.ForeignKey) []string {
+	var names []string
+	for _, k := range keys {
+		name := quoteIdent(k.Constraint().Schema) + "." + quoteIdent(k.Name)
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// checkConstraintSchemas returns an error, before SET CONSTRAINTS, when the
+// role may not use the schema of the table that defines a key, where SET
+// CONSTRAINTS names it: a declared partition can be in another schema than
+// its partitioned table, whose key it holds. Without USAGE, SET CONSTRAINTS
+// fails, in the transaction of the apply.
+func (s *Session) checkConstraintSchemas(ctx context.Context, keys []apply.ForeignKey) error {
+	schemas := make([]string, len(keys))
+	for i, k := range keys {
+		schemas[i] = k.Constraint().Schema
+	}
+	var i int64
+	err := s.tx.QueryRow(ctx, `SELECT k.i FROM pg_catalog.unnest($1::pg_catalog.text[]) WITH ORDINALITY AS k(schema, i)
+		JOIN pg_catalog.pg_namespace AS n ON n.nspname = k.schema
+		WHERE NOT pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+		ORDER BY k.i LIMIT 1`, schemas).Scan(&i)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the privileges on the schemas of the constraints to defer: %w", err)
+	}
+	k := keys[i-1]
+	return fmt.Errorf("foreign key %q of table %s%s cannot be deferred: SET CONSTRAINTS names it in schema %q, of the table that defines it, "+
+		"and the role %q may not use that schema: grant the role USAGE on schema %q", k.Name, k.Constraint(), k.RowsOf(), k.Constraint().Schema, s.role, k.Constraint().Schema)
 }
 
 // checkConstraintNames returns an error when a constraint of another table
@@ -138,7 +263,7 @@ func (s *Session) checkConstraintNames(ctx context.Context, keys []apply.Foreign
 	schemas := make([]string, len(keys))
 	names := make([]string, len(keys))
 	for i, k := range keys {
-		schemas[i], names[i] = k.Table.Schema, k.Name
+		schemas[i], names[i] = k.Constraint().Schema, k.Name
 	}
 	var i int64
 	var other declaration.TableName
@@ -156,9 +281,9 @@ func (s *Session) checkConstraintNames(ctx context.Context, keys []apply.Foreign
 		return fmt.Errorf("read the names of the constraints to defer: %w", err)
 	}
 	k := keys[i-1]
-	return fmt.Errorf("foreign key %q of table %s cannot be deferred: table %s has a constraint of the same name in schema %q "+
+	return fmt.Errorf("foreign key %q of table %s%s cannot be deferred: table %s has a constraint of the same name in schema %q "+
 		"that is not DEFERRABLE, and SET CONSTRAINTS names a constraint by its schema and name only: rename one of the two constraints",
-		k.Name, k.Table, other, k.Table.Schema)
+		k.Name, k.Constraint(), k.RowsOf(), other, k.Constraint().Schema)
 }
 
 // Insert picks the declared rows that the table lacks when it runs, from the

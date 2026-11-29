@@ -291,5 +291,6 @@
 | superuser（PostgreSQL の） | スーパーユーザー |
 | replay（スタンバイでのプライマリの変更の）, lag（スタンバイの） | 再生、遅れ |
 | conflict（スタンバイでの再生と読み込みの） | 競合 |
+| copy（PostgreSQL がパーティションのために作る制約の） | 写し |
 
-<!-- i18n-source: translation.md sha256:d8951ba1d0c85396cf41bd6b537660258bc3943bcb9104006d5988739c261f2d -->
+<!-- i18n-source: translation.md sha256:86c9ad099dc2b39081dbd9fc87aee7fe66459c30a889f46a62bc197a35372b0a -->

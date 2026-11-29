@@ -125,7 +125,7 @@ func TestOrderLeavesOutKeysNotEnforced(t *testing.T) {
 	coach := apply.ForeignKey{Name: "teams_coach_id_fkey", Table: teams, References: members, NotEnforced: true}
 	refused := `tables app.members and app.teams reference each other through foreign keys that are not deferrable, ` +
 		`"members_team_id_fkey" of app.members and "teams_lead_id_fkey" of app.teams, and tables app.members and app.teams have rows to write, ` +
-		`so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE`
+		`so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE`
 	with := func(k apply.ForeignKey, deferrable, notEnforced bool) apply.ForeignKey {
 		k.Deferrable, k.NotEnforced = deferrable, notEnforced
 		return k
