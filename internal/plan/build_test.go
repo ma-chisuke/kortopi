@@ -440,6 +440,36 @@ func TestBuildErrors(t *testing.T) {
 			want:  `table a.t has no primary key: name one of its unique keys, ("code") or ("id"), with key in [tables."a.t"] of data/kortopi.toml`,
 		},
 		{
+			// A plan refuses a key that may be NULL, so the advice names
+			// only a key that can match rows.
+			name:  "no primary key, and a unique key with a column that may be NULL",
+			table: csvTable(tableT, "a", "b"),
+			info:  with(with(existing(nil, "a", "b"), unique([]string{"a", "b"})), nullable("b")),
+			want: `table a.t has no primary key, and its unique key ("a", "b") cannot match rows while column "b" may be NULL: ` +
+				`make the column NOT NULL in the schema, and name the key with key in [tables."a.t"] of data/kortopi.toml, or give the table a primary key`,
+		},
+		{
+			name:  "no primary key, and a unique key with two columns that may be NULL",
+			table: csvTable(tableT, "a", "b"),
+			info:  with(with(with(existing(nil, "a", "b"), unique([]string{"a", "b"})), nullable("a")), nullable("b")),
+			want: `table a.t has no primary key, and its unique key ("a", "b") cannot match rows while columns "a" and "b" may be NULL: ` +
+				`make the columns NOT NULL in the schema, and name the key with key in [tables."a.t"] of data/kortopi.toml, or give the table a primary key`,
+		},
+		{
+			name:  "no primary key, and two unique keys with columns that may be NULL",
+			table: csvTable(tableT, "a", "b", "c"),
+			info:  with(with(with(existing(nil, "a", "b", "c"), unique([]string{"a", "b"}, []string{"c"})), nullable("b")), nullable("c")),
+			want: `table a.t has no primary key, and its unique key ("a", "b") cannot match rows while column "b" may be NULL, ` +
+				`and its unique key ("c") cannot match rows while column "c" may be NULL: ` +
+				`make the columns of one of them NOT NULL in the schema, and name that key with key in [tables."a.t"] of data/kortopi.toml, or give the table a primary key`,
+		},
+		{
+			name:  "no primary key, a unique key that may be NULL, and one that cannot",
+			table: csvTable(tableT, "a", "b"),
+			info:  with(with(existing(nil, "a", "b"), unique([]string{"a", "b"}, []string{"a"})), nullable("b")),
+			want:  `table a.t has no primary key: name its unique key ("a") with key in [tables."a.t"] of data/kortopi.toml`,
+		},
+		{
 			name:     "chosen key of a table without keys",
 			table:    csvTable(tableT, "label"),
 			info:     existing(nil, "label"),
@@ -458,7 +488,7 @@ func TestBuildErrors(t *testing.T) {
 			}),
 			want: `table a.t has no key that can match rows: the unique key ("id") cannot, because its index uses another collation than the column, ` +
 				`and the unique key ("code", "id") cannot, because its index is partial: ` +
-				`give the table a primary key or a unique key whose index uses the collation of each column and its default operator class, ` +
+				`give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class, ` +
 				`and name it with key in [tables."a.t"] of data/kortopi.toml if it is a unique key`,
 		},
 		{
@@ -478,7 +508,56 @@ func TestBuildErrors(t *testing.T) {
 			settings: config.Table{Key: []string{"label"}},
 			want: `data/kortopi.toml: key ("label") of table a.t is neither the primary key nor a unique key of the table, and the table has no key that can match rows: ` +
 				`the unique key ("code") cannot, because its index uses an operator class that is not the default for column "code": ` +
-				`give the table a primary key or a unique key whose index uses the collation of each column and its default operator class`,
+				`give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class`,
+		},
+		{
+			// A partial index holds a part of the rows.
+			name:  "no primary key, and a partial unique index",
+			table: csvTable(tableT, "code"),
+			info: with(existing(nil, "code"), func(i *TableInfo) {
+				i.SetAsideKeys = []SetAsideKey{{Columns: []string{"code"}, Reason: "its index is partial", Structural: true}}
+			}),
+			want: `table a.t has no key that can match rows: the unique key ("code") cannot, because its index is partial: ` +
+				`give the table a primary key, or a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, ` +
+				`and name it with key in [tables."a.t"] of data/kortopi.toml if it is a unique key`,
+		},
+		{
+			name:  "chosen key that a partial unique index holds",
+			table: csvTable(tableT, "code"),
+			info: with(existing(nil, "code"), func(i *TableInfo) {
+				i.SetAsideKeys = []SetAsideKey{{Columns: []string{"code"}, Reason: "its index is partial", Structural: true}}
+			}),
+			settings: config.Table{Key: []string{"code"}},
+			want: `data/kortopi.toml: key ("code") of table a.t is a unique key that cannot match rows, because its index is partial, and the table has no other key: ` +
+				`give the table a primary key, or a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, ` +
+				`and name it with key in [tables."a.t"] of data/kortopi.toml if it is a unique key`,
+		},
+		{
+			// An index of an expression holds no column of its own, so the
+			// error names the index.
+			name:  "chosen key of a table with a unique index of an expression",
+			table: csvTable(tableT, "id", "code"),
+			info: with(existing(pk, "id", "code"), func(i *TableInfo) {
+				i.SetAsideKeys = []SetAsideKey{{Index: "t_lower_code", Expression: "lower(code)", Reason: "it holds an expression", Structural: true}}
+			}),
+			settings: config.Table{Key: []string{"code"}},
+			want: `data/kortopi.toml: key ("code") of table a.t is neither the primary key nor a unique key of the table, so a match could be ambiguous, ` +
+				`and the unique index "t_lower_code" on (lower(code)) cannot match rows, because it holds an expression: ` +
+				`name the columns of one of its keys, ("id")`,
+		},
+		{
+			name:  "chosen key of a table whose only unique index holds an expression",
+			table: csvTable(tableT, "code"),
+			info: with(existing(nil, "code"), func(i *TableInfo) {
+				i.SetAsideKeys = []SetAsideKey{{Index: "t_lower_code", Expression: "lower(code)", Reason: "it holds an expression", Structural: true}}
+			}),
+			settings: config.Table{Key: []string{"code"}},
+			want: `data/kortopi.toml: key ("code") of table a.t is neither the primary key nor a unique key of the table, and the table has no key that can match rows: ` +
+				`the unique index "t_lower_code" on (lower(code)) cannot, because it holds an expression: ` +
+				`give the table a primary key, or a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class`,
 		},
 		{
 			name:     "chosen key column in another case than the table",
@@ -507,6 +586,25 @@ func TestBuildErrors(t *testing.T) {
 			want:  `data/a/t.csv: column "id" of the primary key of table a.t is not declared, so no row can be matched: add the column to the file, or name another key with key in data/kortopi.toml`,
 		},
 		{
+			// A file that another program wrote with semicolons, or with
+			// tabs, has a header of one column that holds them.
+			name:  "a header of one column that holds semicolons",
+			table: csvTable(tableT, "id;name"),
+			info:  existing(pk, "id", "name"),
+			want: `data/a/t.csv: column "id" of the primary key of table a.t is not declared, so no row can be matched: ` +
+				`the header names one column, "id;name", which holds semicolons, and a CSV file separates its fields with commas: ` +
+				`write the file with commas, add the column to the file, or name another key with key in data/kortopi.toml`,
+		},
+		{
+			name:     "a header of one column that holds tabs, and a chosen key",
+			table:    csvTable(tableT, "code\tname"),
+			info:     with(existing(pk, "id", "code", "name"), unique([]string{"code"})),
+			settings: config.Table{Key: []string{"code"}},
+			want: `data/a/t.csv: key column "code" of table a.t is not declared, so no row can be matched: ` +
+				`the header names one column, "code\tname", which holds tabs, and a CSV file separates its fields with commas: ` +
+				`write the file with commas, add the column to the file, or name another key with key in data/kortopi.toml`,
+		},
+		{
 			name:  "columns of a composite primary key not declared",
 			table: csvTable(tableT, "name"),
 			info:  existing([]string{"code", "version"}, "code", "version", "name"),
@@ -530,7 +628,7 @@ func TestBuildErrors(t *testing.T) {
 				}
 			}),
 			settings: config.Table{Key: []string{"code", "name"}},
-			want:     `data/kortopi.toml: key ("code", "name") of table a.t is a unique key that cannot match rows, because its index uses another collation than the column: name the columns of the primary key or of another unique key`,
+			want:     `data/kortopi.toml: key ("code", "name") of table a.t is a unique key that cannot match rows, because its index uses another collation than the column: name the columns of one of its keys, ("id")`,
 		},
 		{
 			name:     "chosen key that is part of a unique key",

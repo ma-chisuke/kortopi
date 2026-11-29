@@ -54,7 +54,7 @@ func (s *Session) PrepareLeftOut(ctx context.Context, names []declaration.TableN
 			"or give such a table mode upsert, which leaves the rows that the declaration lacks to other writes",
 			tablesOf(counts), track)
 	}
-	before, err := s.writtenRows(ctx, false)
+	before, err := s.writtenRows(ctx)
 	if err != nil {
 		return err
 	}
@@ -76,17 +76,14 @@ func (s *Session) CountLeftOut(ctx context.Context) (_ map[declaration.TableName
 	if len(s.leftOut) == 0 {
 		return map[declaration.TableName]apply.Written{}, nil
 	}
-	now, err := s.writtenRows(ctx, false)
+	now, err := s.writtenRows(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := make(map[declaration.TableName]apply.Written, len(s.leftOut))
 	for _, lt := range s.leftOut {
-		oid := lt.meta.oid
-		out[lt.meta.name] = apply.Written{
-			Deleted:  int(now[oid].deleted - s.leftOutBefore[oid].deleted),
-			Inserted: int(now[oid].inserted - s.leftOutBefore[oid].inserted),
-		}
+		w := now[lt.meta.oid].since(s.leftOutBefore[lt.meta.oid].written)
+		out[lt.meta.name] = apply.Written{Deleted: int(w.deleted), Inserted: int(w.inserted)}
 	}
 	return out, nil
 }

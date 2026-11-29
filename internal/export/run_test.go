@@ -103,6 +103,9 @@ func database() *fakeDB {
 	noKey.PrimaryKey = nil
 	uniqueKey := table("label", "note")
 	uniqueKey.PrimaryKey, uniqueKey.UniqueKeys = nil, [][]string{{"label"}}
+	pairs := table("a", "b")
+	pairs.PrimaryKey, pairs.UniqueKeys = nil, [][]string{{"a", "b"}}
+	pairs.Columns[1].NotNull = false
 	setAside := table("slug", "note")
 	setAside.PrimaryKey, setAside.SetAsideKeys = nil, []plan.SetAsideKey{{Columns: []string{"slug"}, Reason: "its index uses another collation than column \"slug\""}}
 	partition := table("id", "day")
@@ -118,6 +121,7 @@ func database() *fakeDB {
 		tn("misc.tags"):           noKey,
 		tn("misc.labels"):         uniqueKey,
 		tn("misc.slugs"):          setAside,
+		tn("misc.pairs"):          pairs,
 		tn("misc.only_generated"): {Exists: true, Columns: []plan.ColumnInfo{{Name: "gen", Generated: true}}},
 		tn("part.events"):         parted,
 		tn("part.events_2026"):    partition,
@@ -250,7 +254,7 @@ func TestRun(t *testing.T) {
 			wantOut: "wrote DIR/misc/slugs.csv (2 rows)\nExported 1 table with 2 rows.\n",
 			wantNotes: `note: table misc.slugs has no key that can match rows, so its rows are sorted by all their columns, and a plan of it fails: ` +
 				`the unique key ("slug") cannot, because its index uses another collation than column "slug": ` +
-				`give the table a primary key or a unique key whose index uses the collation of each column and its default operator class` + "\n",
+				`give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class` + "\n",
 		},
 		{
 			name: "a table with a unique key and without a primary key",
@@ -261,6 +265,19 @@ func TestRun(t *testing.T) {
 			wantOut: "wrote DIR/misc/labels.csv (2 rows)\nExported 1 table with 2 rows.\n",
 			wantNotes: `note: table misc.labels has no primary key, so its rows are sorted by all their columns, and a plan of it needs a key: ` +
 				`name its unique key ("label") with key in [tables."misc.labels"] of DIR/kortopi.toml` + "\n",
+		},
+		{
+			// A plan refuses a key that may be NULL, so the note names it with
+			// what the table needs.
+			name: "a table with a unique key that may be NULL and without a primary key",
+			opts: Options{Tables: []declaration.TableName{tn("misc.pairs")}, Format: csv},
+			wantFiles: map[string]string{
+				"misc/pairs.csv": line("misc.pairs", csv, "a,b", "a,b"),
+			},
+			wantOut: "wrote DIR/misc/pairs.csv (2 rows)\nExported 1 table with 2 rows.\n",
+			wantNotes: `note: table misc.pairs has no primary key, so its rows are sorted by all their columns, and a plan of it fails: ` +
+				`its unique key ("a", "b") cannot match rows while column "b" may be NULL: ` +
+				`make the column NOT NULL in the schema, and name the key with key in [tables."misc.pairs"] of DIR/kortopi.toml, or give the table a primary key` + "\n",
 		},
 		{
 			name:  "a declared table, replaced in the format and with the columns of its file",

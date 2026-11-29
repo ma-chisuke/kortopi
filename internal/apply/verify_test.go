@@ -166,7 +166,7 @@ func TestRunChecksTheResult(t *testing.T) {
 			left: map[declaration.TableName]plan.TableDiff{child: {Inserts: []plan.Row{row("2", "x")}}},
 			want: slices.Concat(planned, deletes, again),
 			wantErr: "a/child.csv: after the writes of the apply, table a.child still differs from the declaration in 1 row to insert: + id=2  name=x: " +
-				"declare only rows that the table keeps after the writes, or change what takes them away\n" + causes,
+				"declare only rows that the table keeps after the writes, each with its key as the table stores it, or change what takes the rows away or changes their keys\n" + causes,
 		},
 		{
 			name: "a row to delete that is left with --allow-delete, in two tables",
@@ -177,7 +177,7 @@ func TestRunChecksTheResult(t *testing.T) {
 			},
 			want: slices.Concat(planned, deletes, again),
 			wantErr: "a/child.csv: after the writes of the apply, table a.child still differs from the declaration in 1 row to insert: + id=3  name=y: " +
-				"declare only rows that the table keeps after the writes, or change what takes them away\n" +
+				"declare only rows that the table keeps after the writes, each with its key as the table stores it, or change what takes the rows away or changes their keys\n" +
 				"z/parent.csv: after the writes of the apply, table z.parent still differs from the declaration in 1 row to delete: - id=9: " +
 				`declare the rows that the writes add to the table, or give the table mode upsert in [tables."z.parent"] of kortopi.toml, which deletes no row` + "\n" +
 				causes,
@@ -221,7 +221,7 @@ func TestRunChecksTheResult(t *testing.T) {
 			want:    slices.Concat(planned, deletes, again),
 			wantErr: "z/parent.csv: after the writes of the apply, table z.parent still differs from the declaration in 1 row to insert, 7 rows to update, and 1 row to delete: " +
 				"+ id=0  name=z, ~ id=1  name: A -> a, ~ id=2  name: A -> a, ~ id=3  name: A -> a, ~ id=4  name: A -> a, and 4 more: " +
-				"declare only rows that the table keeps after the writes, or change what takes them away, " + valueAdvice + ", and " +
+				"declare only rows that the table keeps after the writes, each with its key as the table stores it, or change what takes the rows away or changes their keys, " + valueAdvice + ", and " +
 				`declare the rows that the writes add to the table, or give the table mode upsert in [tables."z.parent"] of kortopi.toml, which deletes no row` + "\n" +
 				causes + ", and the updates that found fewer rows to update than the plan shows are the place to look first: " +
 				"the update of table z.parent wrote 0 rows, and the plan has 1",

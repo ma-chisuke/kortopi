@@ -224,23 +224,47 @@ func TestInterruptEndsTheStatementOnTheServer(t *testing.T) {
 	}
 }
 
-// stubbornSchema is m.item with a trigger that a cancel request does not
-// stop: it catches the error of the cancel, and sleeps again.
-const stubbornSchema = `
-CREATE SCHEMA m;
-CREATE TABLE m.item (id integer PRIMARY KEY, name text NOT NULL);
-INSERT INTO m.item SELECT g, 'Item ' || g FROM generate_series(1, 10) AS g;
-CREATE FUNCTION m.stubborn() RETURNS trigger LANGUAGE plpgsql AS $$
+// stubbornBody returns the body of a function of PL/pgSQL that the cancel
+// requests of kortopi do not stop, and that returns with ret, as in RETURN
+// NEW: it catches the error of a cancel, and sleeps again, until the test
+// ends it with pg_terminate_backend, or drops its database, or an hour has
+// passed without a cancel, which no test lasts.
+//
+// kortopi sends two cancel requests for a statement that an interrupt stops:
+// one at the interrupt, and one as it gives the connection up, after its
+// bound or at the second interrupt (ADR-0043). On a busy machine, the server
+// can take the second while the function handles the first, and PL/pgSQL
+// checks for an interrupt as it runs the handler, also one without a
+// statement, where the block that caught the first catches no other: the
+// server then ended the session, and logged the cancel at the PERFORM. So a
+// second block, around the first, catches the second cancel.
+func stubbornBody(ret string) string {
+	return `
 BEGIN
 	LOOP
 		BEGIN
-			PERFORM pg_sleep(60);
-			RETURN NEW;
+			LOOP
+				BEGIN
+					PERFORM pg_sleep(3600);
+					RETURN ` + ret + `;
+				EXCEPTION WHEN query_canceled THEN
+					NULL;
+				END;
+			END LOOP;
 		EXCEPTION WHEN query_canceled THEN
 			NULL;
 		END;
 	END LOOP;
-END $$;
+END`
+}
+
+// stubbornSchema is m.item with a trigger that the cancel requests of
+// kortopi do not stop (stubbornBody).
+var stubbornSchema = `
+CREATE SCHEMA m;
+CREATE TABLE m.item (id integer PRIMARY KEY, name text NOT NULL);
+INSERT INTO m.item SELECT g, 'Item ' || g FROM generate_series(1, 10) AS g;
+CREATE FUNCTION m.stubborn() RETURNS trigger LANGUAGE plpgsql AS $$` + stubbornBody("NEW") + ` $$;
 CREATE TRIGGER stubborn BEFORE UPDATE ON m.item FOR EACH ROW EXECUTE FUNCTION m.stubborn();
 `
 

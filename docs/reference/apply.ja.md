@@ -77,6 +77,9 @@ apply には、計画に要るものがすべて要る（[kortopi plan](plan.ja.
 削除する行を参照する宣言したテーブル（自分自身を参照するテーブルなど）でも同じである。ほかの点では、ロールに要るのはその宣言した列だけであっても変わらない。ほかの行が参照する削除する行のテーブルには、参照される列に対する `SELECT` も要る。
 `--allow-delete` があるとき、削除がロールの読めないテーブルの行を消すか変えるなら、apply は止まる（[削除の安全策](#削除の安全策)）。
 
+循環の外部キーを遅らせるため、apply は各キーを、それを定義するテーブルのスキーマで `SET CONSTRAINTS` によって名指しする。それにはそのスキーマの `USAGE` が要る。宣言したパーティションがパーティションテーブルを通して持つキーでは、それはパーティションテーブルのスキーマであり、パーティションのスキーマと違うことがある（[外部キーと循環](#外部キーと循環)）。
+apply は最初の書き込みの前にそれを確かめ、なければ止まる。
+
 削除する行を持つ `--allow-delete` 付きの apply は、削除のあとに、データベースへの2つ目の接続を開く。接続先は自分の接続が届いたアドレスであり、設定も同じである。削除が着くテーブルのスキーマを、今のものと比べるためである（[削除の安全策](#削除の安全策)）。
 そのため、`max_connections`・ロールの接続数の上限・コネクションプーラーのプールの範囲で、空いた接続枠が要る。しかも、その接続は同じサーバーとデータベースに届かなければならない。
 2つ目の接続は、セッションの設定によらず、接続を最大 10 秒待ち、システムカタログのロックを最大 5 秒待つ。`connect_timeout` や `--lock-timeout` のほうが短ければ、そちらに従う。
@@ -163,6 +166,8 @@ apply がコミットするのは、残ったものが出力の報告するも�
 参照されるキーを先に自分の文で変える。参照される行の `UPDATE` であり、カスケードがそれに従う。そのあとで適用すれば、apply は行を宣言のとおりに見つける。
 
 宣言した値を書き換えるトリガーを持つテーブル、たとえばどのラベルも小文字にして書くテーブルでは、そうした値を書く apply がどれも失敗する。トリガーを通したあとに保存される値を宣言するか、列をファイルから外す。新しい行にその列の値が要るなら、`kortopi.toml` の `on_insert` で値を与える（[宣言のファイル](declaration.ja.md#kortopitoml)）。`on_insert` は新しい行だけに列を設定し、比べることはない。
+宣言したキーを書き換えるトリガー（どのコードも大文字にして書くトリガーなど）があると、挿入のあとのテーブルに宣言したキーがない。そのため挿入する行が残り、助言は、各行をテーブルが保存するとおりのキーで宣言するよう伝える。
+テーブルがトリガーの書くキーをすでに持つと、挿入そのものが照合キーで失敗する（[同時の変更](#同時の変更)）。
 
 何も書かない apply は、もう一度比べることもしない。何も違わないときと、省く削除だけが違うときである。
 比べている途中の Ctrl-C は、apply をロールバックする。比較の問い合わせのエラーは、コミット前の確認から来たことと、apply が止まり、何も変わらなかったことを伝える。`statement_timeout` がその例である。
@@ -303,7 +308,7 @@ apply はデータベースの中で、次のことをこの順に行い、そ�
 3. カタログを読み、計画と同じく、`on_insert` の各値をその列だけの一時テーブルで確かめる。これはロールバックするセーブポイントの中で行う。
 4. 宣言した各テーブルについて、計画と同じく一時テーブルを作り、宣言した行を読み込み、テーブルと比べる。その一時テーブルはコミットまで残す。削除する行があるときは、削除の外部キーを問い合わせでたどり、着いた行をもう1つの一時テーブルに控える（[削除の安全策](#削除の安全策)）。
 5. 外部キーの循環が必要とすれば、`SET CONSTRAINTS` でその検査を遅らせる。
-6. 書き込みごとに、1回の往復で次を行う。固定した設定のもとで1つの文が行を選び、もう1つの一時テーブルに入れる。`on_insert` の値を持つ挿入では、列のとおりに型を付けた別の一時テーブルにその値を読む。`set_config` でセッションの設定にする。挿入・更新・削除が、選んだ行を取る。そして `set_config` で設定を再び固定する。最初の削除の前に、固定した設定のもとで、削除の外部キーをもう一度たどる。削除のあとで、たどった行と、トランザクションが削除し更新した行の数を `pg_stat_xact_user_tables` から読む。
+6. 書き込みごとに、1回の往復で次を行う。固定した設定のもとで1つの文が行を選び、もう1つの一時テーブルに入れる。`on_insert` の値を持つ挿入では、列のとおりに型を付けた別の一時テーブルにその値を読む。`set_config` でセッションの設定にする。挿入・更新・削除が、選んだ行を取る。そして `set_config` で設定を再び固定する。最初の削除の前に、固定した設定のもとで、削除の外部キーをもう一度たどる。削除のあとで、たどった行と、トランザクションが削除・更新・挿入した行の数を `pg_stat_xact_user_tables` から読む。
 7. 固定した設定のもとで、実行の宣言した各テーブルの比較の問い合わせをもう一度実行する。
 8. 最初にシーケンスを進める前に、1回の往復で次を行う。`set_config` でセッションの設定にし、`SET CONSTRAINTS ALL IMMEDIATE` でコミットを待つ制約を確かめ、`set_config` で設定を再び固定する。進める各シーケンスについて、3つの文を実行する。どの文も、`set_config` がシーケンスに対する文の上限を `lock_timeout` に設定したあとで、それぞれのセーブポイントの中で動き、そのセーブポイントはロールバックして解放する。1つ目は列とシーケンスを読む。2つ目はそれをもう一度読み、`nextval` か `setval` でシーケンスを進める。3つ目は進めたあとでそれを読み直す。ロールバックは `lock_timeout` をもとの値に戻し、`nextval` と `setval` がしたことは残す。権限の不足で計画が残すと示したシーケンスは、助言のために1回だけ読む（[シーケンス](#シーケンス)）。
 9. セッションの設定と `COMMIT` を、1つのメッセージで送る。
@@ -316,11 +321,26 @@ apply はデータベースの中で、次のことをこの順に行い、そ�
 テーブルの順番はカタログの外部キーから決まるので、外部キーを足せば、次の実行から順番が変わる。
 
 - 自分自身を参照するテーブルには、何も要らない。PostgreSQL は、そのキーを各文の終わりに検査する。
+- 宣言したパーティションは、そのツリーの外部キーで順序づける。上のパーティションテーブルがどの段で定義したキーも含む。PostgreSQL は、それを各パーティションに写す。自分のパーティションのキーも含む。
+  宣言したパーティションテーブルは、そのパーティションが定義するキーでも順序づける。パーティションテーブルを参照するキーは、その宣言した各パーティションを参照される側として順序づける。
+  パーティションテーブルのものと等しいキーをアタッチの前から持っていたパーティションは、その写しにそのキーの名前を保ち、パーティションテーブルのキーがそれを順序づける。違うキーはそれ自身のキーとして写しと並び、それもパーティションを順序づける。
+  各キーは、それが結ぶ宣言したテーブルの組ごとに1回数える。循環のエラーは、各キーを1回、それを定義するテーブルで名指しし、その行を検査する宣言したテーブルを添える。たとえば `"rates_region_id_fkey" of app.rates (for the rows of app.rates_low)` である。
+- あるパーティションの行が別のパーティションの行を参照しうるところでは、自分自身を参照するパーティションテーブルは、宣言したパーティション同士を両向きに結ぶ。
+  そのうち2つに書く行があるとき、キーが `DEFERRABLE` なら遅らせ、そうでなければ、どの循環とも同じく、どの書き込みよりも前に apply は止まる。パーティションテーブルを丸ごと宣言するか、キーを `DEFERRABLE` にする。丸ごと宣言すれば、テーブルは自分自身を参照するだけで、何も要らない。
+- 2つのパーティションのツリーが分かれるパーティションテーブルで、キーがパーティションキーの各列をその列自身に写すとき、キーはその2つを隔て、結ばない。
+  ただし、パーティションキーが型のデフォルトの演算子クラスと決定的な照合順序を持つときである。
+  そのとき行とそれが参照する行はそのキーで等しい値を持ち、そのクラスはキーと同じように比べるので、PostgreSQL は両方を同じパーティションに振り分ける。
+  テナントを持つキーの、テナントごとのテーブルがそれに当たる。そのパーティションは名前の順に書き、何も遅らせない。
+  確かでないところでは、apply は結びを残す。式であるパーティションキー、キーがその列自身に写さないパーティションキーの列、列と照合順序の違うか決定的でないパーティションキーである。
+  デフォルトのものではない演算子クラスと、キーの等価性を持たないパーティションキーの演算子族もそうである。
+  ほかのクラスは、等しい値を2つのパーティションに置きうる。`text_pattern_ops` はバイトで比べ、キーの `=` は照合順序で比べる。照合順序は `'A'` と `'a'` を等しいとしうる。
 - 2つ以上のテーブルが循環して互いを参照し、そのうち2つ以上に書く行があるときは、kortopi は循環の外部キーのうち `DEFERRABLE` なものをコミットまで遅らせる。遅らせられるキーのない循環は、そのとき、どの書き込みよりも前のエラーになる。エラーはテーブルとキーを挙げ、どれか1つを `DEFERRABLE` と宣言するよう伝える。
 - キーを遅らせる `SET CONSTRAINTS` は、制約をスキーマと名前で指す。そのスキーマの別のテーブルに、同じ名前で遅らせられない制約があれば、apply は止まり、どちらかの名前を変えるよう求める。遅らせられない `NOT ENFORCED` の制約も数える。`SET CONSTRAINTS` はそれも断るからである。
+  宣言したパーティションがパーティションテーブルを通して持つキーは、それを定義するパーティションテーブルの名前とスキーマで遅らせる。
+  PostgreSQL は、どちらの側のパーティションのために写した制約も、別のスキーマにあっても一緒に遅らせる。そのため、パーティションのスキーマにある同じ名前の制約は妨げにならない。
 - PostgreSQL 18 が許す `NOT ENFORCED` の外部キーには、トリガーがない。PostgreSQL はそれを検査せず、その動作も働かせない。そのため、そのキーはテーブルの順番を決めず、`DEFERRABLE` であっても遅らせず、循環を作らない。一方は PostgreSQL が検査するキーで、もう一方は `NOT ENFORCED` のキーで互いを参照する2つのテーブルは、前者のキーの順に書き、何も要らない。
 - ほかのセッションが apply の実行中にそうしたキーを検査するキーへ変えたとき、apply が参照する側のテーブルを読む時点でコミットしていない変更は apply を待ち、そのあとで apply がコミットした行を検査する。apply のスナップショットからその読み取りまでの間にコミットした変更では、スナップショットのカタログはキーを `NOT ENFORCED` と見せたまま、PostgreSQL は書き込みでキーを検査する。apply の始まりにロックを持っている変更も同じである。apply は、その読み取りでそのロックを待つからである。そのキーが書き込みを拒むと、apply はその変更を挙げるエラーで止まり（[検査が途中で始まったキー](#検査が途中で始まったキー)）、何も変わらない。次の apply はそのキーでテーブルを順序づけるか、循環を断る。そうした変更は、apply の実行中ではなく、その前にする（[デプロイでの使い方](#デプロイでの使い方)）。
-- `--schema` を使うと、実行の外のテーブルは順番に影響しない。行がそうしたテーブルへの外部キーを破れば、PostgreSQL のエラーがテーブルと制約を示す。
+- `--schema` を使うと、実行の外のテーブルはそれ自身では順番に影響しない。しかし実行の宣言したパーティションがキーを持つ、実行の外のパーティションテーブルは、そのキーを通してパーティションを順序づけ、キーはそのパーティションテーブルのスキーマで遅らせる。行が実行の外のテーブルへの外部キーを破れば、PostgreSQL のエラーがテーブルと制約を示す。
 
 ## 削除の安全策
 
@@ -360,9 +380,11 @@ apply が始まったあとにほかのセッションが外部キー・トリ�
 そこから先には、外部キーの検査も apply の書き込みも残らない。そのため、比較のあとにコミットしたスキーマの変更は、削除がしたことに働けない。
 スキーマの変更は kortopi の前にし、apply の間にはしない（[デプロイでの使い方](#デプロイでの使い方)）。
 比べたあとは、計画の数えた行がすべて消えたか変わったことを確かめる。
-さらに、トランザクションが削除し更新した行の数を確かめる。どのテーブルも計画が数えた行を失ったはずである。その行の更新は、計画が変わると数えた行の数を下回らず、削除の動作が更新しうる回数を上回らないはずである。計画が着かなかったテーブルは、行を失いも変えもしなかったはずである（[削除が消さなかった行と、削除が消したほかの行](#削除が消さなかった行と削除が消したほかの行)）。
-これで、ほかのテーブルの行を消すか、計画が許すより多くの行を更新するトリガーやルールが見つかる（[分かっている制限](#分かっている制限)）。ただし、`allow_unplanned_changes` が挙げるテーブルは除き、それは計画を超えて変わってよい（[計画を超えて変わってよいテーブル](#計画を超えて変わってよいテーブル)）。
-そのあとコミット前の比較が宣言したテーブルを比べ、削除のトリガーがモード `sync` の宣言したテーブルに加えた行や、そのトリガーが変えた宣言した値を見つける（[コミット前の比較](#コミット前の比較)）。
+さらに、トランザクションが削除・更新・挿入した行の数を確かめる。どのテーブルも計画が数えた行を失ったはずである。その行の更新は、計画が変わると数えた行の数を下回らず、削除の動作が更新しうる回数を上回らないはずである。計画が着かなかったテーブルは、行を失いも変えもしなかったはずである（[削除が消さなかった行と、削除が消したほかの行](#削除が消さなかった行と削除が消したほかの行)）。
+削除が行を消すか変えるテーブルには、それを持つパーティションのツリー全体で、`SET NULL` か `SET DEFAULT` が別のパーティションへ動かす行1つにつき1回の挿入のほか、挿入はなかったはずである。
+また、そうしたツリーや `allow_unplanned_changes` が挙げるテーブルの数は、最初の削除のときより少なくなっていないはずである。`TRUNCATE` はトランザクションの中でそれを少なくする（[削除が着くテーブルにトリガーが挿入する行](#削除が着くテーブルにトリガーが挿入する行)）。
+これで、ほかのテーブルの行を消すトリガーやルール、計画が許すより多くの行を更新するもの、削除が着くテーブルに行を挿入するものが見つかる。計画が削除すると示す行を戻す挿入も、その1つである（[分かっている制限](#分かっている制限)）。ただし、`allow_unplanned_changes` が挙げるテーブルは除き、それは計画を超えて変わってよい（[計画を超えて変わってよいテーブル](#計画を超えて変わってよいテーブル)）。
+そのあとコミット前の比較が宣言したテーブルを比べ、削除のトリガーが変えた宣言した値や、削除が着かないモード `sync` の宣言したテーブルにそのトリガーが加えた行を見つける（[コミット前の比較](#コミット前の比較)）。
 計画は、apply が働かせる宣言したテーブルのルールで止まる（[宣言のファイル](declaration.ja.md#ルールを持つテーブル)）。しかし、カスケードは、それが着くテーブルのルールも働かせる。宣言が持たないテーブルのルールも含む。
 
 ### 例
@@ -439,7 +461,7 @@ Applied: 0 inserted, 0 updated, 1 deleted.
 
 ### 計画を超えて変わってよいテーブル
 
-トリガー、ルール、コミットまで遅らせた制約トリガーは、行が削除されたときに、ほかのテーブルの行を消すか変えることがあり、計画はそれをたどれない。
+トリガー・ルール・コミットまで遅らせた制約トリガーは、行が削除されたときにほかのテーブルの行を消し、変え、挿入することがある。計画はそれをたどれない。
 そのとき、削除のあとの検査が apply を止める。トリガーがチームの望むことをしていても止める。
 `kortopi.toml` の `allow_unplanned_changes` は、それを許すテーブルを挙げる（[宣言のファイル](declaration.ja.md#計画を超えて変わってよいテーブル)）。
 
@@ -471,6 +493,8 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
 数は、PostgreSQL がトランザクションについて持つ `pg_stat_xact_user_tables` の数である。削除・挿入・更新の回数であって、テーブルが失った行や得た行ではない。
 トリガーのブロックが試みてからロールバックしたものも含む。`EXCEPTION` のあるブロックの中で削除に失敗したときがその例である。ほかのパーティションへ動いた行は、削除1回と挿入1回として数える。
 そのため、行とエラーはそれをデータベースの数として伝える。行がすべて残った削除を、行が数えることもある。
+1つの行だけは、データベースのどの数にもない数を伝える。挙げたマテリアライズドビューを、最初の削除のあとに `CONCURRENTLY` のない `REFRESH MATERIALIZED VIEW` がリフレッシュした場合である。
+そのリフレッシュが、最初の削除のときにデータベースがそこで数えた挿入以上の行を残すと、行はそのリフレッシュの挿入からそれを引いた数を伝える。一方、データベースはそのリフレッシュのすべての挿入を数える（[分かっている制限](#分かっている制限)）。
 
 この設定のテーブルでは、次のようになる。パーティションテーブルとそのパーティション、トリガーがリフレッシュするマテリアライズドビューも同じである。
 
@@ -483,6 +507,11 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
   削除の `SET NULL` か `SET DEFAULT` も行を更新するテーブルがある。そこでは、それらの動作のしうる回数より更新が多いときだけ更新を数え、その最多を添える。たとえば `Unplanned changes in t.events, by the counts of the database: 7 updates, at most 5 of them by foreign keys.` となる。
   計画を超えたもののないテーブルには、行がない。
 - 削除の `SET NULL` か `SET DEFAULT` がパーティションキーの列を設定するテーブルは、それでも計画に合わせる。PostgreSQL は、動作がほかのパーティションへ動かした行を削除と挿入として数え、それはトリガーが削除した行と挿入した別の行と、数からは見分けられないからである。エラーはそれを伝える。
+- 挙げたテーブルの数は、`TRUNCATE` が戻すようには戻ってはならない。挙げたマテリアライズドビューの数も、`CONCURRENTLY` のない `REFRESH MATERIALIZED VIEW` が戻すようには戻ってはならない。
+  そうなると、apply はその数を伝えられないからである（[削除が着くテーブルにトリガーが挿入する行](#削除が着くテーブルにトリガーが挿入する行)）。
+  最初の削除の前にトランザクションが書いた、挙げたテーブルやそのパーティションを、トリガーが `DROP` してもならない。そのときその数は消え、apply は止まる。
+  トランザクションがその前に書かなかったものは、その `TRUNCATE` と同じく通る。
+  ビューに名前が要るのは、`CONCURRENTLY` のあるリフレッシュのときだけである。データベースはその削除と挿入を数える。
 
 テーブルを挙げることで手放すのは、トリガーが残した数えた行を、トリガーのほかの働きと見分けることである。
 検査は数えた行を識別子で見つけるので、`BEFORE DELETE` のトリガーが更新して `NULL` を返して残した行は、もうそこにあるとはみなされない。その行が残ったことを示すのは、削除の回数だけである。
@@ -494,7 +523,8 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
 今と同じ厳しさのままのもの：
 
 - 設定が挙げないテーブルは、どれも今までどおり apply を止める。削除のあとの検査と、それが見ないものとして[分かっている制限](#分かっている制限)が挙げるものも今までどおりである。
-  テーブルを挙げれば apply が通る場合は、エラーがそのテーブルの挙げ方を伝える。数が計画を下回るときと、削除が行をパーティションの間で動かしうるテーブルでは、この助言をしない。設定が挙げられない、名前にドットを含むテーブルについては、代わりにそう伝える。
+  テーブルを挙げれば apply が通る場合は、エラーがそのテーブルの挙げ方を伝える。数が計画を下回るときと、削除が行をパーティションの間で動かしうるテーブルでは、この助言をしない。
+  モード `sync` の宣言したテーブルやパーティションへの挿入については、残らない行についてだけ設定を勧める。設定が挙げられない、名前にドットを含むテーブルについては、代わりにそう伝える。
 - 削除のあとのスキーマの比較は、実行中にほかのセッションが変えた外部キー・トリガー・ルール・パーティションで apply を止める（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
 - apply の書き込みの行数。apply の後続の削除が選ぶ行を消すトリガーは、apply を止める（[計画と違う行を見つける削除](#計画と違う行を見つける削除)）。
 - コミット前の比較は、この設定の宣言したテーブルを含め、宣言したすべてのテーブルを比べる。そのため、そうしたテーブルも宣言のとおりに終わらなければならない（[コミット前の比較](#コミット前の比較)）。
@@ -714,7 +744,15 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 - 削除がテーブルにすることを数えるには、ロールに、外部キーの列だけでなくテーブル全体に対する `SELECT` が要る。
 - 計画と apply は、アプリケーションが使うデータベースで、削除が着くすべてのテーブルを、すべてのカスケードの最後まで読む。参照する側の列にインデックスのない外部キーでは、たどる段ごとに、参照しているテーブル全体を読む。PostgreSQL 自身の削除も、そうしたテーブルを消える行ごとに1回読む。行を失うテーブルの外部キーには、参照する側の列にインデックスを作る。たどる処理は段ごとに問い合わせを流すので、自分自身を参照するテーブルの行の連なりでは、連なりの行ごとに1段の費用がかかる。計画がそれらの段を1行にまとめるときも同じである。
 - 計画は、apply と同じく、一時テーブルと宣言したテーブルのロックを終わるまで持つ。テーブルの数がとても多い宣言では、サーバーの `max_locks_per_transaction` を上げる必要がありうる。
-- トリガーと、削除が着くテーブルのルールは、計画から見えないところで動く。削除の間にトリガーやルールが挿入する行は数えない。ただし、削除の変更が行を別のパーティションに移しうるテーブルは除く。そこでは各挿入が移る行に対応しなければならないので、そうした挿入は apply を止める。apply は、どのテーブルの更新も、削除の動作が更新しうる回数と比べる。計画が変わると示す行ごとに少なくとも1回、そして、動作が着きうる行とキーの組ごとに多くとも1回である。カスケードも消す行の組も含む。PostgreSQL がそれを先に更新しうるからである。動作がパーティションキーの列を設定するとき、`SET NULL` か `SET DEFAULT` が別のパーティションに移す行も、そうした1回の更新として数える。PostgreSQL はそれを削除して挿入するので、余分な削除はそれぞれ挿入を伴わなければならない。トリガーかルールがそれを超えて更新すれば、apply は止まる。PostgreSQL は、同じ文が消す削除する行や、apply の前の文が消した削除する行を決して更新しないので、そうした行は幅を残さない。トリガーやルールがする範囲の中の更新は見えない。幅があるのは、動作が変える行をカスケードか後の文の計画も消し、動作が先に働くかどうかを PostgreSQL の順が決めるときと、2つのキーが共通の列を設定するときだけである。更新の書く値も見えない。削除が着かないテーブルをトリガーが `TRUNCATE` で空にしても見えない。PostgreSQL は、その行を削除した行として数えないからである。コミットまで遅らせた制約トリガーは検査の前に動き、それが消すか変える行もほかの行と一緒に数える。宣言したテーブルについては、件数では見えないものをコミット前の比較が見る。更新の書く値と、モード `sync` のテーブルでは、削除する行の数として見る、トリガーが挿入する行である。
+- トリガーと、削除が着くテーブルのルールは、計画から見えないところで動く。削除の間にトリガーやルールが、削除の記録のように、削除が着くテーブルのツリーの外にある、削除が着かないテーブルへ挿入する行は数えない。削除が行を消すか変えるテーブルでは、`SET NULL` か `SET DEFAULT` が別のパーティションへ動かす行1つにつき1回の挿入を除き、どの挿入でも apply は止まる。計画が削除すると示す行を戻す行と、履歴の行のようなほかの行を、apply は見分けられない。数は、トリガーのブロックがロールバックした挿入も含む。そのため、どれも apply を止める（[削除が着くテーブルにトリガーが挿入する行](#削除が着くテーブルにトリガーが挿入する行)）。行が別のパーティションに移りうるテーブルでは、挿入と移動を数だけで見分ける。そのため、そこで行を削除して別の行を挿入するトリガーは、下の更新の幅が残るところでは通る。apply は、どのテーブルの更新も、削除の動作が更新しうる回数と比べる。計画が変わると示す行ごとに少なくとも1回、そして、動作が着きうる行とキーの組ごとに多くとも1回である。カスケードも消す行の組も含む。PostgreSQL がそれを先に更新しうるからである。動作がパーティションキーの列を設定するとき、`SET NULL` か `SET DEFAULT` が別のパーティションに移す行も、そうした1回の更新として数える。PostgreSQL はそれを削除して挿入するので、余分な削除はそれぞれ挿入を伴わなければならない。トリガーかルールがそれを超えて更新すれば、apply は止まる。PostgreSQL は、同じ文が消す削除する行や、apply の前の文が消した削除する行を決して更新しないので、そうした行は幅を残さない。トリガーやルールがする範囲の中の更新は見えない。幅があるのは、動作が変える行をカスケードか後の文の計画も消し、動作が先に働くかどうかを PostgreSQL の順が決めるときと、2つのキーが共通の列を設定するときだけである。更新の書く値も見えない。トランザクションの中の `TRUNCATE` は、テーブルの数を戻す。
+削除が着くテーブルか、`allow_unplanned_changes` が挙げるテーブルでは、数を最初の削除のときより下に戻すものは apply を止める。
+しかし、そのあとで計画の範囲で数が同じかそれ以上になるものは見えない。たとえば、トリガーがテーブルを空にしてから、計画の数えるだけの行をそこに挿入して削除するときである。挙げたビューの、`CONCURRENTLY` のない `REFRESH MATERIALIZED VIEW` も同じである。そのときコミットのあとの行は、そのリフレッシュの挿入から、最初の削除のときにデータベースがそこで数えたものを引いた数を伝え、それはデータベースの数ではない。
+ほかのテーブルでは `TRUNCATE` は見えず、そのあとの数を0から数える。
+削除が着くテーブルを継承するが、そのパーティションでないテーブルは、削除が着かない別のテーブルである。kortopi が各テーブルを `ONLY` で読むからである（[宣言のファイル](declaration.ja.md)）。そこに削除した行を入れるトリガーは通り、継承元のテーブルを `ONLY` なしで問い合わせると、その行が返る。
+コミットまで遅らせた制約トリガーは検査の前に動き、それが消す、変える、または挿入する行もほかの行と一緒に数える。宣言したテーブルについては、件数では見えないものをコミット前の比較が見る。更新の書く値と、モード `sync` のテーブルでは、削除する行の数として見る、トリガーが挿入する行である。
+- 削除のあとのスキーマの比較が、apply の `DROP` したテーブルをほかのセッションの変更と見分けるのは、たどったテーブルについてだけである。そのパーティションを `DROP` するかデタッチする apply のトリガーは、ほかのセッションを挙げるスキーマの変更のエラーで apply を止める（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
+  比較の外にあり、最初の削除の前にトランザクションが書かなかったパーティションは、見落とす数を残さない。宣言したパーティションのツリーのほかのパーティションがその例である。それを `DROP` するトリガーは、何も伝えずにその行を消す。
+  そのときトランザクションが書かなかった、`allow_unplanned_changes` のテーブルを `DROP` するトリガーも同じである。
 - `allow_unplanned_changes` のテーブルでは、チームが想定したものに限らず、どのトリガー・ルール・遅らせた制約トリガーも、計画を超えて行を削除・更新・挿入してよい（[計画を超えて変わってよいテーブル](#計画を超えて変わってよいテーブル)）。計画が挙げるのはテーブルであって行ではなく、数はコミットのあとに出る。その数はデータベースの数であり、トリガーのブロックがロールバックしたものと、パーティションの間の移動の両方の半分を含む。
   そうしたテーブルでは、トリガーが更新して残した数えた行を、トリガーのほかの働きと apply は見分けられない。そのため、`Through foreign keys, ...` の行と計画が、そこで起きたより多くを伝えうる。計画を超えた更新は、データベースが行ではなく更新の回数を数えるので、どの上限にも数えない。パーティションを含めるには、そのツリーの最上位のパーティションテーブルを挙げるしかなく、それはツリーのすべてのパーティションを含む。名前にドットを含むテーブルは挙げられない。削除の `SET NULL` か `SET DEFAULT` が行をパーティションの間で動かしうるテーブルは、それでも計画に合わせる。
 - コミット前の比較が比べるのは、その実行の宣言が持つものだけである。宣言が挙げない列、`on_insert` の値、宣言しないテーブル、`--schema` を付けた実行のスキーマの外の宣言したテーブルは比べない。モード `insert` のテーブルのキー以外の値と、宣言が持たない保存された行も比べない。ただし、モード `sync` のテーブルの削除する行は数え、`--allow-delete` がなければトランザクションの数でも確かめる。削除のない apply では、コミットまで遅らせた制約トリガーは比較のあとに働くので、それが変えるものも比べない。削除をする apply は、削除のあとの検査の前にそうしたトリガーを動かすので、比較はそれがしたことを見る。
@@ -820,25 +858,113 @@ kortopi: an apply needs DELETE on table app.t, and the role "deployer" lacks it:
 kortopi: insert into table app.child: insert or update on table "child" violates foreign key constraint "child_parent_fkey" (detail: Key (parent)=(9) is not present in table "parent".) (constraint: child_parent_fkey): a row refers to a row that does not exist: declare the referenced row too, or correct the reference
 ```
 
+参照されるテーブルを宣言していても、それを別のキーで照合し、外部キーの参照する列（データベースの生成する ID など）を宣言に持たないことがある。そのときエラーは、宣言した参照が別のデータベースの値を持ちうることを伝える（[kortopi export](export.ja.md#生成される-id-の代わりの自然キー)）。
+
+```text
+kortopi: insert into table app.rate: insert or update on table "rate" violates foreign key constraint "rate_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-5b1e-4f1a-9a57-3c1f0e2d7a10) is not present in table "room_type".) (constraint: rate_room_type_id_fkey): a row refers to a row that does not exist: table app.room_type, which foreign key "rate_room_type_id_fkey" references, is declared, but not its column "id", which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: declare the referenced row too, if it is missing, declare column "id" for table app.room_type, with the values that the references hold, make the key reference the match key of table app.room_type, which the declaration holds, or correct the reference
+```
+
+外部キー `MATCH FULL` は、その列の一部にだけ NULL を持つ行も拒む。そのエラーは、それも挙げる。
+
+```text
+kortopi: insert into table app.city: insert or update on table "city" violates foreign key constraint "city_country_region_code_fkey" (detail: MATCH FULL does not allow mixing of null and nonnull key values.) (constraint: city_country_region_code_fkey): a row refers to a row that does not exist, or holds NULL in some of the columns of foreign key "city_country_region_code_fkey" but not in all of them, which MATCH FULL does not allow: declare the referenced row too, correct the reference, or give the row a value in every column of the key, or NULL in each
+```
+
 ### まだ参照されている削除する行
 
 ```text
-kortopi: delete from table app.parent: update or delete on table "parent" violates foreign key constraint "child_parent_fkey" on table "child" (detail: Key (id)=(1) is still referenced from table "child".) (constraint: child_parent_fkey): the row is still referenced by other rows: change or remove those rows first, or keep the row in the declaration
+kortopi: delete from table app.method: update or delete on table "method" violates foreign key constraint "reservation_method_id_fkey" on table "reservation" (detail: Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is still referenced from table "reservation".) (constraint: reservation_method_id_fkey): the row is still referenced by other rows: it is code=qr_test, the row to delete of table app.method, or a row that the deletion deletes with it, through ON DELETE CASCADE or a trigger: change or remove the rows that reference it first, or keep code=qr_test in the declaration
 ```
 
 計画は、apply を実行する前に、そうした参照をテーブルの件数の行のあとに示す。
+PostgreSQL は、外部キーが参照する列（生成された ID など）でその行を挙げ、計画は照合キーで行を挙げる。そこでエラーは、テーブルの削除する行を計画と同じく挙げる。その行か、削除する行がいくつもあるテーブルなら、最初の5行とほかの行の数である。
+まだ参照されている行は、削除が `ON DELETE CASCADE` を通して続けて削除する行や、削除のトリガーが削除する行のこともある。
+
+外部キー `ON DELETE SET DEFAULT` は、削除する行を参照する行の列を既定値にする。そしてその外部キーは、存在しない行を参照する既定値を拒む。apply は失敗のあとでその外部キーの動作を読み、エラーはそう伝える。読めなかったときは、エラーは両方の原因を挙げる。まだ参照されている行と、存在しない行を参照する `ON DELETE SET DEFAULT` の既定値である。
+
+```text
+kortopi: delete from table app.fdp: insert or update on table "fdc" violates foreign key constraint "fdc_p_fkey" (detail: Key (p)=(99) is not present in table "fdp".) (constraint: fdc_p_fkey): the deletion set the columns of foreign key "fdc_p_fkey" in rows of table app.fdc that reference a row that it deletes to their defaults, through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
+```
 
 ### 別の一意キーの値
 
 ```text
-kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete, and an apply inserts before it deletes: delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete, then declare the new row), change the declared value, or match the rows by that key
+kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row or a row that another transaction wrote after the apply read the table: change the declared value, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it
+```
+
+apply は、テーブルの行を挿入してから更新し、最後に削除する。そのため、その値を持つ行は、apply のあとの文が変えるはずの行であることがある。
+助言は、計画にそうした行があるときだけそれを挙げる。あとで更新する行は、計画に更新する行があるときに挙げる。どの更新もキーの値を変えうるからであり、生成列・トリガー・`ON UPDATE CASCADE` を通してもそうなる。あとで削除する行は削除する行があるときに挙げる。宣言にない保存された行は、計画がそれを数えたときと、数えられなかったときに挙げる。
+apply がテーブルを読んだあとに別のトランザクションが書いた行は、いつも原因として挙げ、apply をもう一度実行することをその抜け道とする。
+キーで行を照合することは、行を照合できるキー（[宣言のファイル](declaration.ja.md#行を照合できないキー)）で、その列を宣言が挙げ、列が `NOT NULL` のときだけ勧める。更新でキーを `DEFERRABLE` として作り直すことは、行を照合できるキーを外部キーが参照しないときだけ勧める。部分インデックスや式のインデックスは制約になれないからである。
+これらは、キーの種類とモードが許す抜け道である。どれが手元の行に合うかは、利用者が判断する。
+宣言が与えないキーの値は、`on_insert`・生成列・`GENERATED ALWAYS` の識別列・列の既定値のどれかから来る。識別列には行が値を与えられないので、そのシーケンスが抜け道になる。`on_insert` は挿入するどの行にも同じ値を与え、生成列の値は PostgreSQL が宣言した値から計算する。既定値は、定数ならどの行にも同じ値を与え、テーブルの値より遅れたシーケンスから取るなら保存された行の持つ値を与える。助言はそれを挙げる。
+
+```text
+kortopi: insert into table app.ou: duplicate key value violates unique constraint "ou_slug_key" (detail: Key (slug)=(x) already exists.) (constraint: ou_slug_key): another row already holds the value of a unique key other than the match key: the row may be another declared row, another row to insert, which gets the same value of on_insert of [tables."app.ou"] in data/kortopi.toml for column "slug", or a row that another transaction wrote after the apply read the table: declare column "slug" with a value of its own in each row, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it
+```
+
+助言はテーブルのモードで変わる。削除するのはモード `sync` だけで、それも `--allow-delete` があるときだけである。そのためモード `upsert` と `insert` ではもう1つの行は残り、前の apply か自分の文で変えるか削除する。
+
+```text
+kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be a stored row that the declaration lacks, which mode upsert leaves in place, another declared row, or a row that another transaction wrote after the apply read the table: change the declared value, change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own), and then declare the new row, or run the apply again, if another transaction wrote it
+```
+
+更新で一意キーの値を入れ替える2つの行も失敗する。ここでは `id` 1 と 2 の行が、互いのコード `a`・`b` を入れ替える。
+
+```text
+kortopi: update table app.plan: duplicate key value violates unique constraint "plan_code_key" (detail: Key (code)=(b) already exists.) (constraint: plan_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or a row that another transaction wrote after the apply read the table: give each declared row a value of its own, change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds, create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), or run the apply again, if another transaction wrote it
+```
+
+PostgreSQL は、`DEFERRABLE` でない一意キーを各行を書くときに確かめ、`DEFERRABLE` の一意キーを文の終わりに確かめる。apply は、テーブルごとに1つの文で書く。
+失敗のあと、apply は、キーが `DEFERRABLE` かどうかと、外部キーがそれを参照するかどうかを読む。外部キーが参照するキーは `DEFERRABLE` にできない。
+失敗のあとのそうした読み取りはテーブルをロックしないので、ほかのセッションがテーブルに持つロックには止められない。システムカタログのロックには最長2秒止められ、割り込みはそれをすぐに終わらせる。
+読めなかったことを、助言は分からないものとして挙げる。失敗のあとに割り込みが来ても、書き込みのエラーが apply のエラーのまま残る。
+外部キーが参照しないなら、キーを `DEFERRABLE` として作り直す（`ALTER CONSTRAINT` では一意キーを変えられない）。または、2回の apply で値を入れ替える。1回目は、行の1つに、どの行も持たない値（`b_old` など）を与え、2回目で望む値を宣言する。
+`DEFERRABLE` のキーは行を照合できない（[宣言のファイル](declaration.ja.md#行を照合できないキー)）。そのため更新の助言は、それで行を照合することを勧めない。
+すでに `DEFERRABLE` のキーでは、入れ替えは原因にならず、助言はほかの原因だけを挙げる。
+
+```text
+kortopi: update table app.dkey: duplicate key value violates unique constraint "dkey_code_key" (detail: Key (code)=(c) already exists.) (constraint: dkey_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a stored row that the declaration lacks, which mode upsert leaves in place, or a row that another transaction wrote after the apply read the table: give each declared row a value of its own, change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own), or run the apply again, if another transaction wrote it
+```
+
+排他制約も同じように確かめられ、そのエラーはそう伝える。
+
+```text
+kortopi: update table app.slot: conflicting key value violates exclusion constraint "slot_during_excl" (detail: Key (during)=([5,10)) conflicts with existing key (during)=([5,10)).) (constraint: slot_during_excl): another row already holds values that conflict with the row under the exclusion constraint: the row may be another declared row whose values conflict with it, a declared row whose values the update changes too, as when declared rows swap their values or pass them on, which fails because the constraint is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or a row that another transaction wrote after the apply read the table: give the declared rows values that do not conflict, change rows that swap or pass on their values in two applies, the first of which gives them values that conflict with no row, create the constraint again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, change or delete that row in an earlier apply (declare its new values, or remove it from the declaration and apply with --allow-delete), or run the apply again, if another transaction wrote it
+```
+
+削除は自分では値を書かない。しかし、外部キーの `ON DELETE SET NULL` や `SET DEFAULT`、削除のトリガーは値を書くことがある。
+
+```text
+kortopi: delete from table app.sdp: duplicate key value violates unique constraint "sdc_p_key" (detail: Key (p)=(0) already exists.) (constraint: sdc_p_key): the deletion wrote a value of a unique key that another row holds: ON DELETE SET NULL or SET DEFAULT of a foreign key set a column of the key in a row that references a row to delete, or a trigger of the deletion wrote the row: change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration
+```
+
+文が別のテーブルの列に書く NULL と、削除が書く NULL は、外部キーの動作か、トリガーから来る。外部キーの動作とは、`SET NULL` と、既定値が NULL かないときの `SET DEFAULT` である。助言はそう伝え、列の宣言もその既定値も挙げない。
+
+```text
+kortopi: delete from table app.snp: null value in column "p" of relation "snc" violates not-null constraint (detail: Failing row contains (1, null).): the deletion wrote NULL into column "p" of table app.snc, which does not allow it, through an action of a foreign key that references a row to delete, ON DELETE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
+```
+
+別のテーブルの行が参照する行の値を更新すると、`ON UPDATE CASCADE` のない外部キーはそれを拒む。そのエラーはそのテーブルを挙げ、パーティションテーブルでも同じである。
+
+```text
+kortopi: update table app.rp: update or delete on table "rp" violates foreign key constraint "rpc_code_fkey" on table "rpc" (detail: Key (code)=(a) is still referenced from table "rpc".) (constraint: rpc_code_fkey): the update changes the values of a row that rows of table app.rpc still reference through foreign key "rpc_code_fkey": change or remove those rows first, or declare the row with the values that they reference
 ```
 
 ### `CHECK` 制約
 
 ```text
-kortopi: insert into table app.b: new row for relation "b" violates check constraint "b_n_check" (detail: Failing row contains (2, -5).) (constraint: b_n_check): a declared value breaks a CHECK constraint of the table: change the value
+kortopi: insert into table app.b: new row for relation "b" violates check constraint "b_n_check" (detail: Failing row contains (2, -5).) (constraint: b_n_check): a row to insert breaks a CHECK constraint of the table with a declared value, the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it
 ```
+
+テーブルの設定が `on_insert` で列に値を与えるときは、挿入する行はその値も持つ。そのため挿入のエラーは、その値も挙げる。
+
+```text
+kortopi: insert into table facility.items: new row for relation "items" violates check constraint "items_weight_check" (detail: Failing row contains (heavy, 11).) (constraint: items_weight_check): a row to insert breaks a CHECK constraint of the table with a declared value, a value of on_insert of [tables."facility.items"] in data/kortopi.toml, the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it
+```
+
+PostgreSQL の詳細は行を示し、制約の定義はそれが確かめる列を挙げる。
+更新のエラーは宣言した値とトリガーを挙げる。ほかの文、たとえば `ON DELETE SET DEFAULT` を通した削除のエラーは、apply の書く行が制約に反すると伝える。
 
 ### 挿入する行が値を得られない列
 
@@ -850,13 +976,35 @@ kortopi: nothing was changed
 apply はこの誤りを計画を出す前に報告し、`kortopi plan` も報告する。
 その列を宣言するか、`on_insert` で値を与える（[宣言のファイル](declaration.ja.md#kortopitoml)）か、スキーマで既定値を与える。
 
+### NULL を許さないドメインの列
+
+```text
+kortopi: insert into table facility.rooms: domain facility.note_text does not allow null values: column "note" of table facility.rooms has this domain, and a row that the insert writes holds NULL in it, or a trigger wrote NULL into a column of this domain in another table: declare the column with a value in every row, give it a value in on_insert of [tables."facility.rooms"] in data/kortopi.toml, or give it a default in the schema, or change the trigger
+kortopi: nothing was changed
+```
+
+計画が確かめるのは、それ自体が `NOT NULL` の列であり、`NOT NULL` のドメインではない。そのため、そうした列で apply の挿入が失敗する。
+PostgreSQL は列もそのテーブルも挙げず、ドメインだけを挙げるので、kortopi はそのドメインを持つテーブルの列を挙げる。そうした列がないときは、それを基にしたドメインの列と伝える。
+原因としてはもう1つ、別のテーブルのそのドメインの列に NULL を書いた外部キーの動作（`ON UPDATE SET NULL` など）かトリガーも挙げる。テーブルのどの列もそのドメインを持たないときは、こちらを先に挙げる。
+更新が書くのは宣言した値だけなので、テーブルの列については、そのエラーはすべての行でその列の値を宣言するよう伝える。
+
 ### 遅らせられる外部キーのない循環
 
 ```text
-kortopi: tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE
+kortopi: tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE
 ```
 
+apply は、行が互いを順に要するかどうかを行を見て確かめない。ある順番で書ける行も断る。
 エラーが挙げるキーは、PostgreSQL が検査するキーである。`NOT ENFORCED` の外部キーは循環を作らない（[外部キーと循環](#外部キーと循環)）。
+宣言したパーティションがパーティションテーブルを通して持つキーは、それを定義するパーティションテーブルで1回名指しし、その行を検査するパーティションを添える。
+PostgreSQL は、パーティションが持つキーの写しへの `ALTER TABLE ... ALTER CONSTRAINT` を断り、パーティションテーブルに対してなら、すべてのパーティションでキーを `DEFERRABLE` にする。
+
+```text
+kortopi: tables app.rates_low and app.regions reference each other through foreign keys that are not deferrable, "rates_region_id_fkey" of app.rates (for the rows of app.rates_low) and "regions_rate_id_fkey" of app.regions, and tables app.rates_low and app.regions have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE
+kortopi: tables app.nodes_1 and app.nodes_2 reference each other through a foreign key that is not deferrable, "nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_1 and app.nodes_2), and tables app.nodes_1 and app.nodes_2 have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare this foreign key DEFERRABLE
+```
+
+2つ目は、パーティションを隔てないキーで自分自身を参照するパーティションテーブルである。
 
 ### コミットで失敗する遅らせた外部キー
 
@@ -878,6 +1026,15 @@ kortopi: nothing was changed
 kortopi: foreign key "link" of table app.x cannot be deferred: table app.other has a constraint of the same name in schema "app" that is not DEFERRABLE, and SET CONSTRAINTS names a constraint by its schema and name only: rename one of the two constraints
 ```
 
+宣言したパーティションがパーティションテーブルを通して持つキーは、パーティションテーブルのスキーマで名指しし、そこで探す。たとえば `foreign key "rates_region_id_fkey" of table app.rates (for the rows of app.rates_low) cannot be deferred: ...` である。
+
+`SET CONSTRAINTS` にはそのスキーマの `USAGE` が要り、apply は最初の書き込みの前にそれを確かめる。
+
+```text
+kortopi: foreign key "rates_region_id_fkey" of table hidden.rates (for the rows of app.rates_low) cannot be deferred: SET CONSTRAINTS names it in schema "hidden", of the table that defines it, and the role "deployer" may not use that schema: grant the role USAGE on schema "hidden"
+kortopi: nothing was changed
+```
+
 ### 検査が途中で始まったキー
 
 ```text
@@ -894,6 +1051,29 @@ apply のスナップショットが `NOT ENFORCED` と見せる外部キーが�
 ```text
 kortopi: update table app.t: could not serialize access due to concurrent update: another transaction changed the rows while the apply ran, so nothing was written: run the apply again
 ```
+
+デッドロックはそうと伝え、その詳細の行は1行にまとまる。
+
+```text
+kortopi: update table m.status: deadlock detected (detail: Process 6365 waits for ShareLock on transaction 1394; blocked by process 6364. Process 6364 waits for ShareLock on transaction 1395; blocked by process 6365.) (hint: See server log for query details.): the apply and another transaction waited for each other's locks, directly or through other transactions, a deadlock, which PostgreSQL broke by ending the apply, so nothing was written: run the apply again
+```
+
+挿入のときにテーブルがすでにそのキーを持つ行は、照合キーで失敗する。
+
+```text
+kortopi: insert into table s.ucode: duplicate key value violates unique constraint "ucode_pkey" (detail: Key (code)=(ABC) already exists.) (constraint: ucode_pkey): another transaction inserted a row with the key of a row to insert after the apply read table s.ucode, or a trigger of the insert changed the key of a row to insert to the key of a row that the table holds, so nothing was written: run the apply again, and if it fails again, check the triggers of table s.ucode
+```
+
+apply が挿入するのは、そのスナップショットでテーブルにキーがなかった宣言した行である。したがって、そのキーの行はスナップショットのあとに来たか、トリガーが行にそのキーを与えたかのどちらかである。
+失敗のあと、apply は、テーブルかそのパーティションが挿入のトリガーを持つかどうかを読む。持たなければ、エラーは別のトランザクションだけを挙げる。
+
+```text
+kortopi: insert into table app.t: duplicate key value violates unique constraint "t_pkey" (detail: Key (id)=(2) already exists.) (constraint: t_pkey): another transaction inserted a row with the key of a row to insert after the apply read table app.t, so nothing was written: run the apply again
+```
+
+別のトランザクションの行は次の apply のスナップショットにあるので、次の apply は挿入するものを見つけない。
+トリガーは毎回働く。上の例では、トリガー `BEFORE INSERT` がコード `abc` を大文字にして書くので、宣言した `abc` の挿入が保存された `ABC` とぶつかる。
+キーはテーブルが保存するとおり、`ABC` と宣言する。
 
 ### 書き込みのあとに残った違い
 
@@ -1013,6 +1193,17 @@ apply はこれらのオブジェクトを名前で比べる。そのため、�
 遅らせられる一意キー・主キー・排他制約は、それを検査するトリガーではなく、制約として自分の名前で挙げる。
 スキーマの変更がコミットしてから、apply をもう一度実行する。次の apply は、新しいスキーマで計画する。
 
+たどったテーブルは、削除する行を持つテーブルか、たどる処理が出会った外部キーの参照する側のテーブルである。apply のトリガーがそれを `DROP` すると、それは apply のトランザクションから消える。
+apply のスナップショットは、ほかのセッションが `DROP` するテーブルを残す。そのため比較は、ほかのどの変更よりも先に、そうしたテーブルを apply 自身が `DROP` したものとして挙げる。
+
+```text
+kortopi: table app.orders, whose schema decides what the deletions do, is gone from the transaction of the apply: a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so nothing was written: find the trigger, the rule, or the constraint trigger that drops table app.orders, on that table or on another, and change it
+kortopi: nothing was changed
+```
+
+そのように見分けるのは、たどったテーブルだけである。比較がパーティションテーブルを通して見つける、そのパーティションは見分けない。
+それを `DROP` するかデタッチするトリガーは、ほかのセッションを挙げるエラーで apply を止める（[分かっている制限](#分かっている制限)）。エラーはたとえば `it attached or created partition app.orders_hi of table app.orders` である。
+
 `DETACH PARTITION ... CONCURRENTLY` がデタッチを始めたパーティションも、apply を止める。外部キーの検査はそのパーティションをすぐに外すので、その行が失敗させるはずの削除が成功してしまうからである。
 
 ```text
@@ -1078,6 +1269,68 @@ kortopi: after its first deletion, the database counted 1 deletion and 2 inserti
 apply が始まったあとにほかのセッションが足した外部キー・パーティションや、無効にした外部キーのトリガーは、これらの検査より前に apply を止める（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
 apply の間に別のトランザクションが参照する行を挿入したときは、かわりに、削除が同時の変更のエラーで失敗する。`DO INSTEAD NOTHING` のように、カスケードの問い合わせを何もしないものに変えるルールは、PostgreSQL 自身がカスケードを止める。
 
+### 削除が着くテーブルにトリガーが挿入する行
+
+```text
+kortopi: after its first deletion, the database counted 1 insertion in table app.orders for the transaction, and the plan counted 0: a trigger, a rule, or a constraint trigger deferred to the commit inserted rows into the table, which the deletions reach, or attempted to in a block that it rolled back, which the count holds too, so nothing was written: find the trigger, the rule, or the constraint trigger that inserts rows into table app.orders, on that table or on another, and change it, or, if it inserts rows into table app.orders on purpose, name the table in allow_unplanned_changes of data/kortopi.toml
+kortopi: nothing was changed
+```
+
+`app.plans` の行 `legacy` の削除が注文にカスケードし、`app.orders` の `AFTER DELETE` のトリガーが、`plan_code` を NULL にしてその注文をもう一度挿入した。apply は注文を削除したと伝え、テーブルは前と同じ数の行を持つところだった。
+
+削除が着くテーブルとは、削除する行を持つテーブルと、`ON DELETE CASCADE` の外部キーが行を消すか `SET NULL` と `SET DEFAULT` が行を変えると計画が示すテーブルである。
+エラーが挙げるとおり、それはツリーの最上位のパーティションテーブルで数え、削除が触れないパーティションも含めてツリー全体を数える。
+そのため、宣言したパーティションの削除の記録を、そのツリーの別のパーティションに書くトリガーは apply を止める。`allow_unplanned_changes` が最上位のパーティションテーブルを挙げれば止めない。
+そうしたテーブルでは、最初の削除から検査までに、データベースが数える挿入はないはずである。例外は、`SET NULL` か `SET DEFAULT` が別のパーティションへ動かす行1つにつき1回の挿入である。
+apply は削除の前に挿入と更新をする。そのため、apply 自身の挿入と、そのときに挿入と更新のトリガーが挿入する行は数えない。
+コミットまで遅らせた制約トリガーは検査の前に動くので、その挿入は数える。apply の挿入や更新の制約トリガーのものも同じである。
+数は、`EXCEPTION` を持つブロックのように、トリガーのブロックが試みてロールバックした挿入も含む。そのため、行が戻らなかったときも apply は止まる。
+そうしたツリーの外にある、削除が着かないテーブルの挿入は確かめない。そうしたテーブルに削除の記録を書くトリガーには、何も要らない。
+
+行を挿入するものは、どのテーブルにもありうる。そのテーブル自身、計画が行を削除するテーブル（その `AFTER DELETE` のトリガー）、削除が着かず、別のトリガーが書くテーブル（記録のトリガーがそのテーブルに書くとき）である。`DO ALSO INSERT` のルールと、コミットまで遅らせた制約トリガーも同じように挿入する。
+行が意図して挿入されるなら、そのテーブルを `allow_unplanned_changes` に挙げる（[計画を超えて変わってよいテーブル](#計画を超えて変わってよいテーブル)）。すると apply はコミットし、コミットのあとの行が、データベースがそこで数えた挿入を伝える。
+設定で apply が通る場合は、助言がそう伝える。
+挿入が、モード `sync` の宣言したテーブルか宣言したパーティション、その下のパーティションに入ることもある。apply はそれを各パーティションの数で見分ける。
+そこに残る行は宣言にない行なので、挙げるかどうかによらず、コミット前の比較がそれで止まる（[書き込みのあとに残った違い](#書き込みのあとに残った違い)）。
+そのため助言は、トリガーのブロックが挿入をロールバックするときのように、挿入した行が残らないときだけテーブルを挙げれば通ると伝える。
+
+```text
+..., and change it, or, if no row that it inserts into table app.plans stays, as when a block rolls the insertion back, name the table in allow_unplanned_changes of data/kortopi.toml: a row that stays in a declared table or partition of mode sync is one that the declaration lacks, which the comparison before the commit stops on, named or not
+```
+
+削除の `SET NULL` か `SET DEFAULT` が行をパーティションの間で動かしうるテーブルでは、挿入を移動と一緒に確かめ、エラーは上の移動のエラーになる。
+
+トランザクションの中のテーブルの `TRUNCATE` はその数を戻すので、トランザクションがそこでしたことを数が示せなくなる。
+注文を空にしてもう一度挿入し、削除した注文を別のトリガーに戻させるトリガーは、apply の挿入が残したより少ない挿入を残す。そのとき注文は見えずに戻る。
+そこで、数の中の削除・更新・挿入が最初の削除のときより少なければ、apply は止まる。削除が着くテーブルとそのツリー全体と、apply が数を伝える `allow_unplanned_changes` のテーブルがその対象である。
+
+```text
+kortopi: after its first deletion, the database counted fewer deletions, updates, or insertions in table app.orders for the transaction than before it, which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: find the trigger, the rule, or the constraint trigger that empties table app.orders, on that table or on another, and change it
+kortopi: nothing was changed
+```
+
+`CONCURRENTLY` のない `REFRESH MATERIALIZED VIEW` も、同じようにビューの数を戻す。設定がそのビューを挙げ、その数が最初の削除のときより少なくなれば、apply を止める。
+削除はビューに着かず、そうしたリフレッシュについてデータベースは挿入だけを数えるので、そのためにビューを挙げる必要はない。`CONCURRENTLY` のあるリフレッシュは削除と挿入を数え、apply はそれを読む。
+
+```text
+kortopi: after its first deletion, the database counted fewer deletions, updates, or insertions in materialized view app.plan_list for the transaction than before it, which a REFRESH MATERIALIZED VIEW without CONCURRENTLY in the transaction does, so the apply cannot return what the transaction did there, as allow_unplanned_changes of data/kortopi.toml asks by naming the view, and nothing was written: take the view out of allow_unplanned_changes, which a refresh without CONCURRENTLY does not need, since the deletions do not reach a view and the database counts only insertions for such a refresh, or refresh the view with CONCURRENTLY, whose counts the apply reads
+kortopi: nothing was changed
+```
+
+`CONCURRENTLY` のあるリフレッシュには、`WHERE` のない、列についてのビューの一意インデックスが要る。ビューも、リフレッシュですでに満たしたものでなければならない。
+
+比較が挙げず、最初の削除の前にトランザクションが書いたリレーションをトリガーが `DROP` すると、その数は残らない。そのとき apply は止まる。
+削除が着くツリーのリレーションと、`allow_unplanned_changes` のテーブルやそのパーティションがそれに当たる。
+挙げたテーブルは、トランザクションがもうその名前を解決しないので、最初の削除のときの名前で見つける。
+
+```text
+kortopi: table app.log, whose counts the apply reads after the deletions, is gone from the transaction of the apply: a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so the apply cannot tell what the transaction did there, and nothing was written: find the trigger, the rule, or the constraint trigger that drops table app.log, on that table or on another, and change it
+kortopi: nothing was changed
+```
+
+削除の記録のようなほかのテーブルは、トランザクションが書いたあとで、トリガーが空にするか `DROP` してよい。そうしたテーブルの数は0から数え、`DROP` したものは外す。
+そのあとで数が最初の削除のときと同じかそれ以上になる `TRUNCATE` やリフレッシュは見えない（[分かっている制限](#分かっている制限)）。
+
 ### `track_counts`
 
 ```text
@@ -1102,6 +1355,6 @@ kortopi: nothing was changed
 kortopi: an apply needs session_replication_role = origin, but the session has "replica": the triggers of foreign keys do not fire then, and the apply could commit rows that break them: apply in a session that leaves session_replication_role at origin
 ```
 
-この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
+この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:c20eb040033e64ba3d797a376de03c996a0bbb5068a5bef3df837b54cb3d44e5 -->
+<!-- i18n-source: apply.md sha256:382906911326050288495c16a494f7e66a9323ed8470c1dbc6eeedd118da2913 -->

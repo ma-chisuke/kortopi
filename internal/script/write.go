@@ -309,22 +309,29 @@ func writeCycle(b *bytes.Buffer, c apply.Cycle, writes map[declaration.TableName
 	for i, t := range c.Writing {
 		writing[i] = plan.FormatTable(t)
 	}
-	comment(b, fmt.Sprintf("Tables %s reference each other through foreign keys that are not deferrable, %s, and tables %s have rows to write.",
-		joinAnd(tables), joinAnd(c.KeyNames()), joinAnd(writing)))
+	names := c.KeyNames()
+	keys, these, declare := "foreign keys that are not deferrable", "these foreign keys", "Declare one of these foreign keys DEFERRABLE."
+	if len(names) == 1 {
+		keys, these, declare = "a foreign key that is not deferrable", "this foreign key", "Declare this foreign key DEFERRABLE."
+	}
+	comment(b, fmt.Sprintf("Tables %s reference each other through %s, %s, and tables %s have rows to write.",
+		joinAnd(tables), keys, joinAnd(names), joinAnd(writing)))
 	var live int
 	for _, t := range c.Tables {
 		if writes[t] {
 			live++
 		}
 	}
+	// Whether the rows need each other in turn is not checked, so the
+	// comment says what happens when they do.
 	if live > 1 {
-		comment(b, "An apply refuses this. Here their statements stand in the order of their names, and some of them may fail on")
-		comment(b, "these foreign keys whatever the order. Declare one of these foreign keys DEFERRABLE.")
+		comment(b, "An apply refuses this. Here their statements stand in the order of their names, and when the rows of the tables")
+		comment(b, "need each other in turn, some of them fail on "+these+" whatever the order. "+declare)
 		return
 	}
 	comment(b, "Because of the deletions, an apply with --allow-delete refuses this; one without it does not. Here the statements")
-	comment(b, "stand in the order of the names of their tables, and once the deletions run, some of them may fail on these")
-	comment(b, "foreign keys whatever the order. Declare one of these foreign keys DEFERRABLE.")
+	comment(b, "stand in the order of the names of their tables, and once the deletions run, when the rows of the tables need")
+	comment(b, "each other in turn, some of them fail on "+these+" whatever the order. "+declare)
 }
 
 // counts returns the counts of the kinds of change of a table: inserts and

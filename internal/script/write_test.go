@@ -263,6 +263,20 @@ func TestWrite(t *testing.T) {
 			header: Header{Dir: "data", Database: "shop"},
 		},
 		{
+			// A cycle of one key, of a partitioned table to itself between two
+			// of its declared partitions, whose comment takes the singular.
+			name: "cycle_of_one_key",
+			plan: &plan.Plan{Tables: []plan.Table{
+				table(tn("geo", "cities_a"), config.ModeUpsert, plan.TableDiff{Inserts: inserts("10")}),
+				table(tn("geo", "cities_b"), config.ModeUpsert, plan.TableDiff{Inserts: inserts("20")}),
+			}},
+			db: &fakeDB{keys: []apply.ForeignKey{
+				{Name: "cities_near", Table: tn("geo", "cities_a"), References: tn("geo", "cities_b"), On: cities},
+				{Name: "cities_near", Table: tn("geo", "cities_b"), References: tn("geo", "cities_a"), On: cities},
+			}},
+			header: Header{Dir: "data", Database: "shop"},
+		},
+		{
 			name: "cycle_with_deletions",
 			plan: &plan.Plan{Tables: []plan.Table{
 				table(cities, config.ModeSync, plan.TableDiff{Deletes: deletes("10")}),

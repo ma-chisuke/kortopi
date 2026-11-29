@@ -35,6 +35,7 @@ func TestDescribe(t *testing.T) {
 			CREATE UNIQUE INDEX keys_w_index ON s.keys (w) INCLUDE (z);
 			CREATE UNIQUE INDEX keys_partial ON s.keys (x) WHERE z > 0;
 			CREATE UNIQUE INDEX keys_expression ON s.keys (lower(w));
+			CREATE UNIQUE INDEX keys_mixed ON s.keys (x, lower(w)) WHERE z > 0;
 			CREATE UNIQUE INDEX keys_invalid ON s.keys (z, w);
 			UPDATE pg_index SET indisvalid = false WHERE indexrelid = 's.keys_invalid'::regclass;
 			CREATE INDEX keys_not_unique ON s.keys (y);
@@ -91,6 +92,16 @@ func TestDescribe(t *testing.T) {
 					PrimaryKey: []string{"id"},
 					// Sorted by the name of the index.
 					UniqueKeys: [][]string{{"code"}, {"w"}, {"y", "x"}},
+					// The unique indexes that no key can use, with the reason,
+					// so that the error of a key says why it cannot match rows.
+					SetAsideKeys: []plan.SetAsideKey{
+						{Columns: []string{"z"}, Reason: "it is DEFERRABLE, so PostgreSQL can let two rows hold the same key until it checks the key", Structural: true},
+						{Index: "keys_expression", Expression: "lower(w)", Reason: "it holds an expression, where a match key holds columns alone", Structural: true},
+						{Columns: []string{"z", "w"}, Reason: "its index is not valid, as an index that CREATE INDEX CONCURRENTLY did not finish is, " +
+							"or one of a partitioned table that CREATE INDEX ON ONLY made before every partition has its own", Structural: true},
+						{Index: "keys_mixed", Expression: "x, lower(w)", Reason: "it holds an expression, where a match key holds columns alone", Structural: true},
+						{Columns: []string{"x"}, Reason: "its index is partial, so it holds only the rows that its WHERE clause selects", Structural: true},
+					},
 				},
 				name("s", "composite"): {
 					Exists:     true,

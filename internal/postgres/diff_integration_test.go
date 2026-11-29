@@ -4,6 +4,7 @@ package postgres
 
 import (
 	"errors"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -261,7 +262,22 @@ func TestDiffDuplicateKeys(t *testing.T) {
 			s := db.session(t, dir)
 			req := plan.DiffRequest{Table: csvTable("facility", "room_types", "code", "name", "capacity"), Key: []string{"code"}, Compare: []string{"name", "capacity"}}
 			err := diffError(t, s, req)
-			wantError(t, err, "facility/room_types.csv", "(code)=(suite) 3 times, (code)=(twin) 2 times")
+			want := filepath.Join(dir, "facility", "room_types.csv") + ": declared rows repeat a key, so they would match the same row: " +
+				"(code)=(suite) 3 times, on lines 3, 5, and 6, (code)=(twin) 2 times, on lines 2 and 4: declare each key once"
+			if err.Error() != want {
+				t.Errorf("Diff:\n%v\nwant\n%s", err, want)
+			}
+
+			// A key that the file writes in another way than the database
+			// prints it, as an integer with a space, has no lines: the rows
+			// that hold it are not known.
+			typed := writeFiles(t, map[string]string{"s/t.csv": "id\n1\n 1\n2\n"})
+			db.Exec(t, `CREATE SCHEMA s; CREATE TABLE s.t (id integer PRIMARY KEY);`)
+			err = diffError(t, db.session(t, typed), plan.DiffRequest{Table: csvTable("s", "t", "id"), Key: []string{"id"}})
+			want = filepath.Join(typed, "s", "t.csv") + ": declared rows repeat a key, so they would match the same row: (id)=(1) 2 times: declare each key once"
+			if err.Error() != want {
+				t.Errorf("Diff of a key written in two ways:\n%v\nwant\n%s", err, want)
+			}
 
 			sqlReq := req
 			sqlReq.Table = sqlTable(t, "facility", "room_types", []string{"code", "name", "capacity"},
@@ -290,7 +306,7 @@ func TestDiffDuplicateKeysAreListedUpToALimit(t *testing.T) {
 			dir := writeFiles(t, map[string]string{"s/t.csv": b.String()})
 			s := db.session(t, dir)
 			err := diffError(t, s, plan.DiffRequest{Table: csvTable("s", "t", "id"), Key: []string{"id"}})
-			wantError(t, err, "(id)=(0) 2 times", "(id)=(9) 2 times, and more")
+			wantError(t, err, "(id)=(0) 2 times, on lines 2 and 3", "(id)=(9) 2 times, on lines 20 and 21, and more")
 			if strings.Contains(err.Error(), "(id)=(10)") {
 				t.Errorf("error %q lists more than %d keys", err, maxDuplicates)
 			}
@@ -308,7 +324,26 @@ func TestDiffNullKey(t *testing.T) {
 			})
 			s := db.session(t, dir)
 			err := diffError(t, s, plan.DiffRequest{Table: csvTable("facility", "room_types", "code", "name", "capacity"), Key: []string{"code"}})
-			wantError(t, err, "facility/room_types.csv: 2 declared rows hold NULL in the key (code)")
+			want := filepath.Join(dir, "facility", "room_types.csv") + ": 2 declared rows hold NULL in the key (code), on lines 2 and 4: " +
+				"give every row a value in each key column"
+			if err.Error() != want {
+				t.Errorf("Diff:\n%v\nwant\n%s", err, want)
+			}
+
+			// In a file of one column, an empty line is a row that holds NULL.
+			db.Exec(t, `CREATE TABLE facility.tags (tag text PRIMARY KEY);`)
+			for file, want := range map[string]string{
+				"tag\nfoo\n\n": ": 1 declared row holds NULL in the key (tag), on line 3: the line is empty, and in a file of one column, " +
+					"COPY reads an empty line as a row that holds NULL: remove the line",
+				"tag\n\nfoo\n\n": ": 2 declared rows hold NULL in the key (tag), on lines 2 and 4: the lines are empty, and in a file of one column, " +
+					"COPY reads an empty line as a row that holds NULL: remove the empty lines",
+			} {
+				dir := writeFiles(t, map[string]string{"facility/tags.csv": file})
+				err := diffError(t, db.session(t, dir), plan.DiffRequest{Table: csvTable("facility", "tags", "tag"), Key: []string{"tag"}})
+				if want := filepath.Join(dir, "facility", "tags.csv") + want; err.Error() != want {
+					t.Errorf("Diff of %q:\n%v\nwant\n%s", file, err, want)
+				}
+			}
 		})
 	}
 }

@@ -169,18 +169,21 @@ type Session struct {
 	// so that a test can send it elsewhere.
 	beforeNewestClose func(peek *Session)
 	adjustNewest      func(cfg *pgx.ConnConfig, pinned string) string
+	// afterFailedWrite, when it is not nil, runs after a write of an apply
+	// failed and before the reads of its error, so that a test can
+	// interrupt the apply there.
+	afterFailedWrite func()
 	// deletesChecked is true after the privileges of the deletions were
 	// checked, and writtenBefore holds the counters of the rows that the
-	// transaction had deleted and updated then, by the partitioned table at
-	// the top of each relation.
+	// transaction had deleted, updated, and inserted then, by relation.
 	deletesChecked bool
-	writtenBefore  map[uint32]written
+	writtenBefore  relationCounts
 	// leftOut holds the tables whose rows to delete an apply without
 	// --allow-delete leaves in place and whose writes CountLeftOut counts,
 	// and leftOutBefore the counters of the rows that the transaction had
 	// deleted and inserted before its first write, by relation (ADR-0042).
 	leftOut       []*loadedTable
-	leftOutBefore map[uint32]written
+	leftOutBefore relationCounts
 	// effect is the temporary table of the rows that the deletions reach,
 	// which Effects made last (ADR-0039), and effectUpdates the most updates
 	// that the deletions may make in each partitioned table at the top of a
@@ -245,6 +248,13 @@ type Session struct {
 	pid         int32
 	// commitSent is true once the commit has gone to the server.
 	commitSent bool
+	// csvStamps holds the stamp of each CSV file that the session loaded, by
+	// the path of the file in the data directory (stampCSV).
+	csvStamps map[string]fileStamp
+	// failedEnded is true once the transaction of a statement that failed
+	// has been rolled back, so that the session could read the catalogs for
+	// its error (endFailed).
+	failedEnded bool
 	// beforeCount, when it is not nil, runs in the savepoint of the count of
 	// the stored rows that the declaration lacks, before the count, so that
 	// a test can make PostgreSQL end the count (countUndeclared).

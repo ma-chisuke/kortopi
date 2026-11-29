@@ -76,6 +76,9 @@ To count what the deletions do to other tables, an apply reads those tables as a
 This holds for a declared table that references rows to delete too, such as a table that references itself, although the role needs only its declared columns otherwise. A table whose rows to delete other rows reference needs `SELECT` on the referenced columns as well.
 With `--allow-delete`, a table that the role may not read stops the apply when the deletions would delete or change its rows ([The guards on deletions](#the-guards-on-deletions)).
 
+To defer the foreign keys of a cycle, an apply names each key with `SET CONSTRAINTS` in the schema of the table that defines it, which needs `USAGE` on that schema: for a key that a declared partition holds through its partitioned table, the schema of the partitioned table, which can differ from that of the partition ([Foreign keys and cycles](#foreign-keys-and-cycles)).
+An apply checks it before the first write, and stops without it.
+
 An apply with `--allow-delete` that has rows to delete opens a second connection to the database after its deletions, to the address that its own connection reached and with the same settings, to compare the schema of the tables that the deletions reach with what it is now ([The guards on deletions](#the-guards-on-deletions)).
 It needs a free connection slot for it, within `max_connections`, the connection limit of the role, and the pool of a connection pooler, and the connection must reach the same server and database.
 The second connection waits 10 seconds at most to connect, or `connect_timeout` when that is shorter, and 5 seconds at most for a lock on a system catalog, or `--lock-timeout` when that is shorter, whatever the settings of the session say.
@@ -162,6 +165,8 @@ With both in one schema, no apply can make the change, neither in one run nor in
 Change the referenced key with a statement of your own first, an `UPDATE` of the referenced row, which the cascade follows, and then apply, which finds the rows as declared.
 
 A table whose trigger rewrites a declared value, such as one that writes every label in lower case, makes every apply that writes such a value fail. Declare the value as the table stores it after the trigger, or leave the column out of the file, and give it a value in `on_insert` of `kortopi.toml` if new rows need one ([Declaration files](declaration.md#kortopitoml)): `on_insert` sets a column in new rows only and never compares it.
+A trigger that rewrites a declared key, such as one that writes every code in capitals, leaves the table without the declared key after the insert, so the row to insert is left, and the advice says to declare each row with its key as the table stores it.
+Once the table holds the key that the trigger writes, the insert itself fails on the match key ([A concurrent change](#a-concurrent-change)).
 
 An apply that writes nothing, because nothing differs or only deletions that it leaves out differ, compares nothing again.
 Ctrl-C during the comparison rolls the apply back, and an error of one of its queries, such as a `statement_timeout`, says that it came from the check before the commit, that the apply stops, and that nothing was changed:
@@ -301,7 +306,7 @@ In the database, an apply does the following and nothing else, in this order:
 3. It reads the catalogs, and checks each value of `on_insert` in a temporary table of its column alone, inside a savepoint that it rolls back, as a plan does.
 4. For each declared table, it creates a temporary table, loads the declared rows into it, and compares them with the table, as a plan does, and keeps the temporary table until the commit. When rows are to be deleted, it follows the foreign keys of the deletions with queries, and keeps the rows that they reach in one more temporary table ([The guards on deletions](#the-guards-on-deletions)).
 5. When a cycle of foreign keys needs it, it defers their checks with `SET CONSTRAINTS`.
-6. For each write, in one round trip: a statement in the pinned settings picks the rows into one more temporary table, and an insert with values of `on_insert` reads them into another, typed like their columns; `set_config` sets the settings of the session; the insert, the update, or the deletion takes the picked rows; and `set_config` pins the settings again. Before the first deletion, in the pinned settings, it follows the foreign keys of the deletions again. After the deletions, it reads the rows that the walk reached, and the counts of the rows that its transaction deleted and updated in `pg_stat_xact_user_tables`.
+6. For each write, in one round trip: a statement in the pinned settings picks the rows into one more temporary table, and an insert with values of `on_insert` reads them into another, typed like their columns; `set_config` sets the settings of the session; the insert, the update, or the deletion takes the picked rows; and `set_config` pins the settings again. Before the first deletion, in the pinned settings, it follows the foreign keys of the deletions again. After the deletions, it reads the rows that the walk reached, and the counts of the rows that its transaction deleted, updated, and inserted in `pg_stat_xact_user_tables`.
 7. In the pinned settings, it runs the queries of the comparison of each declared table of the run again.
 8. Before the first move of a sequence, in one round trip, `set_config` sets the settings of the session, `SET CONSTRAINTS ALL IMMEDIATE` runs the constraints that wait for the commit, and `set_config` pins the settings again. For each sequence to move, three statements, each in a savepoint of its own that it rolls back and releases, after `set_config` gives `lock_timeout` the bound of a statement on a sequence: one reads the column and the sequence; one reads them again and moves the sequence, with `nextval` or `setval`; and one reads them again after the move. The rollback gives `lock_timeout` its value again, and keeps what `nextval` and `setval` did. A sequence that the plan shows staying for want of a privilege is read once, for the advice ([Sequences](#sequences)).
 9. It sends the settings of the session and `COMMIT` in one message.
@@ -314,11 +319,14 @@ A move of a sequence lasts: PostgreSQL rolls back neither `nextval` nor `setval`
 The order of the tables comes from the foreign keys in the catalogs, so a new foreign key changes it on the next run.
 
 - A table that references itself needs nothing: PostgreSQL checks the key at the end of each statement.
+- A declared partition is ordered by the foreign keys of its tree: the keys that its partitioned tables define, at every depth, which PostgreSQL copies to each partition, and the keys of its own partitions. A declared partitioned table is ordered by the keys that its partitions define too. A key that references a partitioned table orders each of its declared partitions as the referenced table. A partition that holds a key equal to that of its partitioned table before it is attached keeps the name of that key for its copy, and the key of the partitioned table orders it; a key that differs stays a key of its own, beside the copy, and orders it too. Each key counts once for each pair of declared tables that it links, and the error of a cycle names each key once, by the table that defines it, with the declared tables whose rows it checks, as in `"rates_region_id_fkey" of app.rates (for the rows of app.rates_low)`.
+- A partitioned table that references itself links its declared partitions with each other, both ways, where a row of one can reference a row of another: when two of them have rows to write, the key is deferred if it is `DEFERRABLE`, and the apply stops before any write if it is not, as for any cycle. Declare the partitioned table as a whole, or make the key `DEFERRABLE`. Declared as a whole, the table references itself, and needs nothing.
+- A key keeps two partitions apart, and links them not, when it maps each column of the partition key to itself at the partitioned table where the trees of the two partitions part, and the partition key has the default operator class of its type and a deterministic collation: a row and the row that it references then have equal values in that key, which that class compares as the key does, so PostgreSQL routes them to the same partition. A table of each tenant whose key holds the tenant is such a table: its partitions are written in the order of their names, and nothing is deferred. The apply keeps the link where this is not certain: a partition key that is an expression, a column of it that the key does not map to itself, a collation of the partition key that differs from that of the column or that is not deterministic, an operator class that is not the default one, and an operator family of the partition key that lacks the equality of the key. Another class can place equal values in two partitions: `text_pattern_ops` compares bytes, while `=` of the key compares by the collation, which can hold `'A'` and `'a'` equal.
 - When two or more tables reference each other in a cycle, and two or more of them have rows to write, kortopi defers the cycle's foreign keys that are `DEFERRABLE` until the commit. A cycle with no deferrable key is then an error before any write, which names the tables and the keys and says to declare one of them `DEFERRABLE`.
-- `SET CONSTRAINTS`, which defers the keys, names a constraint by its schema and name. When another table in that schema has a constraint of the same name that is not deferrable, the apply stops and asks you to rename one of them. A constraint `NOT ENFORCED` that is not deferrable counts too: `SET CONSTRAINTS` refuses it as well.
+- `SET CONSTRAINTS`, which defers the keys, names a constraint by its schema and name. When another table in that schema has a constraint of the same name that is not deferrable, the apply stops and asks you to rename one of them. A constraint `NOT ENFORCED` that is not deferrable counts too: `SET CONSTRAINTS` refuses it as well. A key that a declared partition holds through its partitioned table is deferred by the name and the schema of the partitioned table that defines it: PostgreSQL defers with it the copies that it made of it for the partitions on either side, also in another schema, so a constraint of the same name in the schema of the partition is no obstacle.
 - A foreign key `NOT ENFORCED`, which PostgreSQL 18 allows, has no triggers: PostgreSQL neither checks it nor runs its action. So it does not order the tables, it is never deferred, also when it is `DEFERRABLE`, and it closes no cycle. Two tables that reference each other, through a key that PostgreSQL enforces one way and a key `NOT ENFORCED` the other way, are written in the order of the first key, and need nothing.
 - When another session makes such a key enforced while an apply runs, a change that has not committed when the apply reads the referencing table waits for the apply, and then checks the rows that the apply committed. A change that commits between the snapshot of the apply and that read leaves the catalogs of the snapshot showing the key `NOT ENFORCED`, while PostgreSQL checks it on the writes: so does a change that holds its lock when the apply begins, since the apply waits for it at that read. A write that the key then refuses stops the apply with an error that names the change ([A key made enforced during the apply](#a-key-made-enforced-during-the-apply)), and nothing is changed. The next apply orders the tables by the key, or refuses the cycle. Make such changes before an apply, not while it runs ([In a deployment](#in-a-deployment)).
-- With `--schema`, a table outside the run does not change the order. If a row breaks a foreign key to such a table, the error of PostgreSQL names the table and the constraint.
+- With `--schema`, a table outside the run does not change the order of its own, but a partitioned table outside the run whose key a declared partition of the run holds orders the partition through that key, which is deferred in the schema of the partitioned table. If a row breaks a foreign key to a table outside the run, the error of PostgreSQL names the table and the constraint.
 
 ## The guards on deletions
 
@@ -357,9 +365,10 @@ It then compares the schema that decides what the deletions do, as its snapshot 
 A foreign key, a trigger, a rule, or a partition that another session added, dropped, or changed after the apply began, a partition that it began to detach with `DETACH PARTITION ... CONCURRENTLY`, which the checks of foreign keys leave out at once, or the triggers of a foreign key that it enabled or disabled, stops the apply, with an error that names it ([The schema changed while the apply ran](#the-schema-changed-while-the-apply-ran)).
 From then on, no check of a foreign key and no write of the apply is left, so a schema change that commits after the comparison cannot act on what the deletions did.
 Apply schema changes before kortopi, not while an apply runs ([In a deployment](#in-a-deployment)).
-It then checks that every row that the plan counted is gone or changed, and, by the counts of the rows that its transaction deleted and updated, that every table lost the rows that the plan counted, that its rows were updated no fewer times than the plan counted rows that they change, and no more than the actions of the deletions can update, and that a table that the plan did not reach lost or changed none ([Rows that the deletions did not delete, or other rows that they deleted](#rows-that-the-deletions-did-not-delete-or-other-rows-that-they-deleted)).
-That finds a trigger or a rule that deletes rows of other tables or updates more rows than the plan allows ([Known limits](#known-limits)), but in the tables that `allow_unplanned_changes` names, which may change beyond the plan ([Tables that may change beyond the plan](#tables-that-may-change-beyond-the-plan)).
-The check before the commit then compares the declared tables, and finds a row that a trigger of a deletion adds to a declared table of mode `sync`, or a declared value that it changes ([The check before the commit](#the-check-before-the-commit)).
+It then checks that every row that the plan counted is gone or changed, and, by the counts of the rows that its transaction deleted, updated, and inserted, that every table lost the rows that the plan counted, that its rows were updated no fewer times than the plan counted rows that they change, and no more than the actions of the deletions can update, and that a table that the plan did not reach lost or changed none ([Rows that the deletions did not delete, or other rows that they deleted](#rows-that-the-deletions-did-not-delete-or-other-rows-that-they-deleted)).
+A table whose rows the deletions delete or change, with the whole tree of partitions that holds it, must have gained no insertion but one for each row that `SET NULL` or `SET DEFAULT` moves to another partition, and no such tree, nor a table that `allow_unplanned_changes` names, may have fewer counts than at the first deletion, as a `TRUNCATE` in the transaction leaves it ([Rows that a trigger inserts where the deletions reach](#rows-that-a-trigger-inserts-where-the-deletions-reach)).
+That finds a trigger or a rule that deletes rows of other tables, updates more rows than the plan allows, or inserts rows into a table that the deletions reach, as a row that puts back one that the plan shows as deleted does ([Known limits](#known-limits)), but in the tables that `allow_unplanned_changes` names, which may change beyond the plan ([Tables that may change beyond the plan](#tables-that-may-change-beyond-the-plan)).
+The check before the commit then compares the declared tables, and finds a declared value that a trigger of a deletion changes, or a row that it adds to a declared table of mode `sync` that the deletions do not reach ([The check before the commit](#the-check-before-the-commit)).
 A plan stops on a rule of a declared table that the apply would fire ([Declaration files](declaration.md#a-table-with-a-rule)), but a cascade also fires the rules of the tables that it reaches, those of tables that the declaration does not hold among them.
 
 ### An example
@@ -436,7 +445,7 @@ Applied: 0 inserted, 0 updated, 1 deleted.
 
 ### Tables that may change beyond the plan
 
-A trigger, a rule, or a constraint trigger deferred to the commit can delete or change rows of other tables when a row is deleted, and a plan cannot follow it.
+A trigger, a rule, or a constraint trigger deferred to the commit can delete, change, or insert rows of other tables when a row is deleted, and a plan cannot follow it.
 The check after the deletions then stops the apply, also when the trigger does what the team wants.
 `allow_unplanned_changes` in `kortopi.toml` names the tables where that is allowed ([Declaration files](declaration.md#tables-that-may-change-beyond-the-plan)).
 
@@ -468,6 +477,7 @@ Without the setting, the same apply stops on `shop.category_labels`, and nothing
 The numbers are the counts that PostgreSQL keeps for the transaction, `pg_stat_xact_user_tables`: deletions, insertions, and updates, not rows that a table lost or gained.
 They hold what a block of a trigger attempted and then rolled back, as a block with `EXCEPTION` does when a deletion in it fails, and they count a row that moves to another partition as a deletion and an insertion.
 So the lines and the errors give them as counts of the database, and a line can count deletions that left every row in place.
+One line gives a number that no count of the database holds: a named materialized view that a `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` refreshed after the first deletion, and left with at least as many rows as the database had counted insertions there at the first deletion, gets the insertions of that refresh less those, while the database counts every insertion of the refresh ([Known limits](#known-limits)).
 
 For a table of the setting, a partitioned table with its partitions, or a materialized view that a trigger refreshes:
 
@@ -476,6 +486,7 @@ For a table of the setting, a partitioned table with its partitions, or a materi
 - The deletions beyond the plan that the database counts there count against `--max-delete`, with the rows that the plan counted. The plan cannot know them, so the apply checks the limit again after the deletions, and stops before its commit when they pass it ([More deletions than the limit](#more-deletions-than-the-limit)). Since the count can exceed the rows that are gone, this check errs on the side of stopping. Updates do not count: the database counts updates, not the rows that they change, and one row can be updated more than once.
 - After the commit, a line for each such table where the counts show something beyond the plan gives them: the deletions beyond the plan, the insertions, and the updates. In a table where `SET NULL` or `SET DEFAULT` of the deletions update rows too, the line counts the updates only when they are more than those actions can make, and names that most: `Unplanned changes in t.events, by the counts of the database: 7 updates, at most 5 of them by foreign keys.` A table without anything beyond the plan gets no line.
 - A table in which `SET NULL` or `SET DEFAULT` of the deletions sets a column of a partition key is held to the plan all the same: PostgreSQL counts a row that the action moves to another partition as a deletion and an insertion, which the counts cannot tell from a row that a trigger deletes and another that it inserts. The error says so.
+- The counts of a named table must not go back, as a `TRUNCATE` sets them back, and those of a named materialized view as a `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` does: the apply could not report them then ([Rows that a trigger inserts where the deletions reach](#rows-that-a-trigger-inserts-where-the-deletions-reach)). Nor may a trigger drop a named table, or a partition of one, that the transaction wrote before the first deletion: its counts are gone then, and the apply stops. One that the transaction had not written before passes, as a `TRUNCATE` of it does. A view needs a name only for a refresh with `CONCURRENTLY`, whose deletions and insertions the database counts.
 
 What naming a table gives up: the apply can no longer tell a counted row that a trigger kept from the other work of the trigger.
 The check finds a counted row by its identity, so a row that a trigger `BEFORE DELETE` updates and keeps, by returning `NULL`, no longer counts as there, and only the count of the deletions shows that it stayed.
@@ -486,7 +497,7 @@ For a named table, the block of the plan and its lines say what the foreign keys
 
 What stays as strict as it is:
 
-- Every table that the setting does not name stops the apply as before, with the checks after the deletions and what [Known limits](#known-limits) says that they do not see. Where naming the table would let the apply pass, the error says how to name it; it gives no such advice when the counts fall below the plan, or in a table whose rows the deletions can move between partitions, and for a table whose name holds a dot, which the setting cannot name, it says so instead.
+- Every table that the setting does not name stops the apply as before, with the checks after the deletions and what [Known limits](#known-limits) says that they do not see. Where naming the table would let the apply pass, the error says how to name it; it gives no such advice when the counts fall below the plan, or in a table whose rows the deletions can move between partitions. For insertions into a declared table or partition of mode `sync`, it advises the setting only for rows that do not stay, and for a table whose name holds a dot, which the setting cannot name, it says so instead.
 - The comparison of the schema after the deletions stops the apply on a foreign key, a trigger, a rule, or a partition that another session changed while it ran ([The schema changed while the apply ran](#the-schema-changed-while-the-apply-ran)).
 - The counts of the writes of the apply: a trigger that deletes a row that a later deletion of the apply picks stops the apply ([A deletion that finds other rows to delete than the plan shows](#a-deletion-that-finds-other-rows-to-delete-than-the-plan-shows)).
 - The check before the commit compares every declared table, a declared table of the setting among them, so such a table must still end as declared ([The check before the commit](#the-check-before-the-commit)).
@@ -704,7 +715,8 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 - To count what the deletions do to a table, the role needs `SELECT` on the whole table, not only on the columns of the foreign key.
 - The plan and the apply read every table that the deletions reach, to the end of every cascade, on the database that serves the application. A foreign key without an index on its referencing columns costs a scan of the referencing table at each level where the walk follows it, and PostgreSQL's own deletion scans such a table once for each deleted row: index the referencing columns of the foreign keys of the tables that lose rows. The walk runs its queries at each level, so a chain of rows of a table that references itself costs one level for each row of the chain, also where the plan sums the levels up in one line.
 - A plan keeps its temporary tables and the locks on the declared tables until it ends, as an apply does. A declaration of very many tables can need a higher `max_locks_per_transaction` on the server.
-- Triggers, and the rules of the tables that the deletions reach, act out of sight of the plan. A row that a trigger or a rule inserts during the deletions is not counted, but in a table where a change of the deletions can move a row to another partition: there each insertion must match a row that moves, so such an insertion stops the apply. The apply checks the updates of every table against what the actions of the deletions can update: at least once for each row that the plan shows as changed, and at most once for each row and foreign key whose action can reach it, also of a row that a cascade deletes too, which PostgreSQL may update first. A row that `SET NULL` or `SET DEFAULT` moves to another partition, when the action sets a column of the partition key, counts as one such update; PostgreSQL deletes and inserts it, and each further deletion must come with an insertion. An update by a trigger or a rule beyond that stops the apply. PostgreSQL never updates a row to delete that the same statement deletes, or that an earlier statement of the apply deleted, so such a row leaves no room. Updates within the bounds that a trigger or a rule makes are not seen: there is room only where a row that an action would change is also deleted, by a cascade or by the plan in a later statement, with PostgreSQL's order deciding whether the action runs first, and where two keys set a column in common. The values that an update writes are not seen either. A trigger that empties a table that the deletions do not reach with `TRUNCATE` is not seen either, since PostgreSQL does not count those rows as deleted. The constraint triggers deferred to the commit run before the check, and what they delete or change is counted with the rest. In the declared tables, the check before the commit sees what the counts cannot: the values that an update writes, and, in a table of mode `sync`, the rows that a trigger inserts, by the number of the rows to delete.
+- Triggers, and the rules of the tables that the deletions reach, act out of sight of the plan. A row that a trigger or a rule inserts during the deletions into a table that they do not reach, outside the trees of partitions of the tables that they reach, such as a log of the deletions, is not counted. In a table whose rows they delete or change, the apply stops on every insertion but one for each row that `SET NULL` or `SET DEFAULT` moves to another partition. It cannot tell a row that puts back one that the plan shows as deleted from another row, such as a row of history, and the counts hold an insertion that a block of a trigger rolled back, so each of these stops it ([Rows that a trigger inserts where the deletions reach](#rows-that-a-trigger-inserts-where-the-deletions-reach)). Where a row can move to another partition, an insertion is told from a move by their numbers alone, so a trigger that deletes a row there and inserts another passes where the bounds of the updates, below, leave room. The apply checks the updates of every table against what the actions of the deletions can update: at least once for each row that the plan shows as changed, and at most once for each row and foreign key whose action can reach it, also of a row that a cascade deletes too, which PostgreSQL may update first. A row that `SET NULL` or `SET DEFAULT` moves to another partition, when the action sets a column of the partition key, counts as one such update; PostgreSQL deletes and inserts it, and each further deletion must come with an insertion. An update by a trigger or a rule beyond that stops the apply. PostgreSQL never updates a row to delete that the same statement deletes, or that an earlier statement of the apply deleted, so such a row leaves no room. Updates within the bounds that a trigger or a rule makes are not seen: there is room only where a row that an action would change is also deleted, by a cascade or by the plan in a later statement, with PostgreSQL's order deciding whether the action runs first, and where two keys set a column in common. The values that an update writes are not seen either. A `TRUNCATE` in the transaction sets the counts of a table back. In a table that the deletions reach, or that `allow_unplanned_changes` names, one that sets them below those of the first deletion stops the apply, but one after which they come out at or above them, within the plan, is not seen, as when a trigger empties the table and then inserts and deletes there as many rows as the plan counts; a `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` of a named view is the same, and the line after the commit then gives the insertions of the refresh less those that the database had counted there at the first deletion, which is no count of the database. In any other table, a `TRUNCATE` is not seen, and the counts are taken from zero after it. A table that inherits from a table that the deletions reach, without being a partition of it, is a table of its own, which they do not reach, since kortopi reads each table with `ONLY` ([Declaration files](declaration.md)): a trigger that puts a deleted row into it passes, and a query of the table that it inherits from without `ONLY` returns the row. The constraint triggers deferred to the commit run before the check, and what they delete, change, or insert is counted with the rest. In the declared tables, the check before the commit sees what the counts cannot: the values that an update writes, and, in a table of mode `sync`, the rows that a trigger inserts, by the number of the rows to delete.
+- The comparison of the schema after the deletions tells a table that the apply dropped from a change of another session only for the tables of the walk. A trigger of the apply that drops or detaches a partition of such a table stops the apply with the error of a schema change that names another session ([The schema changed while the apply ran](#the-schema-changed-while-the-apply-ran)). A partition outside the comparison, such as another partition of the tree of a declared partition, that the transaction had not written before the first deletion leaves no counts to miss: a trigger that drops it drops its rows without a word. So does a trigger that drops a table of `allow_unplanned_changes` that the transaction had not written then.
 - A table of `allow_unplanned_changes` lets every trigger, rule, and deferred constraint trigger delete, update, and insert its rows beyond the plan, not only the one that the team had in mind ([Tables that may change beyond the plan](#tables-that-may-change-beyond-the-plan)). A plan names the table, not the rows: the numbers come after the commit, and they are counts of the database, which hold what a block of a trigger rolled back and both halves of a move between partitions. For such a table, the apply cannot tell a counted row that a trigger kept with an update from other work of the trigger, so the line `Through foreign keys, ...` and the plan can say more than happened there. Updates beyond the plan count against no limit, since the database counts updates and not rows. A partition is covered only through the partitioned table at the top of its tree, which covers every partition of the tree, a table whose name holds a dot cannot be named, and a table whose rows `SET NULL` or `SET DEFAULT` of the deletions can move between partitions is held to the plan all the same.
 - The check before the commit compares what the declaration of the run holds, and nothing else: not a column that the declaration does not name, a value of `on_insert`, a table that it does not declare, a declared table outside the schemas of a run with `--schema`, a value of a table of mode `insert` beyond its key, or a stored row that it does not hold, but the rows to delete of a table of mode `sync`, which it counts, and, without `--allow-delete`, checks by the counts of the transaction. In an apply without deletions, a constraint trigger deferred to the commit fires after the check, so what it changes is not compared either; an apply that deletes runs such triggers before the check after its deletions, and the comparison sees what they did.
 - Without `--allow-delete`, a partitioned table of mode `sync` whose rows to delete the apply leaves in place is checked by the number of those rows alone: a trigger that deletes such a row and adds another passes. PostgreSQL counts a row that moves between the partitions of the table as a deletion and an insertion, so its counts cannot tell the two apart, and a row that a cascade moves within the table must not stop the apply. A declared partition has counts of its own, and is checked by them.
@@ -809,25 +821,113 @@ kortopi: an apply needs DELETE on table app.t, and the role "deployer" lacks it:
 kortopi: insert into table app.child: insert or update on table "child" violates foreign key constraint "child_parent_fkey" (detail: Key (parent)=(9) is not present in table "parent".) (constraint: child_parent_fkey): a row refers to a row that does not exist: declare the referenced row too, or correct the reference
 ```
 
+When the referenced table is declared, matched by another key, and the declaration does not hold the columns that the foreign key references, such as an ID that the database generates, the error says that a declared reference can hold the value of another database ([kortopi export](export.md#a-natural-key-in-place-of-a-generated-id)):
+
+```text
+kortopi: insert into table app.rate: insert or update on table "rate" violates foreign key constraint "rate_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-5b1e-4f1a-9a57-3c1f0e2d7a10) is not present in table "room_type".) (constraint: rate_room_type_id_fkey): a row refers to a row that does not exist: table app.room_type, which foreign key "rate_room_type_id_fkey" references, is declared, but not its column "id", which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: declare the referenced row too, if it is missing, declare column "id" for table app.room_type, with the values that the references hold, make the key reference the match key of table app.room_type, which the declaration holds, or correct the reference
+```
+
+A foreign key `MATCH FULL` also refuses a row that holds NULL in some of its columns and not in all of them, and its error names that too:
+
+```text
+kortopi: insert into table app.city: insert or update on table "city" violates foreign key constraint "city_country_region_code_fkey" (detail: MATCH FULL does not allow mixing of null and nonnull key values.) (constraint: city_country_region_code_fkey): a row refers to a row that does not exist, or holds NULL in some of the columns of foreign key "city_country_region_code_fkey" but not in all of them, which MATCH FULL does not allow: declare the referenced row too, correct the reference, or give the row a value in every column of the key, or NULL in each
+```
+
 ### A row to delete that is still referenced
 
 ```text
-kortopi: delete from table app.parent: update or delete on table "parent" violates foreign key constraint "child_parent_fkey" on table "child" (detail: Key (id)=(1) is still referenced from table "child".) (constraint: child_parent_fkey): the row is still referenced by other rows: change or remove those rows first, or keep the row in the declaration
+kortopi: delete from table app.method: update or delete on table "method" violates foreign key constraint "reservation_method_id_fkey" on table "reservation" (detail: Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is still referenced from table "reservation".) (constraint: reservation_method_id_fkey): the row is still referenced by other rows: it is code=qr_test, the row to delete of table app.method, or a row that the deletion deletes with it, through ON DELETE CASCADE or a trigger: change or remove the rows that reference it first, or keep code=qr_test in the declaration
 ```
 
 The plan shows such references after the counts of the table, before the apply runs.
+PostgreSQL names the row by the columns that the foreign key references, such as a generated ID, and the plan names it by the match key, so the error names the rows to delete of the table as the plan does: the row, or, for a table with several rows to delete, each of the first five and the number of the others.
+The row that is still referenced can also be one that the deletion deletes in turn, through `ON DELETE CASCADE`, or that a trigger of the deletion deletes.
+
+A foreign key `ON DELETE SET DEFAULT` sets the columns of the rows that reference a row to delete to their defaults, and the key refuses a default that refers to a row that does not exist. The apply reads the action of the key after the failure, and the error says so; when it cannot read it, the error names both causes, a row that is still referenced and a default of `ON DELETE SET DEFAULT` that refers to a row that does not exist:
+
+```text
+kortopi: delete from table app.fdp: insert or update on table "fdc" violates foreign key constraint "fdc_p_fkey" (detail: Key (p)=(99) is not present in table "fdp".) (constraint: fdc_p_fkey): the deletion set the columns of foreign key "fdc_p_fkey" in rows of table app.fdc that reference a row that it deletes to their defaults, through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
+```
 
 ### A value of another unique key
 
 ```text
-kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete, and an apply inserts before it deletes: delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete, then declare the new row), change the declared value, or match the rows by that key
+kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row or a row that another transaction wrote after the apply read the table: change the declared value, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it
+```
+
+An apply inserts the rows of a table before it updates them, and deletes last, so the row that holds the value can be one that a later statement of the apply would change.
+The advice names such a row only when the plan has one: a row that the apply updates later when it has rows to update, since any update can change a value of the key, also through a generated column, a trigger, or `ON UPDATE CASCADE`, one that it deletes later when it has rows to delete, and a stored row that the declaration lacks when it counted one, or could not count them.
+A row that another transaction wrote after the apply read the table is always a cause, and running the apply again its way out.
+The advice offers to match the rows by the key only for a key that can match rows ([Declaration files](declaration.md#a-key-that-cannot-match-rows)) whose columns the declaration names and are `NOT NULL`, and, for an update, to create the key again as `DEFERRABLE` only for a key that can match rows and that no foreign key references: a partial index or an index of an expression cannot be a constraint.
+These are the ways out that the kind of the key and the mode allow; whether one fits the rows at hand is for you to judge.
+A value of the key that the declaration does not give comes from `on_insert`, which gives every row to insert the same value, from a generated column, which PostgreSQL computes from the declared values, from an identity column `GENERATED ALWAYS`, which a row cannot give a value, so that its sequence is the way out, or from the default of the column, which gives every row the same value when it is a constant, or a value that a stored row holds when it takes it from a sequence that is behind the values of the table, and the advice names it:
+
+```text
+kortopi: insert into table app.ou: duplicate key value violates unique constraint "ou_slug_key" (detail: Key (slug)=(x) already exists.) (constraint: ou_slug_key): another row already holds the value of a unique key other than the match key: the row may be another declared row, another row to insert, which gets the same value of on_insert of [tables."app.ou"] in data/kortopi.toml for column "slug", or a row that another transaction wrote after the apply read the table: declare column "slug" with a value of its own in each row, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it
+```
+
+The advice depends on the mode of the table: only mode `sync` deletes, and only with `--allow-delete`, so in modes `upsert` and `insert` the other row stays, and is changed or deleted by an earlier apply or by a statement of your own:
+
+```text
+kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be a stored row that the declaration lacks, which mode upsert leaves in place, another declared row, or a row that another transaction wrote after the apply read the table: change the declared value, change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own), and then declare the new row, or run the apply again, if another transaction wrote it
+```
+
+Two rows that swap the values of a unique key in an update fail too, as `id` 1 and 2 swap the codes `a` and `b` here:
+
+```text
+kortopi: update table app.plan: duplicate key value violates unique constraint "plan_code_key" (detail: Key (code)=(b) already exists.) (constraint: plan_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or a row that another transaction wrote after the apply read the table: give each declared row a value of its own, change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds, create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), or run the apply again, if another transaction wrote it
+```
+
+PostgreSQL checks a unique key that is not `DEFERRABLE` as it writes each row, and one that is `DEFERRABLE` at the end of the statement, which an apply writes in one statement for each table.
+After the failure, the apply reads whether the key is `DEFERRABLE`, and whether a foreign key references it, which keeps it from being `DEFERRABLE`.
+Such a read after a failure takes no lock on a table, so a lock that another session holds on the table does not hold it up; a lock on a system catalog can, for 2 seconds at most, and an interrupt ends it at once.
+What it cannot read, the advice names as not known, and an interrupt that comes after the failure leaves the error of the write as the error of the apply.
+Create the key again as `DEFERRABLE`, as `ALTER CONSTRAINT` cannot change a unique key, when no foreign key references it, or swap the values in two applies: the first gives one of the rows a value that no row holds, as `b_old`, and the second declares the values that you want.
+A key that is `DEFERRABLE` cannot match rows ([Declaration files](declaration.md#a-key-that-cannot-match-rows)), so the advice of an update does not offer to match the rows by it.
+For a key that is `DEFERRABLE` already, a swap is no cause, and the advice names the other causes alone:
+
+```text
+kortopi: update table app.dkey: duplicate key value violates unique constraint "dkey_code_key" (detail: Key (code)=(c) already exists.) (constraint: dkey_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a stored row that the declaration lacks, which mode upsert leaves in place, or a row that another transaction wrote after the apply read the table: give each declared row a value of its own, change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own), or run the apply again, if another transaction wrote it
+```
+
+An exclusion constraint is checked in the same way, and its error says so:
+
+```text
+kortopi: update table app.slot: conflicting key value violates exclusion constraint "slot_during_excl" (detail: Key (during)=([5,10)) conflicts with existing key (during)=([5,10)).) (constraint: slot_during_excl): another row already holds values that conflict with the row under the exclusion constraint: the row may be another declared row whose values conflict with it, a declared row whose values the update changes too, as when declared rows swap their values or pass them on, which fails because the constraint is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or a row that another transaction wrote after the apply read the table: give the declared rows values that do not conflict, change rows that swap or pass on their values in two applies, the first of which gives them values that conflict with no row, create the constraint again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, change or delete that row in an earlier apply (declare its new values, or remove it from the declaration and apply with --allow-delete), or run the apply again, if another transaction wrote it
+```
+
+A deletion writes no value of its own, but `ON DELETE SET NULL` or `SET DEFAULT` of a foreign key, or a trigger of the deletion, can write one:
+
+```text
+kortopi: delete from table app.sdp: duplicate key value violates unique constraint "sdc_p_key" (detail: Key (p)=(0) already exists.) (constraint: sdc_p_key): the deletion wrote a value of a unique key that another row holds: ON DELETE SET NULL or SET DEFAULT of a foreign key set a column of the key in a row that references a row to delete, or a trigger of the deletion wrote the row: change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration
+```
+
+NULL that a statement writes into a column of another table, or that a deletion writes, comes from an action of a foreign key, `SET NULL`, or `SET DEFAULT` with a default that is NULL or missing, or from a trigger, and the advice says so, and names neither the declaration of the column nor its default:
+
+```text
+kortopi: delete from table app.snp: null value in column "p" of relation "snc" violates not-null constraint (detail: Failing row contains (1, null).): the deletion wrote NULL into column "p" of table app.snc, which does not allow it, through an action of a foreign key that references a row to delete, ON DELETE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
+```
+
+An update of the values of a row that rows of another table reference, which a foreign key without `ON UPDATE CASCADE` refuses, names that table, also when it is partitioned:
+
+```text
+kortopi: update table app.rp: update or delete on table "rp" violates foreign key constraint "rpc_code_fkey" on table "rpc" (detail: Key (code)=(a) is still referenced from table "rpc".) (constraint: rpc_code_fkey): the update changes the values of a row that rows of table app.rpc still reference through foreign key "rpc_code_fkey": change or remove those rows first, or declare the row with the values that they reference
 ```
 
 ### A `CHECK` constraint
 
 ```text
-kortopi: insert into table app.b: new row for relation "b" violates check constraint "b_n_check" (detail: Failing row contains (2, -5).) (constraint: b_n_check): a declared value breaks a CHECK constraint of the table: change the value
+kortopi: insert into table app.b: new row for relation "b" violates check constraint "b_n_check" (detail: Failing row contains (2, -5).) (constraint: b_n_check): a row to insert breaks a CHECK constraint of the table with a declared value, the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it
 ```
+
+When the settings of the table give columns values in `on_insert`, a row to insert holds those values too, and the error of an insert names them:
+
+```text
+kortopi: insert into table facility.items: new row for relation "items" violates check constraint "items_weight_check" (detail: Failing row contains (heavy, 11).) (constraint: items_weight_check): a row to insert breaks a CHECK constraint of the table with a declared value, a value of on_insert of [tables."facility.items"] in data/kortopi.toml, the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it
+```
+
+The detail of PostgreSQL shows the row, and the definition of the constraint names the columns that it checks.
+The error of an update names a declared value and a trigger, and that of another statement, such as a deletion through `ON DELETE SET DEFAULT`, says that a row that the apply writes breaks the constraint.
 
 ### A column that the rows to insert would lack
 
@@ -839,13 +939,33 @@ kortopi: nothing was changed
 An apply reports this mistake before it prints its plan, and `kortopi plan` reports it too.
 Declare the column, give it a value with `on_insert` ([Declaration files](declaration.md#kortopitoml)), or give it a default in the schema.
 
+### A column of a domain that does not allow NULL
+
+```text
+kortopi: insert into table facility.rooms: domain facility.note_text does not allow null values: column "note" of table facility.rooms has this domain, and a row that the insert writes holds NULL in it, or a trigger wrote NULL into a column of this domain in another table: declare the column with a value in every row, give it a value in on_insert of [tables."facility.rooms"] in data/kortopi.toml, or give it a default in the schema, or change the trigger
+kortopi: nothing was changed
+```
+
+A plan checks the columns that are `NOT NULL` themselves, not a domain that is `NOT NULL`, so the insert of the apply fails on such a column.
+PostgreSQL names the domain and not the column, nor its table, so kortopi names the columns of the table that have the domain, or, when none has it, a column of a domain over it, and, as a cause too, an action of a foreign key, as `ON UPDATE SET NULL`, or a trigger that wrote NULL into a column of the domain in another table: the latter first when no column of the table has the domain.
+An update writes the declared values alone, so for a column of the table its error says to declare a value of the column in every row.
+
 ### A cycle without a deferrable foreign key
 
 ```text
-kortopi: tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE
+kortopi: tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE
 ```
 
+The apply does not look at the rows to see whether they need each other in turn: rows that some order could write are refused too.
 The keys of the error are keys that PostgreSQL enforces: a foreign key `NOT ENFORCED` closes no cycle ([Foreign keys and cycles](#foreign-keys-and-cycles)).
+A key that a declared partition holds through its partitioned table is named once, by the partitioned table, which defines it, with the partitions whose rows it checks. PostgreSQL refuses `ALTER TABLE ... ALTER CONSTRAINT` on the copy of the key that the partition holds, and on the partitioned table it makes the key `DEFERRABLE` for every partition:
+
+```text
+kortopi: tables app.rates_low and app.regions reference each other through foreign keys that are not deferrable, "rates_region_id_fkey" of app.rates (for the rows of app.rates_low) and "regions_rate_id_fkey" of app.regions, and tables app.rates_low and app.regions have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE
+kortopi: tables app.nodes_1 and app.nodes_2 reference each other through a foreign key that is not deferrable, "nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_1 and app.nodes_2), and tables app.nodes_1 and app.nodes_2 have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare this foreign key DEFERRABLE
+```
+
+The second is a partitioned table that references itself, by a key that does not keep its partitions apart.
 
 ### A deferred foreign key that fails at the commit
 
@@ -867,6 +987,15 @@ kortopi: nothing was changed
 kortopi: foreign key "link" of table app.x cannot be deferred: table app.other has a constraint of the same name in schema "app" that is not DEFERRABLE, and SET CONSTRAINTS names a constraint by its schema and name only: rename one of the two constraints
 ```
 
+A key that a declared partition holds through its partitioned table is named, and looked for, in the schema of the partitioned table: `foreign key "rates_region_id_fkey" of table app.rates (for the rows of app.rates_low) cannot be deferred: ...`.
+
+`SET CONSTRAINTS` needs `USAGE` on that schema, which the apply checks before the first write:
+
+```text
+kortopi: foreign key "rates_region_id_fkey" of table hidden.rates (for the rows of app.rates_low) cannot be deferred: SET CONSTRAINTS names it in schema "hidden", of the table that defines it, and the role "deployer" may not use that schema: grant the role USAGE on schema "hidden"
+kortopi: nothing was changed
+```
+
 ### A key made enforced during the apply
 
 ```text
@@ -883,6 +1012,29 @@ When another session also rewrote the table that the key references, the error n
 ```text
 kortopi: update table app.t: could not serialize access due to concurrent update: another transaction changed the rows while the apply ran, so nothing was written: run the apply again
 ```
+
+A deadlock says so, and the lines of its detail stay on one line:
+
+```text
+kortopi: update table m.status: deadlock detected (detail: Process 6365 waits for ShareLock on transaction 1394; blocked by process 6364. Process 6364 waits for ShareLock on transaction 1395; blocked by process 6365.) (hint: See server log for query details.): the apply and another transaction waited for each other's locks, directly or through other transactions, a deadlock, which PostgreSQL broke by ending the apply, so nothing was written: run the apply again
+```
+
+A row to insert whose key the table holds when the insert runs fails on the match key:
+
+```text
+kortopi: insert into table s.ucode: duplicate key value violates unique constraint "ucode_pkey" (detail: Key (code)=(ABC) already exists.) (constraint: ucode_pkey): another transaction inserted a row with the key of a row to insert after the apply read table s.ucode, or a trigger of the insert changed the key of a row to insert to the key of a row that the table holds, so nothing was written: run the apply again, and if it fails again, check the triggers of table s.ucode
+```
+
+The apply inserts the declared rows whose keys the table lacked in its snapshot, so the row with the key came after the snapshot, or a trigger gave it the key.
+After the failure, the apply reads whether the table, or a partition of it, has a trigger of the insert. Without one, the error names another transaction alone:
+
+```text
+kortopi: insert into table app.t: duplicate key value violates unique constraint "t_pkey" (detail: Key (id)=(2) already exists.) (constraint: t_pkey): another transaction inserted a row with the key of a row to insert after the apply read table app.t, so nothing was written: run the apply again
+```
+
+A row of another transaction is in the snapshot of the next apply, which then finds nothing to insert.
+A trigger comes back every time: above, a trigger `BEFORE INSERT` writes the code `abc` in capitals, so the insert of the declared `abc` meets the stored `ABC`.
+Declare the key as the table stores it, `ABC`.
 
 ### A difference that is left after the writes
 
@@ -1002,6 +1154,16 @@ The apply compares these objects by their names, so one that another session ren
 A deferrable unique key, primary key, or exclusion constraint is named as a constraint, by its own name, not by the triggers that check it.
 Run the apply again once the schema change has committed: the next apply plans with the new schema.
 
+A table of the walk, one with rows to delete or the referencing table of a foreign key that the walk met, that a trigger of the apply drops is gone from the transaction of the apply.
+The snapshot of the apply keeps a table that another session drops, so the comparison names such a table as one that the apply itself dropped, before any other change:
+
+```text
+kortopi: table app.orders, whose schema decides what the deletions do, is gone from the transaction of the apply: a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so nothing was written: find the trigger, the rule, or the constraint trigger that drops table app.orders, on that table or on another, and change it
+kortopi: nothing was changed
+```
+
+Only the tables of the walk are told apart so. A partition of such a table, which the comparison finds through its partitioned table, is not: a trigger that drops or detaches it stops the apply with an error that names another session, such as `it attached or created partition app.orders_hi of table app.orders` ([Known limits](#known-limits)).
+
 A partition that `DETACH PARTITION ... CONCURRENTLY` began to detach stops the apply as well, since the checks of foreign keys leave it out at once, and a deletion that its rows should make fail succeeds:
 
 ```text
@@ -1060,6 +1222,64 @@ A cause that another transaction made goes away when the apply runs again; a tri
 A foreign key, a partition, or disabled triggers of a foreign key that another session added after the apply began stop the apply before these checks ([The schema changed while the apply ran](#the-schema-changed-while-the-apply-ran)).
 A referencing row that another transaction inserted while the apply ran makes the deletion fail with the error of a concurrent change instead, and PostgreSQL itself stops a cascade whose query a rule turns into nothing, as `DO INSTEAD NOTHING` does.
 
+### Rows that a trigger inserts where the deletions reach
+
+```text
+kortopi: after its first deletion, the database counted 1 insertion in table app.orders for the transaction, and the plan counted 0: a trigger, a rule, or a constraint trigger deferred to the commit inserted rows into the table, which the deletions reach, or attempted to in a block that it rolled back, which the count holds too, so nothing was written: find the trigger, the rule, or the constraint trigger that inserts rows into table app.orders, on that table or on another, and change it, or, if it inserts rows into table app.orders on purpose, name the table in allow_unplanned_changes of data/kortopi.toml
+kortopi: nothing was changed
+```
+
+The deletion of the row `legacy` of `app.plans` cascaded into an order, and a trigger `AFTER DELETE` of `app.orders` inserted the order again, with `plan_code` set to NULL: the apply would have said that the order was deleted, and the table would have held as many rows as before.
+
+The tables that the deletions reach are those with rows to delete, and those whose rows the plan shows the foreign keys `ON DELETE CASCADE` deleting, or `SET NULL` and `SET DEFAULT` changing.
+They are taken by the partitioned table at the top of their tree, as the error names them: the whole tree counts, also the partitions of it that the deletions do not touch.
+So a trigger that writes a log of the deletions of a declared partition into another partition of its tree stops the apply, unless `allow_unplanned_changes` names the partitioned table at the top.
+In such a table, the database must count no insertion from the first deletion to the check, but one for each row that `SET NULL` or `SET DEFAULT` moves to another partition.
+The apply inserts and updates before it deletes, so its own inserts, and what the triggers of its inserts and updates insert then, are not counted.
+A constraint trigger deferred to the commit runs before the check, so its insertions count, also those of a constraint trigger of an insert or an update of the apply.
+The count holds an insertion that a block of a trigger attempted and rolled back, as a block with `EXCEPTION` does, so the apply stops then too, although no row came back.
+A table that the deletions do not reach, outside those trees, is not checked for insertions: a trigger that writes a log of the deletions into such a table needs nothing.
+
+What inserts the rows can sit on any table: on the table itself, on the table whose rows the plan deletes, as a trigger `AFTER DELETE` of it, or on a table that the deletions do not reach, whose own trigger another trigger fires, as a log does when its trigger writes into the table. A rule `DO ALSO INSERT` and a constraint trigger deferred to the commit insert in the same way.
+When the rows are inserted on purpose, name the table in `allow_unplanned_changes` ([Tables that may change beyond the plan](#tables-that-may-change-beyond-the-plan)): the apply then commits, and a line after the commit gives the insertions that the database counted there.
+The advice says so where the setting would let the apply pass.
+The insertions can go into a declared table or a declared partition of mode `sync`, or into a partition below one, which the apply tells by the counts of each partition. A row that stays there is one that the declaration lacks, and the check before the commit stops on it, named or not ([A difference that is left after the writes](#a-difference-that-is-left-after-the-writes)).
+So the advice says that naming the table helps only when no inserted row stays, as when a block of the trigger rolls the insertion back:
+
+```text
+..., and change it, or, if no row that it inserts into table app.plans stays, as when a block rolls the insertion back, name the table in allow_unplanned_changes of data/kortopi.toml: a row that stays in a declared table or partition of mode sync is one that the declaration lacks, which the comparison before the commit stops on, named or not
+```
+
+In a table whose rows `SET NULL` or `SET DEFAULT` of the deletions can move between partitions, the insertions are checked with the moves, and the error is the one of the moves, above.
+
+A `TRUNCATE` of a table in the transaction sets its counts back, so that they can no longer show what the transaction did there: a trigger that empties the orders, inserts them again, and lets another trigger put the deleted order back would leave fewer insertions than the inserts of the apply had, and the order would come back unseen.
+When a table that the deletions reach, with its whole tree, or a table of `allow_unplanned_changes`, whose counts the apply reports, has fewer deletions, updates, or insertions in its counts than at the first deletion, the apply stops:
+
+```text
+kortopi: after its first deletion, the database counted fewer deletions, updates, or insertions in table app.orders for the transaction than before it, which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: find the trigger, the rule, or the constraint trigger that empties table app.orders, on that table or on another, and change it
+kortopi: nothing was changed
+```
+
+A `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` sets the counts of a view back the same way, and stops the apply when the setting names the view and its counts come out below those of the first deletion.
+The deletions never reach a view, and the database counts only insertions for such a refresh, so the view needs no name for it; a refresh with `CONCURRENTLY` counts deletions and insertions, which the apply reads:
+
+```text
+kortopi: after its first deletion, the database counted fewer deletions, updates, or insertions in materialized view app.plan_list for the transaction than before it, which a REFRESH MATERIALIZED VIEW without CONCURRENTLY in the transaction does, so the apply cannot return what the transaction did there, as allow_unplanned_changes of data/kortopi.toml asks by naming the view, and nothing was written: take the view out of allow_unplanned_changes, which a refresh without CONCURRENTLY does not need, since the deletions do not reach a view and the database counts only insertions for such a refresh, or refresh the view with CONCURRENTLY, whose counts the apply reads
+kortopi: nothing was changed
+```
+
+A refresh with `CONCURRENTLY` needs a unique index of the view on its columns, without `WHERE`, and a view that a refresh has filled already.
+
+A relation of a tree that the deletions reach, or a table of `allow_unplanned_changes` or one of its partitions, that the transaction wrote before the first deletion and that a trigger drops has no counts left, and the apply stops. A named table is found by its name at the first deletion, since the transaction no longer resolves it:
+
+```text
+kortopi: table app.log, whose counts the apply reads after the deletions, is gone from the transaction of the apply: a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so the apply cannot tell what the transaction did there, and nothing was written: find the trigger, the rule, or the constraint trigger that drops table app.log, on that table or on another, and change it
+kortopi: nothing was changed
+```
+
+In any other table, such as a log of the deletions, a trigger may empty the table, or drop it, after the transaction wrote it: the counts of such a table are taken from zero, and a dropped one is left out.
+A `TRUNCATE` or a refresh after which the counts come out at or above those of the first deletion is not seen ([Known limits](#known-limits)).
+
 ### `track_counts`
 
 ```text
@@ -1084,4 +1304,4 @@ An apply needs no counts when no table of mode `sync` has rows to delete, as wit
 kortopi: an apply needs session_replication_role = origin, but the session has "replica": the triggers of foreign keys do not fire then, and the apply could commit rows that break them: apply in a session that leaves session_replication_role at origin
 ```
 
-The reasons for this behavior are in [ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.md), [ADR-0018](../adr/ADR-0018-guard-deletions.md), [ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.md), [ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.md), [ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.md), [ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.md), and [ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.md). The later decisions about it are in [ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md), [ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.md), [ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.md), and [ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.md).
+The reasons for this behavior are in [ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.md), [ADR-0018](../adr/ADR-0018-guard-deletions.md), [ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.md), [ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.md), [ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.md), [ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.md), and [ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.md). The later decisions about it are in [ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md), [ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.md), [ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.md), [ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.md), [ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.md), and [ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.md).

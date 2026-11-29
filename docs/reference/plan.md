@@ -504,6 +504,8 @@ Known after the schema is applied: 1 table, 1 column.
   kortopi: data/seed.sql:2: type "facility.level" does not exist (hint: if the schema change adds the type, apply the schema first, or remove the cast)
   ```
 
+  A cast without the schema of a type that another schema has gets a hint that names that schema instead ([Declaration files](declaration.md#values)).
+
 A name that differs from a name of the database only in white space or case does not wait: it is a mistake, and the plan stops ([Declaration files](declaration.md#a-name-in-another-case)).
 Any other misspelled table or column name, such as `sortorder` for `sort_order`, looks the same as one that waits for a schema change, so read these lines in a review.
 
@@ -649,7 +651,7 @@ Through foreign keys ON DELETE NO ACTION or RESTRICT, 15 rows make the deletions
 What the deletions do through 6 foreign keys is not known.
 ```
 
-A plan follows foreign keys, and cannot follow a trigger, a rule, or a constraint trigger deferred to the commit that deletes or changes rows of other tables.
+A plan follows foreign keys, and cannot follow a trigger, a rule, or a constraint trigger deferred to the commit that deletes, changes, or inserts rows of other tables.
 When `allow_unplanned_changes` in `kortopi.toml` names tables whose rows the deletions may change beyond what the plan shows ([Declaration files](declaration.md#tables-that-may-change-beyond-the-plan)), up to three lines after those of the foreign keys say so:
 
 ```text
@@ -687,6 +689,12 @@ A value prints in double quotes, with the escapes of Go, when it is empty, when 
 | `value="tab\there"` | a value with a tab |
 | `value="東京\u3000タワー"` | a value with an ideographic space, which does not print as a space |
 | `value=back\slash` | a backslash, which needs no quotes |
+| `value="カ\u3099ス"` | a value that is not in Unicode normalization form NFC, whose character that combines with the one before it prints as an escape |
+| `value="\u212b"` | the sign `U+212B`, which NFC replaces with `U+00C5`, `Å`, and which prints as an escape |
+
+A value that is not in NFC can print in a terminal as the value in NFC does, although the two differ, and a plan would show `name: ガス -> ガス` for a value that a file holds decomposed, as some editors and file systems write it.
+So such a value prints in double quotes, with each character that NFC would replace as an escape: a character that combines with the one before it, such as the voiced sound mark U+3099 or a combining accent, and a character that is not in NFC by itself, such as `U+212B` or a compatibility ideograph: `name: ガス -> "カ\u3099ス"`.
+A value in NFC prints as before.
 
 The name of a schema, a table, or a column prints in quotes in the same way when it holds a character that the layout uses, such as a space, a dot, a comma, or a colon:
 
@@ -742,7 +750,8 @@ INSERT INTO "facility"."rooms" ("id", "room_type", "note") VALUES
 
 - The header says where the script comes from: the data directory, and the database by its name alone, never a host, a user, or a password. It is the difference at the moment of the plan, and its counts are those of the plan, with the lines that sum up what the deletions also do through foreign keys, the lines of `allow_unplanned_changes` ([What the deletions also do](#what-the-deletions-also-do)), and the stored rows that the declaration lacks. When the setting covers a table, one more line says `The script does not check or report what the deletions change beyond the plan; an apply reports it, and counts its deletions against --max-delete.` After the header come the tables and the columns that wait for a schema change, one comment line each, and after them, as comments, the group of the tables that hold stored rows that the declaration lacks, with five tables at most and a line that counts the others ([Stored rows that the declaration lacks](#stored-rows-that-the-declaration-lacks)).
 - After a comment, three `SET LOCAL` statements pin, until the end of the transaction, the settings that change how a literal of the script reads ([Values in the script](#values-in-the-script)). When the script holds values of `on_insert`, the comment says that the settings make the values mean what they meant to the plan "but those of on_insert", which the session reads in its own settings.
-- When an apply would defer foreign keys of a cycle, a `SET CONSTRAINTS ... DEFERRED` follows ([kortopi apply](apply.md#foreign-keys-and-cycles)). When another table of the schema has a constraint of the same name that is not deferrable, the plan fails with the error of an apply ([kortopi apply](apply.md#a-constraint-of-the-same-name)).
+- When an apply would defer foreign keys of a cycle, a `SET CONSTRAINTS ... DEFERRED` follows ([kortopi apply](apply.md#foreign-keys-and-cycles)). It names each key in the schema of the table that defines it, also the partitioned table whose key a declared partition holds, so the role that runs the script needs `USAGE` on that schema, which the plan does not check. When another table of the schema has a constraint of the same name that is not deferrable, the plan fails with the error of an apply ([kortopi apply](apply.md#a-constraint-of-the-same-name)).
+- A cycle that an apply would refuse gets a comment instead, which names its tables and each of its keys once, and says that when the rows of the tables need each other in turn, some statements fail on these keys whatever the order.
 - The tables follow in the order of an apply, from referenced tables to referencing ones, each under a comment line with its counts. A table gets one `INSERT` for its rows to insert, each row on a line of its own, and one `UPDATE` for each row to update, which sets only the columns that differ.
 - The deletions come next, in the reverse order, as comments: one `DELETE` for each table, which lists the keys of its rows one on each line ([Deletions](#deletions)).
 - Last come the sequences, under comment lines that say what their statements do ([Sequences](#sequences)). Each sequence gets its line of the plan as a comment, and under it the statement that an apply runs: when the script runs, it reads the largest value of the column, after the inserts and updates of the script, and the sequence, and moves the sequence beyond the column with `nextval`, or with `setval` for a move of more than 100,000 values. A sequence beyond the column already, as after the application took values when the script runs later than the plan, stays where it is.
@@ -871,7 +880,7 @@ A failed plan prints nothing on standard output.
 kortopi checks in this order:
 
 1. It reads `kortopi.toml` and the files of the declaration, and narrows the plan with `--schema`. A mistake here is reported before kortopi connects to a database, and the first mistake stops the plan.
-2. It connects, reads the catalogs, and checks the match key, the declared columns, and the mode of every table, that no partition is declared together with a partitioned table above it, that no declared name differs from a name of the database only in white space or case, and that no table has a rule that would rewrite the statements of an apply ([Declaration files](declaration.md#a-table-with-a-rule)). With `--no-pending`, it also checks that the database has every declared table and column. It checks the columns of `on_insert` too, and lets PostgreSQL read their values. Every mistake of every table is reported together. A unique key that exists but cannot match rows, because its index uses another collation or operator class than its column, is named in the error with the reason ([Declaration files](declaration.md#a-key-that-cannot-match-rows)).
+2. It connects, reads the catalogs, and checks the match key, the declared columns, and the mode of every table, that no partition is declared together with a partitioned table above it, that no declared name differs from a name of the database only in white space or case, and that no table has a rule that would rewrite the statements of an apply ([Declaration files](declaration.md#a-table-with-a-rule)). With `--no-pending`, it also checks that the database has every declared table and column. It checks the columns of `on_insert` too, and lets PostgreSQL read their values. Every mistake of every table is reported together. A unique key that exists but cannot match rows, because its index uses another collation or operator class than its column, is partial, holds an expression, or is not valid, or because it is `DEFERRABLE`, is named in the error with the reason ([Declaration files](declaration.md#a-key-that-cannot-match-rows)).
 3. It loads and compares the tables one at a time. The first error stops the plan: a missing privilege, row-level security, a value that its column rejects, a key that two rows hold, NULL in a key or in a NOT NULL column, a word for the current time in a date or time column, a table that another session changed after the plan began ([A schema change during a run](#a-schema-change-during-a-run)), or another error of the database.
 4. It checks that the rows to insert of each table get a value for every column that is `NOT NULL` and has no default. A column that neither the declaration nor `on_insert` names is a mistake, and the mistakes of all tables are reported together, before an error of step 3 if one stopped the plan.
 5. When rows are to be deleted, it follows the foreign keys that reference them. A declared row that the deletions would delete, or whose declared column they would set to NULL or to its default, is a mistake, reported with those of step 4 ([kortopi apply](apply.md#declared-rows-in-the-way)).

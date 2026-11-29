@@ -91,11 +91,13 @@ func (o schemaObject) key() string {
 
 // schemaReading is what one connection read: the server and the database,
 // the objects by their keys, and the tables of the comparison, which are
-// those of the walk and their partitions at every depth.
+// those of the walk and their partitions at every depth, with the names of
+// those that the connection sees.
 type schemaReading struct {
 	server  string
 	objects map[string]schemaObject
 	tables  map[uint32]bool
+	names   map[uint32]declaration.TableName
 }
 
 // detachPending is the definition of a partition that DETACH PARTITION ...
@@ -112,7 +114,9 @@ const detachPending = "(t)"
 // keys, and the exclusion constraints that are deferrable, by the name of the
 // constraint and with the triggers that check them, which PostgreSQL names
 // by their OID. A first row names the server and the database, and a row
-// for each table names the tables. Both connections run the same query: the
+// for each table gives its OID and, where the connection sees the table, its
+// name: a table of $1 that the transaction of the apply dropped has no name
+// there. Both connections run the same query: the
 // one of the apply sees its snapshot, the second one the newest catalogs.
 // Every column of the definitions is a column of a catalog, and no function
 // that reads the system cache, which could show the newest state in the
@@ -165,7 +169,11 @@ func schemaSQL(major int) string {
 			pg_catalog.pg_postmaster_start_time()::pg_catalog.text || ' ' || pg_catalog.current_database()::pg_catalog.text,
 			false, '', '', '', '', ''
 		UNION ALL
-		SELECT ` + strconv.Itoa(schemaTable) + `, t.relid, 0::pg_catalog.oid, '', false, '', '', '', '', '' FROM t
+		SELECT ` + strconv.Itoa(schemaTable) + `, t.relid, 0::pg_catalog.oid, '', false, '',
+			COALESCE(tn.nspname::pg_catalog.text, ''), COALESCE(tc.relname::pg_catalog.text, ''), '', ''
+		FROM t
+		LEFT JOIN pg_catalog.pg_class AS tc ON tc.oid = t.relid
+		LEFT JOIN pg_catalog.pg_namespace AS tn ON tn.oid = tc.relnamespace
 		UNION ALL
 		SELECT o.kind, o.relid, o.other, o.name, o.derived, o.def, n.nspname::pg_catalog.text, c.relname::pg_catalog.text,
 			COALESCE(other_n.nspname::pg_catalog.text, ''), COALESCE(other_c.relname::pg_catalog.text, '')
@@ -178,7 +186,7 @@ func schemaSQL(major int) string {
 
 // readSchema runs schemaSQL in the transaction of s.
 func (s *Session) readSchema(ctx context.Context, relations []uint32) (schemaReading, error) {
-	r := schemaReading{objects: make(map[string]schemaObject), tables: make(map[uint32]bool)}
+	r := schemaReading{objects: make(map[string]schemaObject), tables: make(map[uint32]bool), names: make(map[uint32]declaration.TableName)}
 	rows, err := s.tx.Query(ctx, schemaSQL(s.major), relations)
 	if err != nil {
 		return schemaReading{}, err
@@ -195,6 +203,9 @@ func (s *Session) readSchema(ctx context.Context, relations []uint32) (schemaRea
 			r.server = o.name
 		case schemaTable:
 			r.tables[o.relid] = true
+			if o.table.Name != "" {
+				r.names[o.relid] = o.table
+			}
 		default:
 			r.objects[o.key()] = o
 		}
@@ -204,7 +215,8 @@ func (s *Session) readSchema(ctx context.Context, relations []uint32) (schemaRea
 
 // checkSchema compares the schema that decides what the deletions do, as
 // the snapshot of the apply saw it and as it is now, and returns an error
-// that names what another session changed (ADR-0048). The tables are those
+// that names what another session changed (ADR-0048), or a table that the
+// transaction of the apply dropped (compareSchema). The tables are those
 // that the last walk of Effects found: the tables with rows to delete, and
 // the referencing tables of every foreign key that it met.
 //
@@ -225,6 +237,16 @@ func (s *Session) checkSchema(ctx context.Context) error {
 	return compareSchema(snapshot, now)
 }
 
+// droppedError is the error of a table that decides what the deletions do,
+// and that the transaction of the apply dropped while the apply ran: a
+// trigger, a rule, or a constraint trigger deferred to the commit did it,
+// on the table or on another.
+func droppedError(name declaration.TableName) error {
+	return fmt.Errorf("table %s, whose schema decides what the deletions do, is gone from the transaction of the apply: "+
+		"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so nothing was written: "+
+		"find the trigger, the rule, or the constraint trigger that drops table %s, on that table or on another, and change it", name, name)
+}
+
 // errOtherServer is the error of a second session that reached another
 // server or another database than the session of the apply.
 var errOtherServer = errors.New("the check after the deletions reads the schema of the tables that they reach through a second connection, " +
@@ -235,9 +257,30 @@ var errOtherServer = errors.New("the check after the deletions reads the schema 
 // compareSchema compares what the session of the apply read in its snapshot
 // with what the second session read now: they must name the same server and
 // database, and hold the same objects.
+//
+// A table of the walk that the session of the apply no longer sees, and the
+// second session does, is one that the transaction of the apply dropped:
+// the walk found it in that transaction, whose snapshot keeps every table
+// that another session drops after it. The error says so, rather than name
+// the objects of the table as changes of another session.
 func compareSchema(snapshot, now schemaReading) error {
 	if snapshot.server != now.server {
 		return errOtherServer
+	}
+	var dropped []declaration.TableName
+	for relid := range snapshot.tables {
+		if _, ok := snapshot.names[relid]; ok {
+			continue
+		}
+		if name, ok := now.names[relid]; ok {
+			dropped = append(dropped, name)
+		}
+	}
+	if len(dropped) > 0 {
+		name := slices.MinFunc(dropped, func(a, b declaration.TableName) int {
+			return cmp.Or(cmp.Compare(a.Schema, b.Schema), cmp.Compare(a.Name, b.Name))
+		})
+		return droppedError(name)
 	}
 	if changes := schemaChanges(snapshot, now); len(changes) > 0 {
 		return &schemaError{changes: changes}

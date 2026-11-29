@@ -65,8 +65,9 @@ func TestLoadErrorsCSV(t *testing.T) {
 					name:    "unknown enum label",
 					columns: []string{"id", "mood"},
 					csv:     "id,mood\n1,angry\n",
-					want:    []string{"s/t.csv:2: column \"mood\": invalid input value for enum s.mood: \"angry\""},
-					code:    "22P02",
+					want: []string{"s/t.csv:2: column \"mood\": invalid input value for enum s.mood: \"angry\" " +
+						"(hint: if the schema change adds the value to the enum, apply the schema first, or correct the value)"},
+					code: "22P02",
 				},
 				{
 					name:    "domain check",
@@ -74,6 +75,45 @@ func TestLoadErrorsCSV(t *testing.T) {
 					csv:     "id,code\n1,ABC\n",
 					want:    []string{"s/t.csv:2: column \"code\": value for domain s.code violates check constraint \"code_check\""},
 					code:    "23514",
+				},
+				{
+					// A spreadsheet that quotes every field writes "" for an
+					// empty cell.
+					name:    "the empty string in a column of a number",
+					columns: []string{"id", "n"},
+					csv:     "\"id\",\"n\"\n\"1\",\"\"\n",
+					want: []string{"s/t.csv:2: column \"n\": invalid input syntax for type integer: \"\" " +
+						`(hint: "" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: ` +
+						"leave the field empty for NULL, or write a value)"},
+					code: "22P02",
+				},
+				{
+					// COPY counts no line for an LF alone inside quotes in a
+					// file of CRLF, and names line 3 for the row that ends on
+					// line 5 of the file.
+					name:    "a row after an LF alone inside quotes, in a file of CRLF",
+					columns: []string{"id", "note", "n"},
+					csv:     "id,note,n\r\n\"1\",\"x\n\ny\",1\r\n2,B\r\n",
+					want: []string{"s/t.csv:5: missing data for column \"n\" (hint: the row has fewer fields than the header, which names 3 columns: " +
+						"give the row a field for every column, an empty one for NULL)"},
+					code: "22P04",
+				},
+				{
+					// The field runs to the end of the file, whose last line
+					// is line 4.
+					name:    "a quote that a file of CRLF does not close",
+					columns: []string{"id", "n"},
+					csv:     "id,n\r\n1,1\r\n2,2\r\n3,\"x\r\n",
+					want:    []string{"s/t.csv:4: unterminated CSV quoted field"},
+					code:    "22P04",
+				},
+				{
+					name:    "an empty line",
+					columns: []string{"id", "n"},
+					csv:     "id,n\n1,1\n\n",
+					want: []string{"s/t.csv:3: missing data for column \"n\" " +
+						"(hint: the line is empty, and COPY reads an empty line as a row: remove the line)"},
+					code: "22P04",
 				},
 				{
 					name:    "date out of range",
@@ -395,10 +435,14 @@ func TestEndMarkerLine(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			db := database(t, srv)
-			db.Exec(t, `CREATE SCHEMA s; CREATE TABLE s.k (code text COLLATE "C" PRIMARY KEY);`)
+			db.Exec(t, `CREATE SCHEMA s; CREATE TABLE s.k (code text COLLATE "C" PRIMARY KEY);
+				CREATE TABLE s.kv (code text COLLATE "C" PRIMARY KEY, n integer);`)
 			dir := writeFiles(t, map[string]string{
 				"s/k.csv":      "code\na\n\\.\nb\n",
 				"s/quoted.csv": "code\na\n\"\\.\"\nb\n",
+				// A CR alone inside quotes ends a line of the file, so the
+				// line \. is line 4, before 18 and from 18 on.
+				"s/kv.csv": "code,n\n\"x\ry\",1\n\\.\n",
 			})
 			s := db.session(t, dir)
 			req := plan.DiffRequest{Table: csvTable("s", "k", "code"), Key: []string{"code"}}
@@ -420,6 +464,15 @@ func TestEndMarkerLine(t *testing.T) {
 			quoted.Table = csvTable("s", "k", "code")
 			quoted.Table.File = "s/quoted.csv"
 			checkDiff(t, s, quoted, `+ "\\." |`, `+ "a" |`, `+ "b" |`)
+			kv := filepath.Join(dir, "s", "kv.csv") + ":4: "
+			want := kv + `missing data for column "n" (hint: the row has fewer fields than the header, which names 2 columns: ` +
+				"give the row a field for every column, an empty one for NULL)"
+			if srv.Major < 18 {
+				want = kv + `the line \. ends the data of COPY on PostgreSQL before 18, so the rows after it would be lost: write the value in quotes, as "\."`
+			}
+			if err := diffError(t, s, plan.DiffRequest{Table: csvTable("s", "kv", "code", "n"), Key: []string{"code"}, Compare: []string{"n"}}); err == nil || err.Error() != want {
+				t.Errorf("Diff of a file with a CR alone inside quotes:\n%v\nwant\n%s", err, want)
+			}
 		})
 	}
 }
@@ -456,6 +509,31 @@ func TestCastToMissingType(t *testing.T) {
 			err := diffError(t, s, plan.DiffRequest{Table: table, Key: []string{"id"}, Pending: []string{"level"}})
 			wantError(t, err, `data.sql:2: type "s.level" does not exist`,
 				`(hint: if the schema change adds the type, apply the schema first, or remove the cast)`)
+
+			// A cast without the schema of a type that another schema has.
+			// The hint suggests the type of the column, which only one of the
+			// types of that name is.
+			db.Exec(t, `CREATE SCHEMA "T"; CREATE TYPE "T".kind AS ENUM ('card'); CREATE SCHEMA u; CREATE TYPE u.kind AS ENUM ('card');
+				ALTER TABLE s.t ADD COLUMN kind u.kind, ADD COLUMN note text`)
+			s = db.session(t, t.TempDir())
+			table = sqlTable(t, "s", "t", []string{"id", "kind"},
+				sqlStatement{sql: "INSERT INTO s.t (id, kind) VALUES (1, 'card'::kind)", table: "s.t", rows: 1})
+			err = diffError(t, s, plan.DiffRequest{Table: table, Key: []string{"id"}, Compare: []string{"kind"}})
+			const start = `data.sql:1: type "kind" does not exist (hint: kortopi reads a SQL file with the search path set to pg_catalog, ` +
+				`so a cast to a type of another schema names its schema, and schemas "T" and "u" have a type of that name`
+			want := start + `, of which u.kind is the type of column "kind": write the cast as ::u.kind, or remove the cast)`
+			if err == nil || !strings.HasSuffix(err.Error(), string(filepath.Separator)+want) {
+				t.Errorf("error of a cast without a schema:\n%v\nwant\n.../%s", err, want)
+			}
+			// No column of the table has one of them: the hint picks none.
+			s = db.session(t, t.TempDir())
+			table = sqlTable(t, "s", "t", []string{"id", "note"},
+				sqlStatement{sql: "INSERT INTO s.t (id, note) VALUES (1, 'card'::kind)", table: "s.t", rows: 1})
+			err = diffError(t, s, plan.DiffRequest{Table: table, Key: []string{"id"}, Compare: []string{"note"}})
+			want = start + `: write the cast with the schema of the type that the value means, or remove the cast)`
+			if err == nil || !strings.HasSuffix(err.Error(), string(filepath.Separator)+want) {
+				t.Errorf("error of a cast without a schema, to a column of another type:\n%v\nwant\n.../%s", err, want)
+			}
 		})
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 )
@@ -103,6 +106,7 @@ func (s *Session) Diff(ctx context.Context, req plan.DiffRequest) (_ plan.TableD
 		diff.Undeclared, diff.Uncounted, err = s.countUndeclared(ctx, tx, table.Name, c)
 		return err
 	})
+	err = s.explainMissingType(ctx, meta, table.Columns, err)
 	// The first read of the rows of the table took a lock that keeps out a
 	// change that gives it new storage or replaces it until the transaction
 	// ends, so the check sees every such change (ADR-0047). A read that
@@ -113,7 +117,8 @@ func (s *Session) Diff(ctx context.Context, req plan.DiffRequest) (_ plan.TableD
 	}
 	lt := &loadedTable{
 		meta: meta, c: c, inserts: len(diff.Inserts), updates: len(diff.Updates), deletes: len(diff.Deletes),
-		updating: req.Updates, sync: req.Deletes,
+		updating: req.Updates, sync: req.Deletes, undeclared: diff.Undeclared > 0 || diff.Uncounted != "", settingsFile: filepath.Join(s.dir, config.FileName),
+		deleteKeys: firstKeys(c.key, diff.Deletes),
 	}
 	if s.apply {
 		if err := s.checkWrites(lt, table); err != nil {
@@ -122,6 +127,85 @@ func (s *Session) Diff(ctx context.Context, req plan.DiffRequest) (_ plan.TableD
 	}
 	s.loaded[table.Name] = lt
 	return diff, nil
+}
+
+// missingType matches the message of PostgreSQL for a type that does not
+// exist, with its name, when the name has no schema. The message is that of
+// a server whose messages are in English.
+var missingType = regexp.MustCompile(`^type "([^".]+)" does not exist$`)
+
+// explainMissingType returns err, the error of the load of a table, with the
+// hint that names the schemas that have the type when err is a cast of a SQL
+// file to a type without its schema, and another schema has a type of that
+// name: the session reads the files with the search path set to pg_catalog
+// (ADR-0023), so such a cast names no type. When one of those types is the
+// type of a declared column, which the cast most likely writes, the hint
+// suggests it; otherwise it names the schemas, and picks none. The savepoint
+// of the load has been rolled back, so the session can read the catalogs. It
+// returns err as it is when it finds no such type, or cannot read them.
+func (s *Session) explainMissingType(ctx context.Context, meta *tableMeta, declared []string, err error) error {
+	var le *LoadError
+	if !errors.As(err, &le) || le.Err.Code != undefinedObject {
+		return err
+	}
+	m := missingType.FindStringSubmatch(le.Err.Message)
+	if m == nil {
+		return err
+	}
+	rows, qerr := s.tx.Query(ctx, `SELECT n.nspname::pg_catalog.text, pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(t.typname)
+		FROM pg_catalog.pg_type AS t
+		JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
+		WHERE t.typname = $1 AND n.nspname <> 'pg_catalog'
+		ORDER BY n.nspname COLLATE pg_catalog."C"`, m[1])
+	if qerr != nil {
+		return err
+	}
+	defer rows.Close()
+	var schemas, names []string
+	// The types of that name that a declared column of the table has, as SQL
+	// names them, and the columns: the cast is most likely of such a column.
+	var types, columns []string
+	for rows.Next() {
+		var schema, name string
+		if rows.Scan(&schema, &name) != nil {
+			return err
+		}
+		schemas, names = append(schemas, strconv.Quote(schema)), append(names, name)
+		for _, c := range meta.columns {
+			if c.typeName == quoteIdent(schema)+"."+quoteIdent(m[1]) && slices.Contains(declared, c.name) {
+				types, columns = append(types, name), append(columns, strconv.Quote(c.name))
+			}
+		}
+	}
+	if rows.Err() != nil || len(schemas) == 0 {
+		return err
+	}
+	where := "schema " + schemas[0] + " has"
+	if len(schemas) > 1 {
+		where = "schemas " + joinAnd(schemas) + " have"
+	}
+	advice := "write the cast with the schema of the type"
+	switch {
+	case len(slices.Compact(slices.Clone(types))) == 1:
+		// The type of the column that the cast most likely means.
+		of := "the type of column " + joinAnd(columns)
+		if len(schemas) > 1 {
+			of = "of which " + types[0] + " is the type of column " + joinAnd(columns)
+		} else if len(columns) > 1 {
+			of = "the type of columns " + joinAnd(columns)
+		}
+		where += " a type of that name, " + of
+		advice = "write the cast as ::" + types[0]
+	case len(schemas) == 1:
+		where += " a type of that name"
+		advice += ", as in ::" + names[0]
+	default:
+		where += " a type of that name"
+		advice += " that the value means"
+	}
+	le.hint = fmt.Sprintf("kortopi reads a SQL file with the search path set to pg_catalog, so a cast to a type of another schema names its schema, "+
+		"and %s: %s, or remove the cast", where, advice)
+	return err
 }
 
 // compareRows compares the declared rows in the temporary table of c with
@@ -507,6 +591,7 @@ func (s *Session) load(ctx context.Context, tx pgx.Tx, table declaration.Table, 
 
 // copyCSV streams the CSV file of table into temp with COPY.
 func (s *Session) copyCSV(ctx context.Context, tx pgx.Tx, table declaration.Table, temp string) (int64, error) {
+	s.stampCSV(table)
 	f, err := declaration.OpenCSV(s.dir, table)
 	if err != nil {
 		return 0, err
@@ -565,8 +650,7 @@ func (s *Session) checkKeys(ctx context.Context, tx pgx.Tx, table declaration.Ta
 		return fmt.Errorf("check the keys of the declared rows of table %s: %w", table.Name, err)
 	}
 	if nulls > 0 {
-		return fmt.Errorf("%s: %d declared %s NULL in the key (%s): give every row a value in each key column",
-			table.Path(s.dir), nulls, plural(nulls, "row holds", "rows hold"), keyNames)
+		return s.keyNullsError(table, c, nulls, keyNames)
 	}
 	// Keys that differ only by their text would look repeated below.
 	if err := s.checkDeclaredSplits(ctx, tx, table, c, splits); err != nil {
@@ -579,6 +663,8 @@ func (s *Session) checkKeys(ctx context.Context, tx pgx.Tx, table declaration.Ta
 	}
 	defer rows.Close()
 	var dups []string
+	var dupTexts [][]string
+	var dupCounts []int64
 	for rows.Next() {
 		values := make([]pgtype.Text, len(c.key))
 		var count int64
@@ -595,6 +681,7 @@ func (s *Session) checkKeys(ctx context.Context, tx pgx.Tx, table declaration.Ta
 			texts[i] = v.String
 		}
 		dups = append(dups, fmt.Sprintf("(%s)=(%s) %d times", keyNames, strings.Join(texts, ", "), count))
+		dupTexts, dupCounts = append(dupTexts, texts), append(dupCounts, count)
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("check the keys of the declared rows of table %s: %w", table.Name, err)
@@ -607,8 +694,44 @@ func (s *Session) checkKeys(ctx context.Context, tx pgx.Tx, table declaration.Ta
 		dups = dups[:maxDuplicates]
 		more = ", and more"
 	}
+	if table.Format == declaration.CSV {
+		// The lines of each key, where the file holds the key as the
+		// database prints it, in every row that holds it, from one read of
+		// the file.
+		matches := make([]func([]csvField) bool, len(dups))
+		for i := range dups {
+			matches[i] = textsMatch(dupTexts[i])
+		}
+		lines, _ := s.csvKeyLines(table, c.key, matches)
+		for i := range lines {
+			if int64(len(lines[i])) == dupCounts[i] {
+				dups[i] += ", on " + linesPhrase(lines[i], len(lines[i]))
+			}
+		}
+	}
 	return fmt.Errorf("%s: declared rows repeat a key, so they would match the same row: %s%s: declare each key once",
 		table.Path(s.dir), strings.Join(dups, ", "), more)
+}
+
+// keyNullsError is the error of nulls declared rows of table that hold NULL
+// in a column of the key. For a CSV file, it names the lines of the rows,
+// where it finds as many as the database counted, and says so when they are
+// all empty lines, which COPY reads as rows that hold NULL in a file of one
+// column.
+func (s *Session) keyNullsError(table declaration.Table, c *comparison, nulls int64, keyNames string) error {
+	rows := fmt.Sprintf("%d declared %s NULL in the key (%s)", nulls, plural(nulls, "row holds", "rows hold"), keyNames)
+	advice := "give every row a value in each key column"
+	if table.Format == declaration.CSV {
+		if lines, empty := s.csvKeyLines(table, c.key, []func([]csvField) bool{anyNull}); len(lines) == 1 && int64(len(lines[0])) == nulls {
+			rows += ", on " + linesPhrase(lines[0], len(lines[0]))
+			if empty[0] {
+				advice = plural(nulls, "the line is empty", "the lines are empty") +
+					", and in a file of one column, COPY reads an empty line as a row that holds NULL: " +
+					plural(nulls, "remove the line", "remove the empty lines")
+			}
+		}
+	}
+	return fmt.Errorf("%s: %s: %s", table.Path(s.dir), rows, advice)
 }
 
 // flagged is what flaggedSQL found for one condition.
