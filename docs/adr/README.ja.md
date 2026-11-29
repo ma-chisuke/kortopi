@@ -62,5 +62,6 @@
 | [ADR-0054](ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md) | 宣言したパーティションを、そのツリーの外部キーで順序づける | accepted | 2026-11-28 |
 | [ADR-0055](ADR-0055-tell-the-cause-of-an-error-from-what-kortopi-can-read-after-it.ja.md) | エラーの原因を、そのあとで kortopi が読めるものから伝える | accepted | 2026-11-28 |
 | [ADR-0056](ADR-0056-give-the-operator-of-a-run-the-causes-that-kortopi-can-see.ja.md) | 実行の運用者に、kortopi に見える原因を伝える | accepted | 2026-11-28 |
+| [ADR-0058](ADR-0058-refuse-a-set-of-a-sql-declaration-that-changes-what-its-values-mean.ja.md) | SQL の宣言の値の意味を変える SET は、kortopi が読むときの値にするのでなければ拒む | accepted | 2026-11-29 |
 
-<!-- i18n-source: README.md sha256:70da538d115160e36f80538a0b5d0f015d7edff9fdcb1429f7383a015b1229cf -->
+<!-- i18n-source: README.md sha256:cbfe01305a3e344179f4669e6803fe6acbf4b89c2524cdd304988725df77b398 -->
