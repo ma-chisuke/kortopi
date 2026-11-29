@@ -37,6 +37,10 @@ type Options struct {
 	// Notes gets what the user should know about a table that is exported
 	// all the same, such as a table without a key. It may be nil.
 	Notes io.Writer
+	// list, when it is not nil, lists the entries of a directory in place of
+	// os.ReadDir, so that a test can be a file system that stores names in
+	// another form (staging.list).
+	list func(dir string) ([]fs.DirEntry, error)
 }
 
 // Result is what an export wrote.
@@ -155,7 +159,7 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 		}
 	}
 
-	files := &staging{dir: decl.Dir}
+	files := &staging{dir: decl.Dir, list: opts.list}
 	if err := files.write(ctx, db, jobs); err != nil {
 		files.discard()
 		return nil, errors.Join(err, errors.New("no file was written"))

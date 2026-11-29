@@ -2,15 +2,19 @@ package export
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/plan"
 )
 
 // storedEntry is an entry of a directory as a file system that stores names
@@ -120,5 +124,48 @@ func TestKeptAsWritten(t *testing.T) {
 	}
 	if n := listed.Load(); n != 0 {
 		t.Errorf("keptAsWritten() listed %d directories for files that it need not check, want none", n)
+	}
+}
+
+// An export onto a file system that stores names decomposed stops before it
+// reads or writes a row of any table, also of a table whose name is ASCII
+// alone, and leaves nothing behind: the check of the stored names comes
+// after every temporary file exists and before the first row (ADR-0059).
+// ガス is U+30AC U+30B9 in NFC.
+func TestRunStopsOnANameStoredInAnotherForm(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"app/kept.csv": "id\n"})
+	before := listFiles(t, dir)
+	db := &fakeDB{infos: map[declaration.TableName]plan.TableInfo{tn("app.rooms"): table("id"), tn("s.\u30ac\u30b9"): table("id")}}
+	decomposed := func(d string) ([]fs.DirEntry, error) {
+		entries, err := os.ReadDir(d)
+		out := make([]fs.DirEntry, len(entries))
+		for i, e := range entries {
+			out[i] = storedEntry{norm.NFD.String(e.Name())}
+		}
+		return out, err
+	}
+	opts := Options{Tables: []declaration.TableName{tn("app.rooms"), tn("s.\u30ac\u30b9")}, Format: declaration.CSV, list: decomposed}
+	r, err := Run(t.Context(), &declaration.Declaration{Dir: dir}, nil, db, opts, io.Discard)
+	want := "table s.\u30ac\u30b9 cannot get a CSV file of its own here"
+	if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), "\nno file was written") || r != nil {
+		t.Errorf("Run() = %+v, %v, want an error that starts with %q and ends with no file was written", r, err, want)
+	}
+	if len(db.requests) != 0 {
+		t.Errorf("Run() read the rows of %d tables, want none", len(db.requests))
+	}
+	if got := listFiles(t, dir); !reflect.DeepEqual(got, before) {
+		t.Errorf("files =\n%v\nwant them unchanged:\n%v", got, before)
+	}
+	for _, d := range []string{"s", "app"} {
+		entries, err := os.ReadDir(filepath.Join(dir, d))
+		if d == "s" && !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the directory s is left, with %v", entries)
+		}
+		if d == "app" && (err != nil || len(entries) != 1) {
+			t.Errorf("the directory app holds %v, %v, want kept.csv alone", entries, err)
+		}
 	}
 }
