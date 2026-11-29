@@ -13,15 +13,19 @@ import (
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
 
-// A SET of a SQL file that the reader skips leaves the values of the file as
-// PostgreSQL reads them after the statement: a plain session that runs the
-// file stores the values that a plan loads. The statements set the settings
-// that change what a value means to the values that kortopi reads in, and
-// search_path to paths that name no schema before pg_catalog, so a cast
-// without a schema finds the type of pg_catalog, as kortopi finds it, also
-// where schema s has a type of the same name. A path that names s before
-// pg_catalog finds the type of s, which rounds 1.5 to 2: the reader refuses
-// such a path (TestParseInsertsRejectsSettings).
+// How PostgreSQL treats the statements that the reader skips: a plain
+// session that runs a file after such a statement stores the values that a
+// plan loads, which kortopi reads in its pinned settings whatever the file
+// sets. The statements set the settings that change what a value means to
+// the values that kortopi reads in, and search_path to paths that name no
+// schema before pg_catalog, so a cast without a schema finds the type of
+// pg_catalog, as kortopi finds it, also where schema s has a type of the
+// same name. A path that names s before pg_catalog finds the type of s,
+// which rounds 1.5 to 2, as the last check shows.
+//
+// The test runs only statements that the reader accepts, so it passes
+// without the refusals too: the refusals themselves are the cases of
+// TestParseInsertsRejectsSettings and TestRunPlanSettingOfTheValuesInASQLFile.
 func TestSkippedSettingsKeepTheValues(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
