@@ -98,7 +98,8 @@ func TestScriptStatements(t *testing.T) {
 		want        string
 	}{
 		{name: "settings", step: script.Step{Kind: script.Settings},
-			want: "SET LOCAL client_encoding = 'UTF8';\nSET LOCAL lc_monetary = 'C';\nSET LOCAL xmloption = content;\n"},
+			want: "SET LOCAL client_encoding = 'UTF8';\nSET LOCAL lc_monetary = 'C';\nSET LOCAL xmloption = content;\n" +
+				"SET LOCAL array_nulls = on;\nSET LOCAL timezone_abbreviations = 'Default';\n"},
 		{name: "insert", step: script.Step{Kind: script.Insert, Table: table}, want: insert},
 		{
 			// The columns of on_insert follow the declared ones, with the

@@ -727,6 +727,8 @@ NFC の値は、これまでどおりに示す。
 SET LOCAL client_encoding = 'UTF8';
 SET LOCAL lc_monetary = 'C';
 SET LOCAL xmloption = content;
+SET LOCAL array_nulls = on;
+SET LOCAL timezone_abbreviations = 'Default';
 
 -- catalog.plans: 1 to insert, 1 to update
 INSERT INTO "catalog"."plans" ("code", "name", "price") VALUES
@@ -760,7 +762,7 @@ INSERT INTO "facility"."rooms" ("id", "room_type", "note") VALUES
   ```
 
   冒頭のコメントのあとには、スキーマの変更を待つテーブルと列を、1行ずつコメントで示す。そのあとに、宣言にない保存された行を持つテーブルのグループをコメントで示す。挙げるテーブルは多くとも5つで、残りは1行で数える（[宣言にない保存された行](#宣言にない保存された行)）。
-- コメントに続く3つの `SET LOCAL` の文は、スクリプトのリテラルの読み方を変える設定を、トランザクションの終わりまで固定する（[スクリプトの値](#スクリプトの値)）。スクリプトが `on_insert` の値を持つときは、コメントが「but those of on_insert」と添えて、それらの値を設定が固定しないことを示す。セッションは、それらの値を自分の設定で読む。
+- コメントに続く5つの `SET LOCAL` の文は、スクリプトのリテラルの読み方を変える設定を、トランザクションの終わりまで固定する（[スクリプトの値](#スクリプトの値)）。スクリプトが `on_insert` の値を持つときは、コメントが「but those of on_insert」と添えて、それらの値を設定が固定しないことを示す。セッションは、それらの値を自分の設定で読む。
 - 適用が循環の外部キーを遅らせるときは、`SET CONSTRAINTS ... DEFERRED` が続く（[kortopi apply](apply.ja.md#外部キーと循環)）。それは各キーを、それを定義するテーブルのスキーマで名指しする。宣言したパーティションがキーを持つパーティションテーブルも同じである。そのため、スクリプトを動かすロールにはそのスキーマの `USAGE` が要り、計画はそれを確かめない。スキーマのほかのテーブルが、同じ名前の遅らせられない制約を持てば、計画は適用と同じエラーで失敗する（[kortopi apply](apply.ja.md#同じ名前の制約)）。
 - 適用が断る循環には、代わりにコメントが付く。それは循環のテーブルと各キーを1回ずつ挙げ、テーブルの行が互いを順に要するとき、順番によらず文の一部がそのキーで失敗すると伝える。
 - テーブルは、適用の順に、参照されるテーブルから参照するテーブルへと続く。各テーブルの上には、件数のコメント1行を置く。テーブルの挿入する行には `INSERT` を1つ書き、各行をそれぞれ1行に置く。更新する行ごとに `UPDATE` を1つ書き、値の違う列だけを設定する。
@@ -815,7 +817,8 @@ psql --single-transaction -v ON_ERROR_STOP=1 -f rows.sql
 ```
 
 `--single-transaction` はファイルを1つのトランザクションで実行し、`ON_ERROR_STOP=1` は最初のエラーで止める。そのため、トランザクションはロールバックされる。
-スクリプトの文は、それを実行するセッションの設定で動く。ただし、スクリプトが固定する `client_encoding`・`lc_monetary`・`xmloption` は別である。そのため、文が発火させる既定値とトリガーは、そのセッションの設定を見る。適用の書き込みも同じように自分のセッションの設定を見るが、固定したままにするのは `client_encoding` だけである（[kortopi apply](apply.ja.md#書き込みの設定)）。`money` の値を表示するトリガーや `xml` の断片を読むトリガーは、スクリプトのもとでは `C` と `content` を見る。適用のもとでは、セッションの値を見る。
+スクリプトの文は、それを実行するセッションの設定で動く。ただし、スクリプトが固定する `client_encoding`・`lc_monetary`・`xmloption`・`array_nulls`・`timezone_abbreviations` は別である。そのため、文が発火させる既定値とトリガーは、そのセッションの設定を見る。適用の書き込みも同じように自分のセッションの設定を見るが、固定したままにするのは `client_encoding` だけである（[kortopi apply](apply.ja.md#書き込みの設定)）。`money` の値を表示するトリガー、`xml` の断片や配列のテキストを読むトリガー、タイムゾーンの略称を読むトリガーは、スクリプトのもとでは `C`・`content`・`on`・`Default` を見る。適用のもとでは、セッションの値を見る。
+スクリプトが固定する設定はトランザクションの終わりまで続く。そのため、マイグレーションの残りのように、同じトランザクションでスクリプトのあとに動く SQL も、自分の値をその設定で読む。
 版管理のマイグレーションの道具は、ふつう各ファイルをそれぞれのトランザクションで実行する。使う道具がそうするかを確かめる。
 `SET LOCAL` の文には、そのトランザクションが要る。トランザクションの外では、警告を出すだけである。
 `SET LOCAL client_encoding` が効くのは、クライアントがそのあとに別のメッセージとして送る文である。`psql` はそう送る。スクリプト全体を1つのメッセージで送るクライアントでは、スクリプトはすでにそのクライアントの符号化方式で読まれている。そのため、そうしたクライアントは `client_encoding` を UTF8 にして接続する必要がある。データベースのドライバーは、ふつうそうする。
@@ -859,8 +862,17 @@ psql --single-transaction -v ON_ERROR_STOP=1 -f rows.sql
 PostgreSQL はそれを、スクリプトの実行時に、実行するセッションの設定で読む。`now` は計画の時刻ではなく、そのトランザクションの時刻になる。また、オフセットのないタイムスタンプのように意味が設定に左右される値は、apply とは違う値として読まれることがある。apply は、計画が固定する設定でその値を読むからである。
 こうした値は、どのセッションでも同じに読めるように書く。タイムスタンプにはオフセットを付け、日付は `YYYY-MM-DD` で書く。
 
-リテラルの読み方を変える設定のうち3つは、どんなリテラルにも運べない。ASCII でないテキストの `client_encoding`、`money` の `lc_monetary`、文書全体でなく断片である `xml` の値の `xmloption` である。
+リテラルの読み方を変える設定のうち5つは、どんなリテラルにも運べない。
+
+- `client_encoding`：ASCII でないテキストの読み方を決める。
+- `lc_monetary`：`money` の読み方を決める。
+- `xmloption`：文書全体でなく断片である `xml` の値の読み方を決める。
+- `array_nulls`：NULL の要素を持つ配列の読み方を決める。off なら、`{a,NULL}` を `a` とテキスト `NULL` の配列と読む。
+- `timezone_abbreviations`：紀元前の日付や時刻の読み方を決める。PostgreSQL は、語を自分の語より先にタイムゾーンの略称の中から探し、サーバーが持つ略称の組は `BC` を略称にできる。PostgreSQL の同梱する組には、そうするものはない。
+
 スクリプトは、計画が値を読んだときと同じに、それらを `SET LOCAL` で固定する。
+値の読み方を変えるほかの設定は、スクリプトのリテラルの意味を変えないので、スクリプトは手を付けない。`DateStyle`・`IntervalStyle`・`TimeZone`・`standard_conforming_strings` がそうである。
+`backslash_quote`・`lc_numeric`・`lc_time`・`default_text_search_config` も同じである。
 kortopi のテストを動かすサーバーには C と en_US のロケールしかなく、どちらも `money` を同じに書く。そのため、テストが示すのは、`lc_monetary` の固定がそこで害にならないことだけである。
 
 正しい UTF-8 でない値は、UTF-8 のスクリプトには書けないので、エラーである。そうした値は、符号化方式 `SQL_ASCII` のデータベースなら持てる。
@@ -933,6 +945,6 @@ fi
 `|| status=$?` は、`set -e` のシェルが終了コード 2 で止まらないようにする。`grep` が行を見つけないときも、シェルは止まらない。その `grep` は `if` の条件だからである。
 失敗した計画はエラーを標準エラー出力へ出す。定期実行のログは、そのエラーもそのまま含む。
 
-この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
+この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:640455050843c18205e882fbeb44bf70975eabb8804a1b0c3240204755ed6e7d -->
+<!-- i18n-source: plan.md sha256:6110d7846920f2b52c5f397b44d15654d5c5e80734047d26afa1b405418cd6b9 -->

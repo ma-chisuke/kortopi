@@ -62,6 +62,8 @@ var typeCases = []typeCase{
 		want: `v: "2026-11-19 09:00:00" -> "2026-11-19 09:00:01"`},
 	{name: "date written differently", typ: "date", stored: "'2026-11-19'", csv: "11/19/2026", sql: "'20261119'"},
 	{name: "date changed", typ: "date", stored: "'2026-11-19'", csv: "2026-11-20", sql: "'2026-11-20'", want: `v: "2026-11-19" -> "2026-11-20"`},
+	{name: "date changed to a date BC", typ: "date", stored: "'2026-11-19'", csv: "0044-03-15 BC", sql: "'0044-03-15 BC'",
+		want: `v: "2026-11-19" -> "0044-03-15 BC"`},
 	{name: "time written differently", typ: "time", stored: "'09:00'", csv: "09:00:00.000", sql: "'9:00 AM'"},
 	{name: "time changed", typ: "time", stored: "'09:00'", csv: "09:00:01", sql: "'09:00:01'", want: `v: "09:00:00" -> "09:00:01"`},
 	{name: "interval written differently", typ: "interval", stored: "'1 hour'", csv: "60 minutes", sql: "'PT1H'"},
@@ -86,6 +88,7 @@ var typeCases = []typeCase{
 	{name: "integer array NULL element", typ: "integer[]", stored: "'{1,NULL}'", csv: `"{1,NULL}"`, sql: "ARRAY[1, NULL]"},
 	{name: "integer array NULL element changed", typ: "integer[]", stored: "'{1,2}'", csv: `"{1,NULL}"`, sql: "ARRAY[1, NULL]", want: `v: "{1,2}" -> "{1,NULL}"`},
 	{name: "text array written differently", typ: "text[]", stored: "ARRAY['a b', 'c']", csv: `"{""a b"", ""c""}"`, sql: `'{"a b",c}'`},
+	{name: "text array NULL element changed", typ: "text[]", stored: "'{a,b}'", csv: `"{a,NULL}"`, sql: "'{a,NULL}'", want: `v: "{a,b}" -> "{a,NULL}"`},
 	{name: "text array NULL against the text NULL", typ: "text[]", stored: "ARRAY[NULL]::text[]", csv: `"{""NULL""}"`, sql: `ARRAY['NULL']`,
 		want: `v: "{NULL}" -> "{\"NULL\"}"`},
 
