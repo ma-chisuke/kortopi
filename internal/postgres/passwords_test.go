@@ -212,19 +212,36 @@ func TestHostPasswords(t *testing.T) {
 		t.Errorf("a password of the settings: %q, want %q", got, want)
 	}
 
-	// A password file that cannot be read gives no password, as with the
-	// driver, and a directory, which is no regular file, leaves every host
-	// the password of the driver.
+	// A password file that kortopi cannot stat or read, as one that is gone
+	// since the driver read it, and a directory, which is no regular file,
+	// leave every host the password of the driver.
 	t.Setenv("PGPASSFILE", filepath.Join(dir, "missing"))
-	t.Setenv("PGHOST", "db1")
-	t.Setenv("PGPORT", "5432")
-	if got, want := passwordsOf(t, Options{}), []string{"db1:5432="}; !slices.Equal(got, want) {
-		t.Errorf("without a password file: %q, want %q", got, want)
+	t.Setenv("PGHOST", "db1,db2")
+	t.Setenv("PGPORT", "5432,5433")
+	if got := passwordsOf(t, Options{}); got != nil {
+		t.Errorf("without a password file: %q, want the password of the driver", got)
 	}
 	t.Setenv("PGPASSFILE", dir)
 	if got := passwordsOf(t, Options{}); got != nil {
 		t.Errorf("with a directory for the password file: %q, want the password of the driver", got)
 	}
+	unreadable := write("unreadable", "db1:*:*:*:one\n")
+	if err := os.Chmod(unreadable, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PGPASSFILE", unreadable)
+	if _, err := os.ReadFile(filepath.Clean(unreadable)); err != nil {
+		if got := passwordsOf(t, Options{}); got != nil {
+			t.Errorf("with a password file that cannot be read: %q, want the password of the driver", got)
+		}
+	}
+	// Likewise a service file that is gone since the driver read it.
+	t.Setenv("PGPASSFILE", passfile)
+	t.Setenv("PGSERVICE", "two")
+	if _, ok := (Options{}).service(libpqFiles{servicefile: dir}); ok {
+		t.Errorf("service() of a directory = ok")
+	}
+	t.Setenv("PGSERVICE", "")
 }
 
 // The driver takes its default files on Windows from APPDATA, and the
@@ -402,11 +419,13 @@ func (s *fakeServer) serve(conn net.Conn) {
 // Each attempt of the driver sends the password of its host, with the
 // driver itself dialing fake servers that record what each connection sent:
 // hosts of several addresses, with sslmode prefer and allow, a failed
-// lookup, two hosts of one address, the attempt again of a server that is
-// not of the preferred kind, a socket, one host twice with two ports, an
-// empty host, and a cancel request during the check of
-// target_session_attrs, which is no attempt. It sets the environment, so it
-// does not run in parallel with other tests.
+// lookup, an address as a host, two hosts of one address, the attempt again
+// of a server that is not of the preferred kind, a socket, one host twice
+// with two ports, and a cancel request during the check of
+// target_session_attrs, which is no attempt. Two cases more call the
+// functions of the configuration directly: a dial that kortopi cannot place,
+// and one password for every host. It sets the environment, so it does not
+// run in parallel with other tests.
 func TestHostAttemptsThroughTheDriver(t *testing.T) {
 	isolatedEnvironment(t)
 	always := func(m fakeMode) func(int) fakeMode { return func(int) fakeMode { return m } }
@@ -426,13 +445,18 @@ func TestHostAttemptsThroughTheDriver(t *testing.T) {
 		"h": {"127.0.0.1"},
 	}
 	lookup := func(_ context.Context, host string) ([]string, error) {
+		// The resolver of the driver gives an address for itself, as the
+		// default one does.
+		if net.ParseIP(host) != nil {
+			return []string{host}, nil
+		}
 		if addrs, ok := addresses[host]; ok {
 			return addrs, nil
 		}
 		return nil, errors.New("no such host")
 	}
 	passfile := []byte("a:*:app:alice:pa\nb:*:app:alice:pb\nc:*:app:alice:pc\n" + sockets + ":*:app:alice:psock\n" +
-		"h:" + a1.port() + ":app:alice:ph1\nh:" + b1.port() + ":app:alice:ph2\nlocalhost:*:app:alice:plocal\n")
+		"h:" + a1.port() + ":app:alice:ph1\nh:" + b1.port() + ":app:alice:ph2\nlocalhost:*:app:alice:plocal\n127.0.0.1:" + a2.port() + ":app:alice:pliteral\n")
 	connect := func(t *testing.T, settings string) (*hostAttempts, error) {
 		t.Helper()
 		cfg, err := pgx.ParseConfig(settings + " user=alice dbname=app passfile=/nonexistent connect_timeout=5")
@@ -487,15 +511,14 @@ func TestHostAttemptsThroughTheDriver(t *testing.T) {
 		check(t, a2, "pa")
 		check(t, b1, "pb")
 	})
-	t.Run("a failed lookup, an empty host, and two hosts of one address", func(t *testing.T) {
+	t.Run("a failed lookup, an address as a host, and two hosts of one address", func(t *testing.T) {
 		reset(all...)
-		// The empty host is a socket in a default directory, where no
-		// server listens on this port.
-		if _, err := connect(t, "host=nowhere,,a,c port="+b1.port()+" sslmode=disable"); err == nil {
+		// The address is looked up too, and takes the line of the address.
+		if _, err := connect(t, "host=nowhere,127.0.0.1,a,c port="+a2.port()+" sslmode=disable"); err == nil {
 			t.Fatal("connected to servers that refuse")
 		}
 		check(t, a1, "pa", "pc")
-		check(t, a2, "pa")
+		check(t, a2, "pliteral", "pa")
 	})
 	t.Run("a socket, and one host twice with two ports", func(t *testing.T) {
 		reset(all...)

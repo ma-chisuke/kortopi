@@ -199,11 +199,12 @@ func systemDefaultFiles() libpqFiles {
 // settings or the service, from PGPASSFILE, or from the default.
 //
 // It returns nil, so that every host gets the one password that the driver
-// found, as before (ADR-0060), when kortopi cannot read the settings as the
-// driver did, such as a service file that it cannot read, and when the
-// password file is not a regular file, such as a pipe, which the driver has
-// read already and which another read would find empty or wait on. libpq
-// reads only a regular file.
+// found, as before (ADR-0060), when kortopi cannot read the files as the
+// driver did: when the service file or the password file is not a regular
+// file, such as a pipe, which the driver has read already and which another
+// read would find empty or wait on, and libpq reads only a regular file; and
+// when kortopi cannot stat or read one of them, as when it is gone since the
+// driver read it.
 func (o Options) hostPasswords(cfg *pgx.ConnConfig) *hostPasswords {
 	defaults := systemDefaultFiles()
 	service, ok := o.service(defaults)
@@ -224,34 +225,42 @@ func (o Options) hostPasswords(cfg *pgx.ConnConfig) *hostPasswords {
 		return p
 	}
 	path := setting("passfile", "PGPASSFILE", defaults.passfile)
-	if path == "" {
-		return p
-	}
-	path = filepath.Clean(path)
-	info, err := os.Stat(path)
-	switch {
-	case err != nil:
-		// The driver could not read it either, and found no password.
-		return p
-	case !info.Mode().IsRegular():
+	if !isRegularFile(path) {
 		return nil
 	}
-	if src, err := os.ReadFile(path); err == nil {
-		p.file = src
+	src, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return nil
 	}
+	p.file = src
 	return p
+}
+
+// isRegularFile reports whether path names a regular file, also through a
+// symbolic link, which kortopi can stat.
+func isRegularFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := fs.Stat(os.DirFS(filepath.Dir(path)), filepath.Base(path))
+	return err == nil && info.Mode().IsRegular()
 }
 
 // service returns the settings of the service that the settings of o, or
 // PGSERVICE, name, from the service file of the settings, of
 // PGSERVICEFILE, or of defaults, as the driver reads them, no setting
-// without a service, and false when it cannot read them.
+// without a service, and false when it cannot read them, also when the
+// service file is not a regular file, which it does not open.
 func (o Options) service(defaults libpqFiles) (map[string]string, bool) {
 	name := cmp.Or(o.settings["service"], os.Getenv("PGSERVICE"))
 	if name == "" {
 		return map[string]string{}, true
 	}
-	file, err := pgservicefile.ReadServicefile(cmp.Or(o.settings["servicefile"], os.Getenv("PGSERVICEFILE"), defaults.servicefile))
+	path := cmp.Or(o.settings["servicefile"], os.Getenv("PGSERVICEFILE"), defaults.servicefile)
+	if !isRegularFile(path) {
+		return nil, false
+	}
+	file, err := pgservicefile.ReadServicefile(filepath.Clean(path))
 	if err != nil {
 		return nil, false
 	}
