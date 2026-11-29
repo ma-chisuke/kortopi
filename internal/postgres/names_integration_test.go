@@ -77,14 +77,16 @@ func TestNamesInAnotherForm(t *testing.T) {
 				t.Errorf("Tables(%+q) = %v, want\n%s", deNFD, err, wantErr)
 			}
 
-			unplanned, err := s.Unplanned(t.Context(), []declaration.TableName{name(deNFC, gasNFD), name("s", gasNFC), name("s", gasNFD), name("s", "nothing")})
+			// A name that exists comes first, so that the index of a missing name
+			// among the missing names differs from its index among all names.
+			unplanned, err := s.Unplanned(t.Context(), []declaration.TableName{name("s", gasNFD), name(deNFC, gasNFD), name("s", gasNFC), name("s", "nothing")})
 			if err != nil {
 				t.Fatal(err)
 			}
 			wantUnplanned := []plan.UnplannedTable{
+				{Name: name("s", gasNFD)},
 				{Name: name(deNFC, gasNFD), Missing: true, Near: []declaration.TableName{name(deNFC, gasNFC)}},
 				{Name: name("s", gasNFC), Missing: true, Near: []declaration.TableName{name("s", gasNFD)}},
-				{Name: name("s", gasNFD)},
 				{Name: name("s", "nothing"), Missing: true},
 			}
 			if !reflect.DeepEqual(unplanned, wantUnplanned) {
