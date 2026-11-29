@@ -625,7 +625,7 @@ Through foreign keys ON DELETE NO ACTION or RESTRICT, 15 rows make the deletions
 What the deletions do through 6 foreign keys is not known.
 ```
 
-計画は外部キーをたどるが、ほかのテーブルの行を消すか変えるトリガー・ルール・コミットまで遅らせた制約トリガーはたどれない。
+計画は外部キーをたどるが、ほかのテーブルの行を消す、変える、または挿入するトリガー・ルール・コミットまで遅らせた制約トリガーはたどれない。
 `kortopi.toml` の `allow_unplanned_changes` が、計画の示すものを超えて削除が行を変えてよいテーブルを挙げるとき（[宣言のファイル](declaration.ja.md#計画を超えて変わってよいテーブル)）、外部キーの行のあとの多くとも3行が、次のようにそれを伝える。
 
 ```text
@@ -897,4 +897,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:c8051b82c4bf52eedb6d36acfca57309c21f2b359cbd838e57d7f0debab01c9b -->
+<!-- i18n-source: plan.md sha256:0e5f603d5f67fc0843d21e8246536c0b650ab54adcc2bbcbc68bfa9fdc59a382 -->
