@@ -737,7 +737,20 @@ func TestRunFileRules(t *testing.T) {
 			want: "table s.\u30ac\u30b9 would be written to DIR/s/\u30ac\u30b9.csv, but " + `"DIR/s/` + "\u30ab" + `\u3099` + "\u30b9" + `.csv" exists, ` +
 				"whose name differs from it only in its Unicode normalization form (NFD in the directory, NFC in the database), " +
 				"and which is the same name on a file system that normalizes names: rename one of them, or export into another directory; " +
-				"where the file system stores every name in one form, no rename helps: export the table with --format sql, whose INSERT statements name the table",
+				"where the file system stores every name in one form, no rename helps: export the table with --format sql, whose INSERT statements name the table; " +
+				"a table without rows cannot be declared in a file there",
+		},
+		{
+			// A directory of the path, which a SQL file needs too.
+			name:   "a directory of the data directory in another form",
+			tables: map[declaration.TableName]plan.TableInfo{name("\u30c7", "t"): table("id")},
+			files:  map[string]string{"\u30c6\u3099/other.csv": "id\n"},
+			opts:   Options{Schemas: []string{"\u30c7"}, Format: sql},
+			want: "table \u30c7.t would be written to DIR/\u30c7/t.sql, but " + `"DIR/` + "\u30c6" + `\u3099" exists, ` +
+				"whose name differs from it only in its Unicode normalization form (NFD in the directory, NFC in the database), " +
+				"and which is the same name on a file system that normalizes names: rename one of them, or export into another directory; " +
+				"where the file system stores every name in one form, no rename helps: no format helps either, since every file of the table goes into this directory: " +
+				"export into a directory on a file system that keeps names as they are written",
 		},
 		{
 			name:   "a directory of the data directory in another case",

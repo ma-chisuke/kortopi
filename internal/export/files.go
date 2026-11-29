@@ -342,12 +342,19 @@ func clash(dir string, j *job) error {
 			}
 			if declaration.SameNFC(e.Name(), part) {
 				// The two names print the same: the one that is not in NFC
-				// shows its escapes.
+				// shows its escapes. Where the file system stores every name
+				// in one form, no rename helps: for a file, a SQL file of the
+				// table does, whose name means nothing; for a directory,
+				// which a SQL file needs too, no format does.
+				way := "export the table with --format sql, whose INSERT statements name the table; a table without rows cannot be declared in a file there"
+				if i < len(parts)-1 {
+					way = "no format helps either, since every file of the table goes into this directory: export into a directory on a file system that keeps names as they are written"
+				}
 				return fmt.Errorf("table %s would be written to %s, but %s exists, whose name differs from it only in its Unicode normalization form (%s), "+
 					"and which is the same name on a file system that normalizes names: rename one of them, or export into another directory; "+
-					"where the file system stores every name in one form, no rename helps: export the table with --format sql, whose INSERT statements name the table",
+					"where the file system stores every name in one form, no rename helps: %s",
 					plan.TableText(j.req.Table), quotePath(j.path), quotePath(filepath.Join(cur, e.Name())),
-					declaration.Forms(e.Name(), "the directory", []string{part}, "the database"))
+					declaration.Forms(e.Name(), "the directory", []string{part}, "the database"), way)
 			}
 			if fold(e.Name()) == fold(part) {
 				return fmt.Errorf("table %s would be written to %s, but %s exists, which is the same name on a file system that ignores case or the form of Unicode characters: "+
