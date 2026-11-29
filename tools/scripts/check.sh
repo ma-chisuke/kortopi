@@ -65,5 +65,8 @@ if [ "$code" -ne 0 ]; then
 fi
 if [ "$budget" -gt 0 ] && [ "$elapsed" -gt "$budget" ]; then
   echo "$label: over the time budget. Move the slow check to check-all (ADR-0004)." >&2
+  # Only a run in which every check passed gets here, and how long it takes
+  # depends on the machine as well as on the checks.
+  echo "$label: every check passed, so the machine can be the cause instead: a busy one, or a cold build cache. In CI, the step that restores the caches names the run that saved them (ADR-0061)." >&2
   exit 1
 fi
