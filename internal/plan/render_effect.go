@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
 
 // MaxEffectDepth is the deepest place at which a line of the block of the
@@ -400,9 +402,12 @@ func conflictError(file string, key []string, c Conflict, afterWrites bool) erro
 	case "CASCADE":
 		effect = "ON DELETE CASCADE would delete " + them + " too"
 	case "SET NULL", "SET DEFAULT":
+		// Each name prints one way in the message: the columns of the key
+		// below with FormatName, these in quotes, and a name that is not in
+		// NFC with its escapes in both (ADR-0059).
 		columns := make([]string, len(c.Set))
 		for i, s := range c.Set {
-			columns[i] = strconv.Quote(s)
+			columns[i] = declaration.QuoteName(s)
 		}
 		noun, its := "column", "its"
 		if len(c.Set) > 1 {
@@ -437,12 +442,12 @@ func conflictError(file string, key []string, c Conflict, afterWrites bool) erro
 		return fmt.Errorf("%s: after the inserts and updates of the apply, %s of table %s %s that the deletions remove, through foreign key %s (%s) to table %s, "+
 			"so %s, which the plan did not count: %s: the apply wrote the reference through %s, which the plan cannot see: "+
 			"declare the columns of the foreign key with %s, or delete the rows in a run of their own",
-			file, rows, c.Table, verb, strconv.Quote(c.Constraint), strings.Join(columns, ", "), c.References, effect,
+			file, rows, TableText(c.Table), verb, declaration.QuoteName(c.Constraint), strings.Join(columns, ", "), TableText(c.References), effect,
 			joinWords(listed), WriterCauses, what)
 	}
 	return fmt.Errorf("%s: %s of table %s %s that the deletions remove, through foreign key %s (%s) to table %s, so %s, "+
 		"and the declaration contradicts itself: %s: remove %s from the declaration too, or point %s at %s",
-		file, rows, c.Table, verb, strconv.Quote(c.Constraint), strings.Join(columns, ", "), c.References, effect,
+		file, rows, TableText(c.Table), verb, declaration.QuoteName(c.Constraint), strings.Join(columns, ", "), TableText(c.References), effect,
 		joinWords(listed), they, them, what)
 }
 

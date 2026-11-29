@@ -701,6 +701,14 @@ func TestRunFileRules(t *testing.T) {
 				"export them into two directories, or rename one of them",
 		},
 		{
+			// Names in NFC print as they are, also with a space.
+			name:   "two tables with spaces in two cases",
+			tables: map[declaration.TableName]plan.TableInfo{name("Has Space", "T b"): table("id"), name("Has Space", "t B"): table("id")},
+			opts:   Options{Schemas: []string{"Has Space"}, Format: csv},
+			want: "tables Has Space.T b and Has Space.t B would be written to DIR/Has Space/T b.csv and DIR/Has Space/t B.csv, " +
+				"which are one file on a file system that ignores case or the form of Unicode characters: export them into two directories, or rename one of them",
+		},
+		{
 			name:   "two tables in two cases",
 			tables: map[declaration.TableName]plan.TableInfo{name("s", "Rooms"): table("id"), name("s", "rooms"): table("id")},
 			opts:   Options{Schemas: []string{"s"}, Format: sql},
@@ -712,7 +720,7 @@ func TestRunFileRules(t *testing.T) {
 			tables: map[declaration.TableName]plan.TableInfo{name("s", "café"): table("id"), name("s", "cafe\u0301"): table("id")},
 			opts:   Options{Schemas: []string{"s"}, Format: csv},
 			want: `tables s."cafe\u0301" and s.` + "café" + ` would be written to "DIR/s/cafe\u0301.csv" and DIR/s/` + "café" + `.csv, ` +
-				"which are one file on a file system that ignores case or the form of Unicode characters: export them into two directories, or rename one of them",
+				"whose names differ only in their Unicode normalization form, and which are one file on a file system that normalizes names: export them into two directories, or rename one of them",
 		},
 		{
 			name:   "a file of the data directory in another form",
@@ -721,7 +729,8 @@ func TestRunFileRules(t *testing.T) {
 			opts:   Options{Schemas: []string{"s"}, Format: csv},
 			want: "table s.\u30ac\u30b9 would be written to DIR/s/\u30ac\u30b9.csv, but " + `"DIR/s/` + "\u30ab" + `\u3099` + "\u30b9" + `.csv" exists, ` +
 				"whose name differs from it only in its Unicode normalization form (NFD in the directory, NFC in the database), " +
-				"and which is the same name on a file system that normalizes names: rename one of them, or export into another directory",
+				"and which is the same name on a file system that normalizes names: rename one of them, or export into another directory; " +
+				"where the file system stores every name in one form, no rename helps: export the table with --format sql, whose INSERT statements name the table",
 		},
 		{
 			name:   "a directory of the data directory in another case",

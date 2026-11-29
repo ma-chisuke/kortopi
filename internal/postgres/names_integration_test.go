@@ -19,6 +19,8 @@ const (
 	gasNFD = "\u30ab\u3099\u30b9"
 	deNFC  = "\u30c7"
 	deNFD  = "\u30c6\u3099"
+	gaNFC  = "\u30ac"
+	gaNFD  = "\u30ab\u3099"
 )
 
 // A name that the database lacks, but that equals a name of the database
@@ -33,7 +35,8 @@ func TestNamesInAnotherForm(t *testing.T) {
 			db.Exec(t, `CREATE SCHEMA "`+deNFC+`";
 				CREATE TABLE "`+deNFC+`"."`+gasNFC+`" (id integer);
 				CREATE SCHEMA s;
-				CREATE TABLE s."`+gasNFD+`" (id integer);`)
+				CREATE TABLE s."`+gasNFD+`" (id integer);
+				CREATE SCHEMA "`+gaNFC+`"; CREATE TABLE "`+gaNFC+`".t (id integer); CREATE SCHEMA "`+gaNFD+`";`)
 			s := db.session(t, t.TempDir())
 			name := func(schema, table string) declaration.TableName {
 				return declaration.TableName{Schema: schema, Name: table}
@@ -48,6 +51,10 @@ func TestNamesInAnotherForm(t *testing.T) {
 				name(deNFC, "new"):      {},
 				name("s", gasNFD):       {Exists: true, Columns: []plan.ColumnInfo{{Name: "id"}}},
 				name(deNFC, gasNFC+"x"): {},
+				// Both forms of a schema exist, and the one that is named lacks
+				// the table that the other has: a mistake, not a table that waits.
+				name(gaNFD, "t"):   {NearNames: []declaration.TableName{name(gaNFC, "t")}},
+				name(gaNFD, "new"): {},
 			}
 			names := make([]declaration.TableName, 0, len(want))
 			for n := range want {

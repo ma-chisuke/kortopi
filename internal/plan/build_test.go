@@ -1198,6 +1198,24 @@ func TestBuildNearNamesInAnotherForm(t *testing.T) {
 	}
 }
 
+// A file whose name differs from that of a table only in its form, next to
+// the file of the table itself, cannot be renamed to that name: the error
+// says to declare the rows of both in the file of the table (ADR-0059).
+func TestBuildNearNameDeclaredToo(t *testing.T) {
+	t.Parallel()
+
+	nfc, nfd := declaration.TableName{Schema: deNFC, Name: gasNFC}, declaration.TableName{Schema: deNFC, Name: gasNFD}
+	db := &fakeDB{infos: map[declaration.TableName]TableInfo{nfc: existing([]string{"id"}, "id"), nfd: {NearNames: []declaration.TableName{nfc}}}}
+	decl := &declaration.Declaration{Dir: "data", Tables: []declaration.Table{csvTable(nfd, "id"), csvTable(nfc, "id")}}
+	_, err := Build(t.Context(), decl, nil, db, Options{})
+	want := filepath.FromSlash(`data/` + deNFC + `/` + gasNFD + `.csv: table ` + deNFC + `.` + gasPrinted + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
+		`whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: ` +
+		`data/` + deNFC + `/` + gasNFC + `.csv declares table ` + deNFC + `.` + gasNFC + ` already, so declare the rows of both in that file`)
+	if err == nil || err.Error() != want {
+		t.Errorf("Build() = %v, want\n%s", err, want)
+	}
+}
+
 // With NoPending, every declared table and column that the database does not
 // have is a mistake, one error for each, reported with the other mistakes
 // before any row is loaded. A name that differs from a name of the database

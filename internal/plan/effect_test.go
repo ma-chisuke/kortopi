@@ -272,3 +272,24 @@ func TestBuildConflicts(t *testing.T) {
 		t.Errorf("Build() error =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// A name that is not in NFC prints one way in the error of a conflict, with
+// its escapes, wherever the error names it: the foreign key, its columns,
+// the columns that it sets, and the tables (ADR-0059).
+func TestConflictErrorOfNamesInAnotherForm(t *testing.T) {
+	t.Parallel()
+
+	column := "r" + gaNFD
+	printed := `"r` + "\u30ab" + `\u3099"`
+	c := Conflict{
+		Table: tableU, Columns: []string{column}, Constraint: "u_" + column + "_fkey", References: declaration.TableName{Schema: "a", Name: gasNFD},
+		OnDelete: "SET NULL", Set: []string{column}, Total: 1,
+		Rows: []ConflictRow{{Key: []Value{{Text: "2"}}, GoesColumns: []string{column}, Goes: []Value{{Text: "old"}}}},
+	}
+	want := `data/b/u.csv: the declared row of table b.u references a row that the deletions remove, through foreign key "u_r` + "\u30ab" + `\u3099_fkey" (` + printed + `) ` +
+		`to table a.` + gasPrinted + `, so ON DELETE SET NULL would set its declared column ` + printed + ` to NULL, and the declaration contradicts itself: ` +
+		`id=2 references ` + printed + `=old: remove the row from the declaration too, or point it at a row that stays`
+	if err := ConflictError("data/b/u.csv", []string{"id"}, c); err.Error() != want {
+		t.Errorf("ConflictError() =\n%v\nwant\n%s", err, want)
+	}
+}

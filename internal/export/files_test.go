@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/text/unicode/norm"
@@ -23,23 +24,26 @@ func (e storedEntry) Info() (fs.FileInfo, error) { return nil, errors.New("no in
 
 // An export stops before it writes a row when the file system stores the
 // name of a new CSV file in another Unicode normalization form, as one that
-// stores names in the decomposed form does: a plan would read the file as a
-// table that the database does not have (ADR-0059). ガス is U+30AC U+30B9 in
-// NFC, and デ U+30C7.
+// stores names in the decomposed form, or in the composed form, does: a plan
+// would read the file as a table of another name (ADR-0059). The check lists
+// each directory once, whatever the number of the files. ガス is U+30AC
+// U+30B9 in NFC, and デ U+30C7.
 func TestKeptAsWritten(t *testing.T) {
 	t.Parallel()
 
 	const schema, table = "\u30c7", "\u30ac\u30b9"
 	// listed counts the directories that the check lists.
-	listed := 0
-	decomposed := func(dir string) ([]fs.DirEntry, error) {
-		listed++
-		entries, err := os.ReadDir(dir)
-		out := make([]fs.DirEntry, len(entries))
-		for i, e := range entries {
-			out[i] = storedEntry{norm.NFD.String(e.Name())}
+	var listed atomic.Int32
+	storing := func(form norm.Form) func(string) ([]fs.DirEntry, error) {
+		return func(dir string) ([]fs.DirEntry, error) {
+			listed.Add(1)
+			entries, err := os.ReadDir(dir)
+			out := make([]fs.DirEntry, len(entries))
+			for i, e := range entries {
+				out[i] = storedEntry{form.String(e.Name())}
+			}
+			return out, err
 		}
-		return out, err
 	}
 	newJob := func(t *testing.T, dir, schema, table string, format declaration.Format) *job {
 		t.Helper()
@@ -58,35 +62,63 @@ func TestKeptAsWritten(t *testing.T) {
 		}
 		return j
 	}
+	wantErr := func(dir, table, storedSchema, storedTable string) string {
+		return "table " + schema + "." + table + " cannot get a CSV file of its own here: the file system stores the name of " +
+			filepath.Join(dir, schema, table+".csv") + " in another Unicode normalization form, " +
+			`as "` + dir + `/` + storedSchema + `/` + storedTable + `.csv", ` +
+			`so a plan would read the file as table "` + storedSchema + `"."` + storedTable + `", another table: ` +
+			"export the table with --format sql, whose INSERT statements name the table; " +
+			"a table without rows cannot be declared in a file on this file system, since a SQL file without INSERT statements declares nothing"
+	}
 
+	// Three tables of one schema on a file system that stores names
+	// decomposed: an error for each, and two listings in all.
 	dir := t.TempDir()
-	j := newJob(t, dir, schema, table, declaration.CSV)
-	err := (&staging{dir: dir, list: decomposed}).keptAsWritten(j)
-	want := "table " + schema + "." + table + " cannot get a CSV file of its own here: the file system stores the name of " + j.path + " in another Unicode normalization form, " +
-		`as "` + dir + `/` + "\u30c6" + `\u3099/` + "\u30ab" + `\u3099` + "\u30b9" + `.csv", ` +
-		`so a plan would read the file as table "` + "\u30c6" + `\u3099"."` + "\u30ab" + `\u3099` + "\u30b9" + `", which the database does not have: ` +
-		"export the table with --format sql, whose INSERT statements name the table"
+	jobs := []*job{newJob(t, dir, schema, table, declaration.CSV), newJob(t, dir, schema, table+"2", declaration.CSV), newJob(t, dir, schema, table+"3", declaration.CSV)}
+	listed.Store(0)
+	err := (&staging{dir: dir, list: storing(norm.NFD)}).keptAsWritten(jobs)
+	storedSchema, storedTable := "\u30c6"+`\u3099`, "\u30ab"+`\u3099`+"\u30b9"
+	want := wantErr(dir, table, storedSchema, storedTable) + "\n" +
+		wantErr(dir, table+"2", storedSchema, storedTable+"2") + "\n" +
+		wantErr(dir, table+"3", storedSchema, storedTable+"3")
 	if err == nil || err.Error() != filepath.FromSlash(want) {
 		t.Errorf("keptAsWritten() = %v, want\n%s", err, want)
+	}
+	if n := listed.Load(); n != 2 {
+		t.Errorf("keptAsWritten() listed %d directories, want each of the two once", n)
+	}
+
+	// A table whose name is in NFD, on a file system that stores names
+	// composed.
+	composed := t.TempDir()
+	nfd := newJob(t, composed, "app", "\u30ab\u3099\u30b9", declaration.CSV)
+	err = (&staging{dir: composed, list: storing(norm.NFC)}).keptAsWritten([]*job{nfd})
+	want = `table app."` + "\u30ab" + `\u3099` + "\u30b9" + `" cannot get a CSV file of its own here: the file system stores the name of "` +
+		composed + "/app/" + "\u30ab" + `\u3099` + "\u30b9" + `.csv" in another Unicode normalization form, as ` +
+		filepath.Join(composed, "app", table+".csv") + ", so a plan would read the file as table app." + table + ", another table: " +
+		"export the table with --format sql, whose INSERT statements name the table; " +
+		"a table without rows cannot be declared in a file on this file system, since a SQL file without INSERT statements declares nothing"
+	if err == nil || err.Error() != want {
+		t.Errorf("keptAsWritten() of a name in NFD = %v, want\n%s", err, want)
 	}
 
 	// A file system that keeps the names as they are written, a SQL file,
 	// whose name means nothing, a file that the export replaces, and a name
 	// of ASCII alone pass.
-	if err := (&staging{dir: dir}).keptAsWritten(j); err != nil {
+	if err := (&staging{dir: dir}).keptAsWritten(jobs); err != nil {
 		t.Errorf("keptAsWritten() where names are kept = %v, want nil", err)
 	}
-	listed = 0
+	listed.Store(0)
 	sql := newJob(t, t.TempDir(), schema, table, declaration.SQL)
 	replace := newJob(t, t.TempDir(), schema, table, declaration.CSV)
 	replace.replace = true
 	ascii := newJob(t, t.TempDir(), "app", "rooms", declaration.CSV)
 	for _, j := range []*job{sql, replace, ascii} {
-		if err := (&staging{dir: filepath.Dir(filepath.Dir(j.path)), list: decomposed}).keptAsWritten(j); err != nil {
+		if err := (&staging{dir: filepath.Dir(filepath.Dir(j.path)), list: storing(norm.NFD)}).keptAsWritten([]*job{j}); err != nil {
 			t.Errorf("keptAsWritten(%s) = %v, want nil", j.rel, err)
 		}
 	}
-	if listed != 0 {
-		t.Errorf("keptAsWritten() listed %d directories for files that it need not check, want none", listed)
+	if n := listed.Load(); n != 0 {
+		t.Errorf("keptAsWritten() listed %d directories for files that it need not check, want none", n)
 	}
 }

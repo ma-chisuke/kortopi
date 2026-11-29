@@ -369,8 +369,10 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 // around the named ones is trimmed, both sides are in Unicode normalization
 // form NFC, and case is folded, or else the schemas that equal its schema so.
 // When the named schema exists as it is written, only its own tables count,
-// and no other schema does: a table that waits for the schema change may
-// well be added to a schema that exists. It is one query, and only when a
+// and no other schema does but one whose name differs only in its Unicode
+// normalization form, which prints the same (nearNames): a table that waits
+// for the schema change may well be added to a schema that exists. It is one
+// query, and only when a
 // named table does not exist. Both sides fold in the collation "C", which
 // folds the case of ASCII letters only, as PostgreSQL folds a name that is
 // not quoted, and are normalized by PostgreSQL (nfcSQL).
@@ -435,15 +437,19 @@ type nearRow struct {
 
 // nearNames returns, from the rows that the query found for the named table
 // name, the tables whose names differ from it only in white space, case, or
-// Unicode normalization form, or else the schemas that do. When the named schema exists as it is
-// written, only its own tables count, and no schema does.
+// Unicode normalization form, or else the schemas that do. When the named
+// schema exists as it is written, only its own tables count, and those of a
+// schema whose name differs from it only in its form, and no schema does.
 func nearNames(name declaration.TableName, found []nearRow) ([]declaration.TableName, []string) {
 	exact := slices.ContainsFunc(found, func(n nearRow) bool { return n.schema == name.Schema })
 	var tables []declaration.TableName
 	var schemas []string
 	for _, n := range found {
+		// A schema whose name differs from the named one only in its
+		// Unicode normalization form prints the same, so its tables count
+		// also when the named schema exists as it is written (ADR-0059).
 		switch {
-		case n.table != nil && (!exact || n.schema == name.Schema):
+		case n.table != nil && (!exact || n.schema == name.Schema || declaration.SameNFC(n.schema, name.Schema)):
 			tables = append(tables, declaration.TableName{Schema: n.schema, Name: *n.table})
 		case n.table == nil && !exact:
 			schemas = append(schemas, n.schema)

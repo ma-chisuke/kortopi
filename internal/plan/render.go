@@ -340,6 +340,17 @@ func FormatTable(n declaration.TableName) string {
 	return FormatName(n.Schema) + "." + FormatName(n.Name)
 }
 
+// TableText returns the name of a table as a message that printed it as it
+// is prints it now: as it is when both parts are in NFC, and as FormatTable
+// prints it otherwise, so that a name in another Unicode normalization form
+// shows its escapes (ADR-0059).
+func TableText(n declaration.TableName) string {
+	if declaration.NotNFC(n.Schema) || declaration.NotNFC(n.Name) {
+		return FormatTable(n)
+	}
+	return n.String()
+}
+
 // formatValue returns a value as a plan prints it. A value that is not in
 // Unicode normalization form NFC, such as カ followed by the combining mark
 // U+3099, or the sign U+212B, prints in a terminal as the value in NFC does,

@@ -74,7 +74,7 @@ func Build(ctx context.Context, decl *declaration.Declaration, settings *config.
 		}
 		tables[i] = Table{Name: dt.Name, Mode: s.Mode}
 		if !info.Exists {
-			if err := nearTable(dt.Path(decl.Dir), dt, info); err != nil {
+			if err := nearTable(decl.Dir, dt.Path(decl.Dir), dt, info, declared); err != nil {
 				errs = append(errs, err)
 			} else if opts.NoPending {
 				errs = append(errs, fmt.Errorf("%s: table %s does not exist in the database, and without --no-pending it would wait for the schema change: "+
@@ -324,14 +324,23 @@ func PartitionPhrase(partitionOf []declaration.TableName, i int) string {
 // the database has a table, or else a schema, whose name differs from the
 // declared one only in white space, case, or Unicode normalization form:
 // such a name is a mistake, not a table that waits for a schema change. file
-// is the declaring file.
-func nearTable(file string, t *declaration.Table, info TableInfo) error {
+// is the declaring file, dir the data directory, and declared the declared
+// tables, by their names.
+func nearTable(dir, file string, t *declaration.Table, info TableInfo, declared map[declaration.TableName]*declaration.Table) error {
 	name := t.Name
 	switch {
 	case len(info.NearNames) > 0:
 		near, kind, schemaDiffers, nameDiffers := nearTables(name, info.NearNames, declaredIn(t))
-		return fmt.Errorf("%s: table %s does not exist, but %s: %s",
-			file, FormatTable(name), near, renameAdvice(t, kind, schemaDiffers, nameDiffers))
+		advice := renameAdvice(t, kind, schemaDiffers, nameDiffers)
+		// The table of the database is declared too, in a file of its
+		// name, where a rename would collide: the rows of both belong there.
+		for _, n := range info.NearNames {
+			if d := declared[n]; d != nil {
+				advice = "write the name as the database has it: " + d.Path(dir) + " declares table " + FormatTable(n) + " already, so declare the rows of both in that file"
+				break
+			}
+		}
+		return fmt.Errorf("%s: table %s does not exist, but %s: %s", file, FormatTable(name), near, advice)
 	case len(info.NearSchemas) > 0:
 		kind := 0
 		for _, s := range info.NearSchemas {

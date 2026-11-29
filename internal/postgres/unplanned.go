@@ -35,6 +35,9 @@ func (s *Session) Unplanned(ctx context.Context, names []declaration.TableName) 
 	if err != nil {
 		return nil, err
 	}
+	if err := s.readUnplannedNear(ctx, relations); err != nil {
+		return nil, err
+	}
 	out := make([]plan.UnplannedTable, len(relations))
 	for i, r := range relations {
 		out[i] = plan.UnplannedTable{Name: r.name, Missing: r.oid == 0, Top: r.top, Near: r.near}
@@ -54,13 +57,7 @@ func (s *Session) unplannedRelations(ctx context.Context, names []declaration.Ta
 		schemas[i], tables[i] = n.Schema, n.Name
 	}
 	rows, err := s.tx.Query(ctx, `SELECT r.nspname, r.relname, COALESCE(c.oid, 0::pg_catalog.oid),
-			COALESCE(tn.nspname::pg_catalog.text, ''), COALESCE(top.relname::pg_catalog.text, ''),
-			CASE WHEN c.oid IS NULL THEN ARRAY(SELECT ARRAY[o.nspname::pg_catalog.text, oc.relname::pg_catalog.text]
-				FROM pg_catalog.pg_class AS oc JOIN pg_catalog.pg_namespace AS o ON o.oid = oc.relnamespace
-				WHERE oc.relkind IN ('r', 'p', 'm')
-					AND (`+nfcSQL("o.nspname::pg_catalog.text")+`) = (`+nfcSQL("r.nspname")+`)
-					AND (`+nfcSQL("oc.relname::pg_catalog.text")+`) = (`+nfcSQL("r.relname")+`)
-				ORDER BY o.nspname COLLATE pg_catalog."C", oc.relname COLLATE pg_catalog."C") END
+			COALESCE(tn.nspname::pg_catalog.text, ''), COALESCE(top.relname::pg_catalog.text, '')
 		FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) WITH ORDINALITY AS r(nspname, relname, n)
 		LEFT JOIN pg_catalog.pg_namespace AS n ON n.nspname = r.nspname
 		LEFT JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relname = r.relname AND c.relkind IN ('r', 'p', 'm')
@@ -75,15 +72,57 @@ func (s *Session) unplannedRelations(ctx context.Context, names []declaration.Ta
 	out := make([]unplannedRelation, 0, len(names))
 	for rows.Next() {
 		var r unplannedRelation
-		var near [][]string
-		if err := rows.Scan(&r.name.Schema, &r.name.Name, &r.oid, &r.top.Schema, &r.top.Name, &near); err != nil {
+		if err := rows.Scan(&r.name.Schema, &r.name.Name, &r.oid, &r.top.Schema, &r.top.Name); err != nil {
 			return nil, fmt.Errorf("read the tables of allow_unplanned_changes: %w", err)
 		}
-		r.near = tableNames(near)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read the tables of allow_unplanned_changes: %w", err)
 	}
 	return out, nil
+}
+
+// readUnplannedNear fills in, for each relation of relations that the
+// database does not have, the tables and the materialized views whose names
+// differ from its name only in their Unicode normalization form (ADR-0059).
+// It is one query for all such names, which joins the schemas by their names
+// in NFC and then the relations of those schemas, as readNearNames does, and
+// none when the database has every name.
+func (s *Session) readUnplannedNear(ctx context.Context, relations []unplannedRelation) error {
+	var missing []int
+	var schemas, tables []string
+	for i, r := range relations {
+		if r.oid == 0 {
+			missing = append(missing, i)
+			schemas, tables = append(schemas, r.name.Schema), append(tables, r.name.Name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	rows, err := s.tx.Query(ctx, `SELECT r.i, n.nspname::pg_catalog.text, c.relname::pg_catalog.text
+		FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) WITH ORDINALITY AS r(nspname, relname, i)
+		JOIN pg_catalog.pg_namespace AS n ON (`+nfcSQL("n.nspname::pg_catalog.text")+`) = (`+nfcSQL("r.nspname")+`)
+		JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'm')
+			AND (`+nfcSQL("c.relname::pg_catalog.text")+`) = (`+nfcSQL("r.relname")+`)
+		ORDER BY r.i, n.nspname COLLATE pg_catalog."C", c.relname COLLATE pg_catalog."C"`, schemas, tables)
+	if err != nil {
+		return fmt.Errorf("look for the tables of allow_unplanned_changes in another form: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var i int
+		var near declaration.TableName
+		if err := rows.Scan(&i, &near.Schema, &near.Name); err != nil {
+			return fmt.Errorf("look for the tables of allow_unplanned_changes in another form: %w", err)
+		}
+		if r := &relations[missing[i-1]]; near != r.name {
+			r.near = append(r.near, near)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("look for the tables of allow_unplanned_changes in another form: %w", err)
+	}
+	return nil
 }
