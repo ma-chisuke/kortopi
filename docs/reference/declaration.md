@@ -245,16 +245,24 @@ The error names the file, the line of the statement, the setting and the value t
 | `array_nulls` | `on`, and the other spellings of true |
 | `timezone_abbreviations` | `Default`, as written |
 | `lc_monetary` | `C` or `POSIX`, as written |
-| `xmloption`, also through `SET XML OPTION` | `content`, in any case |
 | `search_path`, also through `SET SCHEMA` | a path that names no schema before `pg_catalog`, `DEFAULT`, and `FROM CURRENT` |
 
 This holds also for `SET LOCAL`, `SET SESSION`, and `pg_catalog.set_config`.
-`TO DEFAULT` and `FROM CURRENT` give a setting the value of the session, which the file does not show, so they are errors for every setting of the table but `search_path`.
+`TO DEFAULT`, `FROM CURRENT`, and `set_config` with NULL give a setting the value of the session, which the file does not show, so they are errors for every setting of the table but `search_path`.
+Where PostgreSQL itself reads the statement otherwise than it looks, the error says so: a name of `timezone_abbreviations` or `lc_monetary` without quotes, which PostgreSQL folds to lower case, or in another case, which it refuses; `Default` without quotes, which is the keyword `DEFAULT`; NULL; and a string of `set_config` that is not a list of schemas that PostgreSQL reads.
 Write the values so that they need no setting instead: a timestamp with its offset, as `'2026-04-01 09:00:00+09'`, not an abbreviation of a time zone, a date as `YYYY-MM-DD`, an interval as `'1 day 02:00:00'`, an element of an array that is the text NULL as `"NULL"`, and `money` in the form of the C locale, as `'1234.56'`.
 
 PostgreSQL looks for a type and an operator in `pg_catalog` before the schemas of the search path, unless the path names `pg_catalog` after another schema.
 kortopi reads a file with the search path set to `pg_catalog` alone ([Values](#values)), so a path that names no schema before `pg_catalog` finds a cast of the file where kortopi finds it, or finds a type that kortopi does not find, which is an error of the plan.
-A path that names a schema before `pg_catalog`, as `public, pg_catalog`, which old versions of `pg_dump` wrote, would find a type of that schema before the type of `pg_catalog` of the same name, so it is an error.
+A path that names a schema before `pg_catalog`, as `public, pg_catalog`, would find a type of that schema before the type of `pg_catalog` of the same name, so it is an error.
+
+kortopi decides on the statement alone and does not look into the values of the file, so it also refuses some statements under which the file would mean the same: `TO DEFAULT` when the value of the session is the one that kortopi reads in, `lc_monetary` set to a locale that reads `money` as C does, such as `en_US.utf8`, and a path with a schema before `pg_catalog` in a file that holds no cast without a schema and no sign before a number.
+Remove such a statement: the file means the same without it.
+
+A setting that can only make PostgreSQL refuse a value that kortopi reads, or warn about it, is skipped, because the file means to `psql` what the plan shows, or fails there:
+
+- `xmloption`, also through `SET XML OPTION`: under `document`, PostgreSQL refuses an `xml` value that is a fragment, and under `content`, which kortopi reads in, it accepts a whole document as well, with a `DOCTYPE` too; both store the text as written;
+- `backslash_quote`, which refuses `\'` in a string when it is off, and `escape_string_warning`, which only warns.
 
 Every other setting is skipped, because it does not change what a value of the file means:
 
@@ -262,7 +270,6 @@ Every other setting is skipped, because it does not change what a value of the f
 - the settings that decide how a value prints, not how it reads: `bytea_output`, `extra_float_digits`, and `quote_all_identifiers`;
 - the settings that only functions read, which a value of a declaration cannot call: `lc_numeric` and `lc_time`, for `to_char` and `to_number`, `default_text_search_config`, for `to_tsvector` and the other functions of text search, and `xmlbinary`, for the functions of `xml`;
 - `transform_null_equals`, which changes only a comparison with `= NULL`, which a value cannot hold;
-- `backslash_quote` and `escape_string_warning`, which decide only whether a string with a backslash fails or warns, not what it means;
 - the settings of the session and of the transaction, such as `session_replication_role`, `SET ROLE`, `SET SESSION AUTHORIZATION`, and `SET TRANSACTION`.
 
 `RESET` is an error ([Statements that are errors](#statements-that-are-errors)).

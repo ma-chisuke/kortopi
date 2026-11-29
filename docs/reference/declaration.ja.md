@@ -245,16 +245,24 @@ kortopi は、ファイルが何を設定していても、ファイルのどの
 | `array_nulls` | `on` と、真を表すほかの書き方 |
 | `timezone_abbreviations` | 書いたとおりの `Default` |
 | `lc_monetary` | 書いたとおりの `C` か `POSIX` |
-| `xmloption`（`SET XML OPTION` も） | `content`（大文字と小文字は問わない） |
 | `search_path`（`SET SCHEMA` も） | `pg_catalog` より前にスキーマを挙げないパス、`DEFAULT`、`FROM CURRENT` |
 
 `SET LOCAL`・`SET SESSION`・`pg_catalog.set_config` でも同じである。
-`TO DEFAULT` と `FROM CURRENT` は、設定にセッションの値を与える。その値はファイルからは分からないので、表の設定のうち `search_path` 以外ではエラーである。
+`TO DEFAULT`・`FROM CURRENT`・NULL を与える `set_config` は、設定にセッションの値を与える。その値はファイルからは分からないので、表の設定のうち `search_path` 以外ではエラーである。
+文の見た目とは違うように PostgreSQL 自身がその文を読むときは、エラーはそのことを示す。引用符のない `timezone_abbreviations` や `lc_monetary` の名前は、PostgreSQL が小文字にし、大文字と小文字の違う名前は PostgreSQL が拒む。引用符のない `Default` はキーワード `DEFAULT` である。NULL と、PostgreSQL の読めるスキーマのリストでない `set_config` の文字列についても示す。
 代わりに、設定に頼らない形で値を書く。タイムスタンプはタイムゾーンの略称でなく `'2026-04-01 09:00:00+09'` のようにオフセット付きで、日付は `YYYY-MM-DD` で、期間は `'1 day 02:00:00'` のように書く。テキスト `NULL` である配列の要素は `"NULL"` と書き、`money` は `'1234.56'` のように C ロケールの形で書く。
 
 PostgreSQL は、型と演算子を、検索パスのスキーマより先に `pg_catalog` で探す。ただし、パスが `pg_catalog` をほかのスキーマのあとに挙げるときは別である。
 kortopi は、検索パスを `pg_catalog` だけにしてファイルを読む（[値](#値)）。そのため、`pg_catalog` より前にスキーマを挙げないパスは、ファイルのキャストの型を kortopi と同じところに見つけるか、kortopi の見つけない型を見つける。後者は計画のエラーになる。
-`public, pg_catalog` のように `pg_catalog` より前にスキーマを挙げるパスは、古い版の `pg_dump` が書いていた。このパスは、`pg_catalog` の型より先に、そのスキーマの同じ名前の型を見つけてしまうので、エラーである。
+`public, pg_catalog` のように `pg_catalog` より前にスキーマを挙げるパスは、`pg_catalog` の型より先に、そのスキーマの同じ名前の型を見つけてしまうので、エラーである。
+
+kortopi は文だけで決め、ファイルの値の中は見ない。そのため、それがなくてもファイルの意味が同じである文も拒む。セッションの値が kortopi の読むときの値であるときの `TO DEFAULT` がそうである。`en_US.utf8` のように、`money` を C と同じく読むロケールを設定する `lc_monetary` も同じである。スキーマのないキャストも数の前の符号も持たないファイルで、`pg_catalog` より前にスキーマを挙げるパスも同じである。
+こうした文は取り除く。それがなくても、ファイルの意味は同じである。
+
+PostgreSQL に、kortopi の読む値を拒ませるか、それについて警告させることしかできない設定は、読み飛ばす。そうした文を持つファイルは、`psql` でも計画の示すものを意味するか、`psql` で失敗するからである。
+
+- `xmloption`（`SET XML OPTION` も）。`document` のもとでは、PostgreSQL は断片である `xml` の値を拒む。kortopi が読むときの `content` のもとでは、`DOCTYPE` を持つものも含めて文書全体も受け付ける。どちらでも、書いたとおりのテキストを入れる。
+- off のとき文字列の中の `\'` を拒む `backslash_quote` と、警告するだけの `escape_string_warning`。
 
 ほかの設定はすべて読み飛ばす。ファイルの値の意味を変えないからである。
 
@@ -262,7 +270,6 @@ kortopi は、検索パスを `pg_catalog` だけにしてファイルを読む�
 - 値の読み方ではなく、出力のしかたを決める設定。`bytea_output`・`extra_float_digits`・`quote_all_identifiers` である。
 - 関数だけが読む設定。宣言の値は関数を呼べない。`lc_numeric` と `lc_time` は `to_char` と `to_number` のための設定である。`default_text_search_config` は `to_tsvector` などの全文検索の関数のため、`xmlbinary` は `xml` の関数のための設定である。
 - `= NULL` との比較だけを変える `transform_null_equals`。値はその比較を持てない。
-- バックスラッシュを含む文字列が失敗するか警告するかだけを決め、その意味は変えない `backslash_quote` と `escape_string_warning`。
 - セッションとトランザクションの設定。`session_replication_role`・`SET ROLE`・`SET SESSION AUTHORIZATION`・`SET TRANSACTION` などである。
 
 `RESET` はエラーである（[エラーになる文](#エラーになる文)）。
@@ -686,4 +693,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:128ca928659ec8ba8aae0cce8a639f402de9dfba28498839dcee17ab9cb6cd88 -->
+<!-- i18n-source: declaration.md sha256:dc2495fd21e21a9167af7aeee168db694ee26b40d13add3674f046cd0adf9109 -->
