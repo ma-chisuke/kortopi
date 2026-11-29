@@ -80,6 +80,13 @@ type parseSetting struct {
 	// value of its own, and kortopi reads the file in place of the value of
 	// the session whether or not the file holds the statement.
 	sessionValue bool
+	// names are the values of a setting whose values PostgreSQL takes as
+	// written, as the names of files and locales: an unquoted word, which the
+	// parser folds to lower case, does not name them.
+	names []string
+	// invalid, when it is not nil, says why PostgreSQL refuses the values of
+	// a statement and what to do instead, or returns "".
+	invalid func(values []*pg.Node, call bool) (why, todo string)
 	// accepts reports whether the values of a statement mean the pinned value.
 	// call is true for the values of pg_catalog.set_config, which writes the
 	// value in one string, and false for those of SET.
@@ -119,11 +126,11 @@ var parseSettings = []parseSetting{
 		todo: `write an element that is the text NULL in double quotes, as in '{a,"NULL"}', and remove the statement`,
 	},
 	{
-		name: "timezone_abbreviations", pinned: "Default", accepts: parseOne(parseIsDefaultAbbreviations),
+		name: "timezone_abbreviations", pinned: "Default", accepts: parseOne(parseIsDefaultAbbreviations), names: []string{"Default"},
 		todo: "write the offset in each value instead of an abbreviation of a time zone, as in '2026-01-01 00:00:00+10', and remove the statement",
 	},
 	{
-		name: "lc_monetary", pinned: "C", accepts: parseOne(parseIsCLocale),
+		name: "lc_monetary", pinned: "C", accepts: parseOne(parseIsCLocale), names: []string{"C", "POSIX"},
 		todo: "write money in the form of the C locale, such as '1234.56', and remove the statement",
 	},
 	{
@@ -132,6 +139,7 @@ var parseSettings = []parseSetting{
 	},
 	{
 		name: "search_path", rule: "must name no schema before pg_catalog", accepts: parseNoSchemaBeforeCatalog, sessionValue: true,
+		invalid: parseInvalidPath,
 		todo: "remove the statement: kortopi reads the names of a SQL file with the search path set to pg_catalog, " +
 			"where PostgreSQL would look for a type or an operator of the file in a schema before pg_catalog first, " +
 			"so write a cast to a type of another schema with its schema",
@@ -178,6 +186,9 @@ func (r *parseReader) checkSetting(raw *pg.RawStmt, limit int) error {
 				parseSetConfig)
 		}
 		values, inCall = args[1:2], true
+		if args[1].GetAConst().GetIsnull() {
+			how = "to NULL, which PostgreSQL takes as DEFAULT, the value of the session"
+		}
 	default:
 		return nil
 	}
@@ -190,20 +201,79 @@ func (r *parseReader) checkSetting(raw *pg.RawStmt, limit int) error {
 		if err != nil {
 			return err
 		}
-		if how == "" {
+		todo := setting.todo
+		switch {
+		case how == "to DEFAULT" && strings.EqualFold(setting.pinned, "DEFAULT"):
+			// The value is a word that is also the keyword.
+			how += ", which without quotes is the keyword for the value of the session, not the name " + setting.pinned
+			todo = "write the name in quotes, as '" + setting.pinned + "', or remove the statement"
+		case how == "":
 			texts := make([]string, 0, len(values))
 			for _, v := range values {
-				texts = append(texts, r.settingText(&st, v))
+				text, name := r.settingText(&st, v), parseMisspelledName(setting.names, v)
+				switch folded, _ := parseStringConst(v); {
+				case setting.names != nil && r.unquotedWord(&st, v) && folded != text:
+					// The parser folds the word, and PostgreSQL takes the
+					// folded name as written.
+					text += " without quotes, which PostgreSQL folds to " + folded
+					if name != "" {
+						text += " and refuses"
+					}
+				case name != "":
+					text += ", which PostgreSQL refuses, as it takes the name as written"
+				}
+				if name != "" {
+					todo = "write the name in quotes, as '" + name + "', or remove the statement"
+				}
+				texts = append(texts, text)
 			}
 			how = "to " + strings.Join(texts, ", ")
+			if setting.invalid != nil {
+				if why, instead := setting.invalid(values, inCall); why != "" {
+					how += ", " + why
+					todo = instead
+				}
+			}
 		}
 		rule := setting.rule
 		if rule == "" {
 			rule = "must stay " + setting.pinned
 		}
-		return r.errorf(st.start, "%s %s, but this statement sets it %s: %s", setting.name, rule, how, setting.todo)
+		return r.errorf(st.start, "%s %s, but this statement sets it %s: %s", setting.name, rule, how, todo)
 	}
 	return nil
+}
+
+// parseMisspelledName returns the name of names that a value of a statement
+// writes in another case, which PostgreSQL refuses because it takes the name
+// as written, or "".
+func parseMisspelledName(names []string, value *pg.Node) string {
+	s, ok := parseStringConst(value)
+	if !ok {
+		return ""
+	}
+	for _, name := range names {
+		if strings.EqualFold(name, s) && name != s {
+			return name
+		}
+	}
+	return ""
+}
+
+// unquotedWord reports whether a value of a statement is a word without
+// quotes, which the parser folds to lower case, rather than a string or an
+// identifier in double quotes.
+func (r *parseReader) unquotedWord(st *parseStmt, value *pg.Node) bool {
+	c := value.GetAConst()
+	if c == nil || c.GetSval() == nil {
+		return false
+	}
+	i := st.tokenAt(int(c.GetLocation()))
+	if i < 0 {
+		return false
+	}
+	t := st.tokens[i]
+	return (t.token == pg.Token_IDENT || t.keyword) && r.text[t.start] != '"'
 }
 
 // settingText returns the value of a setting as the statement writes it.
@@ -388,11 +458,29 @@ func parseNoSchemaBeforeCatalog(values []*pg.Node, call bool) bool {
 	return slices.Index(names, "pg_catalog") <= 0
 }
 
+// parseInvalidPath says why PostgreSQL refuses a value of search_path that
+// set_config writes, when it is not a list of names that PostgreSQL reads.
+func parseInvalidPath(values []*pg.Node, call bool) (string, string) {
+	if !call || len(values) != 1 {
+		return "", ""
+	}
+	s, ok := parseStringConst(values[0])
+	if !ok {
+		return "", ""
+	}
+	if _, ok := parseSplitNames(s); ok {
+		return "", ""
+	}
+	return "which is not a list of names that PostgreSQL reads, so PostgreSQL refuses the statement",
+		"write the schemas as names separated by commas, or remove the statement"
+}
+
 // parseSplitNames splits a list of names separated by commas, as PostgreSQL
 // splits the value of search_path that set_config gives: white space around
 // a name is ignored, a name in double quotes is exact, with "" for a double
 // quote, and any other name is folded to lower case. It reports false for a
-// list that PostgreSQL refuses, such as one with an empty name.
+// list that PostgreSQL refuses, such as one with an empty name without
+// quotes; "" in double quotes is a name.
 func parseSplitNames(s string) ([]string, bool) {
 	space := func(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' }
 	i := 0
@@ -431,9 +519,9 @@ func parseSplitNames(s string) ([]string, bool) {
 				}
 				name.WriteByte(c)
 			}
-		}
-		if name.Len() == 0 {
-			return nil, false
+			if name.Len() == 0 {
+				return nil, false
+			}
 		}
 		names = append(names, name.String())
 		skip()

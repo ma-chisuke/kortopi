@@ -60,6 +60,8 @@ func TestParseInsertsSkipsSettings(t *testing.T) {
 		"SET xmloption TO 'CONTENT';",
 		"SET XML OPTION CONTENT;",
 		"SELECT pg_catalog.set_config('xmloption', 'content', false);",
+		"SELECT pg_catalog.set_config('search_path', NULL, false);",
+		`SELECT pg_catalog.set_config('search_path', '""', false);`,
 		// Settings that do not change what a value of the file means.
 		"SET statement_timeout = 0;",
 		"SET lock_timeout = 0;",
@@ -123,6 +125,11 @@ func TestParseInsertsRejectsSettings(t *testing.T) {
 	const abbreviations = "seed.sql:2: timezone_abbreviations must stay Default, but this statement sets it %s: write the offset in each value instead of an abbreviation of a time zone, as in '2026-01-01 00:00:00+10', and remove the statement"
 	const money = "seed.sql:2: lc_monetary must stay C, but this statement sets it %s: write money in the form of the C locale, such as '1234.56', and remove the statement"
 	const xml = "seed.sql:2: xmloption must stay content, but this statement sets it %s: remove the statement: kortopi reads every xml value as content, which accepts a whole document as well as a fragment"
+	const moneyName = "seed.sql:2: lc_monetary must stay C, but this statement sets it %s: write the name in quotes, as 'C', or remove the statement"
+	const posixName = "seed.sql:2: lc_monetary must stay C, but this statement sets it %s: write the name in quotes, as 'POSIX', or remove the statement"
+	const setName = "seed.sql:2: timezone_abbreviations must stay Default, but this statement sets it %s: write the name in quotes, as 'Default', or remove the statement"
+	const list = "seed.sql:2: search_path must name no schema before pg_catalog, but this statement sets it %s, which is not a list of names that PostgreSQL reads, " +
+		"so PostgreSQL refuses the statement: write the schemas as names separated by commas, or remove the statement"
 	const path = "seed.sql:2: search_path must name no schema before pg_catalog, but this statement sets it %s: remove the statement: " +
 		"kortopi reads the names of a SQL file with the search path set to pg_catalog, where PostgreSQL would look for a type or an operator of the file in a schema before pg_catalog first, " +
 		"so write a cast to a type of another schema with its schema"
@@ -154,7 +161,7 @@ func TestParseInsertsRejectsSettings(t *testing.T) {
 		{"SET NAMES 'LATIN1';", encoding, "to 'LATIN1'"},
 		{"SET NAMES;", encoding, "to DEFAULT"},
 		{"SELECT pg_catalog.set_config('client_encoding', 'LATIN1', false);", encoding, "to 'LATIN1'"},
-		{"SELECT pg_catalog.set_config('client_encoding', NULL, false);", encoding, "to NULL"},
+		{"SELECT pg_catalog.set_config('client_encoding', NULL, false);", encoding, "to NULL, which PostgreSQL takes as DEFAULT, the value of the session"},
 		{"SELECT pg_catalog.set_config('client_encoding', 'UT' || 'F8', false);", encoding, "to an expression"},
 		{"SET TIME ZONE 'Asia/Tokyo';", zone, "to 'Asia/Tokyo'"},
 		{"SET TIME ZONE 9;", zone, "to 9"},
@@ -185,13 +192,22 @@ func TestParseInsertsRejectsSettings(t *testing.T) {
 		{"SET array_nulls TO DEFAULT;", arrays, "to DEFAULT"},
 		{"SET array_nulls FROM CURRENT;", arrays, "FROM CURRENT"},
 		{"SELECT pg_catalog.set_config('array_nulls', 'off', false);", arrays, "to 'off'"},
+		{"SELECT pg_catalog.set_config('array_nulls', NULL, false);", arrays, "to NULL, which PostgreSQL takes as DEFAULT, the value of the session"},
 		{"SET timezone_abbreviations = 'Australia';", abbreviations, "to 'Australia'"},
-		{"SET LOCAL timezone_abbreviations TO India;", abbreviations, "to India"},
-		{"SET timezone_abbreviations = 'default';", abbreviations, "to 'default'"},
-		{"SET timezone_abbreviations = Default;", abbreviations, "to DEFAULT"},
+		{"SET LOCAL timezone_abbreviations TO India;", abbreviations, "to India without quotes, which PostgreSQL folds to india"},
+		{"SET timezone_abbreviations = 'default';", setName, "to 'default', which PostgreSQL refuses, as it takes the name as written"},
+		{"SELECT pg_catalog.set_config('timezone_abbreviations', 'DEFAULT', false);", setName, "to 'DEFAULT', which PostgreSQL refuses, as it takes the name as written"},
+		{"SET timezone_abbreviations = Default;", setName, "to DEFAULT, which without quotes is the keyword for the value of the session, not the name Default"},
+		{"SET timezone_abbreviations TO DEFAULT;", setName, "to DEFAULT, which without quotes is the keyword for the value of the session, not the name Default"},
+		{"SET timezone_abbreviations FROM CURRENT;", abbreviations, "FROM CURRENT"},
 		{"SELECT pg_catalog.set_config('timezone_abbreviations', 'Australia', true);", abbreviations, "to 'Australia'"},
 		{"SET lc_monetary = 'de_DE.utf8';", money, "to 'de_DE.utf8'"},
-		{"SET lc_monetary TO C;", money, "to C"},
+		{"SET lc_monetary TO C;", moneyName, "to C without quotes, which PostgreSQL folds to c and refuses"},
+		{"SET lc_monetary = POSIX;", posixName, "to POSIX without quotes, which PostgreSQL folds to posix and refuses"},
+		{"SET lc_monetary = c;", moneyName, "to c, which PostgreSQL refuses, as it takes the name as written"},
+		{"SET lc_monetary = 'c';", moneyName, "to 'c', which PostgreSQL refuses, as it takes the name as written"},
+		{`SET lc_monetary = "c";`, moneyName, `to "c", which PostgreSQL refuses, as it takes the name as written`},
+		{"SET lc_monetary TO de_DE;", money, "to de_DE without quotes, which PostgreSQL folds to de_de"},
 		{"SET SESSION lc_monetary = '';", money, "to ''"},
 		{"SELECT pg_catalog.set_config('lc_monetary', 'en_US.utf8', false);", money, "to 'en_US.utf8'"},
 		{"SET xmloption = document;", xml, "to document"},
@@ -202,9 +218,10 @@ func TestParseInsertsRejectsSettings(t *testing.T) {
 		{`SET LOCAL search_path TO "$user", "PG_CATALOG", pg_catalog;`, path, `to "$user", "PG_CATALOG", pg_catalog`},
 		{"SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', false);", path, "to 'public, pg_catalog'"},
 		{`SELECT pg_catalog.set_config('search_path', '"Public",PG_Catalog', false);`, path, `to '"Public",PG_Catalog'`},
-		{"SELECT pg_catalog.set_config('search_path', 'a,', false);", path, "to 'a,'"},
-		{"SELECT pg_catalog.set_config('search_path', 'a b', false);", path, "to 'a b'"},
-		{`SELECT pg_catalog.set_config('search_path', '"a', false);`, path, `to '"a'`},
+		{"SELECT pg_catalog.set_config('search_path', 'a,', false);", list, "to 'a,'"},
+		{"SELECT pg_catalog.set_config('search_path', 'a b', false);", list, "to 'a b'"},
+		{`SELECT pg_catalog.set_config('search_path', '"a', false);`, list, `to '"a'`},
+		{`SELECT pg_catalog.set_config('search_path', 'a,,pg_catalog', false);`, list, `to 'a,,pg_catalog'`},
 		{"SELECT pg_catalog.set_config('search_path', 'a' || 'b', false);", path, "to an expression"},
 	}
 	for _, tt := range tests {
