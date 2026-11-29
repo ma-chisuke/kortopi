@@ -2,6 +2,7 @@ package plan
 
 import (
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -118,6 +119,21 @@ func TestBuildUnplanned(t *testing.T) {
 	none := config.New(map[declaration.TableName]config.Table{tableT: {Mode: config.ModeSync}})
 	if p, err := Build(t.Context(), decl, none, db, Options{}); err != nil || db.unplannedCalls != nil || p.Unplanned != nil {
 		t.Errorf("Build() without the setting: Unplanned calls %v, plan %+v, error %v", db.unplannedCalls, p, err)
+	}
+
+	// A name that the database lacks, but that differs from a table of the
+	// database only in its Unicode normalization form, is a mistake: the two
+	// print the same, and the setting would not cover the table (ADR-0059).
+	// ガス is U+30AC U+30B9 in NFC, and U+30AB U+3099 U+30B9 in NFD.
+	gasNFC, gasNFD := name("shop", "\u30ac\u30b9"), name("shop", "\u30ab\u3099\u30b9")
+	db.unplanned[gasNFC] = UnplannedTable{Name: gasNFC, Missing: true, Near: []declaration.TableName{gasNFD}}
+	near := config.New(map[declaration.TableName]config.Table{tableT: {Mode: config.ModeSync}}, gasNFC, archive)
+	_, err = Build(t.Context(), &declaration.Declaration{Dir: "data", Tables: decl.Tables}, near, db, Options{})
+	wantErr := filepath.FromSlash("data/kortopi.toml") + `: allow_unplanned_changes names table shop.` + "\u30ac\u30b9" + `, which does not exist, ` +
+		`but table shop."` + "\u30ab" + `\u3099` + "\u30b9" + `" does, whose name differs only in its Unicode normalization form (NFC in kortopi.toml, NFD in the database): ` +
+		`write the name as the database has it`
+	if err == nil || err.Error() != wantErr {
+		t.Errorf("Build() with a name in another form = %v, want %q", err, wantErr)
 	}
 
 	// An error of the database stops the plan.

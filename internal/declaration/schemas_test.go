@@ -123,12 +123,26 @@ func TestOnlySchemasErrors(t *testing.T) {
 			schemas: []string{"x", "billing", "y", "x"},
 			want:    `the declaration has no table in schemas "x", "y": the declared schemas are "billing", "facility", "public"`,
 		},
+		{
+			// The two names print the same: the one in NFD shows its
+			// escape (ADR-0059).
+			name:    "a schema in another Unicode normalization form",
+			schemas: []string{deNFD, "x"},
+			want: `the declaration has no table in schema "` + "\u30c6" + `\u3099", but it has tables in schema "` + deNFC + `", ` +
+				`whose name differs only in its Unicode normalization form (NFD in --schema, NFC in the declaration): name the schema as the declaration does` + "\n" +
+				`the declaration has no table in schema "x": the declared schemas are "billing", "facility", "public", "` + deNFC + `"`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := sampleDeclaration().OnlySchemas(tt.schemas)
+			decl := sampleDeclaration()
+			if tt.name == "a schema in another Unicode normalization form" {
+				// Sorted by schema, as Load sorts the tables.
+				decl.Tables = append(decl.Tables, csvTable(deNFC, gasNFC, "id"))
+			}
+			got, err := decl.OnlySchemas(tt.schemas)
 			if err == nil {
 				t.Fatalf("OnlySchemas(%q) = %+v, want an error", tt.schemas, got)
 			}

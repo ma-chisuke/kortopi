@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
@@ -72,7 +74,7 @@ func Build(ctx context.Context, decl *declaration.Declaration, settings *config.
 		}
 		tables[i] = Table{Name: dt.Name, Mode: s.Mode}
 		if !info.Exists {
-			if err := nearTable(dt.Path(decl.Dir), dt.Name, info); err != nil {
+			if err := nearTable(dt.Path(decl.Dir), dt, info); err != nil {
 				errs = append(errs, err)
 			} else if opts.NoPending {
 				errs = append(errs, fmt.Errorf("%s: table %s does not exist in the database, and without --no-pending it would wait for the schema change: "+
@@ -149,7 +151,7 @@ func Build(ctx context.Context, decl *declaration.Declaration, settings *config.
 		return nil, errors.Join(errs...)
 	}
 	p := &Plan{Tables: tables}
-	if p.Unplanned, err = unplanned(ctx, db, settings, tables); err != nil {
+	if p.Unplanned, err = unplanned(ctx, db, settings, settingsFile, tables); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -158,8 +160,9 @@ func Build(ctx context.Context, decl *declaration.Declaration, settings *config.
 // unplanned asks the database about the tables that the settings name in
 // allow_unplanned_changes, for a plan with rows to delete (ADR-0051). A plan
 // without them asks nothing: no check of an apply that the setting lifts runs
-// then.
-func unplanned(ctx context.Context, db Database, settings *config.Settings, tables []Table) ([]UnplannedTable, error) {
+// then. A name that differs from a table of the database only in its Unicode
+// normalization form is a mistake, whose error names settingsFile.
+func unplanned(ctx context.Context, db Database, settings *config.Settings, settingsFile string, tables []Table) ([]UnplannedTable, error) {
 	names := settings.UnplannedChanges()
 	if len(names) == 0 || len(Deleting(tables)) == 0 {
 		return nil, nil
@@ -170,6 +173,20 @@ func unplanned(ctx context.Context, db Database, settings *config.Settings, tabl
 	}
 	if len(u) != len(names) {
 		return nil, fmt.Errorf("the database reported %d of the %d tables of %s", len(u), len(names), config.UnplannedKey)
+	}
+	// A name that the database lacks waits for a schema change, but one
+	// that differs from a table of the database only in its Unicode
+	// normalization form is a mistake: the two print the same, and the
+	// setting would not cover the table (ADR-0059).
+	var errs []error
+	for _, t := range u {
+		if t.Missing && len(t.Near) > 0 {
+			errs = append(errs, fmt.Errorf("%s: %s names table %s, which does not exist, but %s: write the name as the database has it",
+				settingsFile, config.UnplannedKey, FormatTable(t.Name), NearTables(t.Name, t.Near, config.FileName)))
+		}
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
 	}
 	return u, nil
 }
@@ -305,34 +322,157 @@ func PartitionPhrase(partitionOf []declaration.TableName, i int) string {
 
 // nearTable returns an error for a declared table that does not exist when
 // the database has a table, or else a schema, whose name differs from the
-// declared one only in white space or case: such a name is a mistake, not a
-// table that waits for a schema change. file is the declaring file.
-func nearTable(file string, name declaration.TableName, info TableInfo) error {
+// declared one only in white space, case, or Unicode normalization form:
+// such a name is a mistake, not a table that waits for a schema change. file
+// is the declaring file.
+func nearTable(file string, t *declaration.Table, info TableInfo) error {
+	name := t.Name
 	switch {
 	case len(info.NearNames) > 0:
-		near := make([]string, len(info.NearNames))
-		for i, n := range info.NearNames {
-			near[i] = "table " + FormatTable(n)
-		}
-		return fmt.Errorf("%s: table %s does not exist, but %s does, whose name differs only in white space or case: write the name as the database has it",
-			file, FormatTable(name), strings.Join(near, " or "))
+		near, kind, schemaDiffers, nameDiffers := nearTables(name, info.NearNames, declaredIn(t))
+		return fmt.Errorf("%s: table %s does not exist, but %s: %s",
+			file, FormatTable(name), near, renameAdvice(t, kind, schemaDiffers, nameDiffers))
 	case len(info.NearSchemas) > 0:
-		return fmt.Errorf("%s: schema %s of table %s does not exist, but %s does, whose name differs only in white space or case: write the name as the database has it",
-			file, strconv.Quote(name.Schema), FormatTable(name), alternatives("schema", info.NearSchemas))
+		kind := 0
+		for _, s := range info.NearSchemas {
+			kind |= difference(name.Schema, s)
+		}
+		return fmt.Errorf("%s: schema %s of table %s does not exist, but %s does, whose name differs only in %s: %s",
+			file, declaration.QuoteName(name.Schema), FormatTable(name), alternatives("schema", info.NearSchemas),
+			nearPhrase(kind, declaration.Forms(name.Schema, declaredIn(t), info.NearSchemas, "the database")), renameAdvice(t, kind, true, false))
 	}
 	return nil
 }
 
+// NearTables names the tables near, whose names differ from the name of
+// table name, which the database does not have, only in white space, case,
+// or Unicode normalization form, for its error: "table a.T or table A.t
+// does, whose name differs only in white space or case". in says where name
+// comes from, for a difference in form, as in "--table".
+func NearTables(name declaration.TableName, near []declaration.TableName, in string) string {
+	text, _, _, _ := nearTables(name, near, in)
+	return text
+}
+
+// nearTables returns the text of NearTables, the ways in which name differs
+// from the tables near, and whether a schema and a name of a table differ.
+func nearTables(name declaration.TableName, near []declaration.TableName, in string) (text string, kind int, schemaDiffers, nameDiffers bool) {
+	tables := make([]string, len(near))
+	for i, n := range near {
+		tables[i] = "table " + FormatTable(n)
+		kind |= difference(name.Schema, n.Schema) | difference(name.Name, n.Name)
+		schemaDiffers, nameDiffers = schemaDiffers || n.Schema != name.Schema, nameDiffers || n.Name != name.Name
+	}
+	text = strings.Join(tables, " or ") + " does, whose name differs only in " + nearPhrase(kind, declaration.TableForms(name, in, near, "the database"))
+	return text, kind, schemaDiffers, nameDiffers
+}
+
+// The ways in which a declared name differs from a name of the database that
+// equals it once the white space around the declared name is trimmed, both
+// are in Unicode normalization form NFC, and case is folded (ADR-0031,
+// ADR-0059).
+const (
+	differsInCase = 1 << iota
+	differsInForm
+)
+
+// difference returns how the declared name differs from near, a name of the
+// database that equals it as above: in white space or case, in its Unicode
+// normalization form, or in both. Equal names do not differ.
+func difference(declared, near string) int {
+	switch {
+	case declared == near:
+		return 0
+	case declaration.SameNFC(declared, near):
+		return differsInForm
+	case strings.EqualFold(strings.TrimSpace(declared), near):
+		return differsInCase
+	}
+	return differsInCase | differsInForm
+}
+
+// nearPhrase returns what follows "whose name differs only in" in the error
+// of a declared name that differs from the names of the database in the ways
+// of kind. forms says in which forms the names are written, as
+// declaration.Forms writes it, for a difference in their form.
+func nearPhrase(kind int, forms string) string {
+	switch kind {
+	case differsInForm:
+		return "its Unicode normalization form (" + forms + ")"
+	case differsInCase | differsInForm:
+		return "white space or case and in its Unicode normalization form (" + forms + ")"
+	}
+	return "white space or case"
+}
+
+// declaredIn says where the declaration of t writes the name of its table,
+// for a message: the path of a CSV file, or the statements of a SQL file.
+func declaredIn(t *declaration.Table) string {
+	if t.Format == declaration.CSV {
+		return "the path of the file"
+	}
+	return "the file"
+}
+
+// renameAdvice says what to do about a declared table whose name differs
+// from a name of the database in the ways of kind. A name in another
+// Unicode normalization form looks the same as the right one, so for a CSV
+// file the advice names what to rename, and the way out of a file system
+// that stores names in another form, where no file can have the name of the
+// table: a SQL file, whose statements hold the name.
+func renameAdvice(t *declaration.Table, kind int, schemaDiffers, nameDiffers bool) string {
+	const advice = "write the name as the database has it"
+	if kind&differsInForm == 0 || t.Format != declaration.CSV {
+		return advice
+	}
+	what := "file"
+	switch {
+	case schemaDiffers && nameDiffers:
+		what = "directory of the schema and the file"
+	case schemaDiffers:
+		what = "directory of the schema"
+	}
+	return advice + ": rename the " + what + ", or, on a file system that stores names in another form, declare the rows in a SQL file"
+}
+
 // nearColumns returns the columns of the table whose names equal name once
-// the white space around name is trimmed and case is folded.
+// the white space around name is trimmed, both are in NFC, and case is
+// folded.
 func (c *check) nearColumns(name string) []string {
+	return NearColumns(c.info.Columns, name)
+}
+
+// NearColumns returns the columns whose names equal name once the white
+// space around name is trimmed, both are in NFC, and case is folded.
+func NearColumns(columns []ColumnInfo, name string) []string {
 	var near []string
-	for _, col := range c.info.Columns {
-		if strings.EqualFold(col.Name, strings.TrimSpace(name)) {
+	want := norm.NFC.String(strings.TrimSpace(name))
+	for _, col := range columns {
+		if col.Name != name && strings.EqualFold(norm.NFC.String(col.Name), want) {
 			near = append(near, col.Name)
 		}
 	}
 	return near
+}
+
+// NearColumnsText names the columns near of a table, whose names differ
+// from name only in white space, case, or Unicode normalization form, for
+// the error of a column name that the table does not have: `column "name"
+// is, whose name differs only in white space or case`. in says where name
+// comes from, for a difference in form.
+func NearColumnsText(name, in string, near []string) string {
+	return alternatives("column", near) + " is, whose name differs only in " + columnPhrase(name, in, near)
+}
+
+// columnPhrase returns what follows "whose name differs only in" in the error
+// of a column name that differs from the columns near of the table, where in
+// says where the name comes from.
+func columnPhrase(name, in string, near []string) string {
+	kind := 0
+	for _, n := range near {
+		kind |= difference(name, n)
+	}
+	return nearPhrase(kind, declaration.Forms(name, in, near, "the table"))
 }
 
 // KeyThatCanMatch says what a table needs whose keys cannot match rows, as
@@ -434,11 +574,12 @@ func KeyChoices(keys [][]string) string {
 }
 
 // alternatives returns the names, each quoted after the word what and
-// separated by "or", as in `column "a" or column "A"`.
+// separated by "or", as in `column "a" or column "A"`. A name that is not in
+// NFC shows the characters that NFC would replace as escapes.
 func alternatives(what string, names []string) string {
 	quoted := make([]string, len(names))
 	for i, n := range names {
-		quoted[i] = what + " " + strconv.Quote(n)
+		quoted[i] = what + " " + declaration.QuoteName(n)
 	}
 	return strings.Join(quoted, " or ")
 }
@@ -509,8 +650,9 @@ func (c *check) onInsert(ctx context.Context, db Database, s config.Table) (valu
 				"remove the column from one of the two", where, v.Column, c.file))
 		case !ok:
 			if near := c.nearColumns(v.Column); len(near) > 0 {
-				errs = append(errs, fmt.Errorf("%s names column %q, which is not a column of the table, but %s is, "+
-					"whose name differs only in white space or case: write the name as the table has it", where, v.Column, alternatives("column", near)))
+				errs = append(errs, fmt.Errorf("%s names column %s, which is not a column of the table, but %s is, "+
+					"whose name differs only in %s: write the name as the table has it",
+					where, declaration.QuoteName(v.Column), alternatives("column", near), columnPhrase(v.Column, config.FileName, near)))
 				continue
 			}
 			if c.noPending {
@@ -629,8 +771,8 @@ func (c *check) settle(chosen []string) (columns, []error) {
 				for _, n := range near {
 					c.misnamedAs[n] = true
 				}
-				errs = append(errs, fmt.Errorf("%s: column %s is not a column of table %s, but %s is, whose name differs only in white space or case: write the name as the table has it",
-					c.file, strconv.Quote(name), c.table.Name, alternatives("column", near)))
+				errs = append(errs, fmt.Errorf("%s: column %s is not a column of table %s, but %s is, whose name differs only in %s: write the name as the table has it",
+					c.file, declaration.QuoteName(name), c.table.Name, alternatives("column", near), columnPhrase(name, "the file", near)))
 				continue
 			}
 			if c.noPending {
@@ -745,10 +887,15 @@ func (c *check) chosenKey(key []string) ([]string, []error) {
 			reported = true
 			continue
 		}
-		if c.declared[name] {
+		near := c.nearColumns(name)
+		switch {
+		case c.declared[name]:
 			errs = append(errs, fmt.Errorf("table %s has no column %q yet, and no row can be matched by a key column that waits for the schema change: apply the schema first, or name another key with key in %s",
 				c.table.Name, name, c.settingsFile))
-		} else {
+		case len(near) > 0:
+			errs = append(errs, fmt.Errorf("%s: key of table %s names column %s, which is not a column of the table, but %s is, whose name differs only in %s: write the name as the table has it",
+				c.settingsFile, c.table.Name, declaration.QuoteName(name), alternatives("column", near), columnPhrase(name, config.FileName, near)))
+		default:
 			errs = append(errs, fmt.Errorf("%s: key of table %s names column %q, which the table does not have: correct the key",
 				c.settingsFile, c.table.Name, name))
 		}

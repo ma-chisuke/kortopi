@@ -1,0 +1,7 @@
+app."カ\u3099ス" (upsert, key: id)
+  column "\u212b": known after the schema is applied
+  + id=1  "カ\u3099"=a
+  1 to insert, 0 to update
+
+Plan: 1 to insert, 0 to update, 0 to delete in 1 table.
+Known after the schema is applied: 1 column.

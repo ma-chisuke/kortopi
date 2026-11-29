@@ -13,6 +13,9 @@ import (
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/plan"
 )
 
 // staging holds the temporary files of a run, and the directories that it
@@ -23,6 +26,10 @@ type staging struct {
 	created []string
 	// temps are the temporary files that have not moved into place.
 	temps []string
+	// list, when it is not nil, lists the entries of a directory in place of
+	// os.ReadDir, so that a test can be a file system that stores names in
+	// another form.
+	list func(dir string) ([]fs.DirEntry, error)
 }
 
 // These modes are what a new file or directory asks for; the umask of the
@@ -93,6 +100,9 @@ func (s *staging) writeTemp(ctx context.Context, db Database, j *job) (err error
 			err = fmt.Errorf("write %s: %w", j.path, closeErr)
 		}
 	}()
+	if err := s.keptAsWritten(j); err != nil {
+		return err
+	}
 	if j.replace {
 		if err := f.Chmod(j.mode); err != nil {
 			return fmt.Errorf("write %s: %w", j.path, err)
@@ -106,6 +116,72 @@ func (s *staging) writeTemp(ctx context.Context, db Database, j *job) (err error
 		return fmt.Errorf("write %s: %w", j.path, err)
 	}
 	return nil
+}
+
+// keptAsWritten returns an error when the file system stores the path of the
+// new CSV file of j in another Unicode normalization form than the export
+// writes it, as a file system that stores names in the decomposed form does:
+// a plan would read the file as a table that the database does not have
+// (ADR-0059). The name of a SQL file, which names its tables in its
+// statements, means nothing. The check reads the names that the directories
+// list for the directories of the path and for the temporary file of j,
+// whose name holds the name of the file, before any row is written.
+func (s *staging) keptAsWritten(j *job) error {
+	if j.replace || j.req.Format != declaration.CSV || isASCII(j.rel) {
+		return nil
+	}
+	parts := strings.Split(j.rel, "/")
+	tmp := filepath.Base(j.tmp)
+	prefix, suffix, _ := strings.Cut(tmp, parts[len(parts)-1])
+	names := append(slices.Clone(parts[:len(parts)-1]), tmp)
+	stored := make([]string, len(names))
+	changed := false
+	dir := s.dir
+	for i, name := range names {
+		entries, err := s.readDir(dir)
+		if err != nil {
+			return fmt.Errorf("read the directory %s: %w", dir, err)
+		}
+		stored[i] = name
+		if !slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return e.Name() == name }) {
+			for _, e := range entries {
+				if fold(e.Name()) == fold(name) {
+					stored[i], changed = e.Name(), true
+					break
+				}
+			}
+		}
+		dir = filepath.Join(dir, name)
+	}
+	if !changed {
+		return nil
+	}
+	file := strings.TrimSuffix(strings.TrimPrefix(stored[len(stored)-1], prefix), suffix)
+	stored[len(stored)-1] = file
+	read := declaration.TableName{Schema: stored[0], Name: strings.TrimSuffix(file, ".csv")}
+	return fmt.Errorf("table %s cannot get a CSV file of its own here: the file system stores the name of %s in another Unicode normalization form, as %s, "+
+		"so a plan would read the file as table %s, which the database does not have: export the table with --format sql, whose INSERT statements name the table",
+		plan.FormatTable(j.req.Table), quotePath(j.path), quotePath(filepath.Join(append([]string{s.dir}, stored...)...)), plan.FormatTable(read))
+}
+
+// readDir lists the entries of dir, as os.ReadDir does, or as a test lists
+// them.
+func (s *staging) readDir(dir string) ([]fs.DirEntry, error) {
+	if s.list != nil {
+		return s.list(dir)
+	}
+	return os.ReadDir(dir)
+}
+
+// isASCII reports whether s holds ASCII characters alone, which every file
+// system stores as they are written.
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // createTemp creates a new file next to the file base in dir, with a name
@@ -167,8 +243,10 @@ func collisions(dir string, jobs []*job) []error {
 	for _, j := range jobs {
 		k := fold(j.rel)
 		if o, ok := seen[k]; ok {
+			// Names in two forms print the same: the one that is not in NFC
+			// shows its escapes.
 			errs = append(errs, fmt.Errorf("tables %s and %s would be written to %s and %s, which are one file on a file system that ignores case or the form of Unicode characters: "+
-				"export them into two directories, or rename one of them", o.req.Table, j.req.Table, o.path, j.path))
+				"export them into two directories, or rename one of them", plan.FormatTable(o.req.Table), plan.FormatTable(j.req.Table), quotePath(o.path), quotePath(j.path)))
 			continue
 		}
 		seen[k] = j
@@ -207,6 +285,14 @@ func clash(dir string, j *job) error {
 				}
 				continue
 			}
+			if declaration.SameNFC(e.Name(), part) {
+				// The two names print the same: the one that is not in NFC
+				// shows its escapes.
+				return fmt.Errorf("table %s would be written to %s, but %s exists, whose name differs from it only in its Unicode normalization form (%s), "+
+					"and which is the same name on a file system that normalizes names: rename one of them, or export into another directory",
+					plan.FormatTable(j.req.Table), quotePath(j.path), quotePath(filepath.Join(cur, e.Name())),
+					declaration.Forms(e.Name(), "the directory", []string{part}, "the database"))
+			}
 			if fold(e.Name()) == fold(part) {
 				return fmt.Errorf("table %s would be written to %s, but %s exists, which is the same name on a file system that ignores case or the form of Unicode characters: "+
 					"rename one of them, or export into another directory", j.req.Table, j.path, filepath.Join(cur, e.Name()))
@@ -221,6 +307,16 @@ func clash(dir string, j *job) error {
 		cur = filepath.Join(cur, part)
 	}
 	return nil
+}
+
+// quotePath returns a path as a message names it: as it is, or, when it is
+// not in NFC, in double quotes with each character that NFC would replace as
+// an escape, so that it shows apart from the path in NFC.
+func quotePath(p string) string {
+	if declaration.NotNFC(p) {
+		return declaration.QuoteNFC(p)
+	}
+	return p
 }
 
 // fold returns s as a file system that ignores case and the form of Unicode

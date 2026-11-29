@@ -16,6 +16,9 @@ type unplannedRelation struct {
 	name declaration.TableName
 	oid  uint32
 	top  declaration.TableName
+	// near holds, for a name that the database has no table of, the tables
+	// whose names differ from it only in their Unicode normalization form.
+	near []declaration.TableName
 }
 
 // Unplanned reports what the catalogs say about each table that the settings
@@ -34,7 +37,7 @@ func (s *Session) Unplanned(ctx context.Context, names []declaration.TableName) 
 	}
 	out := make([]plan.UnplannedTable, len(relations))
 	for i, r := range relations {
-		out[i] = plan.UnplannedTable{Name: r.name, Missing: r.oid == 0, Top: r.top}
+		out[i] = plan.UnplannedTable{Name: r.name, Missing: r.oid == 0, Top: r.top, Near: r.near}
 	}
 	return out, nil
 }
@@ -51,7 +54,13 @@ func (s *Session) unplannedRelations(ctx context.Context, names []declaration.Ta
 		schemas[i], tables[i] = n.Schema, n.Name
 	}
 	rows, err := s.tx.Query(ctx, `SELECT r.nspname, r.relname, COALESCE(c.oid, 0::pg_catalog.oid),
-			COALESCE(tn.nspname::pg_catalog.text, ''), COALESCE(top.relname::pg_catalog.text, '')
+			COALESCE(tn.nspname::pg_catalog.text, ''), COALESCE(top.relname::pg_catalog.text, ''),
+			CASE WHEN c.oid IS NULL THEN ARRAY(SELECT ARRAY[o.nspname::pg_catalog.text, oc.relname::pg_catalog.text]
+				FROM pg_catalog.pg_class AS oc JOIN pg_catalog.pg_namespace AS o ON o.oid = oc.relnamespace
+				WHERE oc.relkind IN ('r', 'p', 'm')
+					AND (`+nfcSQL("o.nspname::pg_catalog.text")+`) = (`+nfcSQL("r.nspname")+`)
+					AND (`+nfcSQL("oc.relname::pg_catalog.text")+`) = (`+nfcSQL("r.relname")+`)
+				ORDER BY o.nspname COLLATE pg_catalog."C", oc.relname COLLATE pg_catalog."C") END
 		FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) WITH ORDINALITY AS r(nspname, relname, n)
 		LEFT JOIN pg_catalog.pg_namespace AS n ON n.nspname = r.nspname
 		LEFT JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relname = r.relname AND c.relkind IN ('r', 'p', 'm')
@@ -66,9 +75,11 @@ func (s *Session) unplannedRelations(ctx context.Context, names []declaration.Ta
 	out := make([]unplannedRelation, 0, len(names))
 	for rows.Next() {
 		var r unplannedRelation
-		if err := rows.Scan(&r.name.Schema, &r.name.Name, &r.oid, &r.top.Schema, &r.top.Name); err != nil {
+		var near [][]string
+		if err := rows.Scan(&r.name.Schema, &r.name.Name, &r.oid, &r.top.Schema, &r.top.Name, &near); err != nil {
 			return nil, fmt.Errorf("read the tables of allow_unplanned_changes: %w", err)
 		}
+		r.near = tableNames(near)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {

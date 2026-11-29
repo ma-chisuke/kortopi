@@ -1062,6 +1062,142 @@ func TestBuildNearNames(t *testing.T) {
 	}
 }
 
+// The names of the tests in two Unicode normalization forms: ガス is U+30AC
+// U+30B9 in NFC, and U+30AB U+3099 U+30B9 in NFD; デ is U+30C7 in NFC, and
+// U+30C6 U+3099 in NFD; ガ is U+30AC in NFC, and U+30AB U+3099 in NFD. A
+// name in NFD prints with the escape of U+3099.
+const (
+	gasNFC     = "\u30ac\u30b9"
+	gasNFD     = "\u30ab\u3099\u30b9"
+	gasPrinted = `"` + "\u30ab" + `\u3099` + "\u30b9" + `"`
+	deNFC      = "\u30c7"
+	deNFD      = "\u30c6\u3099"
+	dePrinted  = `"` + "\u30c6" + `\u3099"`
+	gaNFC      = "\u30ac"
+	gaNFD      = "\u30ab\u3099"
+	gaPrinted  = `"` + "\u30ab" + `\u3099"`
+)
+
+// A declared name that differs from a name of the database only in its
+// Unicode normalization form is a mistake too, not a name that waits for a
+// schema change, for a table, a schema, and a column alike: the two print
+// the same, so the error shows the escapes of the name that is not in NFC,
+// says in which forms the two are, and, for a CSV file, what to rename
+// (ADR-0059).
+func TestBuildNearNamesInAnotherForm(t *testing.T) {
+	t.Parallel()
+
+	tbl := func(schema, name string) declaration.TableName {
+		return declaration.TableName{Schema: schema, Name: name}
+	}
+	rename := ": rename the file, or, on a file system that stores names in another form, declare the rows in a SQL file"
+	tests := []struct {
+		name     string
+		table    declaration.Table
+		info     TableInfo
+		settings map[declaration.TableName]config.Table
+		want     string
+	}{
+		{
+			name:  "a file name in NFD",
+			table: csvTable(tbl(deNFC, gasNFD), "id"),
+			info:  TableInfo{NearNames: []declaration.TableName{tbl(deNFC, gasNFC)}},
+			want: `data/` + deNFC + `/` + gasNFD + `.csv: table ` + deNFC + `.` + gasPrinted + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
+				`whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it` + rename,
+		},
+		{
+			name:  "a file name in NFC, and the table in NFD",
+			table: csvTable(tbl(deNFC, gasNFC), "id"),
+			info:  TableInfo{NearNames: []declaration.TableName{tbl(deNFC, gasNFD)}},
+			want: `data/` + deNFC + `/` + gasNFC + `.csv: table ` + deNFC + `.` + gasNFC + ` does not exist, but table ` + deNFC + `.` + gasPrinted + ` does, ` +
+				`whose name differs only in its Unicode normalization form (NFC in the path of the file, NFD in the database): write the name as the database has it` + rename,
+		},
+		{
+			name:  "the directory of the schema in NFD",
+			table: csvTable(tbl(deNFD, gasNFC), "id"),
+			info:  TableInfo{NearNames: []declaration.TableName{tbl(deNFC, gasNFC)}},
+			want: `data/` + deNFD + `/` + gasNFC + `.csv: table ` + dePrinted + `.` + gasNFC + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
+				`whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: ` +
+				`rename the directory of the schema, or, on a file system that stores names in another form, declare the rows in a SQL file`,
+		},
+		{
+			name:  "both in NFD",
+			table: csvTable(tbl(deNFD, gasNFD), "id"),
+			info:  TableInfo{NearNames: []declaration.TableName{tbl(deNFC, gasNFC)}},
+			want: `data/` + deNFD + `/` + gasNFD + `.csv: table ` + dePrinted + `.` + gasPrinted + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
+				`whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: ` +
+				`rename the directory of the schema and the file, or, on a file system that stores names in another form, declare the rows in a SQL file`,
+		},
+		{
+			name:  "a schema alone in NFD",
+			table: csvTable(tbl(deNFD, "t"), "id"),
+			info:  TableInfo{NearSchemas: []string{deNFC}},
+			want: `data/` + deNFD + `/t.csv: schema ` + dePrinted + ` of table ` + dePrinted + `.t does not exist, but schema "` + deNFC + `" does, ` +
+				`whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: ` +
+				`rename the directory of the schema, or, on a file system that stores names in another form, declare the rows in a SQL file`,
+		},
+		{
+			// The statements of a SQL file name the table, so there is no
+			// file to rename.
+			name:  "a SQL file",
+			table: inSeedSQL(csvTable(tbl(deNFC, gasNFD), "id")),
+			info:  TableInfo{NearNames: []declaration.TableName{tbl(deNFC, gasNFC)}},
+			want: `data/seed.sql: table ` + deNFC + `.` + gasPrinted + ` does not exist, but table ` + deNFC + `.` + gasNFC + ` does, ` +
+				`whose name differs only in its Unicode normalization form (NFD in the file, NFC in the database): write the name as the database has it`,
+		},
+		{
+			// Café: e followed by U+0301 in NFD, U+00E9 in NFC.
+			name:  "a name in another case and form",
+			table: csvTable(tbl("a", "Cafe\u0301"), "id"),
+			info:  TableInfo{NearNames: []declaration.TableName{tbl("a", "café")}},
+			want: `data/a/` + "Cafe\u0301" + `.csv: table a."Cafe\u0301" does not exist, but table a.` + "café" + ` does, ` +
+				`whose name differs only in white space or case and in its Unicode normalization form (NFD in the path of the file, NFC in the database): ` +
+				`write the name as the database has it` + rename,
+		},
+		{
+			name:  "a column of the file in NFD",
+			table: csvTable(tbl(deNFC, gasNFC), "id", gaNFD),
+			info:  existing([]string{"id"}, "id", gaNFC),
+			want: `data/` + deNFC + `/` + gasNFC + `.csv: column ` + gaPrinted + ` is not a column of table ` + deNFC + `.` + gasNFC + `, but column "` + gaNFC + `" is, ` +
+				`whose name differs only in its Unicode normalization form (NFD in the file, NFC in the table): write the name as the table has it`,
+		},
+		{
+			name:     "a column of on_insert in NFD",
+			table:    csvTable(tbl(deNFC, gasNFC), "id"),
+			info:     existing([]string{"id"}, "id", gaNFC),
+			settings: map[declaration.TableName]config.Table{tbl(deNFC, gasNFC): {OnInsert: []config.InsertValue{{Column: gaNFD, Value: "x"}}}},
+			want: `data/kortopi.toml: on_insert of table ` + deNFC + `.` + gasNFC + ` names column ` + gaPrinted + `, which is not a column of the table, but column "` + gaNFC + `" is, ` +
+				`whose name differs only in its Unicode normalization form (NFD in kortopi.toml, NFC in the table): write the name as the table has it`,
+		},
+		{
+			name:     "a column of the key in NFD",
+			table:    csvTable(tbl(deNFC, gasNFC), "id", gaNFC),
+			info:     with(existing([]string{"id"}, "id", gaNFC), func(i *TableInfo) { i.UniqueKeys = [][]string{{gaNFC}} }),
+			settings: map[declaration.TableName]config.Table{tbl(deNFC, gasNFC): {Key: []string{gaNFD}}},
+			want: `data/kortopi.toml: key of table ` + deNFC + `.` + gasNFC + ` names column ` + gaPrinted + `, which is not a column of the table, but column "` + gaNFC + `" is, ` +
+				`whose name differs only in its Unicode normalization form (NFD in kortopi.toml, NFC in the table): write the name as the table has it`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			db := &fakeDB{infos: map[declaration.TableName]TableInfo{tt.table.Name: tt.info}}
+			decl := &declaration.Declaration{Dir: "data", Tables: []declaration.Table{tt.table}}
+			// With and without --no-pending, the error is the same.
+			for _, opts := range []Options{{}, {NoPending: true}} {
+				p, err := Build(t.Context(), decl, config.New(tt.settings), db, opts)
+				if want := filepath.FromSlash(tt.want); err == nil || err.Error() != want {
+					t.Errorf("Build(%+v) = %+v, %v, want the error\n%s", opts, p, err, want)
+				}
+			}
+			if len(db.requests) != 0 || len(db.counted) != 0 {
+				t.Errorf("Build() called Diff %d times and CountRows %d times, want no call", len(db.requests), len(db.counted))
+			}
+		})
+	}
+}
+
 // With NoPending, every declared table and column that the database does not
 // have is a mistake, one error for each, reported with the other mistakes
 // before any row is loaded. A name that differs from a name of the database
