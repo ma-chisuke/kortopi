@@ -104,6 +104,13 @@ Each following line is one row, in the CSV format of PostgreSQL's COPY:
 A spreadsheet saved as CSV writes an empty cell as nothing, so an empty cell is NULL.
 Write `""` where a column needs the empty string.
 
+A spreadsheet that writes every field in quotes writes an empty cell as `""`, the empty string.
+A column of text takes it, and a plan shows a stored NULL there as the change `NULL -> ""`; a column of another type rejects it, and the error says how to write NULL:
+
+```text
+kortopi: data/facility/room_types.csv:2: column "capacity": invalid input syntax for type integer: "" (hint: "" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: leave the field empty for NULL, or write a value)
+```
+
 ### Values and encoding
 
 Write each value as PostgreSQL reads it for the type of its column: `2026-11-19` for a date, `true` or `t` for a boolean, `"{1,2,3}"` for an array, and `"{""a"": 1}"` for a JSON document.
@@ -120,7 +127,15 @@ PostgreSQL reads the rows when a plan loads them, and a value that the column re
 kortopi: data/facility/room_types.csv:3: column "capacity": invalid input syntax for type integer: "many"
 ```
 
-The line is the line of the file, also after a quoted value that holds a line break.
+The line is the line of the file on which the row ends, also after a quoted value that holds a line break.
+COPY counts the lines otherwise in a file of CRLF whose quoted value holds an LF alone, so kortopi reads the file again to name the line of the file, where LF, CRLF, and a CR alone each end a line, as for the line `\.` before PostgreSQL 18.
+A quoted value that the file does not close ends at the last line of the file.
+When kortopi cannot tell the line of the file, as when the size or the time of modification of the file changed since the load, it names the line that COPY counted, and says so: `data/facility/room_types.csv:3: (the line as COPY counts the lines) column "capacity": ...`.
+A value that an enum does not have gets a hint, because the schema change of the pull request may add it:
+
+```text
+kortopi: data/facility/rooms.csv:2: column "mood": invalid input value for enum facility.mood: "happy" (hint: if the schema change adds the value to the enum, apply the schema first, or correct the value)
+```
 
 ## SQL files
 
@@ -172,6 +187,11 @@ Without a cast, PostgreSQL reads a constant as the type of its column, so a cast
 A cast to a type outside `pg_catalog` names the schema of the type, as `pg_dump` writes it: `'ok'::facility.mood` works, and `'ok'::mood` does not.
 Built-in types such as `text`, `integer`, `date`, and `numeric(10,2)` need no schema.
 kortopi reads the files with the search path set to `pg_catalog` (see [How values are compared](comparison.md#the-settings-of-the-session)).
+A cast without the schema of a type that another schema has gets a hint that names that schema, and the type of the column when the column has a type of that name; when several schemas have one and no column does, it names the schemas and picks none:
+
+```text
+kortopi: data/seed.sql:1: type "mood" does not exist (hint: kortopi reads a SQL file with the search path set to pg_catalog, so a cast to a type of another schema names its schema, and schema "facility" has a type of that name, the type of column "mood": write the cast as ::facility.mood, or remove the cast)
+```
 
 Everything else is an error, because a plan must not change the database and must give the same result each time:
 
@@ -219,6 +239,11 @@ Write the values so that they need no setting instead: a timestamp with its offs
 ### Statements that are errors
 
 Every other statement is an error that names its kind: `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE`, `ALTER`, `DROP`, `GRANT`, `BEGIN`, `RESET`, `COPY`, a `SELECT` of anything else, and every other psql meta-command, such as `\connect`.
+A statement of the schema, which `pg_dump` writes without `--data-only`, such as `CREATE`, `ALTER`, `DROP`, `COMMENT`, `GRANT`, or `REVOKE`, says to dump the rows alone:
+
+```text
+kortopi: data/dumps/countries.sql:30: CREATE TABLE is not accepted: a SQL declaration holds only INSERT ... VALUES statements: remove the statement, or, for a dump, dump the rows alone, with pg_dump --data-only --column-inserts
+```
 
 ### Encoding and size
 
@@ -329,6 +354,12 @@ kortopi: data/room_types.csv: a CSV file must be at <schema>/<table>.csv in the 
 
 Move the file into the directory of its schema.
 
+A run without `--dir` reads the current directory. Run there from the root of a repository whose declaration is in `data/`, and every file is one directory too deep, so the error names the directory below:
+
+```text
+kortopi: data/facility/room_types.csv: a CSV file must be at <schema>/<table>.csv in the data directory, as in facility/room_types.csv, and the data directory is the current directory: if data holds the directories of the schemas, give it with --dir data; otherwise move the file, or declare its rows in a .sql file
+```
+
 ### An extension in capitals
 
 ```text
@@ -352,6 +383,13 @@ kortopi: data/facility/room_types.csv:3: missing data for column "sort_order" (h
 ```
 
 PostgreSQL reads the rows and names the line; kortopi adds the hint.
+An empty line, such as one after the last row, is a row without fields, and the hint says so:
+
+```text
+kortopi: data/facility/room_types.csv:4: missing data for column "name" (hint: the line is empty, and COPY reads an empty line as a row: remove the line)
+```
+
+In a file of one column, an empty line is a row that holds NULL instead.
 A column removed from the header but not from the rows gives the first error: remove its field from every row too, or let [kortopi export](export.md#drop-columns-after-an-export) write the rows again with `--overwrite`.
 A server whose messages are in another language than English gets the error without the hint.
 
@@ -454,6 +492,12 @@ kortopi: data/app/plans.csv: column "id" of the primary key of table app.plans i
 
 Add the key columns to the file, or name a unique key whose columns the file has with `key`.
 
+A program that writes a CSV file with semicolons or tabs between the fields gives a header of one column, whose name holds them all, and the error says so:
+
+```text
+kortopi: data/facility/rooms.csv: column "code" of the primary key of table facility.rooms is not declared, so no row can be matched: the header names one column, "code;name;capacity", which holds semicolons, and a CSV file separates its fields with commas: write the file with commas, add the column to the file, or name another key with key in data/kortopi.toml
+```
+
 ### A name in another case
 
 ```text
@@ -490,11 +534,21 @@ The check covers every depth of partitioning: a partition of a partition and the
 ### A key that cannot match rows
 
 ```text
-kortopi: table facility.room_types has no key that can match rows: the unique key ("code") cannot, because its index uses another collation than column "code": give the table a primary key or a unique key whose index uses the collation of each column and its default operator class, and name it with key in [tables."facility.room_types"] of data/kortopi.toml if it is a unique key
-kortopi: data/kortopi.toml: key ("code") of table facility.room_types is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code": name the columns of the primary key or of another unique key
+kortopi: table facility.room_types has no key that can match rows: the unique key ("code") cannot, because its index uses another collation than column "code": give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class, and name it with key in [tables."facility.room_types"] of data/kortopi.toml if it is a unique key
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code": name the columns of one of its keys, ("id")
 ```
 
 A unique index that uses another collation than its column, or an operator class that is not the default, cannot match rows as a plan compares them. Create a unique index on the column itself, or name another key.
+
+A unique index that is partial, holds an expression, or is not valid, and a `UNIQUE` constraint that is `DEFERRABLE`, are no key either, and the error says which one the table has, and why:
+
+```text
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index is partial, so it holds only the rows that its WHERE clause selects: name the columns of one of its keys, ("id")
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because it is DEFERRABLE, so PostgreSQL can let two rows hold the same key until it checks the key: name the columns of one of its keys, ("id")
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is neither the primary key nor a unique key of the table, so a match could be ambiguous, and the unique index "rooms_lower_code" on (lower(code)) cannot match rows, because it holds an expression, where a match key holds columns alone: name the columns of one of its keys, ("id")
+```
+
+Without a primary key or another key that can match rows, the advice lists all that a unique key needs: columns that are `NOT NULL`, and a `UNIQUE` constraint that is not `DEFERRABLE`, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class.
 
 ### A table with a rule
 
@@ -531,8 +585,21 @@ kortopi: data/kortopi.toml: on_insert of table facility.rooms names column "floo
 ### A key that two rows hold
 
 ```text
-kortopi: data/facility/room_types.csv: declared rows repeat a key, so they would match the same row: (code)=(twin) 2 times: declare each key once
+kortopi: data/facility/room_types.csv: declared rows repeat a key, so they would match the same row: (code)=(twin) 2 times, on lines 2 and 4: declare each key once
 ```
+
+In a CSV file, the error names the lines of the rows that hold a key, where the file writes the key as the database prints it, as `twin`.
+A key written in another way, as `1` and `01` in a column of integers, which the database reads as one value, gets no lines, and a SQL file gets none.
+kortopi finds the lines in a second read of the file, once for all the keys of the error, and names none when the size or the time of modification of the file changed since the load.
+
+A key column that a row leaves empty holds NULL, and no row can be matched by it:
+
+```text
+kortopi: data/facility/room_types.csv: 2 declared rows hold NULL in the key (code), on lines 2 and 4: give every row a value in each key column
+kortopi: data/facility/tags.csv: 1 declared row holds NULL in the key (tag), on line 3: the line is empty, and in a file of one column, COPY reads an empty line as a row that holds NULL: remove the line
+```
+
+In a file of one column, an empty line, such as one after the last row, is such a row.
 
 ### NULL in a NOT NULL column
 

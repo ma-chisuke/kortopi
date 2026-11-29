@@ -30,6 +30,12 @@ type readTable struct {
 	oid         uint32
 	name        declaration.TableName
 	notEnforced bool
+	// columns are the columns that a foreign key references, in the order
+	// of the key, and matchFull is true for a key MATCH FULL, for the advice
+	// of a write that the key refuses (refersAdvice). Only the keys that
+	// readReferences reads have them.
+	columns   []string
+	matchFull bool
 }
 
 // storageSQL reads, for each table of $1 and $2, the relations that hold its
@@ -198,7 +204,8 @@ type constraintKey struct {
 //
 //   - kind "key": a foreign key, by the schema and the name of its table and
 //     its name, with the OID, the schema, and the name of the table that it
-//     references, and, from PostgreSQL 18, whether it is NOT ENFORCED;
+//     references, from PostgreSQL 18, whether it is NOT ENFORCED, and the
+//     columns that it references and whether it is MATCH FULL;
 //   - kind "storage": a relation with storage of a referenced table, the
 //     table itself or a partition of it at every depth, by pg_inherits, with
 //     the OID of the referenced table, its own OID, the relfilenode of
@@ -220,7 +227,12 @@ func referencesSQL(major int) string {
 		JOIN pg_catalog.pg_inherits AS h ON h.inhparent = t.relid
 	), k AS (
 		SELECT n.nspname::pg_catalog.text AS schema, c.relname::pg_catalog.text AS name, co.conname::pg_catalog.text AS conname, co.confrelid,
-			` + notEnforced + ` AS not_enforced
+			` + notEnforced + ` AS not_enforced,
+			ARRAY(SELECT a.attname::pg_catalog.text
+				FROM pg_catalog.unnest(co.confkey) WITH ORDINALITY AS u(attnum, n)
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = co.confrelid AND a.attnum = u.attnum
+				ORDER BY u.n) AS columns,
+			co.confmatchtype = 'f' AS match_full
 		FROM t
 		JOIN pg_catalog.pg_constraint AS co ON co.conrelid = t.relid AND co.contype = 'f'
 		JOIN pg_catalog.pg_class AS c ON c.oid = co.conrelid
@@ -233,12 +245,13 @@ func referencesSQL(major int) string {
 		JOIN pg_catalog.pg_inherits AS h ON h.inhparent = s.relid
 	)
 	SELECT 'key', k.schema, k.name, k.conname, k.confrelid, 0::pg_catalog.oid, 0::pg_catalog.oid,
-		fn.nspname::pg_catalog.text, fc.relname::pg_catalog.text, k.not_enforced
+		fn.nspname::pg_catalog.text, fc.relname::pg_catalog.text, k.not_enforced, k.columns, k.match_full
 	FROM k
 	JOIN pg_catalog.pg_class AS fc ON fc.oid = k.confrelid
 	JOIN pg_catalog.pg_namespace AS fn ON fn.oid = fc.relnamespace
 	UNION ALL
-	SELECT 'storage', '', '', '', s.top, c.oid, c.relfilenode, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, false
+	SELECT 'storage', '', '', '', s.top, c.oid, c.relfilenode, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, false,
+		'{}'::pg_catalog.text[], false
 	FROM s
 	JOIN pg_catalog.pg_class AS c ON c.oid = s.relid
 	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
@@ -286,14 +299,15 @@ func (s *Session) readReferences(ctx context.Context) error {
 		var k constraintKey
 		var top, relid, filenode uint32
 		var schema, name string
-		var notEnforced bool
-		if err := rows.Scan(&kind, &k.schema, &k.table, &k.name, &top, &relid, &filenode, &schema, &name, &notEnforced); err != nil {
+		var notEnforced, matchFull bool
+		var columns []string
+		if err := rows.Scan(&kind, &k.schema, &k.table, &k.name, &top, &relid, &filenode, &schema, &name, &notEnforced, &columns, &matchFull); err != nil {
 			return fmt.Errorf("read the tables that the foreign keys of the declared tables reference: %w", err)
 		}
 		table := declaration.TableName{Schema: schema, Name: name}
 		switch kind {
 		case "key":
-			references[k] = readTable{oid: top, name: table, notEnforced: notEnforced}
+			references[k] = readTable{oid: top, name: table, notEnforced: notEnforced, columns: columns, matchFull: matchFull}
 		case "storage":
 			if referenced[top] == nil {
 				referenced[top] = make(map[uint32]storedRelation)
@@ -340,9 +354,23 @@ func (s *Session) referencedChange(ctx context.Context, err error, ended bool) e
 	case ref.notEnforced:
 		return &enforcedError{cause: cause, key: we.err.ConstraintName, table: table, referenced: ref.name, err: we}
 	case cause == "":
+		if advice := s.refersAdvice(we, ref); advice != "" {
+			we.advice = advice
+		}
 		return err
 	}
 	return &referenceError{cause: cause, key: we.err.ConstraintName, table: table, referenced: ref.name, err: we}
+}
+
+// checksReference reports whether err is the error of a write that a
+// foreign key refused, whose referenced table referencedChange checks.
+func (s *Session) checksReference(err error) bool {
+	var we *writeError
+	if !errors.As(err, &we) || we.err.Code != foreignKeyViolation {
+		return false
+	}
+	_, ok := s.references[constraintKey{schema: we.err.SchemaName, table: we.err.TableName, name: we.err.ConstraintName}]
+	return ok
 }
 
 // referencedStorageChange says what another session did to table ref, which
@@ -350,10 +378,8 @@ func (s *Session) referencedChange(ctx context.Context, err error, ended bool) e
 // nothing when the table is as the snapshot shows it, or when the session
 // cannot tell. It rolls the transaction back first unless it has ended.
 func (s *Session) referencedStorageChange(ctx context.Context, ref readTable, ended bool) string {
-	if !ended {
-		if err := s.tx.Rollback(ctx); err != nil {
-			return ""
-		}
+	if !ended && !s.endFailed(ctx) {
+		return ""
 	}
 	rows, err := s.conn.Query(ctx, currentStorageSQL, ref.oid)
 	if err != nil {

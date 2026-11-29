@@ -475,6 +475,8 @@ Known after the schema is applied: 1 table, 1 column.
   kortopi: data/seed.sql:2: type "facility.level" does not exist (hint: if the schema change adds the type, apply the schema first, or remove the cast)
   ```
 
+  A cast without the schema of a type that another schema has gets a hint that names that schema instead ([Declaration files](declaration.md#values)).
+
 A name that differs from a name of the database only in white space or case does not wait: it is a mistake, and the plan stops ([Declaration files](declaration.md#a-name-in-another-case)).
 Any other misspelled table or column name, such as `sortorder` for `sort_order`, looks the same as one that waits for a schema change, so read these lines in a review.
 
@@ -658,6 +660,12 @@ A value prints in double quotes, with the escapes of Go, when it is empty, when 
 | `value="tab\there"` | a value with a tab |
 | `value="東京\u3000タワー"` | a value with an ideographic space, which does not print as a space |
 | `value=back\slash` | a backslash, which needs no quotes |
+| `value="カ\u3099ス"` | a value that is not in Unicode normalization form NFC, whose character that combines with the one before it prints as an escape |
+| `value="\u212b"` | the sign `U+212B`, which NFC replaces with `U+00C5`, `Å`, and which prints as an escape |
+
+A value that is not in NFC can print in a terminal as the value in NFC does, although the two differ, and a plan would show `name: ガス -> ガス` for a value that a file holds decomposed, as some editors and file systems write it.
+So such a value prints in double quotes, with each character that NFC would replace as an escape: a character that combines with the one before it, such as the voiced sound mark U+3099 or a combining accent, and a character that is not in NFC by itself, such as `U+212B` or a compatibility ideograph: `name: ガス -> "カ\u3099ス"`.
+A value in NFC prints as before.
 
 The name of a schema, a table, or a column prints in quotes in the same way when it holds a character that the layout uses, such as a space, a dot, a comma, or a colon:
 
@@ -843,7 +851,7 @@ A failed plan prints nothing on standard output.
 kortopi checks in this order:
 
 1. It reads `kortopi.toml` and the files of the declaration, and narrows the plan with `--schema`. A mistake here is reported before kortopi connects to a database, and the first mistake stops the plan.
-2. It connects, reads the catalogs, and checks the match key, the declared columns, and the mode of every table, that no partition is declared together with a partitioned table above it, that no declared name differs from a name of the database only in white space or case, and that no table has a rule that would rewrite the statements of an apply ([Declaration files](declaration.md#a-table-with-a-rule)). With `--no-pending`, it also checks that the database has every declared table and column. It checks the columns of `on_insert` too, and lets PostgreSQL read their values. Every mistake of every table is reported together. A unique key that exists but cannot match rows, because its index uses another collation or operator class than its column, is named in the error with the reason ([Declaration files](declaration.md#a-key-that-cannot-match-rows)).
+2. It connects, reads the catalogs, and checks the match key, the declared columns, and the mode of every table, that no partition is declared together with a partitioned table above it, that no declared name differs from a name of the database only in white space or case, and that no table has a rule that would rewrite the statements of an apply ([Declaration files](declaration.md#a-table-with-a-rule)). With `--no-pending`, it also checks that the database has every declared table and column. It checks the columns of `on_insert` too, and lets PostgreSQL read their values. Every mistake of every table is reported together. A unique key that exists but cannot match rows, because its index uses another collation or operator class than its column, is partial, holds an expression, or is not valid, or because it is `DEFERRABLE`, is named in the error with the reason ([Declaration files](declaration.md#a-key-that-cannot-match-rows)).
 3. It loads and compares the tables one at a time. The first error stops the plan: a missing privilege, row-level security, a value that its column rejects, a key that two rows hold, NULL in a key or in a NOT NULL column, a word for the current time in a date or time column, a table that another session changed after the plan began ([A schema change during a run](#a-schema-change-during-a-run)), or another error of the database.
 4. It checks that the rows to insert of each table get a value for every column that is `NOT NULL` and has no default. A column that neither the declaration nor `on_insert` names is a mistake, and the mistakes of all tables are reported together, before an error of step 3 if one stopped the plan.
 5. When rows are to be deleted, it follows the foreign keys that reference them. A declared row that the deletions would delete, or whose declared column they would set to NULL or to its default, is a mistake, reported with those of step 4 ([kortopi apply](apply.md#declared-rows-in-the-way)).

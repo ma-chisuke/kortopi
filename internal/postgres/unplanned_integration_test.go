@@ -313,7 +313,7 @@ func TestApplyUnplannedChanges(t *testing.T) {
 					unplanned: []string{"shop.category_labels", "shop.totals"},
 					files:     map[string]string{"shop/category_labels.csv": "code,lang,label\nbooks,en,Books\ngames,en,Games\n"},
 					wantErr: "{dir}shop/category_labels.csv: after the writes of the apply, table shop.category_labels still differs from the declaration in 1 row to insert: " +
-						"+ code=games  lang=en  label=Games: declare only rows that the table keeps after the writes, or change what takes them away\n" +
+						"+ code=games  lang=en  label=Games: declare only rows that the table keeps after the writes, each with its key as the table stores it, or change what takes the rows away or changes their keys\n" +
 						"the database did something else with the writes of the apply than the declaration says, so the apply stops before its commit: " +
 						"a trigger that changes the values that a write gives, skips a row, or writes rows of a declared table, " +
 						"the cascade or another action of a foreign key, or a rule created after the plan can do that",

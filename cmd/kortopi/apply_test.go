@@ -11,6 +11,7 @@ import (
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 )
 
@@ -597,6 +598,29 @@ func TestRunApply(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A write that the database refused before an interrupt came, whose error
+// the session finished after it, ends the apply with that error, and not
+// with the interrupt, which did not stop the write (ADR-0055).
+func TestRunApplyFailedBeforeAnInterrupt(t *testing.T) {
+	t.Parallel()
+
+	dir := writeFiles(t, twoTables)
+	ctx, cancel := context.WithCancel(t.Context())
+	refused := errors.New(`insert into table app.plans: duplicate key value violates unique constraint "plans_name_key": another declared row: change the declared value`)
+	s := &fakeSession{diffs: newPlan, fail: map[string]error{"Insert app.plans": &dialect.FailedBeforeInterruptError{Err: refused}}, after: func(call string) {
+		if call == "Insert app.plans" {
+			cancel()
+		}
+	}}
+	fd := &fakeDialect{session: s}
+	var stdout, stderr strings.Builder
+	code := run(ctx, []string{"apply", "--dir", dir}, env{stdout: &stdout, stderr: &stderr, dialects: fd.registry(t)})
+
+	if want := "kortopi: " + refused.Error() + "\nkortopi: nothing was changed\n"; code != exitError || stderr.String() != want {
+		t.Errorf("kortopi apply = %d, stderr %q, want %d, stderr %q", code, stderr.String(), exitError, want)
 	}
 }
 

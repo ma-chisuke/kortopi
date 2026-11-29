@@ -60,3 +60,4 @@ Each record states one decision and the reason for it. A later record replaces a
 | [ADR-0052](ADR-0052-run-the-tests-of-the-command-in-parallel-with-the-settings-of-the-connection-given-through-the-dialect.md) | Run the tests of the command in parallel, with the settings of the connection given through the dialect | accepted | 2026-11-23 |
 | [ADR-0053](ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.md) | Stop an apply on insertions into the tables that its deletions reach, beyond those that its plan explains | accepted | 2026-11-28 |
 | [ADR-0054](ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.md) | Order a declared partition by the foreign keys of its tree | accepted | 2026-11-28 |
+| [ADR-0055](ADR-0055-tell-the-cause-of-an-error-from-what-kortopi-can-read-after-it.md) | Tell the cause of an error from what kortopi can read after it | accepted | 2026-11-28 |

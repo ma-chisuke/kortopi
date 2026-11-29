@@ -383,19 +383,18 @@ func prepare(decl *declaration.Declaration, declared map[declaration.TableName]*
 	if len(key) == 0 {
 		key = j.req.Columns
 		settingsFile := filepath.Join(decl.Dir, config.FileName)
+		keys, advice := plan.UniqueKeyAdvice(info, name, settingsFile)
 		switch {
-		case len(info.UniqueKeys) == 1:
-			note = fmt.Sprintf("note: table %s has no primary key, so its rows are sorted by all their columns, and a plan of it needs a key: name its unique key %s with key in [tables.%s] of %s",
-				name, plan.KeyChoices(info.UniqueKeys), strconv.Quote(name.String()), settingsFile)
-		case len(info.UniqueKeys) > 1:
-			note = fmt.Sprintf("note: table %s has no primary key, so its rows are sorted by all their columns, and a plan of it needs a key: name one of its unique keys, %s, with key in [tables.%s] of %s",
-				name, plan.KeyChoices(info.UniqueKeys), strconv.Quote(name.String()), settingsFile)
+		case len(keys) > 0:
+			note = fmt.Sprintf("note: table %s has no primary key, so its rows are sorted by all their columns, and a plan of it needs a key: %s", name, advice)
+		case advice != "":
+			// A plan refuses a key column that may be NULL.
+			note = fmt.Sprintf("note: table %s has no primary key, so its rows are sorted by all their columns, and a plan of it fails: %s", name, advice)
 		case len(info.SetAsideKeys) > 0:
 			// The table has keys, but none that can match rows as a plan
 			// compares them (ADR-0023).
-			note = fmt.Sprintf("note: table %s has no key that can match rows, so its rows are sorted by all their columns, and a plan of it fails: %s: "+
-				"give the table a primary key or a unique key whose index uses the collation of each column and its default operator class",
-				name, plan.SetAsidePhrase(info.SetAsideKeys))
+			note = fmt.Sprintf("note: table %s has no key that can match rows, so its rows are sorted by all their columns, and a plan of it fails: %s: %s",
+				name, plan.SetAsidePhrase(info.SetAsideKeys), plan.KeyThatCanMatch(info.SetAsideKeys))
 		default:
 			// A match key must be a primary key or a unique key (ADR-0012),
 			// so only a change of the schema lets a plan match the rows.

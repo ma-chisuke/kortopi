@@ -335,18 +335,92 @@ func (c *check) nearColumns(name string) []string {
 	return near
 }
 
-// keyThatCanMatch says what a table needs whose keys cannot match rows.
-const keyThatCanMatch = "give the table a primary key or a unique key whose index uses the collation of each column and its default operator class"
+// KeyThatCanMatch says what a table needs whose keys cannot match rows, as
+// keys show it: an index that uses the collation of each column and its
+// default operator class, and, when a key is set aside for what its index
+// holds or when it checks the rows, all that a unique key needs to match
+// rows (ADR-0023), its columns NOT NULL among them.
+func KeyThatCanMatch(keys []SetAsideKey) string {
+	if slices.ContainsFunc(keys, func(k SetAsideKey) bool { return k.Structural }) {
+		return "give the table a primary key, or a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, " +
+			"or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class"
+	}
+	return "give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class"
+}
 
 // SetAsidePhrase names the keys that cannot match rows, each with the
 // reason, as in `the unique key ("code") cannot, because its index uses
 // another collation than column "code"`.
 func SetAsidePhrase(keys []SetAsideKey) string {
+	return setAsidePhrase(keys, "cannot")
+}
+
+// setAsidePhrase names the keys that cannot match rows as SetAsidePhrase
+// does, each with the words cannot, as in `the unique key ("code") cannot
+// match rows, because ...`. An index that holds an expression is named by
+// its name and what it holds.
+func setAsidePhrase(keys []SetAsideKey, cannot string) string {
 	phrases := make([]string, len(keys))
 	for i, k := range keys {
-		phrases[i] = "the unique key (" + quoteAll(k.Columns) + ") cannot, because " + k.Reason
+		if k.Expression != "" {
+			phrases[i] = "the unique index " + strconv.Quote(k.Index) + " on (" + k.Expression + ") " + cannot + ", because " + k.Reason
+			continue
+		}
+		phrases[i] = "the unique key (" + quoteAll(k.Columns) + ") " + cannot + ", because " + k.Reason
 	}
 	return strings.Join(phrases, ", and ")
+}
+
+// UniqueKeyAdvice says which unique key of a table without a primary key to
+// name with key in the settings file, for a plan, which refuses a key column
+// that may be NULL, and for an export, whose note says what a plan needs. It
+// returns the unique keys whose columns are all NOT NULL and the advice to
+// name one of them, or, when every unique key has a column that may be NULL,
+// no key and the advice that says so, or nothing for a table without unique
+// keys.
+func UniqueKeyAdvice(info TableInfo, table declaration.TableName, settingsFile string) ([][]string, string) {
+	notNull := make(map[string]bool, len(info.Columns))
+	for _, c := range info.Columns {
+		notNull[c.Name] = c.NotNull
+	}
+	var keys [][]string
+	var nullable []string
+	nullColumns := 0
+	for _, k := range info.UniqueKeys {
+		var columns []string
+		for _, name := range k {
+			if !notNull[name] {
+				columns = append(columns, strconv.Quote(name))
+			}
+		}
+		if len(columns) == 0 {
+			keys = append(keys, k)
+			continue
+		}
+		which := "column " + columns[0] + " may"
+		if len(columns) > 1 {
+			which = "columns " + joinWords(columns) + " may"
+		}
+		nullable, nullColumns = append(nullable, fmt.Sprintf("its unique key (%s) cannot match rows while %s be NULL", quoteAll(k), which)), len(columns)
+	}
+	section := fmt.Sprintf("[tables.%s] of %s", strconv.Quote(table.String()), settingsFile)
+	switch {
+	case len(keys) == 1:
+		return keys, fmt.Sprintf("name its unique key %s with key in %s", KeyChoices(keys), section)
+	case len(keys) > 1:
+		return keys, fmt.Sprintf("name one of its unique keys, %s, with key in %s", KeyChoices(keys), section)
+	case len(nullable) == 1:
+		columns := "the column"
+		if nullColumns > 1 {
+			columns = "the columns"
+		}
+		return nil, nullable[0] + fmt.Sprintf(": make %s NOT NULL in the schema, and name the key with key in %s, or give the table a primary key",
+			columns, section)
+	case len(nullable) > 1:
+		return nil, strings.Join(nullable, ", and ") +
+			fmt.Sprintf(": make the columns of one of them NOT NULL in the schema, and name that key with key in %s, or give the table a primary key", section)
+	}
+	return nil, ""
 }
 
 // KeyChoices returns keys as a message names them: the columns of each key
@@ -620,15 +694,12 @@ func (c *check) primaryKey() ([]string, []error) {
 			// The table has keys, maybe its primary key, that the plan
 			// cannot use: say which, and why.
 			return nil, []error{fmt.Errorf("table %s has no key that can match rows: %s: %s, and name it with key in [tables.%s] of %s if it is a unique key",
-				c.table.Name, SetAsidePhrase(c.info.SetAsideKeys), keyThatCanMatch, strconv.Quote(c.table.Name.String()), c.settingsFile)}
+				c.table.Name, SetAsidePhrase(c.info.SetAsideKeys), KeyThatCanMatch(c.info.SetAsideKeys), strconv.Quote(c.table.Name.String()), c.settingsFile)}
 		}
-		if len(c.info.UniqueKeys) > 0 {
-			which := "its unique key " + KeyChoices(c.info.UniqueKeys)
-			if len(c.info.UniqueKeys) > 1 {
-				which = "one of its unique keys, " + KeyChoices(c.info.UniqueKeys) + ","
-			}
-			return nil, []error{fmt.Errorf("table %s has no primary key: name %s with key in [tables.%s] of %s",
-				c.table.Name, which, strconv.Quote(c.table.Name.String()), c.settingsFile)}
+		if keys, advice := UniqueKeyAdvice(c.info, c.table.Name, c.settingsFile); len(keys) > 0 {
+			return nil, []error{fmt.Errorf("table %s has no primary key: %s", c.table.Name, advice)}
+		} else if advice != "" {
+			return nil, []error{fmt.Errorf("table %s has no primary key, and %s", c.table.Name, advice)}
 		}
 		return nil, []error{fmt.Errorf("table %s has neither a primary key nor a unique key, and a match key must be one of them: "+
 			"give the table a primary key in the schema, or a unique key that you name with key in [tables.%s] of %s",
@@ -637,8 +708,8 @@ func (c *check) primaryKey() ([]string, []error) {
 	var errs []error
 	for _, name := range c.info.PrimaryKey {
 		if !c.declared[name] && !c.misnamedAs[name] {
-			errs = append(errs, fmt.Errorf("%s: column %q of the primary key of table %s is not declared, so no row can be matched: add the column to the file, or name another key with key in %s",
-				c.file, name, c.table.Name, c.settingsFile))
+			errs = append(errs, fmt.Errorf("%s: column %q of the primary key of table %s is not declared, so no row can be matched: %sadd the column to the file, or name another key with key in %s",
+				c.file, name, c.table.Name, separatorHint(c.table), c.settingsFile))
 		}
 	}
 	return c.info.PrimaryKey, errs
@@ -687,27 +758,39 @@ func (c *check) chosenKey(key []string) ([]string, []error) {
 	}
 
 	if !c.isKey(key) {
-		for _, k := range c.info.SetAsideKeys {
-			if sameColumns(key, k.Columns) {
-				return nil, []error{fmt.Errorf("%s: key (%s) of table %s is a unique key that cannot match rows, because %s: name the columns of the primary key or of another unique key",
-					c.settingsFile, quoteAll(key), c.table.Name, k.Reason)}
-			}
-		}
 		keys := c.info.UniqueKeys
 		if len(c.info.PrimaryKey) > 0 {
 			keys = append([][]string{c.info.PrimaryKey}, keys...)
 		}
+		for _, k := range c.info.SetAsideKeys {
+			if k.Expression == "" && sameColumns(key, k.Columns) {
+				if len(keys) == 0 {
+					// No key of the table can match rows: say what one needs.
+					return nil, []error{fmt.Errorf("%s: key (%s) of table %s is a unique key that cannot match rows, because %s, and the table has no other key: "+
+						"%s, and name it with key in [tables.%s] of %s if it is a unique key",
+						c.settingsFile, quoteAll(key), c.table.Name, k.Reason, KeyThatCanMatch(c.info.SetAsideKeys), strconv.Quote(c.table.Name.String()), c.settingsFile)}
+				}
+				return nil, []error{fmt.Errorf("%s: key (%s) of table %s is a unique key that cannot match rows, because %s: name the columns of one of its keys, %s",
+					c.settingsFile, quoteAll(key), c.table.Name, k.Reason, KeyChoices(keys))}
+			}
+		}
 		if len(keys) == 0 && len(c.info.SetAsideKeys) > 0 {
 			return nil, []error{fmt.Errorf("%s: key (%s) of table %s is neither the primary key nor a unique key of the table, and the table has no key that can match rows: %s: %s",
-				c.settingsFile, quoteAll(key), c.table.Name, SetAsidePhrase(c.info.SetAsideKeys), keyThatCanMatch)}
+				c.settingsFile, quoteAll(key), c.table.Name, SetAsidePhrase(c.info.SetAsideKeys), KeyThatCanMatch(c.info.SetAsideKeys))}
 		}
 		if len(keys) == 0 {
 			return nil, []error{fmt.Errorf("%s: key (%s) of table %s is neither the primary key nor a unique key of the table, and the table has neither: "+
 				"a match key must be one of them, so give the table a primary key or a unique key in the schema",
 				c.settingsFile, quoteAll(key), c.table.Name)}
 		}
-		return nil, []error{fmt.Errorf("%s: key (%s) of table %s is neither the primary key nor a unique key of the table, so a match could be ambiguous: name the columns of one of its keys, %s",
-			c.settingsFile, quoteAll(key), c.table.Name, KeyChoices(keys))}
+		aside := ""
+		if len(c.info.SetAsideKeys) > 0 {
+			// The unique indexes that the table has and a key cannot use,
+			// such as a partial one or one of an expression.
+			aside = ", and " + setAsidePhrase(c.info.SetAsideKeys, "cannot match rows")
+		}
+		return nil, []error{fmt.Errorf("%s: key (%s) of table %s is neither the primary key nor a unique key of the table, so a match could be ambiguous%s: name the columns of one of its keys, %s",
+			c.settingsFile, quoteAll(key), c.table.Name, aside, KeyChoices(keys))}
 	}
 	for _, name := range key {
 		if !c.byName[name].NotNull {
@@ -717,11 +800,33 @@ func (c *check) chosenKey(key []string) ([]string, []error) {
 	}
 	for _, name := range key {
 		if !c.declared[name] && !c.misnamedAs[name] {
-			errs = append(errs, fmt.Errorf("%s: key column %q of table %s is not declared, so no row can be matched: add the column to the file, or name another key with key in %s",
-				c.file, name, c.table.Name, c.settingsFile))
+			errs = append(errs, fmt.Errorf("%s: key column %q of table %s is not declared, so no row can be matched: %sadd the column to the file, or name another key with key in %s",
+				c.file, name, c.table.Name, separatorHint(c.table), c.settingsFile))
 		}
 	}
 	return key, errs
+}
+
+// separatorHint says, for a CSV file whose header names one column that
+// holds semicolons or tabs, that a CSV file separates its fields with commas,
+// as the start of the advice of a key column that the file does not declare:
+// another program wrote such a file with another separator, so its header is
+// one column whose name holds them all. It returns "" for any other file.
+func separatorHint(t *declaration.Table) string {
+	if t.Format != declaration.CSV || len(t.Columns) != 1 {
+		return ""
+	}
+	var holds string
+	switch {
+	case strings.Contains(t.Columns[0], ";"):
+		holds = "semicolons"
+	case strings.Contains(t.Columns[0], "\t"):
+		holds = "tabs"
+	default:
+		return ""
+	}
+	return fmt.Sprintf("the header names one column, %s, which holds %s, and a CSV file separates its fields with commas: write the file with commas, ",
+		strconv.Quote(t.Columns[0]), holds)
 }
 
 // isKey reports whether key has the columns of the primary key or of a unique

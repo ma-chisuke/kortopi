@@ -206,7 +206,7 @@ UPDATE inv.bed_types SET code = 'twin_standard' WHERE code = 'twin';
 振られる ID への宣言した参照は1つの環境の ID を持つので、別の環境での apply は、参照される行を宣言していても、外部キーで失敗する。
 
 ```text
-kortopi: insert into table m.room: insert or update on table "room" violates foreign key constraint "room_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-6f1e-4c55-9d0e-5a1f2b3c4d5e) is not present in table "room_type".) (constraint: room_room_type_id_fkey): a row refers to a row that does not exist: declare the referenced row too, or correct the reference
+kortopi: insert into table m.room: insert or update on table "room" violates foreign key constraint "room_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-6f1e-4c55-9d0e-5a1f2b3c4d5e) is not present in table "room_type".) (constraint: room_room_type_id_fkey): a row refers to a row that does not exist: table m.room_type, which foreign key "room_room_type_id_fkey" references, is declared, but not its column "id", which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: declare the referenced row too, if it is missing, declare column "id" for table m.room_type, with the values that the references hold, make the key reference the match key of table m.room_type, which the declaration holds, or correct the reference
 ```
 
 マスタテーブルどうしが参照し合い、振られる ID が環境ごとに違うときは、`room_type_code text REFERENCES m.room_type (code)` のように、外部キーに自然キーを参照させる。
@@ -219,6 +219,12 @@ kortopi: insert into table m.room: insert or update on table "room" violates for
 
 ```text
 note: table misc.labels has no primary key, so its rows are sorted by all their columns, and a plan of it needs a key: name its unique key ("label") with key in [tables."misc.labels"] of data/kortopi.toml
+```
+
+照合キーは `NOT NULL` でもなければならない。そのため、NULL になりうる列を持つ一意キーは、スキーマに要ることとともに挙がり、計画も同じことを伝える。
+
+```text
+note: table misc.pairs has no primary key, so its rows are sorted by all their columns, and a plan of it fails: its unique key ("a", "b") cannot match rows while column "b" may be NULL: make the column NOT NULL in the schema, and name the key with key in [tables."misc.pairs"] of data/kortopi.toml, or give the table a primary key
 ```
 
 テーブルにどちらのキーもなければ、設定では解決しない。スキーマがテーブルに主キーか一意キーを与えるまで、テーブルの計画は失敗する。
@@ -551,4 +557,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:6701fccbad3faf7b0b29f38d7f5b99e95c9483f7b3c668369c44cc5fa1885b77 -->
+<!-- i18n-source: export.md sha256:78a56a5fff3d8f8dec2a0bd270eee1ffae726e7c6b088c205873569e11e87f60 -->

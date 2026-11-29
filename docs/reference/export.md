@@ -206,7 +206,7 @@ A foreign key between two declared tables is declared with the values of its col
 A declared reference to a generated ID holds the ID of one environment, and an apply in another environment fails on the foreign key, although the referenced row is declared:
 
 ```text
-kortopi: insert into table m.room: insert or update on table "room" violates foreign key constraint "room_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-6f1e-4c55-9d0e-5a1f2b3c4d5e) is not present in table "room_type".) (constraint: room_room_type_id_fkey): a row refers to a row that does not exist: declare the referenced row too, or correct the reference
+kortopi: insert into table m.room: insert or update on table "room" violates foreign key constraint "room_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-6f1e-4c55-9d0e-5a1f2b3c4d5e) is not present in table "room_type".) (constraint: room_room_type_id_fkey): a row refers to a row that does not exist: table m.room_type, which foreign key "room_room_type_id_fkey" references, is declared, but not its column "id", which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: declare the referenced row too, if it is missing, declare column "id" for table m.room_type, with the values that the references hold, make the key reference the match key of table m.room_type, which the declaration holds, or correct the reference
 ```
 
 Where master tables reference each other and their generated IDs differ between environments, let the foreign keys reference the natural keys, as `room_type_code text REFERENCES m.room_type (code)` does.
@@ -219,6 +219,12 @@ When the table has a unique key, the note names it, and a plan of the table work
 
 ```text
 note: table misc.labels has no primary key, so its rows are sorted by all their columns, and a plan of it needs a key: name its unique key ("label") with key in [tables."misc.labels"] of data/kortopi.toml
+```
+
+A match key is `NOT NULL` too, so a unique key with a column that may be NULL is named with what the schema needs, and a plan says the same:
+
+```text
+note: table misc.pairs has no primary key, so its rows are sorted by all their columns, and a plan of it fails: its unique key ("a", "b") cannot match rows while column "b" may be NULL: make the column NOT NULL in the schema, and name the key with key in [tables."misc.pairs"] of data/kortopi.toml, or give the table a primary key
 ```
 
 When the table has neither, no setting helps: a plan of the table fails until the schema gives the table a primary key or a unique key.

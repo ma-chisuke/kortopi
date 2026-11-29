@@ -165,6 +165,8 @@ With both in one schema, no apply can make the change, neither in one run nor in
 Change the referenced key with a statement of your own first, an `UPDATE` of the referenced row, which the cascade follows, and then apply, which finds the rows as declared.
 
 A table whose trigger rewrites a declared value, such as one that writes every label in lower case, makes every apply that writes such a value fail. Declare the value as the table stores it after the trigger, or leave the column out of the file, and give it a value in `on_insert` of `kortopi.toml` if new rows need one ([Declaration files](declaration.md#kortopitoml)): `on_insert` sets a column in new rows only and never compares it.
+A trigger that rewrites a declared key, such as one that writes every code in capitals, leaves the table without the declared key after the insert, so the row to insert is left, and the advice says to declare each row with its key as the table stores it.
+Once the table holds the key that the trigger writes, the insert itself fails on the match key ([A concurrent change](#a-concurrent-change)).
 
 An apply that writes nothing, because nothing differs or only deletions that it leaves out differ, compares nothing again.
 Ctrl-C during the comparison rolls the apply back, and an error of one of its queries, such as a `statement_timeout`, says that it came from the check before the commit, that the apply stops, and that nothing was changed:
@@ -801,25 +803,113 @@ kortopi: an apply needs DELETE on table app.t, and the role "deployer" lacks it:
 kortopi: insert into table app.child: insert or update on table "child" violates foreign key constraint "child_parent_fkey" (detail: Key (parent)=(9) is not present in table "parent".) (constraint: child_parent_fkey): a row refers to a row that does not exist: declare the referenced row too, or correct the reference
 ```
 
+When the referenced table is declared, matched by another key, and the declaration does not hold the columns that the foreign key references, such as an ID that the database generates, the error says that a declared reference can hold the value of another database ([kortopi export](export.md#a-natural-key-in-place-of-a-generated-id)):
+
+```text
+kortopi: insert into table app.rate: insert or update on table "rate" violates foreign key constraint "rate_room_type_id_fkey" (detail: Key (room_type_id)=(0b9d3c62-5b1e-4f1a-9a57-3c1f0e2d7a10) is not present in table "room_type".) (constraint: rate_room_type_id_fkey): a row refers to a row that does not exist: table app.room_type, which foreign key "rate_room_type_id_fkey" references, is declared, but not its column "id", which the key references, so the declaration does not decide the values that a reference finds, and they can differ between databases: declare the referenced row too, if it is missing, declare column "id" for table app.room_type, with the values that the references hold, make the key reference the match key of table app.room_type, which the declaration holds, or correct the reference
+```
+
+A foreign key `MATCH FULL` also refuses a row that holds NULL in some of its columns and not in all of them, and its error names that too:
+
+```text
+kortopi: insert into table app.city: insert or update on table "city" violates foreign key constraint "city_country_region_code_fkey" (detail: MATCH FULL does not allow mixing of null and nonnull key values.) (constraint: city_country_region_code_fkey): a row refers to a row that does not exist, or holds NULL in some of the columns of foreign key "city_country_region_code_fkey" but not in all of them, which MATCH FULL does not allow: declare the referenced row too, correct the reference, or give the row a value in every column of the key, or NULL in each
+```
+
 ### A row to delete that is still referenced
 
 ```text
-kortopi: delete from table app.parent: update or delete on table "parent" violates foreign key constraint "child_parent_fkey" on table "child" (detail: Key (id)=(1) is still referenced from table "child".) (constraint: child_parent_fkey): the row is still referenced by other rows: change or remove those rows first, or keep the row in the declaration
+kortopi: delete from table app.method: update or delete on table "method" violates foreign key constraint "reservation_method_id_fkey" on table "reservation" (detail: Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is still referenced from table "reservation".) (constraint: reservation_method_id_fkey): the row is still referenced by other rows: it is code=qr_test, the row to delete of table app.method, or a row that the deletion deletes with it, through ON DELETE CASCADE or a trigger: change or remove the rows that reference it first, or keep code=qr_test in the declaration
 ```
 
 The plan shows such references after the counts of the table, before the apply runs.
+PostgreSQL names the row by the columns that the foreign key references, such as a generated ID, and the plan names it by the match key, so the error names the rows to delete of the table as the plan does: the row, or, for a table with several rows to delete, each of the first five and the number of the others.
+The row that is still referenced can also be one that the deletion deletes in turn, through `ON DELETE CASCADE`, or that a trigger of the deletion deletes.
+
+A foreign key `ON DELETE SET DEFAULT` sets the columns of the rows that reference a row to delete to their defaults, and the key refuses a default that refers to a row that does not exist. The apply reads the action of the key after the failure, and the error says so; when it cannot read it, the error names both causes, a row that is still referenced and a default of `ON DELETE SET DEFAULT` that refers to a row that does not exist:
+
+```text
+kortopi: delete from table app.fdp: insert or update on table "fdc" violates foreign key constraint "fdc_p_fkey" (detail: Key (p)=(99) is not present in table "fdp".) (constraint: fdc_p_fkey): the deletion set the columns of foreign key "fdc_p_fkey" in rows of table app.fdc that reference a row that it deletes to their defaults, through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
+```
 
 ### A value of another unique key
 
 ```text
-kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be one that this apply deletes later, or one that it leaves in place without --allow-delete, and an apply inserts before it deletes: delete that row in an earlier apply (remove it from the declaration and apply with --allow-delete, then declare the new row), change the declared value, or match the rows by that key
+kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row or a row that another transaction wrote after the apply read the table: change the declared value, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it
+```
+
+An apply inserts the rows of a table before it updates them, and deletes last, so the row that holds the value can be one that a later statement of the apply would change.
+The advice names such a row only when the plan has one: a row that the apply updates later when it has rows to update, since any update can change a value of the key, also through a generated column, a trigger, or `ON UPDATE CASCADE`, one that it deletes later when it has rows to delete, and a stored row that the declaration lacks when it counted one, or could not count them.
+A row that another transaction wrote after the apply read the table is always a cause, and running the apply again its way out.
+The advice offers to match the rows by the key only for a key that can match rows ([Declaration files](declaration.md#a-key-that-cannot-match-rows)) whose columns the declaration names and are `NOT NULL`, and, for an update, to create the key again as `DEFERRABLE` only for a key that can match rows and that no foreign key references: a partial index or an index of an expression cannot be a constraint.
+These are the ways out that the kind of the key and the mode allow; whether one fits the rows at hand is for you to judge.
+A value of the key that the declaration does not give comes from `on_insert`, which gives every row to insert the same value, from a generated column, which PostgreSQL computes from the declared values, from an identity column `GENERATED ALWAYS`, which a row cannot give a value, so that its sequence is the way out, or from the default of the column, which gives every row the same value when it is a constant, or a value that a stored row holds when it takes it from a sequence that is behind the values of the table, and the advice names it:
+
+```text
+kortopi: insert into table app.ou: duplicate key value violates unique constraint "ou_slug_key" (detail: Key (slug)=(x) already exists.) (constraint: ou_slug_key): another row already holds the value of a unique key other than the match key: the row may be another declared row, another row to insert, which gets the same value of on_insert of [tables."app.ou"] in data/kortopi.toml for column "slug", or a row that another transaction wrote after the apply read the table: declare column "slug" with a value of its own in each row, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), and then declare the new row, or run the apply again, if another transaction wrote it
+```
+
+The advice depends on the mode of the table: only mode `sync` deletes, and only with `--allow-delete`, so in modes `upsert` and `insert` the other row stays, and is changed or deleted by an earlier apply or by a statement of your own:
+
+```text
+kortopi: insert into table app.u: duplicate key value violates unique constraint "u_code_key" (detail: Key (code)=(a) already exists.) (constraint: u_code_key): another row already holds the value of a unique key other than the match key: the row may be a stored row that the declaration lacks, which mode upsert leaves in place, another declared row, or a row that another transaction wrote after the apply read the table: change the declared value, change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own), and then declare the new row, or run the apply again, if another transaction wrote it
+```
+
+Two rows that swap the values of a unique key in an update fail too, as `id` 1 and 2 swap the codes `a` and `b` here:
+
+```text
+kortopi: update table app.plan: duplicate key value violates unique constraint "plan_code_key" (detail: Key (code)=(b) already exists.) (constraint: plan_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a declared row whose value of the key the update changes too, as when declared rows swap their values or pass them on, which fails because the key is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or a row that another transaction wrote after the apply read the table: give each declared row a value of its own, change rows that swap or pass on their values in two applies, the first of which gives them values that no row holds, create the key again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, change or delete that row in an earlier apply (declare its new value, or remove it from the declaration and apply with --allow-delete), or run the apply again, if another transaction wrote it
+```
+
+PostgreSQL checks a unique key that is not `DEFERRABLE` as it writes each row, and one that is `DEFERRABLE` at the end of the statement, which an apply writes in one statement for each table.
+After the failure, the apply reads whether the key is `DEFERRABLE`, and whether a foreign key references it, which keeps it from being `DEFERRABLE`.
+Such a read after a failure takes no lock on a table, so a lock that another session holds on the table does not hold it up; a lock on a system catalog can, for 2 seconds at most, and an interrupt ends it at once.
+What it cannot read, the advice names as not known, and an interrupt that comes after the failure leaves the error of the write as the error of the apply.
+Create the key again as `DEFERRABLE`, as `ALTER CONSTRAINT` cannot change a unique key, when no foreign key references it, or swap the values in two applies: the first gives one of the rows a value that no row holds, as `b_old`, and the second declares the values that you want.
+A key that is `DEFERRABLE` cannot match rows ([Declaration files](declaration.md#a-key-that-cannot-match-rows)), so the advice of an update does not offer to match the rows by it.
+For a key that is `DEFERRABLE` already, a swap is no cause, and the advice names the other causes alone:
+
+```text
+kortopi: update table app.dkey: duplicate key value violates unique constraint "dkey_code_key" (detail: Key (code)=(c) already exists.) (constraint: dkey_code_key): another row already holds the value of a unique key other than the match key: the row may be another declared row that holds the same value, a stored row that the declaration lacks, which mode upsert leaves in place, or a row that another transaction wrote after the apply read the table: give each declared row a value of its own, change or delete that row first (declare its new value in an earlier apply, or delete it with a statement of your own), or run the apply again, if another transaction wrote it
+```
+
+An exclusion constraint is checked in the same way, and its error says so:
+
+```text
+kortopi: update table app.slot: conflicting key value violates exclusion constraint "slot_during_excl" (detail: Key (during)=([5,10)) conflicts with existing key (during)=([5,10)).) (constraint: slot_during_excl): another row already holds values that conflict with the row under the exclusion constraint: the row may be another declared row whose values conflict with it, a declared row whose values the update changes too, as when declared rows swap their values or pass them on, which fails because the constraint is not DEFERRABLE, so PostgreSQL checks it for each row as the update writes it, or a row that another transaction wrote after the apply read the table: give the declared rows values that do not conflict, change rows that swap or pass on their values in two applies, the first of which gives them values that conflict with no row, create the constraint again as DEFERRABLE, which PostgreSQL then checks at the end of the statement, change or delete that row in an earlier apply (declare its new values, or remove it from the declaration and apply with --allow-delete), or run the apply again, if another transaction wrote it
+```
+
+A deletion writes no value of its own, but `ON DELETE SET NULL` or `SET DEFAULT` of a foreign key, or a trigger of the deletion, can write one:
+
+```text
+kortopi: delete from table app.sdp: duplicate key value violates unique constraint "sdc_p_key" (detail: Key (p)=(0) already exists.) (constraint: sdc_p_key): the deletion wrote a value of a unique key that another row holds: ON DELETE SET NULL or SET DEFAULT of a foreign key set a column of the key in a row that references a row to delete, or a trigger of the deletion wrote the row: change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration
+```
+
+NULL that a statement writes into a column of another table, or that a deletion writes, comes from an action of a foreign key, `SET NULL`, or `SET DEFAULT` with a default that is NULL or missing, or from a trigger, and the advice says so, and names neither the declaration of the column nor its default:
+
+```text
+kortopi: delete from table app.snp: null value in column "p" of relation "snc" violates not-null constraint (detail: Failing row contains (1, null).): the deletion wrote NULL into column "p" of table app.snc, which does not allow it, through an action of a foreign key that references a row to delete, ON DELETE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
+```
+
+An update of the values of a row that rows of another table reference, which a foreign key without `ON UPDATE CASCADE` refuses, names that table, also when it is partitioned:
+
+```text
+kortopi: update table app.rp: update or delete on table "rp" violates foreign key constraint "rpc_code_fkey" on table "rpc" (detail: Key (code)=(a) is still referenced from table "rpc".) (constraint: rpc_code_fkey): the update changes the values of a row that rows of table app.rpc still reference through foreign key "rpc_code_fkey": change or remove those rows first, or declare the row with the values that they reference
 ```
 
 ### A `CHECK` constraint
 
 ```text
-kortopi: insert into table app.b: new row for relation "b" violates check constraint "b_n_check" (detail: Failing row contains (2, -5).) (constraint: b_n_check): a declared value breaks a CHECK constraint of the table: change the value
+kortopi: insert into table app.b: new row for relation "b" violates check constraint "b_n_check" (detail: Failing row contains (2, -5).) (constraint: b_n_check): a row to insert breaks a CHECK constraint of the table with a declared value, the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it
 ```
+
+When the settings of the table give columns values in `on_insert`, a row to insert holds those values too, and the error of an insert names them:
+
+```text
+kortopi: insert into table facility.items: new row for relation "items" violates check constraint "items_weight_check" (detail: Failing row contains (heavy, 11).) (constraint: items_weight_check): a row to insert breaks a CHECK constraint of the table with a declared value, a value of on_insert of [tables."facility.items"] in data/kortopi.toml, the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it
+```
+
+The detail of PostgreSQL shows the row, and the definition of the constraint names the columns that it checks.
+The error of an update names a declared value and a trigger, and that of another statement, such as a deletion through `ON DELETE SET DEFAULT`, says that a row that the apply writes breaks the constraint.
 
 ### A column that the rows to insert would lack
 
@@ -830,6 +920,17 @@ kortopi: nothing was changed
 
 An apply reports this mistake before it prints its plan, and `kortopi plan` reports it too.
 Declare the column, give it a value with `on_insert` ([Declaration files](declaration.md#kortopitoml)), or give it a default in the schema.
+
+### A column of a domain that does not allow NULL
+
+```text
+kortopi: insert into table facility.rooms: domain facility.note_text does not allow null values: column "note" of table facility.rooms has this domain, and a row that the insert writes holds NULL in it, or a trigger wrote NULL into a column of this domain in another table: declare the column with a value in every row, give it a value in on_insert of [tables."facility.rooms"] in data/kortopi.toml, or give it a default in the schema, or change the trigger
+kortopi: nothing was changed
+```
+
+A plan checks the columns that are `NOT NULL` themselves, not a domain that is `NOT NULL`, so the insert of the apply fails on such a column.
+PostgreSQL names the domain and not the column, nor its table, so kortopi names the columns of the table that have the domain, or, when none has it, a column of a domain over it, and, as a cause too, an action of a foreign key, as `ON UPDATE SET NULL`, or a trigger that wrote NULL into a column of the domain in another table: the latter first when no column of the table has the domain.
+An update writes the declared values alone, so for a column of the table its error says to declare a value of the column in every row.
 
 ### A cycle without a deferrable foreign key
 
@@ -893,6 +994,29 @@ When another session also rewrote the table that the key references, the error n
 ```text
 kortopi: update table app.t: could not serialize access due to concurrent update: another transaction changed the rows while the apply ran, so nothing was written: run the apply again
 ```
+
+A deadlock says so, and the lines of its detail stay on one line:
+
+```text
+kortopi: update table m.status: deadlock detected (detail: Process 6365 waits for ShareLock on transaction 1394; blocked by process 6364. Process 6364 waits for ShareLock on transaction 1395; blocked by process 6365.) (hint: See server log for query details.): the apply and another transaction waited for each other's locks, directly or through other transactions, a deadlock, which PostgreSQL broke by ending the apply, so nothing was written: run the apply again
+```
+
+A row to insert whose key the table holds when the insert runs fails on the match key:
+
+```text
+kortopi: insert into table s.ucode: duplicate key value violates unique constraint "ucode_pkey" (detail: Key (code)=(ABC) already exists.) (constraint: ucode_pkey): another transaction inserted a row with the key of a row to insert after the apply read table s.ucode, or a trigger of the insert changed the key of a row to insert to the key of a row that the table holds, so nothing was written: run the apply again, and if it fails again, check the triggers of table s.ucode
+```
+
+The apply inserts the declared rows whose keys the table lacked in its snapshot, so the row with the key came after the snapshot, or a trigger gave it the key.
+After the failure, the apply reads whether the table, or a partition of it, has a trigger of the insert. Without one, the error names another transaction alone:
+
+```text
+kortopi: insert into table app.t: duplicate key value violates unique constraint "t_pkey" (detail: Key (id)=(2) already exists.) (constraint: t_pkey): another transaction inserted a row with the key of a row to insert after the apply read table app.t, so nothing was written: run the apply again
+```
+
+A row of another transaction is in the snapshot of the next apply, which then finds nothing to insert.
+A trigger comes back every time: above, a trigger `BEFORE INSERT` writes the code `abc` in capitals, so the insert of the declared `abc` meets the stored `ABC`.
+Declare the key as the table stores it, `ABC`.
 
 ### A difference that is left after the writes
 

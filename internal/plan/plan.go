@@ -173,12 +173,22 @@ const (
 // SetAsideKey is a unique index or constraint that cannot match rows as a
 // plan compares them.
 type SetAsideKey struct {
-	// Columns holds the columns of the key, in the order of the key.
-	Columns []string
+	// Columns holds the columns of the key, in the order of the key. It is
+	// empty for a unique index that holds an expression, which Index names,
+	// with its key columns and expressions in Expression, as the database
+	// prints them, such as lower(code).
+	Columns           []string
+	Index, Expression string
 	// Reason says why the key cannot match rows, as a short phrase of the
 	// database package, such as "its index uses another collation than the
 	// column".
 	Reason string
+	// Structural is true for a key that cannot match rows for what its index
+	// holds or when it checks the rows: a partial index, an expression, a
+	// constraint that is DEFERRABLE, or an index that is not valid; and false
+	// for one whose index compares the values otherwise than a plan, by its
+	// collation or its operator class.
+	Structural bool
 }
 
 // ColumnInfo is what the database knows about a column.

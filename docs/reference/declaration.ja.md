@@ -104,6 +104,13 @@ suite,"Suite, with a view",4
 スプレッドシートを CSV として保存すると、空のセルは何もない欄になる。そのため、空のセルは NULL になる。
 空文字列が要る列には `""` と書く。
 
+すべての欄を引用符で囲むスプレッドシートは、空のセルを空文字列の `""` として書く。
+テキストの列はそれを受け付け、計画はそこに保存された NULL を変更 `NULL -> ""` として示す。ほかの型の列はそれを拒み、エラーは NULL の書き方を伝える。
+
+```text
+kortopi: data/facility/room_types.csv:2: column "capacity": invalid input syntax for type integer: "" (hint: "" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: leave the field empty for NULL, or write a value)
+```
+
 ### 値と文字コード
 
 値は、列の型として PostgreSQL が読める形に書く。日付なら `2026-11-19`、真偽値なら `true` か `t`、配列なら `"{1,2,3}"`、JSON の文書なら `"{""a"": 1}"` である。
@@ -120,7 +127,15 @@ kortopi 自身が読むのは、見出しの行だけである。
 kortopi: data/facility/room_types.csv:3: column "capacity": invalid input syntax for type integer: "many"
 ```
 
-行の番号はファイルの行であり、改行を含む引用符付きの値のあとでもずれない。
+行の番号は、その行が終わるファイルの行であり、改行を含む引用符付きの値のあとでもずれない。
+CRLF のファイルで引用符付きの値が LF だけを含むと、COPY は行を違うように数える。そこで kortopi は、ファイルの行を挙げるためにファイルを読み直す。そこでは LF・CRLF・CR だけのそれぞれが行を終える。PostgreSQL 18 より前の行 `\.` でも同じである。
+ファイルが閉じない引用符付きの値は、ファイルの最後の行で終わる。
+ファイルの行が分からないときは、COPY が数えた行を挙げ、そう伝える。読み込みのあとでファイルの大きさか更新時刻が変わったときなどである。`data/facility/room_types.csv:3: (the line as COPY counts the lines) column "capacity": ...` となる。
+列挙型にない値にはヒントが付く。プルリクエストのスキーマの変更が、その値を足すかもしれないからである。
+
+```text
+kortopi: data/facility/rooms.csv:2: column "mood": invalid input value for enum facility.mood: "happy" (hint: if the schema change adds the value to the enum, apply the schema first, or correct the value)
+```
 
 ## SQL ファイル
 
@@ -172,6 +187,11 @@ PostgreSQL と同じく、引用符のない名前は小文字になり、引用
 `pg_catalog` の外の型へキャストするときは、`pg_dump` と同じように型のスキーマを書く。`'ok'::facility.mood` は通るが、`'ok'::mood` は通らない。
 `text`・`integer`・`date`・`numeric(10,2)` のような組み込みの型には、スキーマは要らない。
 kortopi は、検索パスを `pg_catalog` にしてファイルを読むからである（[値の比べ方](comparison.ja.md#セッションの設定)を参照）。
+別のスキーマにある型へスキーマなしでキャストすると、そのスキーマを挙げるヒントが付く。列の型がその名前の型なら、ヒントはその型を挙げる。いくつものスキーマにその名前の型があり、どの列の型でもないときは、スキーマを挙げ、どれも選ばない。
+
+```text
+kortopi: data/seed.sql:1: type "mood" does not exist (hint: kortopi reads a SQL file with the search path set to pg_catalog, so a cast to a type of another schema names its schema, and schema "facility" has a type of that name, the type of column "mood": write the cast as ::facility.mood, or remove the cast)
+```
 
 それ以外はすべてエラーである。計画はデータベースを変えてはならず、毎回同じ結果を返さなければならないからである。
 
@@ -220,6 +240,11 @@ kortopi は、2か所でこれらを見つける。
 
 それ以外の文はすべてエラーであり、エラーは文の種類を示す。`UPDATE`・`DELETE`・`MERGE`・`TRUNCATE`・`CREATE`・`ALTER`・`DROP`・`GRANT`・`BEGIN`・`RESET`・`COPY` がこれにあたる。
 それ以外の `SELECT` と、`\connect` などのほかの psql のメタコマンドもエラーである。
+`pg_dump` が `--data-only` なしで書くスキーマの文（`CREATE`・`ALTER`・`DROP`・`COMMENT`・`GRANT`・`REVOKE` など）は、行だけをダンプするよう伝える。
+
+```text
+kortopi: data/dumps/countries.sql:30: CREATE TABLE is not accepted: a SQL declaration holds only INSERT ... VALUES statements: remove the statement, or, for a dump, dump the rows alone, with pg_dump --data-only --column-inserts
+```
 
 ### 文字コードと大きさ
 
@@ -331,6 +356,12 @@ kortopi: data/room_types.csv: a CSV file must be at <schema>/<table>.csv in the 
 
 ファイルを、そのスキーマのディレクトリに移す。
 
+`--dir` のない実行は、カレントディレクトリを読む。宣言が `data/` にあるリポジトリの最上位でそう実行すると、どのファイルも1段深すぎる。そのためエラーは、その下のディレクトリを挙げる。
+
+```text
+kortopi: data/facility/room_types.csv: a CSV file must be at <schema>/<table>.csv in the data directory, as in facility/room_types.csv, and the data directory is the current directory: if data holds the directories of the schemas, give it with --dir data; otherwise move the file, or declare its rows in a .sql file
+```
+
 ### 大文字の拡張子
 
 ```text
@@ -354,6 +385,13 @@ kortopi: data/facility/room_types.csv:3: missing data for column "sort_order" (h
 ```
 
 行を読んで行番号を示すのは PostgreSQL であり、ヒントは kortopi が足す。
+最後の行のあとの空行などの空の行は、フィールドのない行であり、ヒントはそう伝える。
+
+```text
+kortopi: data/facility/room_types.csv:4: missing data for column "name" (hint: the line is empty, and COPY reads an empty line as a row: remove the line)
+```
+
+1列のファイルでは、空の行は、かわりに NULL を持つ行になる。
 見出しの行から除いた列を行から除かなければ、1つ目のエラーになる。その列のフィールドをすべての行からも除くか、[kortopi export](export.ja.md#書き出しのあとで列を除く) に `--overwrite` で行を書き直させる。
 メッセージが英語以外のサーバーでは、ヒントのないエラーになる。
 
@@ -456,6 +494,12 @@ kortopi: data/app/plans.csv: column "id" of the primary key of table app.plans i
 
 キーの列をファイルに足すか、ファイルにある列からなる一意キーを `key` で指定する。
 
+フィールドの間にセミコロンやタブを置いて CSV ファイルを書くプログラムは、1列の見出しの行を生む。その列の名前がすべてを含むからであり、エラーはそう伝える。
+
+```text
+kortopi: data/facility/rooms.csv: column "code" of the primary key of table facility.rooms is not declared, so no row can be matched: the header names one column, "code;name;capacity", which holds semicolons, and a CSV file separates its fields with commas: write the file with commas, add the column to the file, or name another key with key in data/kortopi.toml
+```
+
 ### 大小の違う名前
 
 ```text
@@ -492,11 +536,21 @@ kortopi: table facility.events_2026 is a partition of table facility.events, and
 ### 行を照合できないキー
 
 ```text
-kortopi: table facility.room_types has no key that can match rows: the unique key ("code") cannot, because its index uses another collation than column "code": give the table a primary key or a unique key whose index uses the collation of each column and its default operator class, and name it with key in [tables."facility.room_types"] of data/kortopi.toml if it is a unique key
-kortopi: data/kortopi.toml: key ("code") of table facility.room_types is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code": name the columns of the primary key or of another unique key
+kortopi: table facility.room_types has no key that can match rows: the unique key ("code") cannot, because its index uses another collation than column "code": give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class, and name it with key in [tables."facility.room_types"] of data/kortopi.toml if it is a unique key
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code": name the columns of one of its keys, ("id")
 ```
 
 列とは違う照合順序や、既定でない演算子クラスを使う一意インデックスは、計画が比べるとおりには行を照合できない。列そのものに一意インデックスを作るか、別のキーを指定する。
+
+部分的な一意インデックス、式を持つ一意インデックス、有効でない一意インデックス、`DEFERRABLE` の `UNIQUE` 制約も、キーにならない。エラーは、テーブルの持つものがどれかと、その理由を伝える。
+
+```text
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index is partial, so it holds only the rows that its WHERE clause selects: name the columns of one of its keys, ("id")
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because it is DEFERRABLE, so PostgreSQL can let two rows hold the same key until it checks the key: name the columns of one of its keys, ("id")
+kortopi: data/kortopi.toml: key ("code") of table facility.rooms is neither the primary key nor a unique key of the table, so a match could be ambiguous, and the unique index "rooms_lower_code" on (lower(code)) cannot match rows, because it holds an expression, where a match key holds columns alone: name the columns of one of its keys, ("id")
+```
+
+主キーも、行を照合できるほかのキーもないときは、助言は一意キーに要ることをすべて挙げる。それは、列が `NOT NULL` であること、`DEFERRABLE` でない `UNIQUE` 制約か、有効で部分的でなく式を持たない一意インデックスであること、そしてそのインデックスが各列の照合順序とその型の既定の演算子クラスを使うことである。
 
 ### ルールを持つテーブル
 
@@ -533,8 +587,21 @@ kortopi: data/kortopi.toml: on_insert of table facility.rooms names column "floo
 ### 2つの行が持つキー
 
 ```text
-kortopi: data/facility/room_types.csv: declared rows repeat a key, so they would match the same row: (code)=(twin) 2 times: declare each key once
+kortopi: data/facility/room_types.csv: declared rows repeat a key, so they would match the same row: (code)=(twin) 2 times, on lines 2 and 4: declare each key once
 ```
+
+CSV ファイルでは、エラーは、キーを持つ行の行番号を挙げる。ただし、ファイルがそのキーをデータベースの表示と同じに書いているとき（`twin` など）に限る。
+別の書き方のキー、たとえば整数の列の `1` と `01` は、データベースは1つの値として読むが、行番号を得ない。SQL ファイルも行番号を得ない。
+kortopi は、エラーのすべてのキーについて一度だけファイルを読み直して行を探す。読み込みのあとでファイルの大きさか更新時刻が変わっていれば、行を挙げない。
+
+行がキーの列を空にすると、その列は NULL を持ち、どの行もそれでは照合できない。
+
+```text
+kortopi: data/facility/room_types.csv: 2 declared rows hold NULL in the key (code), on lines 2 and 4: give every row a value in each key column
+kortopi: data/facility/tags.csv: 1 declared row holds NULL in the key (tag), on line 3: the line is empty, and in a file of one column, COPY reads an empty line as a row that holds NULL: remove the line
+```
+
+1列のファイルでは、空の行（最後の行のあとの空行など）がそうした行になる。
 
 ### NOT NULL の列の NULL
 
@@ -576,4 +643,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:59107ea9cdcac72fd824c704642d9ac56c5de8f4214f7cf8b0b1ad77aa654d71 -->
+<!-- i18n-source: declaration.md sha256:eecf3d4b78fa13794aeeba3eafd803e5afd49407666a51de08b7a11cda75ea61 -->

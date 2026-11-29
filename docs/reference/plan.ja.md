@@ -475,6 +475,8 @@ Known after the schema is applied: 1 table, 1 column.
   kortopi: data/seed.sql:2: type "facility.level" does not exist (hint: if the schema change adds the type, apply the schema first, or remove the cast)
   ```
 
+  別のスキーマにある型へスキーマなしでキャストすると、かわりにそのスキーマを挙げるヒントが付く（[宣言のファイル](declaration.ja.md#値)）。
+
 データベースの名前と空白か大小だけが違う名前は、スキーマの変更を待たない。それは誤りであり、計画は止まる（[宣言のファイル](declaration.ja.md#大小の違う名前)）。
 そのほかの綴りを誤ったテーブルや列の名前は、`sort_order` を `sortorder` と書いたときのように、スキーマの変更を待つものと同じに見える。そのため、レビューではこれらの行を読む。
 
@@ -663,6 +665,12 @@ A partition is checked with the partitioned table at the top of its tree, so all
 | `value="tab\there"` | タブを含む値 |
 | `value="東京\u3000タワー"` | 全角の空白を含む値（空白として表示されない文字である） |
 | `value=back\slash` | バックスラッシュを含む値（引用符は要らない） |
+| `value="カ\u3099ス"` | Unicode の正規化形式 NFC でない値（前の文字と結合する文字はエスケープで示す） |
+| `value="\u212b"` | NFC が `U+00C5`（`Å`）に置き換える記号 `U+212B`（エスケープで示す） |
+
+NFC でない値は、端末では NFC の値と同じに表示されうる。2つの値は違うのに、ファイルが分解した形で持つ値について、計画は `name: ガス -> ガス` と示すことになる。分解した形は、エディタやファイルシステムによって書かれることがある。
+そこで、そうした値は二重引用符で囲み、NFC が置き換える文字をエスケープで示す。前の文字と結合する文字（濁点 U+3099 や結合用のアクセントなど）と、それだけで NFC でない文字（`U+212B` や互換漢字など）である。`name: ガス -> "カ\u3099ス"` となる。
+NFC の値は、これまでどおりに示す。
 
 スキーマ・テーブル・列の名前も、空白・ドット・コンマ・コロンなど、出力の形に使う文字を含むときは、同じように引用符で囲む。
 
@@ -854,7 +862,7 @@ kortopi: write the plan as SQL: table s.t: column "v" holds a value that is not 
 kortopi は、次の順に検査する。
 
 1. `kortopi.toml` と宣言のファイルを読み、`--schema` で計画を絞る。ここでの誤りは、データベースへ接続する前に報告し、最初の誤りで計画を止める。
-2. 接続してカタログを読み、テーブルごとに照合キー・宣言した列・モードを検査する。パーティションをその上にあるパーティションテーブルと一緒に宣言していないこと、宣言した名前がデータベースの名前と空白か大小だけで違っていないこと、apply の文を書き換えるルールをどのテーブルも持たないこと（[宣言のファイル](declaration.ja.md#ルールを持つテーブル)）も検査する。`--no-pending` があれば、宣言したテーブルと列がすべてデータベースにあることも検査する。`on_insert` の列も検査し、その値を PostgreSQL に読ませる。すべてのテーブルのすべての誤りを、まとめて報告する。一意キーがあっても、そのインデックスが列とは違う照合順序や演算子クラスを使うために行を照合できないときは、エラーがそのキーと理由を示す（[宣言のファイル](declaration.ja.md#行を照合できないキー)）。
+2. 接続してカタログを読み、テーブルごとに照合キー・宣言した列・モードを検査する。パーティションをその上にあるパーティションテーブルと一緒に宣言していないこと、宣言した名前がデータベースの名前と空白か大小だけで違っていないこと、apply の文を書き換えるルールをどのテーブルも持たないこと（[宣言のファイル](declaration.ja.md#ルールを持つテーブル)）も検査する。`--no-pending` があれば、宣言したテーブルと列がすべてデータベースにあることも検査する。`on_insert` の列も検査し、その値を PostgreSQL に読ませる。すべてのテーブルのすべての誤りを、まとめて報告する。一意キーがあっても、行を照合できないときは、エラーがそのキーと理由を示す。そのインデックスが列とは違う照合順序や演算子クラスを使うとき、部分的なとき、式を持つとき、有効でないとき、そしてキーが `DEFERRABLE` のときである（[宣言のファイル](declaration.ja.md#行を照合できないキー)）。
 3. テーブルを1つずつ読み込んで比べる。最初のエラーで計画を止める。権限の不足・行単位セキュリティ・列の受け付けない値・2つの行が持つキー・キーや NOT NULL の列の NULL がこれにあたる。日付や時刻の列の現在の時刻を表す語、計画が始まったあとにほかのセッションが変えたテーブル（[実行中のスキーマの変更](#実行中のスキーマの変更)）、データベースのほかのエラーも同じである。
 4. 各テーブルの挿入する行が、`NOT NULL` で既定値のないどの列にも値を得られることを検査する。宣言も `on_insert` も挙げないそうした列は誤りである。すべてのテーブルの誤りをまとめて報告し、手順 3 のエラーで計画が止まったときは、そのエラーより前に置く。
 5. 削除する行があるときは、それを参照する外部キーをたどる。削除が消す宣言した行や、削除が宣言した列を NULL か既定値にする宣言した行は誤りであり、手順 4 の誤りと一緒に報告する（[kortopi apply](apply.ja.md#削除とぶつかる宣言した行)）。
@@ -898,4 +906,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:5dd67a57f3619eabaa438454d7ee1beb41c90a049ff8a349d4720c0f03841ee3 -->
+<!-- i18n-source: plan.md sha256:9e0bb6c7746d20f73ce8da63aa7cecf06e8a2ce57f8eade1242fc85e7725c19d -->

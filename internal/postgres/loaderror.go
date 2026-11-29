@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,10 @@ type LoadError struct {
 	context string
 	// hint is a hint of kortopi's own.
 	hint string
+	// copyCounted is true when Line is the line that COPY counted, which
+	// kortopi could not turn into the line of the file (fileLine), and the
+	// error says so.
+	copyCounted bool
 }
 
 // Error returns the file and the line, then the message of PostgreSQL with
@@ -43,6 +48,9 @@ func (e *LoadError) Error() string {
 		b.WriteString(":" + strconv.Itoa(e.Line))
 	}
 	b.WriteString(": ")
+	if e.copyCounted {
+		b.WriteString("(the line as COPY counts the lines) ")
+	}
 	if e.Column != "" {
 		b.WriteString("column " + strconv.Quote(e.Column) + ": ")
 	}
@@ -96,8 +104,69 @@ func (s *Session) csvError(table declaration.Table, err error) error {
 		}
 	}
 	e.context = strings.Join(context, "; ")
-	e.hint = fieldCountHint(pgErr, len(table.Columns))
+	e.hint = cmp.Or(fieldCountHint(pgErr, len(table.Columns)), valueHint(pgErr, csvEmptyString))
+	if e.Line > 0 {
+		s.fileLine(table, pgErr, e)
+	}
 	return e
+}
+
+// fileLine turns the line that COPY named in e, an error of the load of the
+// CSV file of table, into the line of the file on which the record ends, and
+// gives a row with fewer fields than the header that is an empty line the
+// hint that says so. COPY counts a line for each record, and one for each
+// line break inside quotes of the kind that ends the first line of the file,
+// so in a file of CRLF it does not count an LF alone inside quotes, which is
+// a line of the file. It reads the file again (readCSVAgain), and leaves e as
+// it is when it cannot, or when the file changed since the load.
+//
+// When it cannot, e keeps the line that COPY counted, and says so: in a file
+// of LF alone, which most files are, it is the line of the file, and in
+// another it may be an earlier one.
+func (s *Session) fileLine(table declaration.Table, pgErr *pgconn.PgError, e *LoadError) {
+	var found *csvRecord
+	s.readCSVAgain(table, func(r csvRecord) {
+		if found == nil && r.copyLine == e.Line {
+			found = &r
+		}
+	})
+	if found == nil {
+		e.copyCounted = true
+		return
+	}
+	e.Line = found.end
+	if e.hint != "" && strings.HasPrefix(pgErr.Message, "missing data for column ") && found.empty() {
+		e.hint = "the line is empty, and COPY reads an empty line as a row: remove the line"
+	}
+}
+
+// The empty strings of a CSV file and of a SQL file, for valueHint.
+const (
+	csvEmptyString = `"" in a CSV file is the empty string, which the type does not take, and a field with nothing in it is NULL: ` +
+		"leave the field empty for NULL, or write a value"
+	sqlEmptyString = "'' is the empty string, which the type does not take: write NULL for NULL, or write a value"
+)
+
+// enumHint follows the error of a value that an enum does not have: the
+// schema change may add it.
+const enumHint = "if the schema change adds the value to the enum, apply the schema first, or correct the value"
+
+// valueHint says what a user needs to know about a value that its type
+// rejects, when the message of PostgreSQL tells more: the empty string, which
+// a file writes as "" or ” where NULL may be meant, gets empty, and a value
+// that an enum does not have, which a schema change may add, gets enumHint.
+// The messages are those of a server whose messages are in English; for
+// another language, or another error, it returns "".
+func valueHint(err *pgconn.PgError, empty string) string {
+	syntax := strings.HasPrefix(err.Message, "invalid input syntax for type ")
+	enum := strings.HasPrefix(err.Message, "invalid input value for enum ")
+	switch {
+	case (syntax || enum) && strings.HasSuffix(err.Message, `: ""`):
+		return empty
+	case enum:
+		return enumHint
+	}
+	return ""
 }
 
 // badCopyFileFormat is the SQLSTATE of PostgreSQL for a line of COPY that
@@ -138,6 +207,8 @@ func sqlError(file string, ins declaration.Insert, temp string, err error) error
 	e := &LoadError{File: file, Line: statementLine(ins, temp, int(pgErr.Position)), Err: pgErr, context: pgErr.Where}
 	if pgErr.Code == undefinedObject {
 		e.hint = missingTypeHint
+	} else {
+		e.hint = valueHint(pgErr, sqlEmptyString)
 	}
 	return e
 }
@@ -168,8 +239,11 @@ var errEndMarker = errors.New(`the line \. ends the data of COPY on PostgreSQL b
 // COPY instead of finishing it.
 type endMarkerGuard struct {
 	r io.Reader
-	// line is the line of the file at the current byte, from 1.
-	line int
+	// line is the line of the file at the current byte, from 1, as
+	// scanCSVRecords counts the lines: LF, CRLF, and a CR alone each end
+	// one. afterCR is true after a CR, whose LF ends no other line.
+	line    int
+	afterCR bool
 	// recordStart is true at the first byte of a record, and quoted inside
 	// quotes.
 	recordStart bool
@@ -211,14 +285,19 @@ func (g *endMarkerGuard) scan(c byte) bool {
 		return true
 	}
 	g.marker = 0
+	afterCR := g.afterCR
+	g.afterCR = c == '\r'
 	switch c {
 	case '"':
 		g.quoted = !g.quoted
 		g.recordStart = false
 	case '\n':
-		g.line++
+		if !afterCR {
+			g.line++
+		}
 		g.recordStart = !g.quoted
 	case '\r':
+		g.line++
 		g.recordStart = !g.quoted
 	default:
 		g.recordStart = false

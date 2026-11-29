@@ -225,7 +225,12 @@ func TestApplyConcurrentInsertIntoAPartition(t *testing.T) {
 			if !errors.Is(err, ErrConflict) {
 				t.Fatalf("Insert: %v, want ErrConflict", err)
 			}
-			wantError(t, err, "(constraint: pz_jp_pkey): another transaction changed the rows")
+			want := `insert into table app.pz: duplicate key value violates unique constraint "pz_jp_pkey" (detail: Key (country, zip)=(jp, 100) already exists.) ` +
+				"(constraint: pz_jp_pkey): another transaction inserted a row with the key of a row to insert after the apply read table app.pz, " +
+				"so nothing was written: run the apply again"
+			if err.Error() != want {
+				t.Errorf("Insert:\n%v\nwant\n%s", err, want)
+			}
 		})
 	}
 }

@@ -595,6 +595,46 @@ insert facility.rooms floor,code,capacity
 	}
 }
 
+// A CSV file one directory too deep may be in a data directory below the
+// one that the run reads, and the error says how to name that one. It
+// changes the current directory, so it runs alone.
+func TestLoadCSVFileInADirectoryBelow(t *testing.T) {
+	dir := writeTree(t, map[string]string{"README.md": "readme\n", "data/facility/rooms.csv": "code\n"})
+	for _, tt := range []struct {
+		name, dir, want string
+	}{
+		{
+			name: "the current directory", dir: "",
+			want: filepath.FromSlash("data/facility/rooms.csv") + ": a CSV file must be at <schema>/<table>.csv in the data directory, " +
+				"as in facility/room_types.csv, and the data directory is the current directory: " +
+				"if data holds the directories of the schemas, give it with --dir data; otherwise move the file, or declare its rows in a .sql file",
+		},
+		{
+			name: "a directory", dir: "repo",
+			want: filepath.FromSlash("repo/data/facility/rooms.csv") + ": a CSV file must be at <schema>/<table>.csv in the data directory, " +
+				"as in facility/room_types.csv, and the data directory is repo: " +
+				"if " + filepath.FromSlash("repo/data") + " holds the directories of the schemas, give it with --dir " + filepath.FromSlash("repo/data") +
+				"; otherwise move the file, or declare its rows in a .sql file",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.dir == "" {
+				t.Chdir(dir)
+			} else {
+				t.Chdir(filepath.Dir(dir))
+				if err := os.Rename(dir, filepath.Join(filepath.Dir(dir), tt.dir)); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Rename(filepath.Join(filepath.Dir(dir), tt.dir), dir) })
+			}
+			_, err := declaration.Load(tt.dir, &fakeParser{})
+			if err == nil || err.Error() != tt.want {
+				t.Errorf("Load() error =\n%v\nwant\n%s", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoadDirectory(t *testing.T) {
 	t.Parallel()
 
