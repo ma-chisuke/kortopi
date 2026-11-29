@@ -285,9 +285,7 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 		return nil, err
 	}
 	opts.timeout = connectTimeoutSource(cfg.ConnectTimeout)
-	if opts.passwords, err = opts.hostPasswords(cfg); err != nil {
-		return nil, err
-	}
+	opts.passwords = opts.hostPasswords(cfg)
 	return ConnectConfig(ctx, cfg, opts)
 }
 
@@ -663,11 +661,16 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 	// passwords of the hosts, that of its host.
 	given := func(string) bool { return cfg.Password != "" }
 	var attempts *hostAttempts
+	connectCtx := ctx
 	if opts.passwords != nil {
 		attempts = opts.passwords.attempts(cfg)
 		given = attempts.given
+		connectCtx = attemptsContext(ctx, attempts)
 	}
-	conn, err := pgx.ConnectConfig(ctx, cfg)
+	conn, err := pgx.ConnectConfig(connectCtx, cfg)
+	if attempts != nil {
+		attempts.finish()
+	}
 	if err != nil {
 		return nil, connectError(err, given, opts.timeout)
 	}

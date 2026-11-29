@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -143,18 +144,71 @@ func (p *hostPasswords) of(host string, port uint16) string {
 	return password
 }
 
+// libpqFiles are the paths that the driver takes by default for the password
+// file and the service file.
+type libpqFiles struct {
+	passfile, servicefile string
+}
+
+// defaultFiles returns the password file and the service file that the
+// driver takes by default on the system goos, as its defaultSettings does,
+// with the value of the environment variable APPDATA, the home directory
+// home, "" when there is none, and exists, which tells whether a file is
+// there. On Windows, the files are in the directory postgresql of APPDATA,
+// and the service file is ~/.pg_service.conf when APPDATA is not set, or
+// when the file of APPDATA does not exist and that one does. Elsewhere,
+// they are ~/.pgpass and ~/.pg_service.conf.
+func defaultFiles(goos, appData, home string, exists func(string) bool) libpqFiles {
+	var f libpqFiles
+	if goos != "windows" {
+		if home != "" {
+			f.passfile, f.servicefile = filepath.Join(home, ".pgpass"), filepath.Join(home, ".pg_service.conf")
+		}
+		return f
+	}
+	if appData != "" {
+		f.passfile, f.servicefile = filepath.Join(appData, "postgresql", "pgpass.conf"), filepath.Join(appData, "postgresql", ".pg_service.conf")
+	}
+	if home != "" {
+		homeService := filepath.Join(home, ".pg_service.conf")
+		if f.servicefile == "" || (!exists(f.servicefile) && exists(homeService)) {
+			f.servicefile = homeService
+		}
+	}
+	return f
+}
+
+// systemDefaultFiles returns the files of defaultFiles for this process.
+func systemDefaultFiles() libpqFiles {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = ""
+	}
+	return defaultFiles(runtime.GOOS, os.Getenv("APPDATA"), home, func(path string) bool {
+		_, err := fs.Stat(os.DirFS(filepath.Dir(path)), filepath.Base(path))
+		return err == nil
+	})
+}
+
 // hostPasswords returns where the hosts of the connection that o names, whose
 // configuration is cfg, take their passwords from, by the settings that the
 // driver reads and with the precedence that it gives them: a setting of o,
-// then of the service that the settings name, then of the environment. A
-// password comes from password of the settings or the service, or from
-// PGPASSWORD; the password file from passfile of the settings or the
-// service, from PGPASSFILE, or from the home directory.
-func (o Options) hostPasswords(cfg *pgx.ConnConfig) (*hostPasswords, error) {
-	p := &hostPasswords{database: cfg.Database, user: cfg.User}
-	service, err := o.service()
-	if err != nil {
-		return nil, err
+// then of the service that the settings name, then of the environment, then
+// the default of the driver. A password comes from password of the settings
+// or the service, or from PGPASSWORD; the password file from passfile of the
+// settings or the service, from PGPASSFILE, or from the default.
+//
+// It returns nil, so that every host gets the one password that the driver
+// found, as before (ADR-0060), when kortopi cannot read the settings as the
+// driver did, such as a service file that it cannot read, and when the
+// password file is not a regular file, such as a pipe, which the driver has
+// read already and which another read would find empty or wait on. libpq
+// reads only a regular file.
+func (o Options) hostPasswords(cfg *pgx.ConnConfig) *hostPasswords {
+	defaults := systemDefaultFiles()
+	service, ok := o.service(defaults)
+	if !ok {
+		return nil
 	}
 	setting := func(keyword, env, fallback string) string {
 		if v, ok := o.settings[keyword]; ok {
@@ -165,115 +219,154 @@ func (o Options) hostPasswords(cfg *pgx.ConnConfig) (*hostPasswords, error) {
 		}
 		return cmp.Or(os.Getenv(env), fallback)
 	}
+	p := &hostPasswords{database: cfg.Database, user: cfg.User}
 	if p.given = setting("password", "PGPASSWORD", ""); p.given != "" {
-		return p, nil
+		return p
 	}
-	if path := setting("passfile", "PGPASSFILE", homeFile(".pgpass", "pgpass.conf")); path != "" {
-		if src, err := os.ReadFile(filepath.Clean(path)); err == nil {
-			p.file = src
-		}
+	path := setting("passfile", "PGPASSFILE", defaults.passfile)
+	if path == "" {
+		return p
 	}
-	return p, nil
+	path = filepath.Clean(path)
+	info, err := os.Stat(path)
+	switch {
+	case err != nil:
+		// The driver could not read it either, and found no password.
+		return p
+	case !info.Mode().IsRegular():
+		return nil
+	}
+	if src, err := os.ReadFile(path); err == nil {
+		p.file = src
+	}
+	return p
 }
 
 // service returns the settings of the service that the settings of o, or
 // PGSERVICE, name, from the service file of the settings, of
-// PGSERVICEFILE, or of the home directory, as the driver reads them, or no
-// setting without a service.
-func (o Options) service() (map[string]string, error) {
+// PGSERVICEFILE, or of defaults, as the driver reads them, no setting
+// without a service, and false when it cannot read them.
+func (o Options) service(defaults libpqFiles) (map[string]string, bool) {
 	name := cmp.Or(o.settings["service"], os.Getenv("PGSERVICE"))
 	if name == "" {
-		return map[string]string{}, nil
+		return map[string]string{}, true
 	}
-	file, err := pgservicefile.ReadServicefile(cmp.Or(o.settings["servicefile"], os.Getenv("PGSERVICEFILE"), homeFile(".pg_service.conf", ".pg_service.conf")))
+	file, err := pgservicefile.ReadServicefile(cmp.Or(o.settings["servicefile"], os.Getenv("PGSERVICEFILE"), defaults.servicefile))
 	if err != nil {
-		return nil, errors.New("read the connection settings: the service file, PGSERVICEFILE or ~/.pg_service.conf, cannot be read")
+		return nil, false
 	}
 	s, err := file.GetService(name)
 	if err != nil {
-		return nil, errors.New("read the connection settings: the service that PGSERVICE names is not in the service file, PGSERVICEFILE or ~/.pg_service.conf: correct the name of the service")
+		return nil, false
 	}
-	return s.Settings, nil
+	return s.Settings, true
 }
 
-// homeFile returns the path of a file of libpq in the home directory of the
-// user, as the driver finds it: unix in the home directory, or windows in
-// the directory postgresql of APPDATA on Windows. It is "" when there is no
-// such directory.
-func homeFile(unix, windows string) string {
-	if runtime.GOOS == "windows" {
-		if dir := os.Getenv("APPDATA"); dir != "" {
-			return filepath.Join(dir, "postgresql", windows)
-		}
-		return ""
-	}
-	if dir, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(dir, unix)
-	}
-	return ""
+// hostEntry is a host of a configuration or of its fallbacks, with its port
+// and its password.
+type hostEntry struct {
+	host     string
+	port     uint16
+	password string
 }
 
 // attempt is one attempt of the driver to connect: the network and the
-// address that it dials, and the host and the port of the settings whose
-// attempt it is.
+// address that it dials, and the host of the settings whose attempt it is,
+// with its port and its password.
 type attempt struct {
 	network, address string
-	host             string
-	port             uint16
+	hostEntry
+}
+
+// sentPassword is the password that an attempt to an address sent, and the
+// host of the attempt, or "" when kortopi could not place the attempt.
+type sentPassword struct {
+	address, host, password string
 }
 
 // hostAttempts gives each attempt of the driver to connect through a
-// configuration the password of its host. The driver makes the attempts one
-// after the other: for each host of the configuration and of its fallbacks,
-// in their order, the socket of a Unix socket, or each address that the
-// lookup of a host name gives. With target_session_attrs prefer-standby, it
-// makes again, at the end, the last attempt whose server was not of the
-// preferred kind. kortopi records the lookups, takes each dial for the next
-// attempt of that list with its address, and sets the password of the
-// attempt once its connection is made, before the server asks for it. It is
-// safe for concurrent use: a cancel request of the connection dials too.
+// configuration the password of its host, which it holds for each host of
+// the list, and no other line of the password file. The driver makes the
+// attempts one after the other: for each host of the configuration and of
+// its fallbacks, in their order, the socket of a Unix socket, or each
+// address that the lookup of a host name gives. With target_session_attrs
+// prefer-standby, it makes again, at the end, the last attempt whose server
+// was not of the preferred kind.
+//
+// kortopi records the addresses of each lookup by the host name that it
+// looks up, takes each dial for the next attempt of that list with its
+// address, and sets the password of the attempt once its connection is made,
+// before the server asks for it. A dial that it cannot place among the
+// attempts gets no password. The driver dials an attempt with the context of
+// the connect, which carries the attempts (attemptsContext), and a cancel
+// request with a context of its own, also from another goroutine while the
+// next attempt dials: a dial without the attempts in its context is no
+// attempt. It is safe for concurrent use.
 type hostAttempts struct {
-	passwords *hostPasswords
-	hosts     []*pgconn.FallbackConfig
+	hosts []hostEntry
+	// hooked is true when the hosts get different passwords, so that the
+	// functions of the driver are wrapped.
+	hooked bool
 
 	mu sync.Mutex
-	// lookups are the addresses of each lookup of a host name, in the order
-	// of the calls, and list the attempts, which the first dial lists.
-	lookups [][]string
+	// lookups are the addresses of each lookup, by the host name that the
+	// driver looked up, in the order of its calls, and list the attempts,
+	// which the first dial lists.
+	lookups map[string][][]string
 	list    []attempt
-	// next is the attempt after the last one dialed, current the attempt
-	// that dialed last, and notPreferred the last attempt whose server was
-	// not of the preferred kind, or -1.
+	// next is the attempt after the last one placed, current the attempt
+	// that dialed last, or -1 when kortopi could not place it, and
+	// notPreferred the last attempt whose server was not of the preferred
+	// kind, or -1. dialed is the address that the last attempt dialed.
 	next, current, notPreferred int
-	// authenticated is the password of the last attempt whose connection was
-	// made: once the driver connects, that of the attempt that connected.
+	dialed                      string
+	// sent holds the password that each attempt whose connection was made
+	// sent, in the order of the attempts, and authenticated the last of them:
+	// once the driver connects, that of the attempt that connected.
+	sent          []sentPassword
 	authenticated string
+	// done is true once the driver has connected or given up: a later dial
+	// is a cancel request of the session.
+	done bool
+}
+
+// attemptsKey is the key of the attempts of a connect in its context.
+type attemptsKey struct{}
+
+// attemptsContext returns the context of the connect of the attempts a: the
+// driver dials each attempt with a context derived from it.
+func attemptsContext(ctx context.Context, a *hostAttempts) context.Context {
+	return context.WithValue(ctx, attemptsKey{}, a)
 }
 
 // attempts sets cfg up to give each attempt of the driver the password of
-// its host, and returns the attempts. When every host gets the same
-// password, cfg simply holds it.
+// its host, and returns the attempts, whose connect runs with the context of
+// attemptsContext. When every host gets the same password, cfg simply holds
+// it. The passwords of the hosts are taken from p once: the attempts hold no
+// other line of the password file.
 func (p *hostPasswords) attempts(cfg *pgx.ConnConfig) *hostAttempts {
-	a := &hostAttempts{
-		passwords: p,
-		hosts:     append([]*pgconn.FallbackConfig{{Host: cfg.Host, Port: cfg.Port, TLSConfig: cfg.TLSConfig}}, cfg.Fallbacks...),
-		current:   -1, notPreferred: -1,
+	a := &hostAttempts{current: -1, notPreferred: -1, lookups: make(map[string][][]string)}
+	for _, h := range append([]*pgconn.FallbackConfig{{Host: cfg.Host, Port: cfg.Port}}, cfg.Fallbacks...) {
+		a.hosts = append(a.hosts, hostEntry{host: h.Host, port: h.Port, password: p.of(h.Host, h.Port)})
 	}
-	cfg.Password = p.of(cfg.Host, cfg.Port)
+	cfg.Password = a.hosts[0].password
 	a.authenticated = cfg.Password
-	if !slices.ContainsFunc(a.hosts, func(h *pgconn.FallbackConfig) bool { return p.of(h.Host, h.Port) != cfg.Password }) {
+	if !slices.ContainsFunc(a.hosts, func(h hostEntry) bool { return h.password != cfg.Password }) {
 		return a
 	}
+	a.hooked = true
 	lookup, dial, after, validate := cfg.LookupFunc, cfg.DialFunc, cfg.AfterNetConnect, cfg.ValidateConnect
 	cfg.LookupFunc = func(ctx context.Context, host string) ([]string, error) {
 		addrs, err := lookup(ctx, host)
 		a.mu.Lock()
-		a.lookups = append(a.lookups, addrs)
+		a.lookups[host] = append(a.lookups[host], addrs)
 		a.mu.Unlock()
 		return addrs, err
 	}
 	cfg.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
-		a.dialing(network, address)
+		if ctx.Value(attemptsKey{}) == a {
+			a.dialing(network, address)
+		}
 		return dial(ctx, network, address)
 	}
 	cfg.AfterNetConnect = func(ctx context.Context, config *pgconn.Config, conn net.Conn) (net.Conn, error) {
@@ -297,68 +390,88 @@ func (p *hostPasswords) attempts(cfg *pgx.ConnConfig) *hostAttempts {
 	return a
 }
 
-// dialing takes a dial for the next attempt of the list with its network and
-// address, or, past the list, for the attempt that the driver makes again,
-// or for a cancel request, which dials the address of the connection.
+// dialing places a dial among the attempts: the next attempt of the list
+// with its network and address, or, past the list, the attempt that the
+// driver makes again. A dial that it cannot place is the current attempt
+// with no password. A dial after the driver connected or gave up is no
+// attempt.
 func (a *hostAttempts) dialing(network, address string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.done {
+		return
+	}
 	if a.list == nil {
 		a.list = a.listAttempts()
 	}
+	a.dialed = address
 	is := func(t attempt) bool { return t.network == network && t.address == address }
-	if i := slices.IndexFunc(a.list[a.next:], is); i >= 0 {
+	switch i := slices.IndexFunc(a.list[a.next:], is); {
+	case i >= 0:
 		a.current, a.next = a.next+i, a.next+i+1
-		return
-	}
-	if a.notPreferred >= 0 && is(a.list[a.notPreferred]) {
+	case a.notPreferred >= 0 && is(a.list[a.notPreferred]):
 		a.current = a.notPreferred
-		return
+	default:
+		a.current = -1
 	}
-	a.current = slices.IndexFunc(a.list, is)
 }
 
 // listAttempts lists the attempts of the driver, as it lists them before its
 // first dial: a host that is an absolute path is a Unix socket, and each
-// other host has the addresses of its lookup, each with the port of the host
-// unless the lookup gives one.
+// other host has the addresses that the lookup of its name gave, each with
+// the port of the host unless the lookup gives one. The driver looks up each
+// host of the list, so the nth host of a name takes the nth lookup of that
+// name, or the last when there are fewer; a host whose name the driver did
+// not look up, or whose lookup failed, has no attempt.
 func (a *hostAttempts) listAttempts() []attempt {
 	list := []attempt{}
-	lookups := a.lookups
+	seen := make(map[string]int)
 	for _, h := range a.hosts {
-		if network, address := pgconn.NetworkAddress(h.Host, h.Port); network == "unix" {
-			list = append(list, attempt{network: network, address: address, host: h.Host, port: h.Port})
+		if network, address := pgconn.NetworkAddress(h.host, h.port); network == "unix" {
+			list = append(list, attempt{network: network, address: address, hostEntry: h})
 			continue
 		}
+		lookups := a.lookups[h.host]
+		n := seen[h.host]
+		seen[h.host]++
 		if len(lookups) == 0 {
-			break
+			continue
 		}
-		for _, ip := range lookups[0] {
-			port := h.Port
+		for _, ip := range lookups[min(n, len(lookups)-1)] {
+			port := h.port
 			if host, p, err := net.SplitHostPort(ip); err == nil {
-				if n, err := strconv.ParseUint(p, 10, 16); err == nil {
-					ip, port = host, uint16(n)
+				if parsed, err := strconv.ParseUint(p, 10, 16); err == nil {
+					ip, port = host, uint16(parsed)
 				}
 			}
 			network, address := pgconn.NetworkAddress(ip, port)
-			list = append(list, attempt{network: network, address: address, host: h.Host, port: h.Port})
+			list = append(list, attempt{network: network, address: address, hostEntry: h})
 		}
-		lookups = lookups[1:]
 	}
 	return list
 }
 
-// password returns the password of the attempt that dialed last, and keeps it
-// as the password of the last attempt whose connection was made.
+// password returns the password of the attempt that dialed last, none for an
+// attempt that kortopi could not place, and records it as the password that
+// the attempt sends.
 func (a *hostAttempts) password() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	host, port := a.hosts[0].Host, a.hosts[0].Port
+	s := sentPassword{address: a.dialed}
 	if a.current >= 0 {
-		host, port = a.list[a.current].host, a.list[a.current].port
+		s.host, s.password = a.list[a.current].host, a.list[a.current].password
 	}
-	a.authenticated = a.passwords.of(host, port)
-	return a.authenticated
+	a.sent = append(a.sent, s)
+	a.authenticated = s.password
+	return s.password
+}
+
+// finish marks the end of the attempts of the driver, after it connected or
+// gave up.
+func (a *hostAttempts) finish() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.done = true
 }
 
 // connected returns the password with which the connection authenticated,
@@ -369,17 +482,22 @@ func (a *hostAttempts) connected() string {
 	return a.authenticated
 }
 
-// given reports whether the attempt whose error is text had a password: the
-// attempt to the address and of the host that the error names, as the driver
-// writes them (attemptAddress, attemptHost), or else the first host.
+// given reports whether the attempt whose error is text sent a password: the
+// last attempt to the address that the error names, of the host that it
+// names, as the driver writes them (attemptAddress, attemptHost), or one
+// that kortopi could not place. An attempt that sent nothing, as one whose
+// connection was not made, sent no password.
 func (a *hostAttempts) given(text string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if !a.hooked {
+		return a.hosts[0].password != ""
+	}
 	address, host := attemptAddress(text), attemptHost(text)
-	for _, t := range a.list {
-		if t.address == address && t.host == host {
-			return a.passwords.of(t.host, t.port) != ""
+	for _, s := range slices.Backward(a.sent) {
+		if s.address == address && (s.host == host || s.host == "") {
+			return s.password != ""
 		}
 	}
-	return a.passwords.of(a.hosts[0].Host, a.hosts[0].Port) != ""
+	return false
 }
