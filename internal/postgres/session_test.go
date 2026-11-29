@@ -33,8 +33,8 @@ func TestOptionsConnString(t *testing.T) {
 		{Options{User: `o'brien`, Database: `back\slash and space`}, `user='o\'brien' dbname='back\\slash and space'`},
 		// The settings of the dialect come first, so that the fields
 		// override them.
-		{Options{settings: "password='pw' sslmode='disable'"}, "password='pw' sslmode='disable'"},
-		{Options{Host: "h", settings: "host='other' password='pw'"}, "host='other' password='pw' host='h'"},
+		{Options{settings: map[string]string{"sslmode": "disable", "password": "pw"}}, "password='pw' sslmode='disable'"},
+		{Options{Host: "h", settings: map[string]string{"password": "pw", "host": "other"}}, "host='other' password='pw' host='h'"},
 	}
 	for _, tt := range tests {
 		if got := tt.opts.connString(); got != tt.want {
@@ -91,7 +91,7 @@ func TestOptionsConnConfig(t *testing.T) {
 
 	// The settings of the dialect override the environment, and the fields
 	// override the settings.
-	cfg, err = Options{Host: "flaghost", settings: "host='sethost' dbname='setdb' password='setpassword' options='-c lock_timeout=2s'"}.connConfig()
+	cfg, err = Options{Host: "flaghost", settings: map[string]string{"host": "sethost", "dbname": "setdb", "password": "setpassword", "options": "-c lock_timeout=2s"}}.connConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,15 +278,26 @@ func TestAttemptCauses(t *testing.T) {
 		{"no password given, and another host", []error{dial, password}, false, true, []string{dial.Error(), password.Error() + ": " + missingPassword}},
 	}
 	for _, tt := range tests {
-		if got := attemptCauses(tt.attempts, tt.password, tt.plain); !slices.Equal(got, tt.want) {
+		given := func(string) bool { return tt.password }
+		if got := attemptCauses(tt.attempts, given, tt.plain); !slices.Equal(got, tt.want) {
 			t.Errorf("%s: attemptCauses =\n%q\nwant\n%q", tt.name, got, tt.want)
 		}
+	}
+
+	// Each host of a list has a password of its own (ADR-0060): of two hosts
+	// whose passwords the servers refuse, only the one that had none says
+	// that no password was given.
+	other := fmt.Errorf("10.0.0.2:5432 (db2.example.test): failed SASL auth: %w", pgErr)
+	given := func(attempt string) bool { return attemptHost(attempt) == "db2.example.test" }
+	got := attemptCauses([]error{other, password}, given, true)
+	if want := []string{other.Error(), password.Error() + ": " + missingPassword}; !slices.Equal(got, want) {
+		t.Errorf("attemptCauses of two hosts, one with a password =\n%q\nwant\n%q", got, want)
 	}
 
 	// The driver may wrap all attempts in a message of its own, which then
 	// stands before each of them.
 	wrapped := fmt.Errorf("hostname resolving error: %w", errors.Join(errors.New("lookup a.test: no such host"), errors.New("lookup b.test: no such host")))
-	got := attemptCauses(attemptsOf(wrapped), true, true)
+	got = attemptCauses(attemptsOf(wrapped), func(string) bool { return true }, true)
 	want := []string{"hostname resolving error: lookup a.test: no such host", "hostname resolving error: lookup b.test: no such host"}
 	if !slices.Equal(got, want) {
 		t.Errorf("attempts of a wrapped error = %q, want %q", got, want)
@@ -380,12 +391,12 @@ func TestConnectErrorOfATimeout(t *testing.T) {
 	}{
 		{
 			name: "PGCONNECT_TIMEOUT",
-			opts: Options{settings: "host=127.0.0.1 port=" + port + " user=app dbname=app sslmode=disable connect_timeout=1"},
+			opts: Options{settings: map[string]string{"host": "127.0.0.1", "port": port, "user": "app", "dbname": "app", "sslmode": "disable", "connect_timeout": "1"}},
 			want: start + "PGCONNECT_TIMEOUT" + check + "PGCONNECT_TIMEOUT",
 		},
 		{
 			name: "sslmode prefer",
-			opts: Options{settings: "host=127.0.0.1 port=" + port + " user=app dbname=app sslmode=prefer connect_timeout=1"},
+			opts: Options{settings: map[string]string{"host": "127.0.0.1", "port": port, "user": "app", "dbname": "app", "sslmode": "prefer", "connect_timeout": "1"}},
 			want: "cannot connect to database \"app\" as user \"app\":\n  127.0.0.1:" + port + " (127.0.0.1): tls error: timeout: context deadline exceeded: " +
 				"a connection was made, but the server did not finish the start of the session within 1s, the time that PGCONNECT_TIMEOUT" + check + "PGCONNECT_TIMEOUT\n" +
 				"  127.0.0.1:" + port + " (127.0.0.1): dial error: timeout: context deadline exceeded: " +
