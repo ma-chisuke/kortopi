@@ -150,8 +150,10 @@ The password file holds a line `host:port:database:user:password` for each serve
 - The password is the rest of the line up to a colon that no backslash escapes, spaces and tabs included. A line with spaces before the host matches no host.
 - No host, and a Unix socket in `/var/run/postgresql`, `/private/tmp`, or `/tmp`, the directories where kortopi looks for the socket of a server when no host is given, match the host `localhost`. A socket in another directory matches that directory. libpq maps only the one default directory that it was built with, so `psql` can take the line of `/tmp` where kortopi takes that of `localhost`.
 - A password in `PGPASSWORD`, or in the service, wins over the file, which is then not read.
-- Only a regular file gives each host its own line, as libpq reads none but a regular file. A password file that is not one, such as a pipe of `PGPASSFILE=<(...)`, gives the password of the line of the first host to every host.
+- Only a regular file gives each host its own line, as libpq reads none but a regular file. A password file or a service file that is not one, such as a pipe of `PGPASSFILE=<(...)`, gives the password of the line of the first host to every host, and so does a file that kortopi cannot read when it starts to connect.
 - Unlike libpq, which ignores a password file that the group or others may read, with a warning, kortopi reads it.
+
+These rules are new in this version: before, the driver of kortopi read the file in its own way, and a file that worked then can give another password, or none, now. In an existing file, check a space or a tab after a password, which is now part of it; spaces before a host, which now make the line match no host; a backslash before a character other than a colon or a backslash, which is now dropped; and a colon in a password that no backslash escapes, which now ends the password. With a list of hosts, check which line each later host matches, as below.
 
 A setting in `PGOPTIONS` does not change a setting that kortopi pins ([How values are compared](comparison.md#the-settings-of-the-session)).
 kortopi pins them inside its transaction, after the session has started, so `-c TimeZone=Asia/Tokyo` or `-c search_path=app` changes nothing in a plan.
@@ -167,7 +169,7 @@ kortopi apply --dir data
 
 - A host that answers nothing holds up the hosts after it until `PGCONNECT_TIMEOUT` ends the attempt, or, without it, as long as the operating system lets the attempt wait.
 - A server of another kind fails its attempt, and the error of a run that finds none names the reason for each host, such as `ValidateConnect failed: server is not in hot standby mode`.
-- Each host of the list, with its port, gets the password of its own line of the password file, as in libpq, also the hosts and the ports of a service. A password in `PGPASSWORD`, or in the service, goes to every host. Before, the line of the first host gave its password to every host: a password file that holds that line alone gives no password to a later host now. Write a line for each host, or one with `*` for the host.
+- Each host of the list, with its port, gets the password of its own line of the password file, as in libpq, also the hosts and the ports of a service. A password in `PGPASSWORD`, or in the service, goes to every host. Before, the line of the first host gave its password to every host: a password file that holds that line alone gives no password to a later host now, and a later host takes whatever line matches it, a line with `*`, an outdated line, or a line of another port, so a wrong password there fails the authentication where the run connected before. Write a line for each host, or one with `*` for the host, with the password of that server.
 - When the server refuses the authentication of a host that got no password, the line of that attempt says that no password was given; a host that got a wrong one gets no such ending.
 
 Behind a connection pooler in transaction mode, the start-up parameters of a connection, such as `PGOPTIONS`, do not reach the server: the pooler refuses them, and the run cannot connect, or drops them without a word.
