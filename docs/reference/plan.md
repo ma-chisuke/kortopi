@@ -806,7 +806,7 @@ psql --single-transaction -v ON_ERROR_STOP=1 -f rows.sql
 ```
 
 `--single-transaction` runs the file in one transaction, and `ON_ERROR_STOP=1` stops at the first error, so that the transaction is rolled back.
-The statements run with the settings of the session that runs them, but `client_encoding`, `lc_monetary`, `xmloption`, `array_nulls`, and `timezone_abbreviations`, which the script pins, so the defaults and the triggers that they fire see those settings. The writes of an apply see the settings of their own session in the same way, but keep only `client_encoding` pinned ([kortopi apply](apply.md#the-settings-of-the-writes)): a trigger that prints a `money` value, reads an `xml` fragment or the text of an array, or reads an abbreviation of a time zone sees `C`, `content`, `on`, and `Default` under the script, and the values of the session under an apply.
+The statements run with the settings of the session that runs them, but `client_encoding`, `lc_monetary`, `xmloption`, `array_nulls`, and `timezone_abbreviations`, which the script pins, so the defaults and the triggers that they fire see those settings. The writes of an apply see the settings of their own session in the same way, but keep only `client_encoding` pinned ([kortopi apply](apply.md#the-settings-of-the-writes)): a trigger that prints a `money` value, or reads an `xml` fragment, the text of an array, or an abbreviation of a time zone, sees `lc_monetary` `C`, `xmloption` `content`, `array_nulls` `on`, and `timezone_abbreviations` `Default` under the script, and the values of the session under an apply. On PostgreSQL 18, an abbreviation of the zone of `TimeZone` comes before the set, and the script does not pin `TimeZone`.
 The settings that the script pins hold until the end of the transaction, so the SQL that runs after the script in the same transaction, such as the rest of a migration, reads its own values in them too.
 A tool of versioned migrations usually runs each file in a transaction of its own; check that yours does.
 The `SET LOCAL` statements need the transaction: outside one, they only warn.
@@ -849,7 +849,8 @@ A key that finds a row is cast to the type of its column, with the schema of the
 
 A value of `on_insert` is the text that `kortopi.toml` writes, not a value as a plan prints it ([Values that only an insert sets](#values-that-only-an-insert-sets)).
 PostgreSQL reads it when the script runs, in the settings of the session that runs it: `now` is the time of that transaction, not of the plan, and a value whose meaning depends on the settings, such as a timestamp without an offset, can read otherwise than in an apply, which reads it in the settings that a plan pins.
-Write such a value so that it reads the same in any session: a timestamp with its offset, and a date as `YYYY-MM-DD`.
+On PostgreSQL 18, an abbreviation of a time zone in such a value reads first as an abbreviation of the zone of the `TimeZone` of that session: with `on_insert = { at = "2026-01-01 00:00:00 CST" }`, a script that runs in `Asia/Shanghai` stores `2025-12-31 16:00:00` UTC, China Standard Time, where an apply stores `2026-01-01 06:00:00` UTC, the Central Standard Time of America.
+Write such a value so that it reads the same in any session: a timestamp with its offset, not an abbreviation, and a date as `YYYY-MM-DD`.
 
 Five settings change how a literal reads, and no literal can carry them:
 
@@ -862,6 +863,12 @@ Five settings change how a literal reads, and no literal can carry them:
 The script pins them with `SET LOCAL`, as the plan read the values.
 Every other setting that changes how a value reads, such as `DateStyle`, `IntervalStyle`, `TimeZone`, `standard_conforming_strings`, `backslash_quote`, `lc_numeric`, `lc_time`, and `default_text_search_config`, leaves the literals of the script as they are, and the script leaves it alone.
 The tests of kortopi run on servers with only the locales C and en_US, which write `money` the same way, so they show only that pinning `lc_monetary` does no harm there.
+
+`search_path` changes one kind of value: a value of a type that names an object of the database, such as `regclass`, `regtype`, `regproc`, or `regconfig`, also inside an array, a domain, or a composite type.
+A plan reads with the search path set to `pg_catalog`, so it prints an object of `pg_catalog` without its schema, and the session that runs the script reads the name in its own search path.
+The script does not pin the path, because the defaults and the triggers of its statements run in it, as those of an apply do.
+With a schema `s` that holds `s.text`, `s.pg_class`, `s.english`, and `s.now()`, a script that writes `'text'`, `'pg_class'`, `'english'`, and `'now'` into columns of `regtype`, `regclass`, `regconfig`, and `regproc` stores `s.text`, `s.pg_class`, `s.english`, and `s.now` under `PGOPTIONS='-c search_path=s,pg_catalog'`, where an apply stores the objects of `pg_catalog`, and the next plan shows the difference.
+Run a script that holds such values in a search path that names no schema before `pg_catalog`, such as the default `"$user", public`.
 
 A value that is not valid UTF-8, which a database in the encoding `SQL_ASCII` can hold, cannot be written in a UTF-8 script, and is an error:
 
