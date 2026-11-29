@@ -31,7 +31,7 @@ data/
 
 A name in a CSV path is exact, with its case.
 PostgreSQL folds an unquoted name to lower case, so a table created as `CREATE TABLE Facility.Rooms` is `facility.rooms`, and its file is `facility/rooms.csv`.
-A table, a schema, or a column whose name differs from a name of the database only in white space or case is an error ([A name in another case](#a-name-in-another-case)).
+A table, a schema, or a column whose name differs from a name of the database only in white space or case is an error ([A name in another case](#a-name-in-another-case)), and so is one whose name differs only in its Unicode normalization form ([A name in another Unicode form](#a-name-in-another-unicode-form)).
 Any other name that the database lacks waits for a schema change, unless the plan runs with `--no-pending` ([A misspelled name](#a-misspelled-name)).
 
 A partition and a partitioned table above it hold the same rows: a plan reads a partitioned table with the rows of its partitions.
@@ -345,7 +345,7 @@ Every other table stops the apply as before.
 - A table of the setting needs no file that declares it, and no section of its own. A declared table may be named too: the apply still compares it again before its commit, so it must still end as declared.
 - A name may be an ordinary table, a partitioned table, or a materialized view, whose rows a trigger that refreshes it changes.
 - A partitioned table covers its partitions at every depth. A partition named alone covers nothing, since the apply counts the rows of a partition with its partitioned table at the top of the tree; a plan says so, and names the table to name instead.
-- A name that the database has no table of is no error, so the setting can name a table that a schema change will add, or that one environment lacks. A plan with rows to delete says so.
+- A name that the database has no table of is no error, so the setting can name a table that a schema change will add, or that one environment lacks. A plan with rows to delete says so. A name that differs from a table of the database only in its Unicode normalization form is an error of such a plan, since the setting would not cover that table ([A name in another Unicode form](#a-name-in-another-unicode-form)).
 - A table whose schema or name holds a dot cannot be named, as it cannot be declared.
 
 Naming a table gives up a check for it: the apply can no longer tell a row that the plan shows as deleted, and that a trigger kept with an update, from other work of the trigger, so the output can say more than happened there ([Tables that may change beyond the plan](apply.md#tables-that-may-change-beyond-the-plan)). Name only the tables that a trigger changes on purpose.
@@ -519,6 +519,24 @@ A column, a table, or a schema that the database lacks is such a mistake, not a 
 Only the declared name is trimmed.
 The names of tables and schemas fold ASCII letters only, and the names of columns fold every letter.
 A table of a schema that exists as it is written is compared with the tables of that schema alone: a new table there still waits for the schema change, also when another schema whose name differs only in case has a table of that name.
+
+### A name in another Unicode form
+
+```text
+kortopi: data/shop/ガス.csv: table shop."カ\u3099ス" does not exist, but table shop.ガス does, whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: rename the file, or, on a file system that stores names in another form, declare the rows in a SQL file
+kortopi: data/shop/rates.csv: column "カ\u3099ス" is not a column of table shop.rates, but column "ガス" is, whose name differs only in its Unicode normalization form (NFD in the file, NFC in the table): write the name as the table has it
+```
+
+A file system or an archive that stores names in the decomposed form, NFD, writes ガス as カ, the voiced sound mark `U+3099`, and ス, while a schema change writes it in the composed form, NFC, as ガ and ス.
+The two print the same in a terminal, but PostgreSQL holds them as two names, so kortopi takes neither for the other.
+A table, a schema, or a column that the database lacks is a mistake, not a name that waits for a schema change, when its name equals a name of the database once both are in NFC, alone or together with the white space and the case of [A name in another case](#a-name-in-another-case).
+The error prints the name that is not in NFC in double quotes, with each character that NFC would replace as an escape, as a plan prints such a value ([kortopi plan](plan.md#values-and-names)), and says in which form each name is written.
+
+- Rename the file, or the directory of its schema, so that its name is that of the database. `ls | od -c` shows the bytes of a name.
+- A file system that stores every name in one form cannot hold a file whose name is in the other: declare the rows of such a table in a SQL file, whose `INSERT` names the table.
+- The same holds for a name in an `INSERT` of a SQL file, and for the columns of `key` and `on_insert` in `kortopi.toml`.
+- Settings for a table that no file declares, the schemas of `--schema`, and the tables of `allow_unplanned_changes` name the table or the schema of the declaration or of the database whose name differs from them only in their form.
+- PostgreSQL normalizes the names of tables and schemas only in a database in the encoding `UTF8`. In another one, such as `SQL_ASCII`, a table or a schema in another form still waits for the schema change. The names of columns are compared in NFC in every encoding.
 
 ### A misspelled name
 

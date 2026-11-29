@@ -507,6 +507,7 @@ Known after the schema is applied: 1 table, 1 column.
   A cast without the schema of a type that another schema has gets a hint that names that schema instead ([Declaration files](declaration.md#values)).
 
 A name that differs from a name of the database only in white space or case does not wait: it is a mistake, and the plan stops ([Declaration files](declaration.md#a-name-in-another-case)).
+So does a name that differs only in its Unicode normalization form, as a file system that stores names in the decomposed form writes a file name, although the two print the same ([Declaration files](declaration.md#a-name-in-another-unicode-form)).
 Any other misspelled table or column name, such as `sortorder` for `sort_order`, looks the same as one that waits for a schema change, so read these lines in a review.
 
 #### Where the schema is applied
@@ -521,7 +522,7 @@ kortopi: data/facility/room_types.csv: column "capacty" of table facility.room_t
 ```
 
 - Each such table and column gets one error, with the file that declares it and the name as the declaration names it: as a CSV file writes it, or as PostgreSQL reads a SQL file, with an unquoted name in lower case. The errors come with the other mistakes that a plan finds before it loads any row ([Errors](#errors)), and the plan exits with status 1 and prints nothing on standard output.
-- A name that differs from a name of the database only in white space or case gets its own error, as without the flag.
+- A name that differs from a name of the database only in white space, case, or Unicode normalization form gets its own error, as without the flag.
 - When every declared table and column exists, the output and the exit status are those of a plan without the flag.
 - The flag works with `--format sql`, with `--exit-code`, and with `--schema`, which narrows the tables that it checks.
 - An apply has no such flag: it always stops on a table or a column that the database lacks, and changes nothing ([kortopi apply](apply.md#a-table-or-a-column-that-the-database-lacks)). `kortopi apply --no-pending` is an error that says so.
@@ -703,6 +704,9 @@ The name of a schema, a table, or a column prints in quotes in the same way when
   column "new, column": known after the schema is applied
 ```
 
+A name that is not in NFC prints as such a value does, in double quotes with its escapes, so that it shows apart from the name in NFC: `shop."カ\u3099ス" (upsert, key: id)`.
+A name in NFC prints as before.
+
 The output is plain text with no color, the same in a terminal, in a CI log, and in a file.
 
 ## Print the plan as SQL
@@ -880,7 +884,7 @@ A failed plan prints nothing on standard output.
 kortopi checks in this order:
 
 1. It reads `kortopi.toml` and the files of the declaration, and narrows the plan with `--schema`. A mistake here is reported before kortopi connects to a database, and the first mistake stops the plan.
-2. It connects, reads the catalogs, and checks the match key, the declared columns, and the mode of every table, that no partition is declared together with a partitioned table above it, that no declared name differs from a name of the database only in white space or case, and that no table has a rule that would rewrite the statements of an apply ([Declaration files](declaration.md#a-table-with-a-rule)). With `--no-pending`, it also checks that the database has every declared table and column. It checks the columns of `on_insert` too, and lets PostgreSQL read their values. Every mistake of every table is reported together. A unique key that exists but cannot match rows, because its index uses another collation or operator class than its column, is partial, holds an expression, or is not valid, or because it is `DEFERRABLE`, is named in the error with the reason ([Declaration files](declaration.md#a-key-that-cannot-match-rows)).
+2. It connects, reads the catalogs, and checks the match key, the declared columns, and the mode of every table, that no partition is declared together with a partitioned table above it, that no declared name differs from a name of the database only in white space, case, or Unicode normalization form, and that no table has a rule that would rewrite the statements of an apply ([Declaration files](declaration.md#a-table-with-a-rule)). With `--no-pending`, it also checks that the database has every declared table and column. It checks the columns of `on_insert` too, and lets PostgreSQL read their values. Every mistake of every table is reported together. A unique key that exists but cannot match rows, because its index uses another collation or operator class than its column, is partial, holds an expression, or is not valid, or because it is `DEFERRABLE`, is named in the error with the reason ([Declaration files](declaration.md#a-key-that-cannot-match-rows)).
 3. It loads and compares the tables one at a time. The first error stops the plan: a missing privilege, row-level security, a value that its column rejects, a key that two rows hold, NULL in a key or in a NOT NULL column, a word for the current time in a date or time column, a table that another session changed after the plan began ([A schema change during a run](#a-schema-change-during-a-run)), or another error of the database.
 4. It checks that the rows to insert of each table get a value for every column that is `NOT NULL` and has no default. A column that neither the declaration nor `on_insert` names is a mistake, and the mistakes of all tables are reported together, before an error of step 3 if one stopped the plan.
 5. When rows are to be deleted, it follows the foreign keys that reference them. A declared row that the deletions would delete, or whose declared column they would set to NULL or to its default, is a mistake, reported with those of step 4 ([kortopi apply](apply.md#declared-rows-in-the-way)).

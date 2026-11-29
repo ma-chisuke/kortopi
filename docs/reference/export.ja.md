@@ -319,7 +319,14 @@ kortopi: name the tables to export with --table <schema>.<table>, or every table
 どちらの形式でも、各ファイルは1つのテーブルを宣言する。
 
 - 既存のファイルの上に新しいファイルを作ることはない。その場所に、そのテーブルを宣言していないファイルがあればエラーである。文字の大小か Unicode の形だけが違う名前のファイルやディレクトリがあっても、エラーである。大小を区別しないファイルシステムや名前を正規化するファイルシステムは、その2つを1つとみなすからである。
-- 書き出す2つのテーブルのファイルが、その点だけで違う場合もエラーである。
+- 書き出す2つのテーブルのファイルが、その点だけで違う場合もエラーである。Unicode の正規化形式だけが違う2つの名前は同じに表示されるので、エラーは NFC でない名前を二重引用符で囲み、NFC が置き換える文字をエスケープで示す。
+- 新しいファイルのパスは、スキーマとテーブルの名前をバイトごとにそのまま持つ。分解した形（NFD）の名前も同じであり、名前を書いたとおりに保つファイルシステムでは、計画はそのファイルをそのテーブルとして読み戻す。データベースとは別の形で名前を保存するファイルシステム（すべての名前を分解して保存するものなど）では、計画が別のテーブルとして読む CSV ファイルになってしまう。そこで書き出しは、どの行も書く前に、ASCII にない文字を含む新しい CSV ファイルのパスについて、ディレクトリが一覧に示す名前を読む。そうした名前があれば、止まって何も書かない。SQL ファイルの名前はテーブルを名指さないので、エラーは `--format sql` でそのテーブルを書き出すよう告げる。
+
+  ```text
+  kortopi: table shop.ガス cannot get a CSV file of its own here: the file system stores the name of data/shop/ガス.csv in another Unicode normalization form, as "data/shop/カ\u3099ス.csv", so a plan would read the file as table shop."カ\u3099ス", which the database does not have: export the table with --format sql, whose INSERT statements name the table
+  kortopi: no file was written
+  ```
+
 - 名前がパスの区切り・コロン・制御文字を含むか、空白かドットで終わるスキーマやテーブルは、自分のファイルを持てない。別の名前の SQL ファイルで宣言し、そのファイルを `--overwrite` で書き出し直す。
 - 名前にドットを含むテーブルは、この版では宣言できない（[宣言のファイル](declaration.ja.md#データのディレクトリ)）。
 - 書き出しがディレクトリを要する場所にファイルがあれば、書く段階でエラーとなる。
@@ -504,6 +511,13 @@ kortopi: schema "nothing" has no table whose rows can be declared: name another 
 kortopi: table facility.Rooms does not exist, but table facility.rooms does, whose name differs only in white space or case: write the name as the database has it
 ```
 
+データベースのものと Unicode の正規化形式だけが違う名前のテーブルやスキーマ。2つは同じに表示されるので、NFC でない名前はエスケープ付きで示す（[宣言のファイル](declaration.ja.md#unicode-の形の違う名前)）。
+
+```text
+kortopi: table shop."カ\u3099ス" does not exist, but table shop.ガス does, whose name differs only in its Unicode normalization form (NFD in --table, NFC in the database): write the name as the database has it
+kortopi: schema "テ\u3099ータ" does not exist in database "app", but schema "データ" does, whose name differs only in its Unicode normalization form (NFD in --schema, NFC in the database): name the schema as the database has it
+```
+
 パーティションを、そのパーティションテーブルと一緒に指定したもの。宣言はその行を二重に持ってしまう。
 
 ```text
@@ -557,4 +571,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:78a56a5fff3d8f8dec2a0bd270eee1ffae726e7c6b088c205873569e11e87f60 -->
+<!-- i18n-source: export.md sha256:2989e62cedb5632bb3c49d05ecf9fd190a363347d3ad2527320804e22563712a -->

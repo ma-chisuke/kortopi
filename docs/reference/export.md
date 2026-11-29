@@ -319,7 +319,14 @@ A table that no file declares gets a new file in the directory of its schema: `<
 Each file declares one table, in either format.
 
 - A new file is never created over an existing one. A file in its place that does not declare the table is an error, and so is a file or a directory whose name differs from it only in the case of its letters or in the Unicode form of its characters: a file system that ignores case, or that normalizes names, would take the two for one.
-- Two exported tables whose files would differ only in that way are an error too.
+- Two exported tables whose files would differ only in that way are an error too. Of two names that differ only in their Unicode normalization form, which print the same, the error shows the one that is not in NFC in double quotes, with each character that NFC would replace as an escape.
+- The path of a new file holds the names of the schema and of the table byte for byte, also a name in the decomposed form, NFD, which a plan reads back as the table on a file system that keeps names as they are written. A file system that stores names in another form than the database holds, such as one that stores every name decomposed, would make a CSV file that a plan reads as another table. Before it writes a row, an export reads the names that the directories list for the path of each new CSV file that holds a character beyond ASCII, and stops on such a name, with nothing written. The name of a SQL file does not name its table, so the error says to export the table with `--format sql`:
+
+  ```text
+  kortopi: table shop.ガス cannot get a CSV file of its own here: the file system stores the name of data/shop/ガス.csv in another Unicode normalization form, as "data/shop/カ\u3099ス.csv", so a plan would read the file as table shop."カ\u3099ス", which the database does not have: export the table with --format sql, whose INSERT statements name the table
+  kortopi: no file was written
+  ```
+
 - A schema or a table whose name holds a path separator, a colon, or a control character, or ends with a space or a dot, cannot get a file of its own. Declare it in a SQL file of another name, and refresh that file with `--overwrite`.
 - A table whose name holds a dot cannot be declared in this version ([Declaration files](declaration.md#the-data-directory)).
 - A file where the export needs a directory is an error, found when the export writes:
@@ -502,6 +509,13 @@ A table whose name differs from a table of the database only in white space or c
 
 ```text
 kortopi: table facility.Rooms does not exist, but table facility.rooms does, whose name differs only in white space or case: write the name as the database has it
+```
+
+A table or a schema whose name differs from one of the database only in its Unicode normalization form, which prints the same, with the escapes of the name that is not in NFC ([Declaration files](declaration.md#a-name-in-another-unicode-form)):
+
+```text
+kortopi: table shop."カ\u3099ス" does not exist, but table shop.ガス does, whose name differs only in its Unicode normalization form (NFD in --table, NFC in the database): write the name as the database has it
+kortopi: schema "テ\u3099ータ" does not exist in database "app", but schema "データ" does, whose name differs only in its Unicode normalization form (NFD in --schema, NFC in the database): name the schema as the database has it
 ```
 
 A partition named together with its partitioned table, which would declare its rows twice:
