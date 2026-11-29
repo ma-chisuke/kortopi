@@ -298,5 +298,6 @@
 | key, restore key, scope（キャッシュの）, evict（キャッシュを） | キー、復元キー、スコープ、追い出す |
 | build cache（Go の）, entry（ビルドのキャッシュの）, trim（ビルドのキャッシュを） | ビルドのキャッシュ、エントリ、刈り込む |
 | advisory（既知の脆弱性の） | 勧告 |
+| cold（実行に要るエントリのないキャッシュ）, start cold | 冷えた、冷えた状態から始まる |
 
-<!-- i18n-source: translation.md sha256:9b352d01b0f534b6aac2a0053c4c6a1c93204f6180977b908337448e1666c474 -->
+<!-- i18n-source: translation.md sha256:b374f0574e49e03e5be3659a615de8c3482c5f69d56c40ea9ef81f03bef9d069 -->

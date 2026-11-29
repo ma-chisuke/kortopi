@@ -298,3 +298,4 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | key, restore key, scope (of a cache), evict (a cache) | キー、復元キー、スコープ、追い出す |
 | build cache (of Go), entry (of the build cache), trim (the build cache) | ビルドのキャッシュ、エントリ、刈り込む |
 | advisory (of a known vulnerability) | 勧告 |
+| cold (a cache without the entries that a run needs), start cold | 冷えた、冷えた状態から始まる |
