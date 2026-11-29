@@ -539,7 +539,7 @@ kortopi: data/shop/rates.csv: column "カ\u3099ス" is not a column of table sho
 - SQL ファイルの `INSERT` の名前と、`kortopi.toml` の `key` と `on_insert` の列も同じである。
 - そのとおりの名前で存在するスキーマのテーブルは、上のとおりスキーマの変更を待つ。ただし、それと形だけが違う名前のスキーマがその名前のテーブルを持てば、同じ誤りである。2つのスキーマは同じに表示されるからである。
 - どのファイルも宣言しないテーブルの設定、`--schema` のスキーマ、`allow_unplanned_changes` のテーブルについては、エラーが、それと形だけが違う名前の、宣言またはデータベースのテーブルやスキーマを挙げる。
-- PostgreSQL がテーブルとスキーマの名前を正規化するのは、エンコーディングが `UTF8` のデータベースだけである。`SQL_ASCII` では、形の違うテーブルやスキーマは、引き続きスキーマの変更を待つ。宣言した名前の文字を持たないエンコーディング（結合文字に対する `LATIN1` や `EUC_JP` など）では、計画は PostgreSQL のエラーで止まる。そのエラーはファイルを挙げない。`character with byte sequence 0xcc 0x81 in encoding "UTF8" has no equivalent in encoding "LATIN1"` などである。列の名前は、どのエンコーディングでも NFC で比べる。
+- PostgreSQL がテーブルとスキーマの名前を正規化するのは、エンコーディングが `UTF8` のデータベースだけである。`SQL_ASCII` と、分解した形の名前の結合文字を持つエンコーディング（`U+0301` に対する `WIN1258` など）では、形の違うテーブルやスキーマは、引き続きスキーマの変更を待つ。宣言した名前の文字を持たないエンコーディング（結合文字に対する `LATIN1` や `EUC_JP` など）では、計画は PostgreSQL のエラーで止まる。そのエラーはファイルを挙げない。`character with byte sequence 0xcc 0x81 in encoding "UTF8" has no equivalent in encoding "LATIN1"` などである。列の名前は、どのエンコーディングでも NFC で比べる。
 - サーバーは、そのバージョンの Unicode で正規化する。PostgreSQL 15 は 14.0、16 は 15.0、17 は 15.1、18 は 16.0 である。後のバージョンで加わった文字を含む名前は、古いサーバーでは見つからないことがあり、そのときはスキーマの変更を待つ。別の名前とみなされることはない。
 
 ### 綴りを誤った名前
@@ -671,4 +671,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:76ece661794c141452b4065678f0d9353fd9f461a35ce19b54b13a8f3f48dca4 -->
+<!-- i18n-source: declaration.md sha256:06cfd1955fd7225b21e2f73b7c98eb2f746377ce6284cc9e5b2213416504534e -->
