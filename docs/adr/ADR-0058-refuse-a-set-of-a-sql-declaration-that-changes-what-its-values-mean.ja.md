@@ -99,7 +99,7 @@ PostgreSQL は、型と演算子を、パスのスキーマより先に `pg_cata
 
 - `internal/postgres` の単体テスト。`TestParseInsertsSkipsSettings` は、表のどの設定についても受け付ける書き方、`pg_catalog` より前にスキーマを挙げないパス、読み飛ばす設定を持つ。`TestParseInsertsRejectsSettings` は、ほかのどの値、`TO DEFAULT` と `FROM CURRENT`、`SET LOCAL` と `SET SESSION`、`set_config` についても、エラー全体を確かめる。PostgreSQL が拒むパスの文字列も含む。
 - `cmd/kortopi` の `TestRunPlanSettingOfTheValuesInASQLFile` は、issue 55 の2つのファイルで `kortopi plan` を実行し、エラー全体と、計画が接続しないことを確かめる。
-- `make check-all` の、PostgreSQL 15〜18 に対する `internal/postgres` の結合テスト。`TestSkippedSettingsKeepTheValues` は、受け付ける文のそれぞれのあとに続くファイルをkortopi を通さないセッションで実行し、計画が読み込むのと同じ値が入ることを示す。パスのスキーマに同じ名前の型があるときも同じである。また、そのスキーマを `pg_catalog` より前に挙げるパスでは、別の値が入ることを示す。`TestDumpRoundTrip` は、各版の `pg_dump` の出力を読む。
+- `make check-all` の、PostgreSQL 15〜18 に対する `internal/postgres` の結合テスト。`TestSkippedSettingsKeepTheValues` は、受け付ける文のそれぞれを先頭に置いたファイルを通常のセッションで実行し、計画が読み込むのと同じ値が入ることを示す。パスのスキーマに同じ名前の型があるときも同じである。また、そのスキーマを `pg_catalog` より前に挙げるパスでは、別の値が入ることを示す。`TestDumpRoundTrip` は、各版の `pg_dump` の出力を読む。
 
 ## 選択肢の長所と短所
 
