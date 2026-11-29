@@ -353,15 +353,22 @@ func TestRunModes(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	writeFiles(t, dir, map[string]string{"facility/rooms.csv": "id\n"})
+	writeFiles(t, dir, map[string]string{"facility/rooms.csv": "id\n", "billing/plans.csv": "id\n"})
 	rooms := filepath.Join(dir, "facility", "rooms.csv")
 	if err := os.Chmod(rooms, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A declared file that its owner may not write is replaced all the
+	// same, and keeps its mode.
+	plans := filepath.Join(dir, "billing", "plans.csv")
+	if err := os.Chmod(plans, 0o400); err != nil {
+		t.Fatal(err)
+	}
 	decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+		{Name: tn("billing.plans"), Columns: []string{"id"}, Format: declaration.CSV, File: "billing/plans.csv"},
 		{Name: tn("facility.rooms"), Columns: []string{"id"}, Format: declaration.CSV, File: "facility/rooms.csv"},
 	}}
-	opts := Options{Schemas: []string{"facility"}, Format: declaration.CSV, Overwrite: true}
+	opts := Options{Schemas: []string{"facility"}, Tables: []declaration.TableName{tn("billing.plans")}, Format: declaration.CSV, Overwrite: true}
 	if _, err := Run(t.Context(), decl, nil, database(), opts, io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +381,7 @@ func TestRunModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = probe.Close()
-	for path, want := range map[string]fs.FileMode{rooms: 0o600, filepath.Join(dir, "facility", "room_types.csv"): umasked.Mode().Perm()} {
+	for path, want := range map[string]fs.FileMode{rooms: 0o600, plans: 0o400, filepath.Join(dir, "facility", "room_types.csv"): umasked.Mode().Perm()} {
 		fi, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)

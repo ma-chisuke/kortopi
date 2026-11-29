@@ -92,8 +92,9 @@ func (s *staging) mkdirs(dir string) error {
 }
 
 // createTemp creates the temporary file of one job, empty, next to its file.
-// The temporary file of a file that the export replaces takes the mode of
-// that file; a new one gets the mode that the umask gives.
+// The temporary file of a file that the export replaces is the owner's
+// alone until its rows are written, when it takes the mode of that file
+// (writeRows); a new one gets the mode that the umask gives.
 func (s *staging) createTemp(j *job) (err error) {
 	perm := newFile
 	if j.replace {
@@ -105,20 +106,16 @@ func (s *staging) createTemp(j *job) (err error) {
 	}
 	j.tmp = f.Name()
 	s.temps = append(s.temps, j.tmp)
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("write %s: %w", j.path, closeErr)
-		}
-	}()
-	if j.replace {
-		if err := f.Chmod(j.mode); err != nil {
-			return fmt.Errorf("write %s: %w", j.path, err)
-		}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("write %s: %w", j.path, err)
 	}
 	return nil
 }
 
-// writeRows writes the rows of one job into its temporary file.
+// writeRows writes the rows of one job into its temporary file. The
+// temporary file of a file that the export replaces gets the mode of that
+// file once its rows are written, so that a file that its owner may not
+// write is replaced too, and keeps its mode.
 func writeRows(ctx context.Context, db Database, j *job) (err error) {
 	f, err := os.OpenFile(filepath.Clean(j.tmp), os.O_WRONLY|os.O_TRUNC, 0)
 	if err != nil {
@@ -135,6 +132,11 @@ func writeRows(ctx context.Context, db Database, j *job) (err error) {
 	}
 	if err := f.Sync(); err != nil {
 		return fmt.Errorf("write %s: %w", j.path, err)
+	}
+	if j.replace {
+		if err := f.Chmod(j.mode); err != nil {
+			return fmt.Errorf("write %s: %w", j.path, err)
+		}
 	}
 	return nil
 }
