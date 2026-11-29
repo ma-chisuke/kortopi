@@ -337,20 +337,10 @@ func quoteLiteral(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-// stubbornCheck is a function that a cancel request does not stop: it
-// catches the error of the cancel, and sleeps again.
-const stubbornCheck = `
-CREATE FUNCTION t.stubborn() RETURNS void LANGUAGE plpgsql AS $$
-BEGIN
-	LOOP
-		BEGIN
-			PERFORM pg_sleep(60);
-			RETURN;
-		EXCEPTION WHEN query_canceled THEN
-			NULL;
-		END;
-	END LOOP;
-END $$;
+// stubbornCheck is a function that the cancel requests of kortopi do not
+// stop (stubbornBody).
+var stubbornCheck = `
+CREATE FUNCTION t.stubborn() RETURNS void LANGUAGE plpgsql AS $$` + stubbornBody("") + ` $$;
 `
 
 // An interrupt that comes while the second session of the check reads the
@@ -360,8 +350,8 @@ END $$;
 // session closes after its read has ended, and, as the server did not end
 // it, is named in a line of its own, as the read-only session of the check,
 // with its process ID (ADR-0043, ADR-0048). The wait of the second session is
-// a minute long, so that a slow machine sees the order, and the second
-// interrupt ends it.
+// an hour long, as the function sleeps, so that a machine however slow sees
+// the order: the second interrupt ends it.
 func TestInterruptDuringTheCheck(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -371,7 +361,7 @@ func TestInterruptDuringTheCheck(t *testing.T) {
 			defer interrupt()
 			giveUp := make(chan struct{})
 			s, err := ConnectConfig(ctx, db.Config, Options{
-				Dir: writeFiles(t, map[string]string{"m/plan.csv": "id,code\n1,basic\n"}), Apply: true, cancelWait: time.Minute, GiveUp: giveUp,
+				Dir: writeFiles(t, map[string]string{"m/plan.csv": "id,code\n1,basic\n"}), Apply: true, cancelWait: time.Hour, GiveUp: giveUp,
 			})
 			if err != nil {
 				t.Fatal(err)
