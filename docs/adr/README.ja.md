@@ -62,5 +62,6 @@
 | [ADR-0054](ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md) | 宣言したパーティションを、そのツリーの外部キーで順序づける | accepted | 2026-11-28 |
 | [ADR-0055](ADR-0055-tell-the-cause-of-an-error-from-what-kortopi-can-read-after-it.ja.md) | エラーの原因を、そのあとで kortopi が読めるものから伝える | accepted | 2026-11-28 |
 | [ADR-0056](ADR-0056-give-the-operator-of-a-run-the-causes-that-kortopi-can-see.ja.md) | 実行の運用者に、kortopi に見える原因を伝える | accepted | 2026-11-28 |
+| [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-and-every-day.ja.md) | CI のキャッシュは、`main` の実行ごとと毎日の実行で新しく保存し、ほかでは復元だけする | accepted | 2026-11-29 |
 
-<!-- i18n-source: README.md sha256:70da538d115160e36f80538a0b5d0f015d7edff9fdcb1429f7383a015b1229cf -->
+<!-- i18n-source: README.md sha256:3a470b27a637d25892e6e710fcebecf46a88dad36ab616535e43747eb4e39f00 -->
