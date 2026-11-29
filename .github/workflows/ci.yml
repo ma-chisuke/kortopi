@@ -3,10 +3,14 @@
 # The ruleset of main requires the job `check` alone; it waits for every other
 # job, so adding a job never changes the ruleset.
 #
-# The caches (ADR-0061): every job restores the newest cache that a run on main
-# saved. Only a run on main saves one, under a key of its own, so the newest
-# cache comes from the last run on main that was not cancelled. A pull request
-# saves none.
+# The caches (ADR-0061): a key holds the hash of the lockfiles, then the run,
+# its attempt, and its event, so the key of a run exists only once the run
+# saves it, and a restore takes the newest cache of the same lockfiles, else
+# the newest of any. A run of main saves a cache every time. A pull request
+# saves one only when it found no cache that main saved with its lockfiles,
+# that is when it changes them. Keep the lists of paths as they are: they are
+# part of the version of a cache, and a cache saved with other paths is not
+# found.
 name: CI
 
 on:
@@ -53,9 +57,8 @@ jobs:
         uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
           version: ${{ env.MISE_VERSION }}
-      # The cache that the job `full` saved last on main. The key of a run
-      # exists only once the run saves it, so the restore takes the newest cache
-      # of the same lockfiles, or else the newest of any. This job saves none.
+      # The cache that the job `full` saved last, in the scope of this run or
+      # of main. This job saves none.
       - name: Restore the dependency and build caches
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -65,10 +68,10 @@ jobs:
             ~/.cache/go-build
             ~/.cache/golangci-lint
             ~/go/pkg/mod
-          key: deps-v2-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: deps-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.event_name }}
           restore-keys: |
-            deps-v2-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-
-            deps-v2-${{ runner.os }}-
+            deps-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-
+            deps-${{ runner.os }}-
       - name: make setup
         run: make setup
       - name: make check
@@ -122,11 +125,12 @@ jobs:
             ~/.cache/go-build
             ~/.cache/golangci-lint
             ~/go/pkg/mod
-          key: deps-v2-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: deps-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.event_name }}
           restore-keys: |
-            deps-v2-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-
-            deps-v2-${{ runner.os }}-
+            deps-${{ runner.os }}-${{ hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum') }}-
+            deps-${{ runner.os }}-
       - name: make setup
+        id: setup
         run: make setup
       - name: make check-all
         run: make check-all
@@ -136,13 +140,19 @@ jobs:
           # lychee follows links to GitHub, and anonymous requests from a
           # shared runner are rate-limited.
           GITHUB_TOKEN: ${{ github.token }}
-      # On main, a new cache for each run, under the key of the run. On main
-      # this job runs every check on every file, so its cache holds what the
-      # job `fast` needs as well. A check that failed leaves the caches as
-      # good as one that passed, and a check that fails for days must not let
-      # them go stale, so only a cancelled job saves none.
+      # A new cache under the key of the run. On main this job runs every
+      # check on every file, so its cache holds what the job `fast` needs as
+      # well. On main it saves every time. Elsewhere it saves when the restore
+      # found no cache that main saved with these lockfiles: none of them, or
+      # one that a pull request saved (its event ends the key), which would go
+      # stale if this pull request kept it. It saves when a check failed,
+      # which leaves the caches as good as a pass, but not after a failed
+      # `make setup`, which could carry a bad cache forward.
       - name: Save the dependency and build caches
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        if: >-
+          ${{ !cancelled() && steps.setup.outcome == 'success' && (github.ref == 'refs/heads/main'
+          || !startsWith(steps.restore.outputs.cache-matched-key, format('deps-{0}-{1}-', runner.os, hashFiles('mise.lock', 'pnpm-lock.yaml', 'uv.lock', '**/go.sum')))
+          || endsWith(steps.restore.outputs.cache-matched-key, '-pull_request')) }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -173,7 +183,8 @@ jobs:
         with:
           version: ${{ env.MISE_VERSION }}
           install_args: go aqua:k1LoW/octocov
-      # The cache that this job saved last on main, as in the job `fast`.
+      # The cache that this job saved last, in the scope of this run or of
+      # main, as in the job `fast`.
       - name: Restore the Go caches
         id: restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -181,20 +192,25 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: go-v2-${{ runner.os }}-${{ hashFiles('mise.lock', '**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: go-${{ runner.os }}-${{ hashFiles('mise.lock', '**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.event_name }}
           restore-keys: |
-            go-v2-${{ runner.os }}-${{ hashFiles('mise.lock', '**/go.sum') }}-
-            go-v2-${{ runner.os }}-
+            go-${{ runner.os }}-${{ hashFiles('mise.lock', '**/go.sum') }}-
+            go-${{ runner.os }}-
       # The tests run without the token; only octocov gets it.
       - name: make coverage
+        id: coverage
         run: make coverage
       - name: make coverage-report
         run: make coverage-report
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      # On main, a new cache for each run, as in the job `full`.
+      # As in the job `full`. This job has no `make setup`: `make coverage`
+      # downloads the modules and compiles, so it saves only when that passed.
       - name: Save the Go caches
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        if: >-
+          ${{ !cancelled() && steps.coverage.outcome == 'success' && (github.ref == 'refs/heads/main'
+          || !startsWith(steps.restore.outputs.cache-matched-key, format('go-{0}-{1}-', runner.os, hashFiles('mise.lock', '**/go.sum')))
+          || endsWith(steps.restore.outputs.cache-matched-key, '-pull_request')) }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
