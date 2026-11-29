@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -71,13 +72,27 @@ type parseSetting struct {
 	name string
 	// pinned is the value that kortopi pins, as messages write it.
 	pinned string
+	// rule, when it is not empty, says what the value must be, in place of
+	// "must stay" and pinned.
+	rule string
+	// sessionValue is true for a setting that a statement may give the value
+	// of the session, with DEFAULT or FROM CURRENT. Such a statement names no
+	// value of its own, and kortopi reads the file in place of the value of
+	// the session whether or not the file holds the statement.
+	sessionValue bool
 	// accepts reports whether the values of a statement mean the pinned value.
-	accepts func(values []*pg.Node) bool
+	// call is true for the values of pg_catalog.set_config, which writes the
+	// value in one string, and false for those of SET.
+	accepts func(values []*pg.Node, call bool) bool
 	// todo says what the user can do instead.
 	todo string
 }
 
-// parseSettings are the settings that a skipped statement must not change.
+// parseSettings are the settings that a skipped statement must not change,
+// because each changes what a value of the file means: those that kortopi
+// pins for reading the values (ADR-0023, ADR-0037), but extra_float_digits
+// and bytea_output, which change how a value prints, not how it reads, and
+// row_security, which changes which rows a query sees (ADR-0058).
 var parseSettings = []parseSetting{
 	{
 		name: "standard_conforming_strings", pinned: "on", accepts: parseOne(parseIsOn),
@@ -99,6 +114,28 @@ var parseSettings = []parseSetting{
 		name: "IntervalStyle", pinned: "postgres", accepts: parseOne(parseIsPostgresIntervals),
 		todo: "write intervals in the form of the postgres style, such as '1 day 02:00:00', and remove the statement",
 	},
+	{
+		name: "array_nulls", pinned: "on", accepts: parseOne(parseIsOn),
+		todo: `write an element that is the text NULL in double quotes, as in '{a,"NULL"}', and remove the statement`,
+	},
+	{
+		name: "timezone_abbreviations", pinned: "Default", accepts: parseOne(parseIsDefaultAbbreviations),
+		todo: "write the offset in each value instead of an abbreviation of a time zone, as in '2026-01-01 00:00:00+10', and remove the statement",
+	},
+	{
+		name: "lc_monetary", pinned: "C", accepts: parseOne(parseIsCLocale),
+		todo: "write money in the form of the C locale, such as '1234.56', and remove the statement",
+	},
+	{
+		name: "xmloption", pinned: "content", accepts: parseOne(parseIsContent),
+		todo: "remove the statement: kortopi reads every xml value as content, which accepts a whole document as well as a fragment",
+	},
+	{
+		name: "search_path", rule: "must name no schema before pg_catalog", accepts: parseNoSchemaBeforeCatalog, sessionValue: true,
+		todo: "remove the statement: kortopi reads the names of a SQL file with the search path set to pg_catalog, " +
+			"where PostgreSQL would look for a type or an operator of the file in a schema before pg_catalog first, " +
+			"so write a cast to a type of another schema with its schema",
+	},
 }
 
 // checkSetting returns an error when a skipped statement sets one of
@@ -109,6 +146,7 @@ func (r *parseReader) checkSetting(raw *pg.RawStmt, limit int) error {
 		name   string
 		values []*pg.Node
 		how    string // how the statement sets the setting when not to values
+		inCall bool   // the statement calls pg_catalog.set_config
 	)
 	switch s := raw.GetStmt().GetNode().(type) {
 	case *pg.Node_VariableSetStmt:
@@ -139,13 +177,13 @@ func (r *parseReader) checkSetting(raw *pg.RawStmt, limit int) error {
 				"the name of the setting in %s(...) is not a string constant: write the name as a constant, so that kortopi can tell that the statement does not change what the values mean",
 				parseSetConfig)
 		}
-		values = args[1:2]
+		values, inCall = args[1:2], true
 	default:
 		return nil
 	}
 
 	for _, setting := range parseSettings {
-		if !strings.EqualFold(name, setting.name) || how == "" && setting.accepts(values) {
+		if !strings.EqualFold(name, setting.name) || how == "" && setting.accepts(values, inCall) || how != "" && setting.sessionValue {
 			continue
 		}
 		st, err := r.statement(raw, limit)
@@ -159,8 +197,11 @@ func (r *parseReader) checkSetting(raw *pg.RawStmt, limit int) error {
 			}
 			how = "to " + strings.Join(texts, ", ")
 		}
-		return r.errorf(st.start, "%s must stay %s, but this statement sets it %s: %s",
-			setting.name, setting.pinned, how, setting.todo)
+		rule := setting.rule
+		if rule == "" {
+			rule = "must stay " + setting.pinned
+		}
+		return r.errorf(st.start, "%s %s, but this statement sets it %s: %s", setting.name, rule, how, setting.todo)
 	}
 	return nil
 }
@@ -184,8 +225,8 @@ func (r *parseReader) settingText(st *parseStmt, value *pg.Node) string {
 
 // parseOne turns a check of one value into a check of the values of a
 // statement, which must hold exactly that one value.
-func parseOne(accepts func(*pg.Node) bool) func([]*pg.Node) bool {
-	return func(values []*pg.Node) bool {
+func parseOne(accepts func(*pg.Node) bool) func([]*pg.Node, bool) bool {
+	return func(values []*pg.Node, _ bool) bool {
 		return len(values) == 1 && accepts(values[0])
 	}
 }
@@ -268,8 +309,8 @@ func parseIsZero(s string) bool {
 
 // parseIsISODates reports whether the values of DateStyle mean ISO, MDY:
 // ISO alone or with MDY, in any order and case. PostgreSQL joins the values
-// with commas and reads the parts.
-func parseIsISODates(values []*pg.Node) bool {
+// with commas and reads the parts, of SET and of set_config alike.
+func parseIsISODates(values []*pg.Node, _ bool) bool {
 	iso := false
 	for _, v := range values {
 		s, ok := parseStringConst(v)
@@ -294,6 +335,120 @@ func parseIsISODates(values []*pg.Node) bool {
 func parseIsPostgresIntervals(value *pg.Node) bool {
 	s, ok := parseStringConst(value)
 	return ok && strings.EqualFold(s, "postgres")
+}
+
+// parseIsDefaultAbbreviations reports whether a value of
+// timezone_abbreviations names the set Default. PostgreSQL finds the file of
+// a set by its name as written, so default in lower case names no set.
+func parseIsDefaultAbbreviations(value *pg.Node) bool {
+	s, ok := parseStringConst(value)
+	return ok && s == "Default"
+}
+
+// parseIsCLocale reports whether a value of lc_monetary names the locale C,
+// or POSIX, its other name. The names of locales are exact: the parser folds
+// an unquoted C to c, which names no locale.
+func parseIsCLocale(value *pg.Node) bool {
+	s, ok := parseStringConst(value)
+	return ok && (s == "C" || s == "POSIX")
+}
+
+// parseIsContent reports whether a value of xmloption is content, in any
+// case, as SET xmloption and SET XML OPTION write it.
+func parseIsContent(value *pg.Node) bool {
+	s, ok := parseStringConst(value)
+	return ok && strings.EqualFold(s, "content")
+}
+
+// parseNoSchemaBeforeCatalog reports whether the values of search_path name
+// no schema before pg_catalog. PostgreSQL looks for a type, a function, and
+// an operator in pg_catalog before the schemas of the path, unless the path
+// names pg_catalog after another schema. A path that names none before it
+// therefore finds a name of the file where kortopi finds it, with the search
+// path set to pg_catalog, or finds a type of another schema where kortopi
+// finds none and fails. SET writes each schema as a value of its own, as SET
+// SCHEMA does, and set_config writes them in one string, separated by commas.
+func parseNoSchemaBeforeCatalog(values []*pg.Node, call bool) bool {
+	var names []string
+	for _, v := range values {
+		s, ok := parseStringConst(v)
+		if !ok {
+			return false
+		}
+		if !call {
+			names = append(names, s)
+			continue
+		}
+		split, ok := parseSplitNames(s)
+		if !ok {
+			return false
+		}
+		names = append(names, split...)
+	}
+	return slices.Index(names, "pg_catalog") <= 0
+}
+
+// parseSplitNames splits a list of names separated by commas, as PostgreSQL
+// splits the value of search_path that set_config gives: white space around
+// a name is ignored, a name in double quotes is exact, with "" for a double
+// quote, and any other name is folded to lower case. It reports false for a
+// list that PostgreSQL refuses, such as one with an empty name.
+func parseSplitNames(s string) ([]string, bool) {
+	space := func(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' }
+	i := 0
+	skip := func() {
+		for i < len(s) && space(s[i]) {
+			i++
+		}
+	}
+	skip()
+	if i == len(s) {
+		return nil, true
+	}
+	var names []string
+	for {
+		var name strings.Builder
+		if s[i] == '"' {
+			for i++; ; i++ {
+				if i == len(s) {
+					return nil, false
+				}
+				if s[i] == '"' {
+					if i+1 < len(s) && s[i+1] == '"' {
+						i++
+					} else {
+						i++
+						break
+					}
+				}
+				name.WriteByte(s[i])
+			}
+		} else {
+			for ; i < len(s) && s[i] != ',' && !space(s[i]); i++ {
+				c := s[i]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				name.WriteByte(c)
+			}
+		}
+		if name.Len() == 0 {
+			return nil, false
+		}
+		names = append(names, name.String())
+		skip()
+		if i == len(s) {
+			return names, true
+		}
+		if s[i] != ',' {
+			return nil, false
+		}
+		i++
+		skip()
+		if i == len(s) {
+			return nil, false
+		}
+	}
 }
 
 // parseNames joins the parts of a qualified name with dots.
