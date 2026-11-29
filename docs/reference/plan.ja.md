@@ -144,6 +144,13 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 | `PGAPPNAME` | セッションの `application_name`。`pg_stat_activity` に表示される。既定は `kortopi` である。 |
 | `PGOPTIONS` | セッションの設定。`-c statement_timeout=5min` のように `-c name=value` の形で書く。後で述べるとおり、トランザクションモードのコネクションプーラーの後ろでは届かない。 |
 
+パスワードファイルは、libpq と同じく、サーバーごとに `host:port:database:user:password` の行を持つ（[パスワードファイル](https://www.postgresql.org/docs/current/libpq-pgpass.html)）。kortopi は、libpq と同じようにそれを読む。
+
+- 各ホストは、接続のホスト・ポート・データベース・ユーザーに合う最初の行のパスワードを得る。`*` は何にでも合う。コロンかバックスラッシュの前のバックスラッシュは、その文字をフィールドの一部にする。`#` で始まる行はコメントである。
+- ホストがないときと、`/var/run/postgresql`・`/private/tmp`・`/tmp` の Unix ソケットは、ホスト `localhost` に合う。これらは、ホストがないときに kortopi がサーバーのソケットを探すディレクトリである。ほかのディレクトリのソケットは、そのディレクトリに合う。
+- `PGPASSWORD` かサービスにあるパスワードがファイルに優先し、そのときファイルは読まない。
+- libpq と違い、kortopi は、グループやほかの利用者が読めるパスワードファイルも読む。
+
 `PGOPTIONS` の設定は、kortopi が固定する設定を変えない（[値の比べ方](comparison.ja.md#セッションの設定)）。
 kortopi は、セッションが始まったあとで、自分のトランザクションの中でそれらを固定する。そのため、`-c TimeZone=Asia/Tokyo` や `-c search_path=app` は計画の何も変えない。
 apply も固定した設定で読み、比べる。ただし書き込みは、`PGOPTIONS` の設定も含めたセッションの設定で行う（[kortopi apply](apply.ja.md#書き込みの設定)）。
@@ -158,7 +165,8 @@ kortopi apply --dir data
 
 - 何も応答しないホストは、`PGCONNECT_TIMEOUT` が試みを終えるまで、それがなければオペレーティングシステムが許すだけ、後のホストを待たせる。
 - 種類の違うサーバーへの試みは失敗する。どれも見つからなかった実行のエラーは、ホストごとに理由を挙げる。`ValidateConnect failed: server is not in hot standby mode` などである。
-- パスワードファイルからは一覧の最初のホストのパスワードを取り、それをすべてのホストに使う。libpq はホストごとの行を使うが、kortopi は後のホストの行を使わない。最初のホストの行を書くか、`PGPASSWORD` でパスワードを与える。
+- 一覧の各ホストは、そのポートとともに、libpq と同じくパスワードファイルの自分の行のパスワードを得る。サービスのホストとポートも同じである。`PGPASSWORD` かサービスにあるパスワードは、すべてのホストに渡る。
+- パスワードを得なかったホストの認証をサーバーが拒んだときは、その試みの行が、パスワードが与えられなかったと告げる。誤ったパスワードを得たホストの行は、そう終わらない。
 
 トランザクションモードのコネクションプーラーの後ろでは、`PGOPTIONS` のような接続の起動パラメータはサーバーに届かない。プーラーはそれを拒んで実行が接続できなくなるか、何も言わずに捨てる。
 セッションの設定も、全般にそこでは保たれない。トランザクションごとに、別のサーバーとの接続で動くことがあるからである。
@@ -935,4 +943,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:640455050843c18205e882fbeb44bf70975eabb8804a1b0c3240204755ed6e7d -->
+<!-- i18n-source: plan.md sha256:ce97224b0c92e7ae2e5d1b829c0bd1a1f60bfa1e6942d33ff72cf335a5e68740 -->

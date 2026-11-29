@@ -144,6 +144,13 @@ Besides the host, the port, the user, the database, and the password, kortopi ta
 | `PGAPPNAME` | The `application_name` of the session, which `pg_stat_activity` shows: `kortopi` by default. |
 | `PGOPTIONS` | Settings of the session, written as `-c name=value`, such as `-c statement_timeout=5min`. Not behind a connection pooler in transaction mode, as below. |
 
+The password file holds a line `host:port:database:user:password` for each server, as for libpq ([The password file](https://www.postgresql.org/docs/current/libpq-pgpass.html)), and kortopi reads it as libpq does:
+
+- Each host gets the password of the first line that matches the host, the port, the database, and the user of the connection. `*` matches anything, a backslash before a colon or a backslash makes it part of the field, and a line that starts with `#` is a comment.
+- No host, and a Unix socket in `/var/run/postgresql`, `/private/tmp`, or `/tmp`, the directories where kortopi looks for the socket of a server when no host is given, match the host `localhost`. A socket in another directory matches that directory.
+- A password in `PGPASSWORD`, or in the service, wins over the file, which is then not read.
+- Unlike libpq, kortopi also reads a password file that the group or others may read.
+
 A setting in `PGOPTIONS` does not change a setting that kortopi pins ([How values are compared](comparison.md#the-settings-of-the-session)).
 kortopi pins them inside its transaction, after the session has started, so `-c TimeZone=Asia/Tokyo` or `-c search_path=app` changes nothing in a plan.
 An apply reads and compares in the pinned settings too, but writes with the settings of the session, those of `PGOPTIONS` included ([kortopi apply](apply.md#the-settings-of-the-writes)).
@@ -158,7 +165,8 @@ kortopi apply --dir data
 
 - A host that answers nothing holds up the hosts after it until `PGCONNECT_TIMEOUT` ends the attempt, or, without it, as long as the operating system lets the attempt wait.
 - A server of another kind fails its attempt, and the error of a run that finds none names the reason for each host, such as `ValidateConnect failed: server is not in hot standby mode`.
-- The password file gives the password of the first host of the list, which goes to every host: unlike libpq, which takes the line of each host, kortopi uses no line of a later host. Write the line of the first host, or give the password in `PGPASSWORD`.
+- Each host of the list, with its port, gets the password of its own line of the password file, as in libpq, also the hosts and the ports of a service. A password in `PGPASSWORD`, or in the service, goes to every host.
+- When the server refuses the authentication of a host that got no password, the line of that attempt says that no password was given; a host that got a wrong one gets no such ending.
 
 Behind a connection pooler in transaction mode, the start-up parameters of a connection, such as `PGOPTIONS`, do not reach the server: the pooler refuses them, and the run cannot connect, or drops them without a word.
 The settings of a session in general do not hold there, because each transaction may run on another server connection.
