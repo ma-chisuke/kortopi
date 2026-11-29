@@ -1012,6 +1012,27 @@ EOF
   fi
 }
 
+# A run of `make check` in which every check passed fails when it takes longer
+# than its budget, and its message names a slow check and the machine as the
+# causes (ADR-0004, ADR-0061). Without a budget, the same run passes.
+case_check__budget() {
+  TARGET=check
+  put make/selftest-budget.mk << 'EOF'
+.PHONY: budget-slow
+budget-slow: ; @$(TASK) $@ 'sleep 2'
+EOF
+  LAST='make check with a budget of 1 second'
+  (cd "$COPY" && "$make_cmd" --no-print-directory check CHECK_TARGETS=budget-slow CHECK_BUDGET=1) > "$OUT" 2>&1 \
+    && report "expected $LAST to fail, but it passed"
+  prints 'check: 1 passed, 0 failed'
+  prints 'check: over the time budget. Move the slow check to check-all (ADR-0004).'
+  prints 'check: every check passed, so the machine can be the cause instead: a busy one, or a cold build cache.'
+  LAST='make check without a budget'
+  (cd "$COPY" && "$make_cmd" --no-print-directory check CHECK_TARGETS=budget-slow CHECK_BUDGET=0) > "$OUT" 2>&1 \
+    || report "expected $LAST to pass, but it failed"
+  omits 'over the time budget'
+}
+
 # The license rule of scan-deps (make check-all): a dependency that ships
 # under a forbidden license fails, and one under a weak copyleft license
 # passes. Trivy reads the license of an npm package from node_modules.

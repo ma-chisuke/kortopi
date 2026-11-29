@@ -293,3 +293,9 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | conflict (of the replay with a read on a standby) | 競合 |
 | copy (of a constraint, that PostgreSQL makes for a partition) | 写し |
 | operator (who runs kortopi in a deployment and reads its errors) | 運用者 |
+| job, step (of a workflow), scheduled run (of a workflow) | ジョブ、ステップ、定期の実行 |
+| cache (of GitHub Actions), restore, save (a cache) | キャッシュ、復元する、保存する |
+| key, restore key, scope (of a cache), evict (a cache) | キー、復元キー、スコープ、追い出す |
+| build cache (of Go), entry (of the build cache), trim (the build cache) | ビルドのキャッシュ、エントリ、刈り込む |
+| advisory (of a known vulnerability) | 勧告 |
+| cold (a cache without the entries that a run needs), start cold | 冷えた、冷えた状態から始まる |
