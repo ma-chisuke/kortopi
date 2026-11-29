@@ -36,6 +36,13 @@ func deferrable(k ForeignKey) ForeignKey {
 	return k
 }
 
+// on returns k as a key that table on defines for the rows of k.Table, a
+// partition of it or a partitioned table above it.
+func on(k ForeignKey, table string) ForeignKey {
+	k.On = tn(table)
+	return k
+}
+
 // notEnforced returns k as a key that the database does not enforce.
 func notEnforced(k ForeignKey) ForeignKey {
 	k.NotEnforced = true
@@ -157,7 +164,7 @@ func TestOrder(t *testing.T) {
 			tables:  []string{"a.a", "a.b", "a.c"},
 			keys:    []ForeignKey{fk("a_b", "a.a", "a.b"), fk("b_a", "a.b", "a.a"), fk("c_a", "a.c", "a.a")},
 			writes:  []string{"a.c", "a.a", "a.b"},
-			wantErr: `tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE`,
+			wantErr: `tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE`,
 		},
 		{
 			name:   "cycle of two without a deferrable key, in which one table writes",
@@ -179,7 +186,7 @@ func TestOrder(t *testing.T) {
 			tables:  []string{"s.one", "s.two", "s.three"},
 			keys:    []ForeignKey{fk("one_two", "s.one", "s.two"), fk("two_three", "s.two", "s.three"), fk("three_one", "s.three", "s.one")},
 			writes:  []string{"s.two", "s.one"},
-			wantErr: `tables s.one, s.three, and s.two reference each other through foreign keys that are not deferrable, "one_two" of s.one, "three_one" of s.three, and "two_three" of s.two, and tables s.one and s.two have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE`,
+			wantErr: `tables s.one, s.three, and s.two reference each other through foreign keys that are not deferrable, "one_two" of s.one, "three_one" of s.three, and "two_three" of s.two, and tables s.one and s.two have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE`,
 		},
 		{
 			name:   "cycle of three without a deferrable key, in which one table writes",
@@ -280,7 +287,7 @@ func TestOrder(t *testing.T) {
 			keys:   []ForeignKey{fk("a_b", "a.a", "a.b"), fk("b_a", "a.b", "a.a"), notEnforced(fk("b_a_old", "a.b", "a.a"))},
 			writes: []string{"a.a", "a.b"},
 			wantErr: `tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_b" of a.a and "b_a" of a.b, and tables a.a and a.b have rows to write, ` +
-				`so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE`,
+				`so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE`,
 		},
 		{
 			name:   "two cycles without a deferrable key",
@@ -290,7 +297,7 @@ func TestOrder(t *testing.T) {
 				fk("a_to_b", "b.a", "b.b"), fk("b_to_a", "b.b", "b.a"),
 			},
 			writes: []string{"a.a", "a.b", "b.a", "b.b"},
-			wantErr: `tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_to_b" of a.a and "b_to_a" of a.b, and tables a.a and a.b have rows to write, so no order of these tables can write their changes: declare one of these foreign keys DEFERRABLE` + "\n" +
+			wantErr: `tables a.a and a.b reference each other through foreign keys that are not deferrable, "a_to_b" of a.a and "b_to_a" of a.b, and tables a.a and a.b have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE` + "\n" +
 				`tables b.a and b.b reference each other`,
 		},
 	}
@@ -333,6 +340,88 @@ func checkOrder(t *testing.T, sorted []declaration.TableName, keys []ForeignKey,
 			t.Errorf("order %v puts %v before %v, which it references through %s", sorted, k.Table, k.References, k.Name)
 		}
 	}
+}
+
+// A key that a declared partition holds through the table that defines it
+// orders the partition as any key does, and one constraint that links
+// several pairs of tables, as the key of a partitioned table that
+// references itself links each pair of its declared partitions, is deferred
+// once (ADR-0054). The error of a cycle names such a key by the table that
+// defines it, for the rows of the declared table.
+func TestOrderOfKeysOfPartitions(t *testing.T) {
+	t.Parallel()
+
+	inherited := on(fk("rates_region_id_fkey", "app.rates_low", "app.regions"), "app.rates")
+	if got, want := sortedNames(t, []string{"app.rates_low", "app.regions"}, []ForeignKey{inherited}), tns("app.regions", "app.rates_low"); !slices.Equal(got, want) {
+		t.Errorf("order of a partition that holds the key of its partitioned table = %v, want %v", got, want)
+	}
+
+	self := []ForeignKey{
+		deferrable(on(fk("nodes_parent_id_fkey", "app.nodes_1", "app.nodes_1"), "app.nodes")),
+		deferrable(on(fk("nodes_parent_id_fkey", "app.nodes_1", "app.nodes_2"), "app.nodes")),
+		deferrable(on(fk("nodes_parent_id_fkey", "app.nodes_2", "app.nodes_1"), "app.nodes")),
+		deferrable(on(fk("nodes_parent_id_fkey", "app.nodes_2", "app.nodes_2"), "app.nodes")),
+	}
+	o := Arrange(tns("app.nodes_1", "app.nodes_2"), self, writing("app.nodes_1", "app.nodes_2"))
+	if want := []ForeignKey{self[1]}; !reflect.DeepEqual(o.Deferred, want) || len(o.Cycles) > 0 {
+		t.Errorf("Arrange of the partitions of a table that references itself: deferred %+v, cycles %+v, want %+v and none", o.Deferred, o.Cycles, want)
+	}
+
+	notDeferrable := make([]ForeignKey, len(self))
+	for i, k := range self {
+		k.Deferrable = false
+		notDeferrable[i] = k
+	}
+	_, _, err := order(tns("app.nodes_1", "app.nodes_2"), notDeferrable, writing("app.nodes_1", "app.nodes_2"))
+	want := "tables app.nodes_1 and app.nodes_2 reference each other through a foreign key that is not deferrable, " +
+		`"nodes_parent_id_fkey" of app.nodes (for the rows of app.nodes_1 and app.nodes_2), ` +
+		"and tables app.nodes_1 and app.nodes_2 have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare this foreign key DEFERRABLE"
+	if err == nil || err.Error() != want {
+		t.Errorf("order() error =\n%v\nwant\n%s", err, want)
+	}
+
+	// A constraint that a table defines for its references to two declared
+	// partitions of another table is named once, as is the constraint of the
+	// other way.
+	toParts := []ForeignKey{
+		fk("t_q_fkey", "app.t", "app.q_1"), fk("t_q_fkey", "app.t", "app.q_2"),
+		on(fk("q_t_fkey", "app.q_1", "app.t"), "app.q"), on(fk("q_t_fkey", "app.q_2", "app.t"), "app.q"),
+	}
+	_, _, err = order(tns("app.t", "app.q_1", "app.q_2"), toParts, writing("app.t", "app.q_1", "app.q_2"))
+	want = "tables app.q_1, app.q_2, and app.t reference each other through foreign keys that are not deferrable, " +
+		`"q_t_fkey" of app.q (for the rows of app.q_1 and app.q_2) and "t_q_fkey" of app.t, ` +
+		"and tables app.q_1, app.q_2, and app.t have rows to write, so their rows can need each other in turn, which no order of these tables can serve: declare one of these foreign keys DEFERRABLE"
+	if err == nil || err.Error() != want {
+		t.Errorf("order() error =\n%v\nwant\n%s", err, want)
+	}
+
+	// Two constraints of one name, between the same tables, that two tables
+	// define come in the order of the tables that define them, whatever the
+	// order of the keys.
+	inherited, own, back := deferrable(on(fk("k", "app.p_1", "app.r"), "app.p")), deferrable(fk("k", "app.p_1", "app.r")), deferrable(fk("back", "app.r", "app.p_1"))
+	for _, keys := range [][]ForeignKey{{inherited, own, back}, {own, inherited, back}} {
+		o := Arrange(tns("app.p_1", "app.r"), keys, writing("app.p_1", "app.r"))
+		if want := []ForeignKey{inherited, own, back}; !reflect.DeepEqual(o.Deferred, want) {
+			t.Errorf("Arrange(%+v) defers %+v, want %+v", keys, o.Deferred, want)
+		}
+	}
+
+	// A key that the declared table defines itself names no other table,
+	// also when On names the table itself.
+	if got := on(fk("a_b", "a.a", "a.b"), "a.a").RowsOf(); got != "" {
+		t.Errorf("RowsOf() of a key that its table defines = %q, want nothing", got)
+	}
+}
+
+// sortedNames returns the order of the writes of tables with keys, which all
+// have rows to write.
+func sortedNames(t *testing.T, tables []string, keys []ForeignKey) []declaration.TableName {
+	t.Helper()
+	got, _, err := order(tns(tables...), keys, writing(tables...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
 
 // TestOrderIsDeterministic reorders the tables and the keys and expects the

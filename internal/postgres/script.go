@@ -86,11 +86,7 @@ func (s *Session) statements(ctx context.Context, step script.Step) ([]string, e
 		if err := s.checkConstraintNames(ctx, step.Keys); err != nil {
 			return nil, err
 		}
-		names := make([]string, len(step.Keys))
-		for i, k := range step.Keys {
-			names[i] = quoteIdent(k.Table.Schema) + "." + quoteIdent(k.Name)
-		}
-		return []string{"SET CONSTRAINTS " + strings.Join(names, ", ") + " DEFERRED;"}, nil
+		return []string{"SET CONSTRAINTS " + strings.Join(constraintNames(step.Keys), ", ") + " DEFERRED;"}, nil
 	case script.Insert:
 		meta, err := s.scriptTable(ctx, step.Table.Name)
 		if err != nil {

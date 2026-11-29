@@ -328,7 +328,7 @@ allow_unplanned_changes = ["shop.category_labels", "shop.totals"]
 mode = "sync"
 ```
 
-An apply that deletes stops before its commit when a table lost or changed rows that its plan did not count ([kortopi apply](apply.md#the-guards-on-deletions)), so a table whose trigger keeps other tables in step, as one that deletes the labels of a category and counts the categories, could never delete a row.
+An apply that deletes stops before its commit when a table lost or changed rows that its plan did not count, or when a table that its deletions reach gained rows ([kortopi apply](apply.md#the-guards-on-deletions)), so a table whose trigger keeps other tables in step, as one that deletes the labels of a category and counts the categories, could never delete a row.
 For a table of the setting, the apply does not stop on what the database counts beyond the plan, counts the deletions there against `--max-delete`, and says after its commit what the database counted ([Tables that may change beyond the plan](apply.md#tables-that-may-change-beyond-the-plan)).
 Every other table stops the apply as before.
 

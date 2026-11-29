@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
@@ -25,34 +27,70 @@ type written struct {
 	inserted int64
 }
 
-// writtenRows returns the rows that the transaction deleted, updated, and
-// inserted so far in each table that is not temporary. With byTop, it adds
-// them up by the partitioned table at the top of each relation: PostgreSQL
-// counts the rows of a partitioned table in its partitions. Without it, it
-// returns them by relation, so a partition has its own counts.
-func (s *Session) writtenRows(ctx context.Context, byTop bool) (map[uint32]written, error) {
-	group := "t.relid"
-	if byTop {
-		group = "COALESCE(pg_catalog.pg_partition_root(t.relid)::pg_catalog.oid, t.relid)"
+// since returns what the transaction wrote after the counts before: the
+// check after the deletions counts from the first deletion, and the check of
+// the tables whose rows to delete an apply leaves in place from the first
+// write (ADR-0042).
+func (w written) since(before written) written {
+	return written{deleted: w.deleted - before.deleted, updated: w.updated - before.updated, inserted: w.inserted - before.inserted}
+}
+
+// relationCount is what the transaction wrote in one relation, with top,
+// the partitioned table at the top of the tree of the relation, or the
+// relation itself, and its name, topName, its own name, and whether it is a
+// materialized view.
+type relationCount struct {
+	written
+	top           uint32
+	topName, name declaration.TableName
+	view          bool
+}
+
+// relationCounts holds the counts of relations by their OIDs.
+type relationCounts map[uint32]relationCount
+
+// byTop adds the counts up by the partitioned table at the top of each
+// relation: PostgreSQL counts the rows of a partitioned table in its
+// partitions.
+func (c relationCounts) byTop() map[uint32]written {
+	out := make(map[uint32]written, len(c))
+	for _, r := range c {
+		w := out[r.top]
+		w.deleted += r.deleted
+		w.updated += r.updated
+		w.inserted += r.inserted
+		out[r.top] = w
 	}
-	rows, err := s.tx.Query(ctx, `SELECT `+group+`,
-			pg_catalog.sum(t.n_tup_del)::pg_catalog.int8, pg_catalog.sum(t.n_tup_upd)::pg_catalog.int8, pg_catalog.sum(t.n_tup_ins)::pg_catalog.int8
+	return out
+}
+
+// writtenRows returns the rows that the transaction deleted, updated, and
+// inserted so far in each relation that is not temporary, by relation, so
+// that a partition has its own counts, each with the partitioned table at
+// the top of its tree, the names of both, and its kind. A relation of no
+// count is left out.
+func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
+	rows, err := s.tx.Query(ctx, `SELECT t.relid, r.oid, t.n_tup_del, t.n_tup_upd, t.n_tup_ins,
+			rn.nspname::pg_catalog.text, r.relname::pg_catalog.text, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, c.relkind = 'm'
 		FROM pg_catalog.pg_stat_xact_user_tables AS t
 		JOIN pg_catalog.pg_class AS c ON c.oid = t.relid
-		WHERE c.relpersistence <> 't' AND (t.n_tup_del > 0 OR t.n_tup_upd > 0 OR t.n_tup_ins > 0)
-		GROUP BY 1`)
+		JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+		JOIN pg_catalog.pg_class AS r ON r.oid = COALESCE(pg_catalog.pg_partition_root(t.relid)::pg_catalog.oid, t.relid)
+		JOIN pg_catalog.pg_namespace AS rn ON rn.oid = r.relnamespace
+		WHERE c.relpersistence <> 't' AND (t.n_tup_del > 0 OR t.n_tup_upd > 0 OR t.n_tup_ins > 0)`)
 	if err != nil {
-		return nil, fmt.Errorf("read the rows that the apply deleted and updated: %w", err)
+		return nil, fmt.Errorf("read the rows that the transaction deleted, updated, and inserted: %w", err)
 	}
 	defer rows.Close()
-	out := make(map[uint32]written)
+	out := make(relationCounts)
 	for rows.Next() {
 		var oid uint32
-		var w written
-		if err := rows.Scan(&oid, &w.deleted, &w.updated, &w.inserted); err != nil {
-			return nil, fmt.Errorf("read the rows that the apply deleted and updated: %w", err)
+		var r relationCount
+		if err := rows.Scan(&oid, &r.top, &r.deleted, &r.updated, &r.inserted,
+			&r.topName.Schema, &r.topName.Name, &r.name.Schema, &r.name.Name, &r.view); err != nil {
+			return nil, fmt.Errorf("read the rows that the transaction deleted, updated, and inserted: %w", err)
 		}
-		out[oid] = w
+		out[oid] = r
 	}
 	return out, rows.Err()
 }
@@ -80,7 +118,12 @@ func (s *Session) writtenRows(ctx context.Context, byTop bool) (map[uint32]writt
 //     relation; a table that Effects did not reach lost and changed none. In
 //     a table where such an action sets a column of a partition key, a
 //     changed row that moves to another partition counts as one deletion
-//     and one insertion instead of an update.
+//     and one insertion instead of an update. A table with rows to delete,
+//     or whose rows Effects counted as deleted or changed, gained no
+//     insertion but those of such moves, and no relation of a tree that the
+//     deletions reach, or of a table of allow_unplanned_changes, has fewer
+//     counts than at the first deletion, as a TRUNCATE in the transaction
+//     leaves it, or a REFRESH MATERIALIZED VIEW without CONCURRENTLY (ADR-0053).
 //
 // The first finds a foreign key, a partition, a trigger, or a rule that
 // another session added, removed, or changed after the snapshot, which a
@@ -89,7 +132,9 @@ func (s *Session) writtenRows(ctx context.Context, byTop bool) (map[uint32]writt
 // another transaction deleted, or pointed at another row, after the
 // snapshot, or that a trigger BEFORE DELETE or a rule of a table that the
 // deletions reach kept. The third finds rows that a trigger or a rule of a
-// table that the deletions reach made the deletions delete or change. A plan
+// table that the deletions reach made the deletions delete or change, and
+// rows that one inserted into a table whose rows the deletions delete or
+// change, such as a row that the plan shows as deleted, put back. A plan
 // stops on the rules of the declared tables that its apply would fire
 // (ADR-0038), but not on those of the other tables that a cascade reaches.
 //
@@ -123,7 +168,7 @@ func (s *Session) CheckEffect(ctx context.Context, unplanned []declaration.Table
 	if err != nil {
 		return nil, err
 	}
-	return s.checkWrittenRows(ctx, named)
+	return s.checkWrittenRows(ctx, named, unplanned)
 }
 
 // unplannedTops returns the tables of unplanned that the snapshot shows as
@@ -302,9 +347,10 @@ func (s *Session) checkReachedRows(ctx context.Context) error {
 // in each table, by the counters of the transaction, with the rows that the
 // plan deletes and that Effects counted, and returns what they did beyond
 // the plan to the tables of tops, by their OIDs, which allow_unplanned_changes
-// names (ADR-0051).
-func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declaration.TableName) ([]apply.Unplanned, error) {
-	now, err := s.writtenRows(ctx, true)
+// names (ADR-0051). unplanned holds the names that it gives, also of a table
+// that the transaction dropped, which tops no longer holds.
+func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declaration.TableName, unplanned []declaration.TableName) ([]apply.Unplanned, error) {
+	nowRel, err := s.writtenRows(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -339,6 +385,21 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 		w.deleted += int64(lt.deletes)
 		expected[lt.top] = w
 	}
+	// The counts must not go back in a tree that the deletions reach, whose
+	// rows they delete or change, nor in a table of tops, whose counts the
+	// apply returns (ADR-0053).
+	// A table of unplanned that the transaction dropped is no longer among
+	// tops, which the snapshot resolves now, so its relations are guarded by
+	// the name of their top at the first deletion too.
+	guarded := func(b relationCount) bool {
+		_, named := tops[b.top]
+		return named || slices.Contains(unplanned, b.topName) || expected[b.top].deleted > 0 || expected[b.top].updated > 0
+	}
+	beforeRel, err := s.checkCountsGoOn(ctx, nowRel, guarded)
+	if err != nil {
+		return nil, err
+	}
+	now, before := nowRel.byTop(), beforeRel.byTop()
 
 	oids := make([]uint32, 0, len(now)+len(expected))
 	for oid := range now {
@@ -375,11 +436,7 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 	for _, oid := range oids {
 		want := expected[oid]
 		most := upper[oid]
-		got := written{
-			deleted:  now[oid].deleted - s.writtenBefore[oid].deleted,
-			updated:  now[oid].updated - s.writtenBefore[oid].updated,
-			inserted: now[oid].inserted - s.writtenBefore[oid].inserted,
-		}
+		got := now[oid].since(before[oid])
 		// PostgreSQL moves a row whose partition key changes to another
 		// partition, as a deletion and an insertion: each further deletion
 		// must come with an insertion, and counts as one change.
@@ -390,6 +447,15 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 			gone = moved >= 0 && got.inserted == moved
 		}
 		changes := got.updated + moved
+		// In a table whose rows the deletions delete or change, the
+		// insertions must be those that the plan explains (ADR-0053): one for
+		// each row that SET NULL or SET DEFAULT moves to another partition,
+		// which gone holds above, and none in any other such table, where an
+		// insertion can put back a row that the plan shows as deleted. The
+		// inserts of the apply come before its first deletion, so the counts
+		// hold none of them. A table that the deletions do not reach may gain
+		// rows, as a log of the deletions does.
+		inserts := (want.deleted > 0 || want.updated > 0) && !s.effectMoves[oid] && got.inserted > 0
 		// The counts of a table of allow_unplanned_changes may go beyond what
 		// the plan counted, but not below it (ADR-0051). They are counts of the
 		// database, which hold what a block of a trigger rolled back, and both
@@ -403,6 +469,8 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 		unplanned, named := tops[oid]
 		lifted := named && !s.effectMoves[oid]
 		short := got.deleted < want.deleted || changes < want.updated
+		// onlyInserts is true when the insertions alone go beyond the plan.
+		var onlyInserts bool
 		switch {
 		case lifted && !short:
 			if u := (apply.Unplanned{
@@ -422,14 +490,16 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 			// counted did not change, or changes beyond them: of a trigger,
 			// or a rule. A key or a partition that the catalogs of the
 			// snapshot do not show stopped the apply before, in checkSchema.
+		case inserts:
+			// Rows that a trigger or a rule inserted into a table that the
+			// deletions reach, or attempted to insert.
+			onlyInserts = true
 		default:
 			continue
 		}
-		var name declaration.TableName
-		if err := s.tx.QueryRow(ctx, `SELECT n.nspname::pg_catalog.text, c.relname::pg_catalog.text
-			FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-			WHERE c.oid = $1`, oid).Scan(&name.Schema, &name.Name); err != nil {
-			return nil, fmt.Errorf("read the name of a table that the deletions changed: %w", err)
+		name, err := s.relationName(ctx, oid)
+		if err != nil {
+			return nil, err
 		}
 		// The counts are what the database counted for the transaction, not
 		// rows that the table lost or gained, and the error says so.
@@ -439,6 +509,8 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 			allows = fmt.Sprintf("from %d to %d", want.updated, most)
 		}
 		switch {
+		case onlyInserts:
+			what = fmt.Sprintf("%s in table %s for the transaction, and the plan counted 0", counted(got.inserted, "insertion", "insertions"), name)
 		case lifted && got.deleted < want.deleted:
 		case !gone && s.effectMoves[oid] && moved >= 0:
 			what = fmt.Sprintf("%s and %s in table %s for the transaction, and the plan counted %s, "+
@@ -475,8 +547,30 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 			// Naming the table would not let the apply pass.
 		case strings.Contains(name.Schema, ".") || strings.Contains(name.Name, "."):
 			setting = fmt.Sprintf(", which %s of %s cannot name, since its name holds a dot", config.UnplannedKey, settingsFile)
+		case onlyInserts && s.insertedIntoSync(oid, nowRel):
+			// In a declared table of mode sync, or in a partition below one,
+			// a row that the declaration lacks stops the comparison before
+			// the commit, named or not (ADR-0042): naming the table lets the
+			// apply pass only when no inserted row stays, as when a block
+			// rolled the insertion back.
+			setting = fmt.Sprintf(", or, if no row that it inserts into table %s stays, as when a block rolls the insertion back, name the table in %s of %s: "+
+				"a row that stays in a declared table or partition of mode sync is one that the declaration lacks, which the comparison before the commit stops on, named or not",
+				name, config.UnplannedKey, settingsFile)
+		case onlyInserts:
+			setting = fmt.Sprintf(", or, if it inserts rows into table %s on purpose, name the table in %s of %s", name, config.UnplannedKey, settingsFile)
 		default:
 			setting = fmt.Sprintf(", or, if it changes table %s on purpose, name the table in %s of %s", name, config.UnplannedKey, settingsFile)
+		}
+		if onlyInserts {
+			// The trigger, the rule, or the constraint trigger that inserted the
+			// rows can belong to any table, one that the deletions do not reach
+			// too, as a trigger of a table that a trigger of the deletions
+			// writes. The counts hold what a block of a trigger rolled back, so
+			// the check errs on the side of stopping, and the error says so.
+			return nil, fmt.Errorf("after its first deletion, the database counted %s: a trigger, a rule, or a constraint trigger deferred to the commit "+
+				"inserted rows into the table, which the deletions reach, or attempted to in a block that it rolled back, which the count holds too, "+
+				"so nothing was written: find the trigger, the rule, or the constraint trigger that inserts rows into table %s, "+
+				"on that table or on another, and change it%s", what, name, setting)
 		}
 		return nil, fmt.Errorf("after its first deletion, the database counted %s: a trigger or a rule of a table that the deletions reach, "+
 			"or a constraint trigger deferred to the commit, which the apply runs before this check, did other than the plan shows, "+
@@ -487,6 +581,93 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 		return cmp.Or(cmp.Compare(a.Table.Schema, b.Table.Schema), cmp.Compare(a.Table.Name, b.Table.Name))
 	})
 	return beyond, nil
+}
+
+// checkCountsGoOn returns the counts of the first deletion that the counts
+// of now, by relation, are taken from. A TRUNCATE of a relation in the
+// transaction sets its counts back, and so does a REFRESH MATERIALIZED VIEW
+// without CONCURRENTLY of a view, so its deletions, updates, and insertions
+// since the first deletion no longer show in them. Where guarded holds for
+// the relation, in a tree that the deletions reach or of a table of
+// allow_unplanned_changes, the check after the deletions cannot then tell
+// what the deletions did, nor the apply count what they did beyond the plan,
+// so a count below that of the first deletion is an error (ADR-0053), and so
+// is such a relation that the transaction dropped, whose counts are gone. Any
+// other relation is out of sight of the counts there, as ADR-0039 has it for
+// a TRUNCATE: its counts are taken from zero, the counts since it went back,
+// and a relation that the transaction dropped is left out.
+func (s *Session) checkCountsGoOn(ctx context.Context, now relationCounts, guarded func(relationCount) bool) (relationCounts, error) {
+	before := make(relationCounts, len(s.writtenBefore))
+	for _, rel := range slices.Sorted(maps.Keys(s.writtenBefore)) {
+		b := s.writtenBefore[rel]
+		n, counted := now[rel]
+		switch {
+		case n.deleted >= b.deleted && n.updated >= b.updated && n.inserted >= b.inserted:
+			before[rel] = b
+			continue
+		case !guarded(b):
+			continue
+		}
+		if !counted {
+			// A relation of no counts may be gone. The comparison of the
+			// schema names a dropped table of the walk first; this finds a
+			// relation that it does not compare, such as a table of
+			// allow_unplanned_changes or one of its partitions.
+			if _, err := s.relationName(ctx, rel); errors.Is(err, pgx.ErrNoRows) {
+				return nil, fmt.Errorf("table %s, whose counts the apply reads after the deletions, is gone from the transaction of the apply: "+
+					"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, "+
+					"so the apply cannot tell what the transaction did there, and nothing was written: "+
+					"find the trigger, the rule, or the constraint trigger that drops table %s, on that table or on another, and change it", b.name, b.name)
+			} else if err != nil {
+				return nil, err
+			}
+		}
+		if b.view {
+			settingsFile := filepath.Join(s.dir, config.FileName)
+			return nil, fmt.Errorf("after its first deletion, the database counted fewer deletions, updates, or insertions in materialized view %s for the transaction than before it, "+
+				"which a REFRESH MATERIALIZED VIEW without CONCURRENTLY in the transaction does, so the apply cannot return what the transaction did there, "+
+				"as %s of %s asks by naming the view, and nothing was written: take the view out of %s, which a refresh without CONCURRENTLY does not need, "+
+				"since the deletions do not reach a view and the database counts only insertions for such a refresh, "+
+				"or refresh the view with CONCURRENTLY, whose counts the apply reads", b.name, config.UnplannedKey, settingsFile, config.UnplannedKey)
+		}
+		return nil, fmt.Errorf("after its first deletion, the database counted fewer deletions, updates, or insertions in table %s for the transaction than before it, "+
+			"which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: "+
+			"find the trigger, the rule, or the constraint trigger that empties table %s, on that table or on another, and change it", b.name, b.name)
+	}
+	return before, nil
+}
+
+// relationName returns the name of the relation oid, and pgx.ErrNoRows,
+// wrapped, when the transaction no longer sees it.
+func (s *Session) relationName(ctx context.Context, oid uint32) (declaration.TableName, error) {
+	var name declaration.TableName
+	if err := s.tx.QueryRow(ctx, `SELECT n.nspname::pg_catalog.text, c.relname::pg_catalog.text
+		FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+		WHERE c.oid = $1`, oid).Scan(&name.Schema, &name.Name); err != nil {
+		return declaration.TableName{}, fmt.Errorf("read the name of a table that the deletions changed: %w", err)
+	}
+	return name, nil
+}
+
+// insertedIntoSync reports whether the transaction inserted rows since its
+// first deletion, by now, its counts by relation, into a declared table of
+// mode sync in the tree of the table oid, the partitioned table at the top of
+// a relation or a table that is no partition: the declared table itself, a
+// declared partition, or a partition below one. The counts of each relation
+// are its own, so insertions into the other partitions of the tree do not
+// count.
+func (s *Session) insertedIntoSync(oid uint32, now relationCounts) bool {
+	for _, lt := range s.loaded {
+		if !lt.sync || lt.top != oid {
+			continue
+		}
+		for _, rel := range lt.tree {
+			if now[rel].inserted > s.writtenBefore[rel].inserted {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // counted returns n with the singular or the plural noun, as in "2

@@ -158,16 +158,15 @@ type Session struct {
 	afterFailedWrite func()
 	// deletesChecked is true after the privileges of the deletions were
 	// checked, and writtenBefore holds the counters of the rows that the
-	// transaction had deleted and updated then, by the partitioned table at
-	// the top of each relation.
+	// transaction had deleted, updated, and inserted then, by relation.
 	deletesChecked bool
-	writtenBefore  map[uint32]written
+	writtenBefore  relationCounts
 	// leftOut holds the tables whose rows to delete an apply without
 	// --allow-delete leaves in place and whose writes CountLeftOut counts,
 	// and leftOutBefore the counters of the rows that the transaction had
 	// deleted and inserted before its first write, by relation (ADR-0042).
 	leftOut       []*loadedTable
-	leftOutBefore map[uint32]written
+	leftOutBefore relationCounts
 	// effect is the temporary table of the rows that the deletions reach,
 	// which Effects made last (ADR-0039), and effectUpdates the most updates
 	// that the deletions may make in each partitioned table at the top of a
