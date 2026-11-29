@@ -58,6 +58,7 @@
 | [ADR-0050](ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md) | 同じ外部キーを繰り返す段を、計画の1行にまとめる | accepted | 2026-11-23 |
 | [ADR-0051](ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) | apply の削除が計画を超えて変えてよいテーブルを設定で挙げられるようにし、そこでしたことを報告し、上限に数える | accepted | 2026-11-23 |
 | [ADR-0052](ADR-0052-run-the-tests-of-the-command-in-parallel-with-the-settings-of-the-connection-given-through-the-dialect.ja.md) | コマンドのテストを並列に実行し、接続の設定は DB ごとの部品を通して渡す | accepted | 2026-11-23 |
+| [ADR-0053](ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md) | 削除が着くテーブルへの、計画が説明しない挿入で apply を止める | accepted | 2026-11-28 |
 | [ADR-0054](ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md) | 宣言したパーティションを、そのツリーの外部キーで順序づける | accepted | 2026-11-28 |
 
-<!-- i18n-source: README.md sha256:c612df71a09ab48faaecaa3affaa14e95aca3b4b639ce1281898fc86c3563929 -->
+<!-- i18n-source: README.md sha256:7662d70cc0944ec3b3c04fb7b34f3fd679b02460051e3bc59ed5b3e67d17b3fd -->

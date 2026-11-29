@@ -620,7 +620,7 @@ Through foreign keys ON DELETE NO ACTION or RESTRICT, 15 rows make the deletions
 What the deletions do through 6 foreign keys is not known.
 ```
 
-A plan follows foreign keys, and cannot follow a trigger, a rule, or a constraint trigger deferred to the commit that deletes or changes rows of other tables.
+A plan follows foreign keys, and cannot follow a trigger, a rule, or a constraint trigger deferred to the commit that deletes, changes, or inserts rows of other tables.
 When `allow_unplanned_changes` in `kortopi.toml` names tables whose rows the deletions may change beyond what the plan shows ([Declaration files](declaration.md#tables-that-may-change-beyond-the-plan)), up to three lines after those of the foreign keys say so:
 
 ```text
