@@ -50,6 +50,12 @@ func TestCheckDriver(t *testing.T) {
 		cfg.Fallbacks = append(cfg.Fallbacks, &pgconn.FallbackConfig{Host: cfg.Host, Port: cfg.Port})
 		return cfg
 	}
+	// withName gives the configuration of TLS of cfg another server name,
+	// which it verifies in place of the name of the host.
+	withName := func(cfg *pgx.ConnConfig, name string) *pgx.ConnConfig {
+		cfg.TLSConfig.ServerName = name
+		return cfg
+	}
 	tests := []struct {
 		name string
 		s    tlsSettings
@@ -57,6 +63,10 @@ func TestCheckDriver(t *testing.T) {
 		want string
 	}{
 		{"verify-full against the root certificate", full, driverConfig(t, host+"sslmode=verify-full sslrootcert="+authority), ""},
+		{
+			"verify-full, and a driver that verifies another name", full,
+			withName(driverConfig(t, host+"sslmode=verify-full sslrootcert="+authority), "other.example.test"), stops("verify-full", "verifies", "verify the server without checking its name"),
+		},
 		{"verify-full against the authorities of the system", full, driverConfig(t, host+"sslmode=verify-full sslrootcert=''"), stops("verify-full", "verifies", againstSystem)},
 		{"verify-full, and a driver that verifies the chain alone", full, driverConfig(t, host+"sslmode=verify-ca sslrootcert="+authority), stops("verify-full", "verifies", "verify the server without checking its name")},
 		{"verify-full, and a driver of require with the file", full, driverConfig(t, host+"sslmode=require sslrootcert="+authority), stops("verify-full", "verifies", "verify the server without checking its name")},
