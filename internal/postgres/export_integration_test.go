@@ -7,18 +7,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	tcexec "github.com/testcontainers/testcontainers-go/exec"
 
 	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/export"
 	"github.com/ma-chisuke/kortopi/internal/plan"
+	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
 
 // otherSettings are settings of a session that differ from those that a
@@ -31,6 +35,42 @@ var otherSettings = map[string]string{
 	"bytea_output":                "escape",
 	"extra_float_digits":          "0",
 	"xmloption":                   "document",
+	"array_nulls":                 "off",
+	"timezone_abbreviations":      eraAbbreviations,
+}
+
+// eraAbbreviations names a set of abbreviations of time zones that
+// otherSession installs on the server, in which BC is a zone ten hours ahead
+// of UTC. No set that PostgreSQL ships names BC, but a set that the server
+// holds can, and PostgreSQL looks a word of a date up among the
+// abbreviations before its own words: under this set, the date
+// 0044-03-15 BC reads as the year 44 of the Christian era.
+const eraAbbreviations = "KortopiEra"
+
+// erasInstalled holds the servers that hold the set of eraAbbreviations.
+var (
+	erasMu        sync.Mutex
+	erasInstalled = map[*pgtest.Server]bool{}
+)
+
+// installEraAbbreviations writes the set of eraAbbreviations into the
+// directory of the sets of abbreviations of the server, once for each
+// server.
+func installEraAbbreviations(t *testing.T, srv *pgtest.Server) {
+	t.Helper()
+	erasMu.Lock()
+	defer erasMu.Unlock()
+	if erasInstalled[srv] {
+		return
+	}
+	write := `dir="$(pg_config --sharedir)/timezonesets" && printf 'BC 36000\n' > "$dir/` + eraAbbreviations + `.tmp" && mv "$dir/` +
+		eraAbbreviations + `.tmp" "$dir/` + eraAbbreviations + `"`
+	code, out, err := srv.Container().Exec(t.Context(), []string{"sh", "-c", write}, tcexec.Multiplexed())
+	if err != nil || code != 0 {
+		msg, _ := io.ReadAll(out)
+		t.Fatalf("install the set of abbreviations %s: exit %d, %v: %s", eraAbbreviations, code, err, msg)
+	}
+	erasInstalled[srv] = true
 }
 
 // otherEncoding holds a client_encoding and an lc_monetary of a session that
@@ -41,6 +81,7 @@ var otherEncoding = map[string]string{"client_encoding": "EUC_JP", "lc_monetary"
 // more, and closes the connection when the test ends.
 func otherSession(t *testing.T, db testDB, more map[string]string) *pgx.Conn {
 	t.Helper()
+	installEraAbbreviations(t, db.Server)
 	cfg := db.Config.Copy()
 	for k, v := range otherSettings {
 		cfg.RuntimeParams[k] = v
@@ -92,7 +133,8 @@ var literalCases = []struct{ typ, stored string }{
 // session that printed its text, for every type of the type tests. The other
 // session runs the statements of a script's Settings step first, in a
 // statement of their own, so that it reads the next statements in UTF-8, money
-// under C, and xml as content.
+// under C, xml as content, NULL in an array as a NULL element, and BC as the
+// era.
 func TestLiteralsInOtherSessions(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {

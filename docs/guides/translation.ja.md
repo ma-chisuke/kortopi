@@ -293,5 +293,11 @@
 | conflict（スタンバイでの再生と読み込みの） | 競合 |
 | copy（PostgreSQL がパーティションのために作る制約の） | 写し |
 | operator（デプロイで kortopi を動かし、そのエラーを読む人） | 運用者 |
+| job, step（ワークフローの）, scheduled run（ワークフローの） | ジョブ、ステップ、定期の実行 |
+| cache（GitHub Actions の）, restore, save（キャッシュを） | キャッシュ、復元する、保存する |
+| key, restore key, scope（キャッシュの）, evict（キャッシュを） | キー、復元キー、スコープ、追い出す |
+| build cache（Go の）, entry（ビルドのキャッシュの）, trim（ビルドのキャッシュを） | ビルドのキャッシュ、エントリ、刈り込む |
+| advisory（既知の脆弱性の） | 勧告 |
+| cold（実行に要るエントリのないキャッシュ）, start cold | 冷えた、冷えた状態から始まる |
 
-<!-- i18n-source: translation.md sha256:73a6fd073473b2c0b2cac03ac56f5370aa4a9a6e6b5a914e9ab620957af5e363 -->
+<!-- i18n-source: translation.md sha256:b374f0574e49e03e5be3659a615de8c3482c5f69d56c40ea9ef81f03bef9d069 -->
