@@ -129,12 +129,14 @@ func readSettings(settings map[string]string, p platform) (tlsSettings, error) {
 	return readTLSSettings(settings, service, p)
 }
 
-// The settings of TLS, as libpq 16 to 18 reads them, each row as
-// fe-connect.c (connectOptions2, conninfo_add_defaults) and
-// fe-secure-openssl.c (initialize_SSL) decide it, and as psql did in a
-// container: whether kortopi refuses them, and else the sslmode and the root
-// certificate file of the connection. unix is true for a connection over a
-// Unix socket, which has no TLS.
+// The settings of TLS, as libpq 16 to 18 reads them, each row as the source
+// of libpq decides it (connectOptions2, conninfo_add_defaults,
+// parseServiceFile, and initialize_SSL), and as psql did in a container:
+// whether kortopi refuses them, and else the sslmode and the root
+// certificate file of the connection. Where the driver reads a setting that
+// libpq does not, or reads it otherwise, as the service file in the home
+// directory on Windows, kortopi refuses. unix is true for a connection over
+// a Unix socket, which has no TLS.
 func TestTLSSettings(t *testing.T) {
 	t.Parallel()
 	// The service files of Windows, as the driver joins their paths.
@@ -330,8 +332,20 @@ func TestTLSSettings(t *testing.T) {
 			wantMode: "verify-full", wantRoot: "system",
 		},
 		{
-			name:     "Windows, the service file in the home directory only",
-			system:   fakeSystem{goos: "windows", env: map[string]string{"APPDATA": winAppData, "USERPROFILE": winHome, "PGSERVICE": "sys"}, services: map[string]string{winHomeService: "[sys]\nsslrootcert=system\n"}},
+			name:   "Windows, the service file in the home directory only",
+			system: fakeSystem{goos: "windows", env: map[string]string{"APPDATA": winAppData, "USERPROFILE": winHome, "PGSERVICE": "sys"}, services: map[string]string{winHomeService: "[sys]\nsslrootcert=system\n"}},
+			wantErr: `read the connection settings: the service file "` + winHomeService + `" is the one that the driver of kortopi reads on Windows when there is none in the application data of the user, ` +
+				`and libpq never reads it: move it to %APPDATA%\postgresql\.pg_service.conf, where libpq looks for it, or name it in PGSERVICEFILE`,
+		},
+		{
+			name:   "Windows without APPDATA, the service file in the home directory",
+			system: fakeSystem{goos: "windows", env: map[string]string{"USERPROFILE": winHome, "PGSERVICE": "sys"}, services: map[string]string{winHomeService: "[sys]\nsslmode=require\n"}},
+			wantErr: `read the connection settings: the service file "` + winHomeService + `" is the one that the driver of kortopi reads on Windows when there is none in the application data of the user, ` +
+				`and libpq never reads it: move it to %APPDATA%\postgresql\.pg_service.conf, where libpq looks for it, or name it in PGSERVICEFILE`,
+		},
+		{
+			name:     "Windows, the service file in the home directory, named",
+			system:   fakeSystem{goos: "windows", env: map[string]string{"APPDATA": winAppData, "USERPROFILE": winHome, "PGSERVICE": "sys", "PGSERVICEFILE": winHomeService}, services: map[string]string{winHomeService: "[sys]\nsslrootcert=system\n"}},
 			wantMode: "verify-full", wantRoot: "system",
 		},
 

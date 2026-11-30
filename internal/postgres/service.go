@@ -164,8 +164,9 @@ type libpqService struct {
 // a regular file, such as a pipe of PGSERVICEFILE=<(...): the driver would
 // read it again, and find it empty, or wait for a writer, so that kortopi
 // cannot know the settings with which the driver connects. It stops too on
-// a file that is not plain (libpqSettings), and on a service that libpq and
-// the driver read differently (read).
+// the service file that the driver reads on Windows in the home directory,
+// which libpq never reads, on a file that is not plain (libpqSettings), and
+// on a service that libpq and the driver read differently (read).
 func readService(settings map[string]string, p platform) (libpqService, error) {
 	s := libpqService{name: cmp.Or(settings["service"], p.getenv("PGSERVICE"))}
 	if s.name == "" {
@@ -178,6 +179,10 @@ func readService(settings map[string]string, p platform) (libpqService, error) {
 		s.file, s.from = p.getenv("PGSERVICEFILE"), "which PGSERVICEFILE names"
 	default:
 		s.file, s.from = p.defaultFiles().servicefile, "the default one"
+		if home := p.getenv("USERPROFILE"); p.goos == "windows" && home != "" && s.file == filepath.Join(home, ".pg_service.conf") && p.exists(s.file) {
+			return s, refuseService(`the service file %s is the one that the driver of kortopi reads on Windows when there is none in the application data of the user, and libpq never reads it: `+
+				`move it to %%APPDATA%%\postgresql\.pg_service.conf, where libpq looks for it, or name it in PGSERVICEFILE`, quoteFile(s.file))
+		}
 	}
 	settings, err := s.read(p)
 	if refusal := (*serviceRefusal)(nil); errors.As(err, &refusal) {
