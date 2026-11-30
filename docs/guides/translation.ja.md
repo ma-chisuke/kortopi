@@ -305,5 +305,6 @@
 | authority（証明書に署名する）, the authorities of the system | 認証局、システムの認証局 |
 | verify（サーバーや証明書を）, trust（認証局を） | 検証する、信頼する |
 | home directory, user database（オペレーティングシステムの） | ホームディレクトリ、ユーザーデータベース |
+| certificate revocation list, intermediate certificate（TLS の） | 証明書失効リスト、中間証明書 |
 
-<!-- i18n-source: translation.md sha256:c0f3b72c6b3f2e63d938e82388bf0ee52ca90ccdbbca77bb8b1a357b501f1a92 -->
+<!-- i18n-source: translation.md sha256:3dd568fd37da096a7da0963b8fdfe55fba7376b7bfc13abc72a22a0c7783f450 -->

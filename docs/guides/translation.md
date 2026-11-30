@@ -305,3 +305,4 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | authority (that signs certificates), the authorities of the system | 認証局、システムの認証局 |
 | verify (a server, its certificate), trust (an authority) | 検証する、信頼する |
 | home directory, user database (of the operating system) | ホームディレクトリ、ユーザーデータベース |
+| certificate revocation list, intermediate certificate (of TLS) | 証明書失効リスト、中間証明書 |
