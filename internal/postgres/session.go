@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -59,7 +60,11 @@ type Options struct {
 
 	// settings are the settings of the connection of Dialect.settings, which
 	// connString writes before the fields of the connection above.
-	settings string
+	settings map[string]string
+	// passwords is where the hosts of the connection take their passwords
+	// from (ADR-0060). Connect sets it; without it, every host gets the
+	// password of the configuration.
+	passwords *hostPasswords
 	// cancelWait, when it is not zero, replaces the constant of the same
 	// name, so that a test can wait less.
 	cancelWait time.Duration
@@ -280,6 +285,7 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 		return nil, err
 	}
 	opts.timeout = connectTimeoutSource(cfg.ConnectTimeout)
+	opts.passwords = opts.hostPasswords(cfg)
 	return ConnectConfig(ctx, cfg, opts)
 }
 
@@ -376,16 +382,17 @@ const missingPassword = "no password was given: give it in PGPASSWORD, or in the
 // allow an attempt without TLS, such a refusal is left out if a later
 // attempt to the same host failed for another reason; an attempt that says
 // the same as an earlier one is left out too. An attempt whose password the
-// server refused, when the settings held none, says that no password was
-// given. password tells whether the settings held a password, from any
-// source. An attempt that the connect timeout ended says so, with the
-// settings that timeout names (timeoutSource.text).
+// server refused, when the settings held none for its host, says that no
+// password was given. given tells, for the text of an attempt, whether the
+// settings held a password for its host, from any source. An attempt that
+// the connect timeout ended says so, with the settings that timeout names
+// (timeoutSource.text).
 //
 // The driver gives the attempts to one address, which follow one another,
 // one connect timeout, as for the attempt with TLS and the one without it of
 // sslmode prefer: an attempt after one that the timeout ended had no time
 // left, and fails at once, and its line says so instead.
-func connectError(err error, password bool, timeout timeoutSource) error {
+func connectError(err error, given func(attempt string) bool, timeout timeoutSource) error {
 	var connectErr *pgconn.ConnectError
 	if !errors.As(err, &connectErr) {
 		return fmt.Errorf("connect to the database: %w", err)
@@ -395,7 +402,7 @@ func connectError(err error, password bool, timeout timeoutSource) error {
 		plain = plain || f.TLSConfig == nil
 	}
 	attempts := attemptsOf(connectErr.Unwrap())
-	lines := attemptCauses(attempts, password, plain)
+	lines := attemptCauses(attempts, given, plain)
 	for i, a := range attemptsAfterCauses(attempts, lines) {
 		if a < 0 || !connectTimedOut(attempts[a]) {
 			continue
@@ -541,8 +548,9 @@ func (e *prefixedError) Unwrap() error {
 // attempt, the retry without TLS, gives the cause. With sslmode require,
 // every refusal of TLS is a cause and stays. An attempt that says the same as
 // an earlier one is left out. A refused password, when the settings held
-// none, gets missingPassword after it.
-func attemptCauses(attempts []error, password, plain bool) []string {
+// none for the host of the attempt, as given tells by the text of the
+// attempt, gets missingPassword after it.
+func attemptCauses(attempts []error, given func(attempt string) bool, plain bool) []string {
 	var lines []string
 	for i, a := range attempts {
 		text := strings.ReplaceAll(a.Error(), "\n", " ")
@@ -552,7 +560,7 @@ func attemptCauses(attempts []error, password, plain bool) []string {
 			continue
 		}
 		var pgErr *pgconn.PgError
-		if !password && errors.As(a, &pgErr) && pgErr.Code == invalidPassword {
+		if errors.As(a, &pgErr) && pgErr.Code == invalidPassword && !given(text) {
 			text += ": " + missingPassword
 		}
 		if !slices.Contains(lines, text) {
@@ -580,10 +588,11 @@ func attemptHost(text string) string {
 	return text[start+2 : end]
 }
 
-// connString returns the settings of o and the fields of the connection of o
-// that are set as a connection string of keywords and values. pgx takes the
-// other settings from the environment, and looks up the password for the
-// final host, port, database, and user. Of two values of a keyword, pgx
+// connString returns the settings of o, sorted by their keywords, and the
+// fields of the connection of o that are set as a connection string of
+// keywords and values. pgx takes the other settings from the environment,
+// and looks up the password for the first host, which kortopi replaces with
+// the password of each host (hostPasswords). Of two values of a keyword, pgx
 // takes the later: the fields come last, so that they override the
 // settings, as they override the environment.
 func (o Options) connString() string {
@@ -594,8 +603,8 @@ func (o Options) connString() string {
 		{"dbname", o.Database},
 	}
 	var parts []string
-	if o.settings != "" {
-		parts = append(parts, o.settings)
+	for _, keyword := range slices.Sorted(maps.Keys(o.settings)) {
+		parts = append(parts, keywordValue(keyword, o.settings[keyword]))
 	}
 	for _, f := range fields {
 		if f[1] != "" {
@@ -648,9 +657,27 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 		notes = &serverNotes{w: opts.Notes}
 	}
 	cfg.OnNotice = notes.receive
-	conn, err := pgx.ConnectConfig(ctx, cfg)
+	// given tells whether the attempt of an error had a password: with the
+	// passwords of the hosts, that of its host.
+	given := func(string) bool { return cfg.Password != "" }
+	var attempts *hostAttempts
+	connectCtx := ctx
+	if opts.passwords != nil {
+		attempts = opts.passwords.attempts(cfg)
+		given = attempts.given
+		connectCtx = attemptsContext(ctx, attempts)
+	}
+	conn, err := pgx.ConnectConfig(connectCtx, cfg)
+	if attempts != nil {
+		attempts.finish()
+	}
 	if err != nil {
-		return nil, connectError(err, cfg.Password != "", opts.timeout)
+		return nil, connectError(err, given, opts.timeout)
+	}
+	if attempts != nil {
+		// The second session of an apply reaches the server of this one, and
+		// authenticates as this one did (ADR-0048).
+		config.Password = attempts.connected()
 	}
 	s := &Session{
 		conn: conn, dir: opts.Dir, notes: notes, ownNotes: ownNotes, tables: make(map[declaration.TableName]*tableMeta), major: serverMajor(conn),

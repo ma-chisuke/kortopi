@@ -144,6 +144,17 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 | `PGAPPNAME` | セッションの `application_name`。`pg_stat_activity` に表示される。既定は `kortopi` である。 |
 | `PGOPTIONS` | セッションの設定。`-c statement_timeout=5min` のように `-c name=value` の形で書く。後で述べるとおり、トランザクションモードのコネクションプーラーの後ろでは届かない。 |
 
+パスワードファイルは、libpq と同じく、サーバーごとに `host:port:database:user:password` の行を持つ（[パスワードファイル](https://www.postgresql.org/docs/current/libpq-pgpass.html)）。kortopi は、次に挙げる違いを除き、libpq と同じようにそれを読む。
+
+- 各ホストは、接続のホスト・ポート・データベース・ユーザーに合う最初の行のパスワードを得る。`*` だけのフィールドは何にでも合う。バックスラッシュは、続く文字（コロンやバックスラッシュなど）をフィールドの一部にし、それ自体は取り除かれる。そのため `pa\ss` は `pass` である。`#` で始まる行はコメントだが、空白で始まる行はコメントではない。
+- パスワードは、バックスラッシュでエスケープしていないコロンまでの行の残りであり、空白やタブも含む。ホストの前に空白のある行は、どのホストにも合わない。
+- ホストがないときと、`/var/run/postgresql`・`/private/tmp`・`/tmp` の Unix ソケットは、ホスト `localhost` に合う。これらは、ホストがないときに kortopi がサーバーのソケットを探すディレクトリである。ほかのディレクトリのソケットは、そのディレクトリに合う。libpq が合わせるのは、それがビルドされたときの1つの既定のディレクトリだけなので、kortopi が `localhost` の行を取るところで、`psql` は `/tmp` の行を取ることがある。
+- `PGPASSWORD` かサービスにあるパスワードがファイルに優先し、そのときファイルは読まない。
+- 各ホストに自分の行を渡すのは、通常のファイルだけである。libpq も通常のファイルしか読まない。`PGPASSFILE=<(...)` のパイプなど、通常のファイルでないパスワードファイルやサービスファイルは、最初のホストの行のパスワードをすべてのホストに渡す。接続を始めるときに kortopi が読めないファイルも同じである。
+- libpq はグループやほかの利用者が読めるパスワードファイルを警告を出して無視するが、kortopi はそれも読む。
+
+これらの決まりは、この版で新しくなった。以前は kortopi のドライバーが独自の読み方でファイルを読んでいたので、当時使えたファイルが、今後は別のパスワードを渡すか、パスワードを渡さないことがある。既存のファイルでは次の点を確かめる。パスワードのあとの空白やタブは、今後はパスワードの一部である。ホストの前に空白のある行は、今後はどのホストにも合わない。コロンとバックスラッシュ以外の文字の前のバックスラッシュは、今後は取り除かれる。バックスラッシュでエスケープしていないパスワードのコロンは、今後はそこでパスワードを終わらせる。ホストの一覧では、後の各ホストがどの行に合うかを、下に述べるとおり確かめる。
+
 `PGOPTIONS` の設定は、kortopi が固定する設定を変えない（[値の比べ方](comparison.ja.md#セッションの設定)）。
 kortopi は、セッションが始まったあとで、自分のトランザクションの中でそれらを固定する。そのため、`-c TimeZone=Asia/Tokyo` や `-c search_path=app` は計画の何も変えない。
 apply も固定した設定で読み、比べる。ただし書き込みは、`PGOPTIONS` の設定も含めたセッションの設定で行う（[kortopi apply](apply.ja.md#書き込みの設定)）。
@@ -158,7 +169,8 @@ kortopi apply --dir data
 
 - 何も応答しないホストは、`PGCONNECT_TIMEOUT` が試みを終えるまで、それがなければオペレーティングシステムが許すだけ、後のホストを待たせる。
 - 種類の違うサーバーへの試みは失敗する。どれも見つからなかった実行のエラーは、ホストごとに理由を挙げる。`ValidateConnect failed: server is not in hot standby mode` などである。
-- パスワードファイルからは一覧の最初のホストのパスワードを取り、それをすべてのホストに使う。libpq はホストごとの行を使うが、kortopi は後のホストの行を使わない。最初のホストの行を書くか、`PGPASSWORD` でパスワードを与える。
+- 一覧の各ホストは、そのポートとともに、libpq と同じくパスワードファイルの自分の行のパスワードを得る。サービスのホストとポートも同じである。`PGPASSWORD` かサービスにあるパスワードは、すべてのホストに渡る。以前は、最初のホストの行がそのパスワードをすべてのホストに渡していた。その行だけを持つパスワードファイルは、今後は後のホストにパスワードを渡さない。後のホストは、それに合う行を何であれ取る。`*` の行、古い行、別のポートの行などである。そこのパスワードが誤っていれば、以前は接続できた実行で認証が失敗する。ホストごとの行か、ホストを `*` とした行を、そのサーバーのパスワードで書く。
+- パスワードを得なかったホストの認証をサーバーが拒んだときは、その試みの行が、パスワードが与えられなかったと告げる。誤ったパスワードを得たホストの行は、そう終わらない。
 
 トランザクションモードのコネクションプーラーの後ろでは、`PGOPTIONS` のような接続の起動パラメータはサーバーに届かない。プーラーはそれを拒んで実行が接続できなくなるか、何も言わずに捨てる。
 セッションの設定も、全般にそこでは保たれない。トランザクションごとに、別のサーバーとの接続で動くことがあるからである。
@@ -958,4 +970,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:a0793f3d39b290db3d269f0c6b6719399499ca42670523c42011a2a20b0e7129 -->
+<!-- i18n-source: plan.md sha256:7dbaa6d3da8ee55ff070332b15c1eada19aadf68b04d9297b508a23d14de6801 -->
