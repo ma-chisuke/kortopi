@@ -138,11 +138,12 @@ Besides the host, the port, the user, the database, and the password, kortopi ta
 | `PGPASSFILE` | The password file, `~/.pgpass` by default, with a line for each host, port, database, and user. |
 | `PGSERVICE`, `PGSERVICEFILE` | A service of the service file, `~/.pg_service.conf` by default, which may hold every setting of the connection. |
 | `PGSSLMODE` | `disable`, `allow`, `prefer` (the default), `require`, `verify-ca`, or `verify-full` ([Verify the server](#verify-the-server)). |
-| `PGSSLROOTCERT` | The root certificate file: the certificate of the authority that must have signed the certificate of the server, `~/.postgresql/root.crt` by default, or `%APPDATA%\postgresql\root.crt` on Windows. `system` trusts the authorities of the system instead, with `verify-full` only. `verify-ca` and `verify-full` need a root certificate file, as in libpq. |
+| `PGSSLROOTCERT` | The root certificate file: the certificate of the authority that must have signed the certificate of the server, `~/.postgresql/root.crt` by default, or `postgresql\root.crt` in the directory of the application data of the user on Windows. `system` trusts the authorities of the system instead, with `verify-full` only. `verify-ca` and `verify-full` need a root certificate file, as in libpq. |
 | `PGSSLCERT`, `PGSSLKEY` | The certificate and the key of the client. |
-| `PGSSLCRL`, `PGSSLCRLDIR` | A certificate revocation list, which kortopi cannot check: with a root certificate file, it stops instead. |
-| `PGSSLMINPROTOCOLVERSION`, `PGSSLMAXPROTOCOLVERSION` | The lowest and the highest version of TLS: `TLSv1`, `TLSv1.1`, `TLSv1.2`, or `TLSv1.3`. |
-| `PGREQUIRESSL` | `1` stands for `PGSSLMODE=require` when `PGSSLMODE` is not set. |
+| `PGSSLCRL`, `PGSSLCRLDIR` | A certificate revocation list, which kortopi cannot check: with a root certificate file, it stops instead, also on a list that does not exist. |
+| `PGSSLMINPROTOCOLVERSION`, `PGSSLMAXPROTOCOLVERSION` | The lowest and the highest version of TLS: `TLSv1`, `TLSv1.1`, `TLSv1.2`, or `TLSv1.3`. The lowest is `TLSv1.2` by default. |
+| `PGSSLNEGOTIATION` | `postgres`, the default, or `direct`, which goes with `require`, `verify-ca`, or `verify-full` only, as in libpq 17 and later. |
+| `PGREQUIRESSL` | A value that starts with `1` stands for `sslmode` `require` when neither `PGSSLMODE` nor the service sets an `sslmode`. |
 | `PGCONNECT_TIMEOUT` | The longest time, in seconds, that an attempt to connect may take. Without it, an attempt waits as long as the operating system lets it: an attempt to an address that answered nothing ended after about 150 seconds in a test, on macOS and in a Linux container alike. Set it for a run that no one watches, such as to 10. |
 | `PGTARGETSESSIONATTRS` | The kind of server to keep, among the hosts of a list: `read-write` or `primary` for the primary, which a plan and an apply need, `standby` or `prefer-standby` for a standby, which an export can read ([kortopi export](export.md#export-from-a-standby)), and `read-only`, as in libpq. `any`, the default, keeps the first server that accepts the connection. |
 | `PGAPPNAME` | The `application_name` of the session, which `pg_stat_activity` shows: `kortopi` by default. |
@@ -188,8 +189,8 @@ These probes tell kortopi that the server is gone. What the server keeps of a se
 
 ### Verify the server
 
-kortopi reads the settings of TLS as libpq 16 and later does, so that they mean the same as for `psql` ([ADR-0062](../adr/ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.md)): `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCRL`, `PGSSLCRLDIR`, `PGSSLMINPROTOCOLVERSION`, and `PGSSLMAXPROTOCOLVERSION`, and their keywords in the service, which win over them.
-Without `PGSSLMODE`, `PGREQUIRESSL=1` gives `require`.
+kortopi reads the settings of TLS as libpq 16 and later does, so that they mean the same as for `psql` ([ADR-0062](../adr/ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.md)): `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCRL`, `PGSSLCRLDIR`, `PGSSLMINPROTOCOLVERSION`, `PGSSLMAXPROTOCOLVERSION`, and `PGSSLNEGOTIATION`, and their keywords in the service, which win over them.
+When neither `PGSSLMODE` nor the service sets an `sslmode`, a value of `PGREQUIRESSL` that starts with `1` gives `require`. kortopi ignored `PGREQUIRESSL` before: now a server without TLS fails, and with a default root certificate file, the chain of the certificate of the server is verified.
 `verify-ca` checks that an authority of the root certificate file signed the certificate of the server, and `verify-full` checks the name of the server too.
 
 With `verify-ca` or `verify-full` and no root certificate file, neither one that `PGSSLROOTCERT` names nor the default one, kortopi stops before it connects, and names the file that it looked for:
@@ -198,7 +199,7 @@ With `verify-ca` or `verify-full` and no root certificate file, neither one that
 kortopi: read the connection settings: sslmode verify-full verifies the certificate of the server against a root certificate, and root certificate file "/home/deployer/.postgresql/root.crt" does not exist, nor does PGSSLROOTCERT name another: name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT, or set PGSSLROOTCERT to system to trust the authorities of the system, which needs sslmode verify-full, or set PGSSLMODE to a mode that does not verify the server
 ```
 
-- The default file is in the home directory, `HOME`, or, when `HOME` is not set, the home directory that the user database gives. On Windows, it is in `postgresql` in the directory that `APPDATA` names.
+- The default file is in the home directory, `HOME`, or, when `HOME` is not set, the home directory that the user database gives. On Windows, it is in `postgresql` in the directory of the application data of the user, which kortopi takes from `APPDATA`, where libpq asks the system for it.
 - Over a Unix socket, which has no TLS, nothing is verified, and no root certificate file is needed. kortopi decides before it tries any host, so a list of hosts that holds a Unix socket and a host over TCP, such as `PGHOST=/var/run/postgresql,db.example.test`, stops, where `psql` connects over the socket.
 - A setup that relied on the authorities of the system without naming them, which kortopi trusted then, sets `PGSSLROOTCERT=system` with `PGSSLMODE=verify-full`.
 
@@ -208,18 +209,22 @@ kortopi: read the connection settings: sslmode verify-full verifies the certific
 kortopi: read the connection settings: PGSSLROOTCERT is system, which trusts the authorities of the system, and libpq allows that only with sslmode verify-full, but PGSSLMODE is "require": set PGSSLMODE to verify-full, or name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT instead
 ```
 
-kortopi cannot check the certificate of the server against a certificate revocation list. With a root certificate file and a host over TCP, a list that `PGSSLCRL` or `PGSSLCRLDIR` names, or the default `root.crl` next to the default root certificate file when it exists, stops kortopi before it connects, where libpq would check the list. Unset the setting, or move the file away, to connect without that check.
+`PGSSLNEGOTIATION=direct` goes with `require`, `verify-ca`, or `verify-full` only, as in libpq 17 and later: with another `sslmode`, or none, kortopi stops before it connects, where it connected before, with `allow` and `disable` without TLS. libpq 15 and 16 do not know the setting.
 
-`PGSSLMINPROTOCOLVERSION` and `PGSSLMAXPROTOCOLVERSION` take `TLSv1`, `TLSv1.1`, `TLSv1.2`, or `TLSv1.3`, in any case, and bound the versions of TLS of the connection, as in libpq. Without them, the connection takes TLS 1.2 or later.
+kortopi cannot check the certificate of the server against a certificate revocation list. With a root certificate file and a host over TCP, a list that `PGSSLCRL` or `PGSSLCRLDIR` names, also one that does not exist, or the default `root.crl` next to the default root certificate file when it exists, stops kortopi before it connects. libpq checks the server against a list that it can load, and ignores one that does not exist. This stops a run that never set an `sslmode` too: the default `prefer`, with both `~/.postgresql/root.crt` and `~/.postgresql/root.crl` there. Unset the setting, or move the file away, to connect without that check.
+
+`PGSSLMINPROTOCOLVERSION` and `PGSSLMAXPROTOCOLVERSION` take `TLSv1`, `TLSv1.1`, `TLSv1.2`, or `TLSv1.3`, in any case, and bound the versions of TLS of the connection, as in libpq. The lowest is `TLSv1.2` when no setting gives one. kortopi ignored them before: now a value that libpq does not know stops the run, and so does a lowest above the highest, as `PGSSLMAXPROTOCOLVERSION=TLSv1.1` alone, and a bound that the server cannot meet fails the handshake.
 
 The service file:
 
 - kortopi reads the service file once for a connection, before its driver, for these settings and for the passwords. A service file that is not a regular file, such as a pipe of `PGSERVICEFILE=<(...)`, stops kortopi before anything reads it, where `psql` connects: give the service in a regular file.
-- A service file that holds the section of the service twice, or whose section of the service sets a keyword twice, stops kortopi: libpq takes the first, and the driver of kortopi the last. The error names the file, the service, and the keyword:
+- kortopi reads the service as libpq does, and also as its driver does, which reads the file by other rules: it ends a section only at a line that both starts with `[` and ends with `]`, trims the spaces around the `=`, and keeps the last section of a name and the last value of a keyword, where libpq keeps the first. When the two give the service different settings, kortopi stops, and names the keywords, and no value:
 
   ```text
-  kortopi: read the connection settings: service "deploy" of the service file "/home/deployer/.pg_service.conf" sets sslmode more than once: libpq takes the first value, and kortopi, as its driver reads the file, the last, so the two would connect with different settings: keep one line of sslmode in the service
+  kortopi: read the connection settings: libpq and the driver of kortopi read service "deploy" of the service file "/home/deployer/.pg_service.conf" differently, for "sslmode": write the service in one section, set each keyword once, as keyword=value without spaces around the =, and start each section with a line that holds [name] alone
   ```
+
+- Where libpq stops on the file, at a line of 1023 bytes or more, a line of the service without `=`, or a line that sets `service`, kortopi stops too, and names the line. Where only the module of the driver stops, at a line before any section, or at a line without `=` in another service, kortopi stops with the error of the module, where `psql` connects. A keyword that libpq does not know stops `psql`; kortopi does not check it, and the driver sends it to the server.
 
 With the other modes:
 
@@ -229,9 +234,9 @@ With the other modes:
 - A root certificate file that `PGSSLROOTCERT` names and that does not exist or cannot be read stops kortopi with every `sslmode`, for a host over TCP. So does the default one when it exists and is not PEM or cannot be read, `disable` and `prefer` included. libpq reads the file only to verify the server: it goes on without a named file that does not exist with `require`, `prefer`, and `allow`, and connects with `disable`, or without TLS with `prefer`, when the default file cannot be read.
 
 The second connection of an apply, which reads for the check after the deletions, is made with the same settings, and verifies the server as the first does ([kortopi apply](apply.md#what-an-apply-needs)).
-kortopi also checks that its driver verifies each host over TCP as kortopi decided, against the root certificate file, and stops otherwise: a file of the settings may have changed while it read them.
+kortopi gives its driver the `sslmode` and the root certificate file that it decided, and then checks, for each host over TCP, that what the driver built uses TLS and verifies the chain of the certificate of the server when kortopi verifies it, also the name of the host with `verify-full`, with authorities of its own: it does not compare them with those of the file.
 
-Other differences from libpq: after the verification of one host of a list fails, kortopi tries the next host, where libpq stops; a certificate of the server that names it only in its Common Name is refused with `verify-full`, and a host name with a trailing dot accepted, the other way round from `psql`; a root certificate file that holds only an intermediate certificate, or the certificate of the server, is accepted, where `psql` refuses it; with `sslsni=0` and `verify-full`, kortopi sends the name of the server in the handshake of TLS; an empty `PGSSLMODE` is unset, where `psql` stops on it; and kortopi does not read the service file of the whole system.
+Other differences from libpq: after the verification of one host of a list fails, kortopi tries the next host, where libpq stops; a certificate of the server that names it only in its Common Name is refused with `verify-full`, and a host name with a trailing dot accepted, the other way round from `psql`; a root certificate file that holds only an intermediate certificate, or the certificate of the server, is accepted, where `psql` refuses it; with `sslsni=0` and `verify-full`, kortopi sends the name of the server in the handshake of TLS; an empty `PGSSLMODE` is unset, where `psql` stops on it; a line of a service that starts with `ldap` is a setting, where libpq built with LDAP looks the service up; and kortopi does not read the service file of the whole system.
 
 ### Wait for a lock
 
