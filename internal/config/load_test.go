@@ -595,6 +595,22 @@ func TestCheckDeclared(t *testing.T) {
 		t.Errorf("CheckDeclared() of on_insert = %v, want %q", err, want)
 	}
 
+	// A declared table whose name differs only in its Unicode normalization
+	// form prints the same, so the error names it, with the escapes of the
+	// name that is not in NFC (ADR-0059). ガス is U+30AC U+30B9 in NFC, and
+	// U+30AB U+3099 U+30B9 in NFD.
+	dir = writeSettings(t, "[tables.\"facility.\u30ab\u3099\u30b9\"]\nmode = \"sync\"\n")
+	if s, err = config.Load(dir); err != nil {
+		t.Fatal(err)
+	}
+	err = s.CheckDeclared(append(declared, name("facility", "\u30ac\u30b9")))
+	want = filepath.Join(dir, config.FileName) + `: table "facility.` + "\u30ab" + `\u3099` + "\u30b9" + `" has settings, but no file declares it, ` +
+		`and a file declares table "facility.` + "\u30ac\u30b9" + `", whose name differs only in its Unicode normalization form (NFD in kortopi.toml, NFC in the files): ` +
+		`write the name alike in both, as the database has it`
+	if err == nil || err.Error() != want {
+		t.Errorf("CheckDeclared() of a name in NFD = %v, want %q", err, want)
+	}
+
 	var none *config.Settings
 	if err := none.CheckDeclared(nil); err != nil {
 		t.Errorf("nil.CheckDeclared() = %v, want nil", err)
