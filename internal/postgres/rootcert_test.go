@@ -136,6 +136,14 @@ func TestTLSSettings(t *testing.T) {
 	// The service files of Windows, as the driver joins their paths.
 	winHome, winAppData := `C:\Users\app`, `C:\Users\app\AppData\Roaming`
 	winAppService, winHomeService := filepath.Join(winAppData, "postgresql", ".pg_service.conf"), filepath.Join(winHome, ".pg_service.conf")
+	repeatedSection := `read the connection settings: the service file "/etc/kortopi/services" holds service "deploy" more than once: ` +
+		"libpq reads the first section of a service, and kortopi, as its driver reads the file, all of them, the last value of each setting winning, " +
+		`so the two would connect with different settings: keep one section of service "deploy"`
+	repeatedKeyword := func(keyword string) string {
+		return `read the connection settings: service "deploy" of the service file "/etc/kortopi/services" sets ` + keyword + " more than once: " +
+			"libpq takes the first value, and kortopi, as its driver reads the file, the last, " +
+			"so the two would connect with different settings: keep one line of " + keyword + " in the service"
+	}
 	tests := []struct {
 		name     string
 		system   fakeSystem
@@ -300,6 +308,29 @@ func TestTLSSettings(t *testing.T) {
 			wantMode: "verify-full", wantRoot: "system",
 		},
 
+		// libpq reads the first section of a service and the first value of
+		// a keyword in it, and the driver the last: kortopi refuses a
+		// service that repeats either, whatever the keyword.
+		{
+			name:    "a section that repeats",
+			system:  linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-full\n[other]\nhost=db\n[deploy]\nsslmode=disable\n"),
+			wantErr: repeatedSection,
+		},
+		{
+			name:    "a keyword that repeats",
+			system:  linux(nil).withServices("deploy", "# deploy\n[deploy]\nsslmode=verify-full\n  host = db\nsslmode = disable\n"),
+			wantErr: repeatedKeyword("sslmode"),
+		},
+		{
+			name:    "a password that repeats",
+			system:  linux(nil).withServices("deploy", "[deploy]\npassword=one\npassword=two\n"),
+			wantErr: repeatedKeyword("password"),
+		},
+		{
+			name:     "repeats in another service",
+			system:   linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-ca\nsslrootcert="+authorityFile+"\n[other]\nsslmode=disable\nsslmode=require\n[other]\n"),
+			wantMode: "verify-ca", wantRoot: authorityFile,
+		},
 		// kortopi reads a service file before the driver does, and reads a
 		// pipe neither twice nor at all.
 		{
