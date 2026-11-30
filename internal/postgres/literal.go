@@ -28,10 +28,12 @@ import (
 // the session that printed it (ADR-0023): a date and a time are in ISO form,
 // a timestamp with a time zone has its offset, an interval has a sign on
 // every field that needs one, and a bytea is in hex, which the input of
-// bytea reads whatever bytea_output is. Three settings remain that change
-// how a session reads a literal: client_encoding, for any text that is not
-// ASCII, lc_monetary, for money, and xmloption, for xml that is content
-// rather than a document. A script pins them first (settingsStatements).
+// bytea reads whatever bytea_output is. Five settings remain that change how
+// a session reads a literal: client_encoding, for any text that is not
+// ASCII, lc_monetary, for money, xmloption, for xml that is content rather
+// than a document, array_nulls, for an array with a NULL element, and
+// timezone_abbreviations, for the BC of a date or a time. A script pins them
+// first (settingsStatements).
 func literal(v plan.Value) (string, error) {
 	if v.Null {
 		return "NULL", nil
