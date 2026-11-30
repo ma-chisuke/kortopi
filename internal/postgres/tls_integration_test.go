@@ -282,7 +282,7 @@ func TestTLS(t *testing.T) {
 				{name: "system with verify-ca", ssl: map[string]string{"sslmode": "verify-ca", "sslrootcert": "system"}, wantErr: weakSystem("PGSSLROOTCERT", "PGSSLMODE", "verify-ca")},
 				{
 					name: "a service that sets sslmode twice", ssl: map[string]string{"service": "deploy", "servicefile": repeated},
-					wantErr: `service "deploy" of the service file "` + repeated + `" sets sslmode more than once`,
+					wantErr: `libpq and the driver of kortopi read service "deploy" of the service file "` + repeated + `" differently, for "sslmode"`,
 				},
 				{
 					name: "a service file that is not a regular file", ssl: map[string]string{"service": "deploy", "servicefile": home},

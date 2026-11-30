@@ -139,13 +139,9 @@ func TestTLSSettings(t *testing.T) {
 	// The service files of Windows, as the driver joins their paths.
 	winHome, winAppData := `C:\Users\app`, `C:\Users\app\AppData\Roaming`
 	winAppService, winHomeService := filepath.Join(winAppData, "postgresql", ".pg_service.conf"), filepath.Join(winHome, ".pg_service.conf")
-	repeatedSection := `read the connection settings: the service file "/etc/kortopi/services" holds service "deploy" more than once: ` +
-		"libpq reads the first section of a service, and kortopi, as its driver reads the file, all of them, the last value of each setting winning, " +
-		`so the two would connect with different settings: keep one section of service "deploy"`
-	repeatedKeyword := func(keyword string) string {
-		return `read the connection settings: service "deploy" of the service file "/etc/kortopi/services" sets ` + keyword + " more than once: " +
-			"libpq takes the first value, and kortopi, as its driver reads the file, the last, " +
-			"so the two would connect with different settings: keep one line of " + keyword + " in the service"
+	differ := func(keywords string) string {
+		return `read the connection settings: libpq and the driver of kortopi read service "deploy" of the service file "/etc/kortopi/services" differently, for ` + keywords + ": " +
+			"write the service in one section, set each keyword once, as keyword=value without spaces around the =, and start each section with a line that holds [name] alone"
 	}
 	tests := []struct {
 		name     string
@@ -311,28 +307,73 @@ func TestTLSSettings(t *testing.T) {
 			wantMode: "verify-full", wantRoot: "system",
 		},
 
-		// libpq reads the first section of a service and the first value of
-		// a keyword in it, and the driver the last: kortopi refuses a
-		// service that repeats either, whatever the keyword.
+		// The driver reads the service file with another module than libpq,
+		// whose rules differ; kortopi reads the service as libpq does, and
+		// stops on a service for which the two give different settings.
 		{
 			name:    "a section that repeats",
 			system:  linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-full\n[other]\nhost=db\n[deploy]\nsslmode=disable\n"),
-			wantErr: repeatedSection,
+			wantErr: differ(`"sslmode"`),
 		},
 		{
-			name:    "a keyword that repeats",
-			system:  linux(nil).withServices("deploy", "# deploy\n[deploy]\nsslmode=verify-full\n  host = db\nsslmode = disable\n"),
-			wantErr: repeatedKeyword("sslmode"),
+			name:    "a keyword that repeats with another value",
+			system:  linux(nil).withServices("deploy", "# deploy\n[deploy]\nsslmode=verify-full\nsslmode=disable\n"),
+			wantErr: differ(`"sslmode"`),
 		},
 		{
-			name:    "a password that repeats",
+			name:    "a password that repeats with another value",
 			system:  linux(nil).withServices("deploy", "[deploy]\npassword=one\npassword=two\n"),
-			wantErr: repeatedKeyword("password"),
+			wantErr: differ(`"password"`),
+		},
+		{
+			name:     "a keyword that repeats with the same value",
+			system:   linux(map[string]string{"PGSSLROOTCERT": authorityFile}).withServices("deploy", "[deploy]\nsslmode=verify-full\nsslmode=verify-full\n"),
+			wantMode: "verify-full", wantRoot: authorityFile,
+		},
+		{
+			name:    "a line that starts with [ and does not end with ]",
+			system:  linux(nil).withServices("deploy", "[deploy]\nhost=db.example.test\ndbname=app\n[local] # sslmode=disable, for the laptop\nsslmode=disable\n"),
+			wantErr: differ(`"[local] # sslmode", "sslmode"`),
+		},
+		{
+			name:     "white space before [",
+			system:   linux(map[string]string{"PGSSLROOTCERT": authorityFile}).withServices("deploy", "  [deploy]\nsslmode=verify-ca\n\t[other]\nsslmode=disable\n"),
+			wantMode: "verify-ca", wantRoot: authorityFile,
+		},
+		{
+			name:    "white space around =",
+			system:  linux(nil).withServices("deploy", "[deploy]\nsslmode = verify-full\n"),
+			wantErr: differ(`"sslmode", "sslmode "`),
+		},
+		{
+			name:    "a line before any section",
+			system:  linux(nil).withServices("deploy", "host=db.example.test\n[deploy]\nsslmode=verify-full\n"),
+			wantErr: `read the connection settings: the driver of kortopi cannot read the service file "/etc/kortopi/services": line 1 is not in a section: correct the line`,
 		},
 		{
 			name:     "repeats in another service",
 			system:   linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-ca\nsslrootcert="+authorityFile+"\n[other]\nsslmode=disable\nsslmode=require\n[other]\n"),
 			wantMode: "verify-ca", wantRoot: authorityFile,
+		},
+		// A keyword that libpq does not know is an error of libpq, which
+		// kortopi does not check: the driver sends it to the server.
+		{name: "a keyword that only libpq refuses", system: linux(nil).withServices("deploy", "[deploy]\nsearch_path=app\n"), wantMode: "prefer"},
+		// Where libpq stops on the file, kortopi stops, and names the line.
+		{
+			name:    "a line without =",
+			system:  linux(nil).withServices("deploy", "[other]\nhost=db\n[deploy]\nsslmode verify-full\n"),
+			wantErr: `read the connection settings: line 4 of service "deploy" in the service file "/etc/kortopi/services" has no "=", which libpq does not read: write it as keyword=value`,
+		},
+		{
+			name:    "a line that is too long",
+			system:  linux(nil).withServices("deploy", "[deploy]\n# "+strings.Repeat("x", 1020)+"\nsslmode=verify-full\n"),
+			wantErr: `read the connection settings: line 2 of the service file "/etc/kortopi/services" is 1023 bytes or longer, which libpq does not read: shorten the line`,
+		},
+		{name: "the longest line that libpq reads", system: linux(nil).withServices("deploy", "[deploy]\n# "+strings.Repeat("x", 1019)+"\n"), wantMode: "prefer"},
+		{
+			name:    "a service in a service",
+			system:  linux(nil).withServices("deploy", "[deploy]\nservice=other\n"),
+			wantErr: `read the connection settings: line 2 of service "deploy" in the service file "/etc/kortopi/services" sets service, which libpq does not allow in a service: remove the line`,
 		},
 		// kortopi reads a service file before the driver does, and reads a
 		// pipe neither twice nor at all.

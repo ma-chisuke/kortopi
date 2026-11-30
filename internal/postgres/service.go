@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgservicefile"
@@ -146,9 +148,7 @@ type libpqService struct {
 // a regular file, such as a pipe of PGSERVICEFILE=<(...): the driver would
 // read it again, and find it empty, or wait for a writer, so that kortopi
 // cannot know the settings with which the driver connects. It stops too on a
-// service whose section the file holds more than once, or that sets a
-// keyword more than once: libpq takes the first, and the driver the last
-// (repeatsInService).
+// service that libpq and the driver read differently (read).
 func readService(settings map[string]string, p platform) (libpqService, error) {
 	s := libpqService{name: cmp.Or(settings["service"], p.getenv("PGSERVICE"))}
 	if s.name == "" {
@@ -173,8 +173,8 @@ func readService(settings map[string]string, p platform) (libpqService, error) {
 }
 
 // serviceRefusal is the error of a service file that kortopi refuses to
-// read: one that is not a regular file, or that libpq and the driver would
-// read differently.
+// read: one that is not a regular file, that libpq does not read, or that
+// libpq and the driver read differently.
 type serviceRefusal struct {
 	msg string
 }
@@ -183,74 +183,108 @@ func (e *serviceRefusal) Error() string {
 	return e.msg
 }
 
-// read returns the settings of the service s from its file, or the error
-// that kept kortopi from reading them: a *serviceRefusal, or the error of a
-// file that does not exist, cannot be read, does not parse, or lacks the
-// service.
+// refuseService returns a *serviceRefusal with the message of format and args.
+func refuseService(format string, args ...any) error {
+	return &serviceRefusal{msg: "read the connection settings: " + fmt.Sprintf(format, args...)}
+}
+
+// read returns the settings of the service s from its file, as libpq reads
+// them (libpqService), or the error that kept kortopi from reading them: a
+// *serviceRefusal, or the error of a file that does not exist, cannot be
+// read, or lacks the service. The driver reads the file with another module,
+// whose rules differ from those of libpq, so read parses it with that module
+// too, and refuses a service for which the two give different settings.
 func (s libpqService) read(p platform) (map[string]string, error) {
 	mode, err := p.stat(s.file)
 	if err != nil {
 		return nil, err
 	}
 	if !mode.IsRegular() {
-		return nil, &serviceRefusal{msg: fmt.Sprintf("read the connection settings: the service file %s, %s, is not a regular file: "+
+		return nil, refuseService("the service file %s, %s, is not a regular file: "+
 			"kortopi reads the settings of TLS and the passwords of a service itself, before its driver, and so reads only a regular file, which reads the same twice: "+
-			"give the service in a regular file", quoteFile(s.file), s.from)}
+			"give the service in a regular file", quoteFile(s.file), s.from)
 	}
 	src, err := p.readFile(s.file)
 	if err != nil {
 		return nil, err
 	}
-	if err := repeatsInService(src, s.name, s.file); err != nil {
+	settings, err := s.libpqSettings(src)
+	if err != nil {
 		return nil, err
 	}
 	file, err := pgservicefile.ParseServicefile(bytes.NewReader(src))
 	if err != nil {
-		return nil, err
+		return nil, refuseService("the driver of kortopi cannot read the service file %s: %v: correct the line", quoteFile(s.file), err)
 	}
-	found, err := file.GetService(s.name)
-	if err != nil {
-		return nil, err
+	var driver map[string]string
+	if found, err := file.GetService(s.name); err == nil {
+		driver = found.Settings
 	}
-	return found.Settings, nil
-}
-
-// repeatsInService returns the error of a service file src that holds the
-// section of service name more than once, or a section of it that sets a
-// keyword more than once. libpq reads the first section of a name, and the
-// first value of a keyword in it; the module with which the driver reads the
-// file, and kortopi with it, merges the sections of a name, and keeps the
-// last value. The two would then connect with different settings: one
-// verify-full, the other disable, say. It reads the lines as the module
-// does: trimmed of white space, without the empty ones and the comments, a
-// section as [name], and a setting as keyword=value.
-func repeatsInService(src []byte, name, file string) error {
-	sections := 0
-	in := false
-	var keywords []string
-	for line := range strings.SplitSeq(string(src), "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case line == "" || strings.HasPrefix(line, "#"):
-			continue
-		case strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]"):
-			if in = line[1:len(line)-1] == name; in {
-				if sections++; sections > 1 {
-					return &serviceRefusal{msg: fmt.Sprintf("read the connection settings: the service file %s holds service %q more than once: "+
-						"libpq reads the first section of a service, and kortopi, as its driver reads the file, all of them, the last value of each setting winning, "+
-						"so the two would connect with different settings: keep one section of service %q", quoteFile(file), name, name)}
-				}
-			}
-		case in:
-			keyword, _, _ := strings.Cut(line, "=")
-			keyword = strings.TrimSpace(keyword)
-			if slices.Contains(keywords, keyword) {
-				return &serviceRefusal{msg: fmt.Sprintf("read the connection settings: service %q of the service file %s sets %s more than once: "+
-					"libpq takes the first value, and kortopi, as its driver reads the file, the last, "+
-					"so the two would connect with different settings: keep one line of %s in the service", name, quoteFile(file), keyword, keyword)}
-			}
-			keywords = append(keywords, keyword)
+	if settings == nil && driver == nil {
+		return nil, fmt.Errorf("service %q is not in the service file %s", s.name, quoteFile(s.file))
+	}
+	keywords := append(slices.Collect(maps.Keys(settings)), slices.Collect(maps.Keys(driver))...)
+	slices.Sort(keywords)
+	var differ []string
+	for _, keyword := range slices.Compact(keywords) {
+		v, ok := settings[keyword]
+		w, same := driver[keyword]
+		if ok != same || v != w {
+			differ = append(differ, strconv.Quote(keyword))
 		}
 	}
-	return nil
+	if len(differ) > 0 {
+		return nil, refuseService("libpq and the driver of kortopi read service %q of the service file %s differently, for %s: "+
+			"write the service in one section, set each keyword once, as keyword=value without spaces around the =, and start each section with a line that holds [name] alone",
+			s.name, quoteFile(s.file), strings.Join(differ, ", "))
+	}
+	return settings, nil
+}
+
+// libpqSettings returns the settings of the service s in the service file
+// src, as parseServiceFile of libpq 15 to 18 reads them, or nil when the file
+// lacks the service. libpq reads the file line by line: a line of 1023 bytes
+// or more is an error; white space at both ends of a line is not part of it;
+// an empty line and one that starts with # are skipped. A line that starts
+// with [ starts a section, which is that of the service when the name of the
+// service follows the [ and a ] follows the name, and ends the section of
+// the service, after which libpq reads no more. In the section of the
+// service, a line is keyword=value, split at the first =, with the white
+// space around the = kept; a line without = is an error, and so is the
+// keyword service. The first value of a keyword wins. libpq also refuses a
+// keyword that it does not know, which kortopi does not check: the driver
+// sends such a keyword to the server.
+func (s libpqService) libpqSettings(src []byte) (map[string]string, error) {
+	const space = " \t\n\v\f\r"
+	var settings map[string]string
+	for i, raw := range strings.SplitAfter(string(src), "\n") {
+		if len(raw) >= 1023 {
+			return nil, refuseService("line %d of the service file %s is 1023 bytes or longer, which libpq does not read: shorten the line", i+1, quoteFile(s.file))
+		}
+		line := strings.Trim(raw, space)
+		switch {
+		case line == "" || line[0] == '#':
+			continue
+		case line[0] == '[' && settings != nil:
+			return settings, nil
+		case line[0] == '[':
+			if rest, ok := strings.CutPrefix(line[1:], s.name); ok && strings.HasPrefix(rest, "]") {
+				settings = map[string]string{}
+			}
+			continue
+		case settings == nil:
+			continue
+		}
+		keyword, value, ok := strings.Cut(line, "=")
+		switch {
+		case !ok:
+			return nil, refuseService(`line %d of service %q in the service file %s has no "=", which libpq does not read: write it as keyword=value`, i+1, s.name, quoteFile(s.file))
+		case keyword == "service":
+			return nil, refuseService("line %d of service %q in the service file %s sets service, which libpq does not allow in a service: remove the line", i+1, s.name, quoteFile(s.file))
+		}
+		if _, set := settings[keyword]; !set {
+			settings[keyword] = value
+		}
+	}
+	return settings, nil
 }
