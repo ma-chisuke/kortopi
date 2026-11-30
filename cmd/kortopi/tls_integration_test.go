@@ -11,48 +11,50 @@ import (
 	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
 
-// The command over TLS, against a server of its own whose certificate an
-// authority of the test signs for the host that the tests reach: the
-// settings of TLS reach a plan, and both connections of an apply with
-// deletions, the second of which reads for the check after the deletions
-// (ADR-0048); each verifies the server against the authority that
+// The command over TLS, against a server of its own of each version, whose
+// certificate an authority of the test signs for the host that the tests
+// reach: the settings of TLS reach a plan, and both connections of an apply
+// with deletions, the second of which reads for the check after the
+// deletions (ADR-0048); each verifies the server against the authority that
 // sslrootcert names, and settings that libpq refuses stop the command
 // before it connects (ADR-0062).
 func TestCommandOverTLS(t *testing.T) {
-	t.Parallel()
-	servers := pgtest.Servers()
-	base := servers[len(servers)-1]
 	authority := pgtest.NewAuthority(t, "kortopi test authority")
 	other := pgtest.NewAuthority(t, "another authority")
-	cert, key := authority.Issue(t, base.Host())
-	db := base.StartTLS(t, cert, key).Database(t)
-	db.Exec(t, e2eSchema)
-	dir := writeFiles(t, e2eFiles)
-	// withTLS returns the e2e of the database whose command connects with
-	// the settings of TLS of ssl. sslcertmode disable keeps the driver from
-	// reading a client certificate of this machine.
-	withTLS := func(ssl map[string]string) *e2e {
-		e := connect(t, db)
-		e.settings["sslcertmode"] = "disable"
-		maps.Copy(e.settings, ssl)
-		return e
-	}
-	verifyFull := map[string]string{"sslmode": "verify-full", "sslrootcert": authority.File}
+	for _, base := range eachServer(t) {
+		t.Run(base.Name, func(t *testing.T) {
+			t.Parallel()
+			cert, key := authority.Issue(t, base.Host())
+			db := base.StartTLS(t, cert, key).Database(t)
+			db.Exec(t, e2eSchema)
+			dir := writeFiles(t, e2eFiles)
+			// withTLS returns the e2e of the database whose command connects with
+			// the settings of TLS of ssl. sslcertmode disable keeps the driver from
+			// reading a client certificate of this machine.
+			withTLS := func(ssl map[string]string) *e2e {
+				e := connect(t, db)
+				e.settings["sslcertmode"] = "disable"
+				maps.Copy(e.settings, ssl)
+				return e
+			}
+			verifyFull := map[string]string{"sslmode": "verify-full", "sslrootcert": authority.File}
 
-	code, stdout, stderr := withTLS(verifyFull).plan(t, "--dir", dir)
-	checkRun(t, code, stdout, stderr, exitOK, e2ePlan)
-	code, stdout, stderr = withTLS(map[string]string{"sslmode": "verify-ca", "sslrootcert": other.File}).plan(t, "--dir", dir)
-	checkRun(t, code, stdout, stderr, exitError, "", "x509: certificate signed by unknown authority")
-	code, stdout, stderr = withTLS(map[string]string{"sslmode": "require", "sslrootcert": "system"}).plan(t, "--dir", dir)
-	checkRun(t, code, stdout, stderr, exitError, "",
-		"kortopi: read the connection settings: PGSSLROOTCERT is system, which trusts the authorities of the system, "+
-			`and libpq allows that only with sslmode verify-full, but PGSSLMODE is "require": `+
-			"set PGSSLMODE to verify-full, or name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT instead\n")
+			code, stdout, stderr := withTLS(verifyFull).plan(t, "--dir", dir)
+			checkRun(t, code, stdout, stderr, exitOK, e2ePlan)
+			code, stdout, stderr = withTLS(map[string]string{"sslmode": "verify-ca", "sslrootcert": other.File}).plan(t, "--dir", dir)
+			checkRun(t, code, stdout, stderr, exitError, "", "x509: certificate signed by unknown authority")
+			code, stdout, stderr = withTLS(map[string]string{"sslmode": "require", "sslrootcert": "system"}).plan(t, "--dir", dir)
+			checkRun(t, code, stdout, stderr, exitError, "",
+				"kortopi: read the connection settings: PGSSLROOTCERT is system, which trusts the authorities of the system, "+
+					`and libpq allows that only with sslmode verify-full, but PGSSLMODE is "require": `+
+					"set PGSSLMODE to verify-full, or name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT instead\n")
 
-	e := withTLS(verifyFull)
-	code, stdout, stderr = runTest(t, append([]string{"apply", "--dir", dir, "--allow-delete"}, e.conn...), e.dialects(t))
-	if code != exitOK || !strings.HasSuffix(stdout, "\nApplied: 3 inserted, 2 updated, 1 deleted.\n") {
-		t.Errorf("apply over TLS: exit status %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+			e := withTLS(verifyFull)
+			code, stdout, stderr = runTest(t, append([]string{"apply", "--dir", dir, "--allow-delete"}, e.conn...), e.dialects(t))
+			if code != exitOK || !strings.HasSuffix(stdout, "\nApplied: 3 inserted, 2 updated, 1 deleted.\n") {
+				t.Errorf("apply over TLS: exit status %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+			}
+		})
 	}
 }
 
