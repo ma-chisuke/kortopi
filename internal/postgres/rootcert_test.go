@@ -442,6 +442,17 @@ func TestTLSSettings(t *testing.T) {
 			name: "a minimum version of TLS above the maximum", system: linux(map[string]string{"PGSSLMINPROTOCOLVERSION": "TLSv1.3"}).withServices("deploy", "[deploy]\nssl_max_protocol_version=TLSv1.2\n"),
 			wantErr: `read the connection settings: the version of TLS in PGSSLMINPROTOCOLVERSION is above the one in ssl_max_protocol_version in service "deploy": correct one of them`,
 		},
+		// libpq takes TLSv1.2 for the minimum that no setting gives.
+		{
+			name: "a maximum version of TLS below the default minimum", system: linux(map[string]string{"PGSSLMAXPROTOCOLVERSION": "TLSv1.1"}),
+			wantErr: "read the connection settings: the version of TLS in PGSSLMAXPROTOCOLVERSION is below TLSv1.2, the lowest that libpq takes when no setting gives one: " +
+				"raise it, or set the lowest in PGSSLMINPROTOCOLVERSION too",
+		},
+		{
+			name:     "a maximum version of TLS with a minimum below the default",
+			system:   linux(map[string]string{"PGSSLMINPROTOCOLVERSION": "TLSv1", "PGSSLMAXPROTOCOLVERSION": "TLSv1.1"}),
+			wantMode: "prefer",
+		},
 
 		// The driver refuses an sslmode that it does not know, as libpq
 		// does; libpq says so before it looks at sslrootcert system.

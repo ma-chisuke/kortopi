@@ -218,11 +218,23 @@ func (s tlsSettings) driverSettings() string {
 	return out
 }
 
+// tlsVersionRange returns the lowest and the highest version of TLS of the
+// connection: TLS 1.2 when no setting gives the lowest, as libpq takes it,
+// and 0 when none gives the highest, which leaves it to Go.
+func (s tlsSettings) tlsVersionRange() (lowest, highest uint16) {
+	lowest = tls.VersionTLS12
+	if v, ok := tlsVersions[strings.ToLower(s.minVersion.value)]; ok {
+		lowest = v
+	}
+	return lowest, tlsVersions[strings.ToLower(s.maxVersion.value)]
+}
+
 // checkSettings returns the error of the settings that libpq refuses as it
-// reads them, before it connects, over a Unix socket too: sslrootcert system
-// with an sslmode other than verify-full, which the driver would turn into
-// verify-full, and a minimum or a maximum version of TLS that libpq does not
-// know, or a minimum above the maximum. It is the error of an sslmode that
+// reads them, before it connects, over a Unix socket too: a minimum or a
+// maximum version of TLS that libpq does not know, or a minimum above the
+// maximum, where the minimum is TLS 1.2 when no setting gives one; and
+// sslrootcert system with an sslmode other than verify-full, which the
+// driver would turn into verify-full. It is the error of an sslmode that
 // libpq does not know, when there is one with system, as in libpq.
 func (s tlsSettings) checkSettings() error {
 	for _, v := range []sslSetting{s.minVersion, s.maxVersion} {
@@ -230,8 +242,12 @@ func (s tlsSettings) checkSettings() error {
 			return fmt.Errorf("read the connection settings: the version of TLS in %s is not one that libpq knows: set it to TLSv1, TLSv1.1, TLSv1.2, or TLSv1.3", v.from)
 		}
 	}
-	if lo, hi := tlsVersions[strings.ToLower(s.minVersion.value)], tlsVersions[strings.ToLower(s.maxVersion.value)]; lo != 0 && hi != 0 && lo > hi {
+	switch lowest, highest := s.tlsVersionRange(); {
+	case highest != 0 && lowest > highest && s.minVersion.value != "":
 		return fmt.Errorf("read the connection settings: the version of TLS in %s is above the one in %s: correct one of them", s.minVersion.from, s.maxVersion.from)
+	case highest != 0 && lowest > highest:
+		return fmt.Errorf("read the connection settings: the version of TLS in %s is below TLSv1.2, the lowest that libpq takes when no setting gives one: "+
+			"raise it, or set the lowest in PGSSLMINPROTOCOLVERSION too", s.maxVersion.from)
 	}
 	mode := s.sslMode()
 	switch {
@@ -290,20 +306,16 @@ func (s tlsSettings) checkCRL(tls bool) error {
 }
 
 // applyToDriver gives the configuration of the driver, cfg, the versions of
-// TLS of the settings, which the driver does not read, for each host that it
-// tries with TLS, and takes out of the settings of the session those that
-// the driver took for settings of the server (libpqOnly).
+// TLS of the settings (tlsVersionRange), which the driver does not read, for
+// each host that it tries with TLS, and takes out of the settings of the
+// session those that the driver took for settings of the server
+// (libpqOnly).
 func (s tlsSettings) applyToDriver(cfg *pgx.ConnConfig) {
 	for _, h := range driverHosts(cfg) {
 		if h.TLSConfig == nil {
 			continue
 		}
-		if v := tlsVersions[strings.ToLower(s.minVersion.value)]; v != 0 {
-			h.TLSConfig.MinVersion = v
-		}
-		if v := tlsVersions[strings.ToLower(s.maxVersion.value)]; v != 0 {
-			h.TLSConfig.MaxVersion = v
-		}
+		h.TLSConfig.MinVersion, h.TLSConfig.MaxVersion = s.tlsVersionRange()
 	}
 	for _, keyword := range libpqOnly {
 		delete(cfg.RuntimeParams, keyword)
