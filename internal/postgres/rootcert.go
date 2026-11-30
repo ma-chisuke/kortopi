@@ -232,13 +232,15 @@ func (s tlsSettings) tlsVersionRange() (lowest, highest uint16) {
 
 // checkSettings returns the error of the settings that libpq refuses as it
 // reads them, before it connects, over a Unix socket too: a minimum or a
-// maximum version of TLS that libpq does not know, or a minimum above the
-// maximum, where the minimum is TLS 1.2 when no setting gives one;
-// sslnegotiation direct with an sslmode other than require, verify-ca, or
-// verify-full, as libpq 17 and later refuse it; and sslrootcert system with
-// an sslmode other than verify-full, which the driver would turn into
-// verify-full. It is the error of an sslmode that libpq does not know, when
-// there is one with system, as in libpq.
+// maximum version of TLS that libpq does not know, in any case, or a minimum
+// above the maximum, where the minimum is TLS 1.2 when no setting gives one
+// (tlsVersionRange); an sslnegotiation other than postgres and direct, which
+// libpq 17 and later compare exactly, and which the driver would take for
+// postgres; sslnegotiation direct with an sslmode other than require,
+// verify-ca, or verify-full, as libpq 17 and later refuse it; and sslrootcert
+// system with an sslmode other than verify-full, which the driver would turn
+// into verify-full. It is the error of an sslmode that libpq does not know,
+// when there is one with system, as in libpq.
 func (s tlsSettings) checkSettings() error {
 	for _, v := range []sslSetting{s.minVersion, s.maxVersion} {
 		if _, ok := tlsVersions[strings.ToLower(v.value)]; v.value != "" && !ok {
@@ -253,6 +255,10 @@ func (s tlsSettings) checkSettings() error {
 			"raise it, or set the lowest in PGSSLMINPROTOCOLVERSION too", s.maxVersion.from)
 	}
 	mode := s.sslMode()
+	if v := s.negotiation.value; v != "" && v != "postgres" && v != "direct" {
+		return fmt.Errorf("read the connection settings: %s is neither postgres nor direct, the values that libpq 17 and later know and compare exactly: "+
+			"set it to postgres or direct, in lower case", s.negotiation.from)
+	}
 	if s.negotiation.value == "direct" && mode != "require" && mode != "verify-ca" && mode != "verify-full" {
 		return fmt.Errorf("read the connection settings: %s is direct, which libpq 17 and later allow only with sslmode require, verify-ca, or verify-full, but sslmode is %q: "+
 			"set %s to require, verify-ca, or verify-full", s.negotiation.from, mode, s.mode.change)

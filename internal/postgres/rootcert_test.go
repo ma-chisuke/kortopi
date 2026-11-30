@@ -535,9 +535,25 @@ func TestTLSSettings(t *testing.T) {
 				"set PGSSLMODE to require, verify-ca, or verify-full",
 		},
 
+		// libpq 17 and later know sslnegotiation postgres and direct alone,
+		// which they compare exactly; the driver takes any other for postgres.
+		{name: "sslnegotiation postgres", system: linux(map[string]string{"PGSSLNEGOTIATION": "postgres"}), wantMode: "prefer"},
+		{
+			name: "sslnegotiation Direct in the service, with prefer", system: linux(nil).withServices("deploy", "[deploy]\nsslnegotiation=Direct\n"),
+			wantErr: `read the connection settings: sslnegotiation in service "deploy" is neither postgres nor direct, the values that libpq 17 and later know and compare exactly: ` +
+				"set it to postgres or direct, in lower case",
+		},
+		{
+			name: "PGSSLNEGOTIATION Direct, over a Unix socket", system: linux(map[string]string{"PGSSLNEGOTIATION": "Direct", "PGSSLMODE": "require"}), unix: true,
+			wantErr: "read the connection settings: PGSSLNEGOTIATION is neither postgres nor direct, the values that libpq 17 and later know and compare exactly: " +
+				"set it to postgres or direct, in lower case",
+		},
+
 		// The driver refuses an sslmode that it does not know, as libpq
 		// does; libpq says so before it looks at sslrootcert system.
 		{name: "an sslmode that libpq does not know", system: linux(map[string]string{"PGSSLMODE": "verify"}), wantMode: "verify"},
+		{name: "an sslmode in capitals in the service", system: linux(nil).withServices("deploy", "[deploy]\nsslmode=Require\n"), wantMode: "Require"},
+		{name: "an sslmode that libpq does not know, with system", system: linux(map[string]string{"PGSSLMODE": "verify", "PGSSLROOTCERT": "system"}), wantErr: errInvalidSSLMode.Error()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
