@@ -350,6 +350,12 @@ func TestTLSSettings(t *testing.T) {
 			system:  linux(nil).withServices("deploy", "host=db.example.test\n[deploy]\nsslmode=verify-full\n"),
 			wantErr: `read the connection settings: the driver of kortopi cannot read the service file "/etc/kortopi/services": line 1 is not in a section: correct the line`,
 		},
+		// libpq does not parse the lines of another service; the module does.
+		{
+			name:    "a line without = in another service",
+			system:  linux(nil).withServices("deploy", "[other]\nhost db\n[deploy]\nsslmode=verify-full\n"),
+			wantErr: `read the connection settings: the driver of kortopi cannot read the service file "/etc/kortopi/services": unable to parse line 2: correct the line`,
+		},
 		{
 			name:     "repeats in another service",
 			system:   linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-ca\nsslrootcert="+authorityFile+"\n[other]\nsslmode=disable\nsslmode=require\n[other]\n"),
