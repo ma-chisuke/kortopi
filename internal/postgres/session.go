@@ -70,6 +70,10 @@ type Options struct {
 	// and APPDATA (platform), so that a test that runs in parallel with
 	// others leaves the files of this machine alone.
 	home string
+	// adjustDriver, when it is not nil, changes the configuration that the
+	// driver built, before kortopi checks it (tlsSettings.checkDriver), so
+	// that a test can make the two differ.
+	adjustDriver func(cfg *pgx.ConnConfig)
 	// cancelWait, when it is not zero, replaces the constant of the same
 	// name, so that a test can wait less.
 	cancelWait time.Duration
@@ -365,6 +369,9 @@ func (o Options) readConnection(p platform) (*pgx.ConnConfig, *hostPasswords, er
 		return nil, nil, err
 	}
 	ssl.applyToDriver(cfg)
+	if o.adjustDriver != nil {
+		o.adjustDriver(cfg)
+	}
 	if err := ssl.checkDriver(cfg); err != nil {
 		return nil, nil, err
 	}
