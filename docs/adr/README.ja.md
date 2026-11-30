@@ -63,5 +63,6 @@
 | [ADR-0055](ADR-0055-tell-the-cause-of-an-error-from-what-kortopi-can-read-after-it.ja.md) | エラーの原因を、そのあとで kortopi が読めるものから伝える | accepted | 2026-11-28 |
 | [ADR-0056](ADR-0056-give-the-operator-of-a-run-the-causes-that-kortopi-can-see.ja.md) | 実行の運用者に、kortopi に見える原因を伝える | accepted | 2026-11-28 |
 | [ADR-0057](ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) | SQL としての計画では、リテラルの読み方を変え、リテラルでは運べない設定をすべて固定する | accepted | 2026-11-29 |
+| [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-every-day-and-for-new-lockfiles.ja.md) | CI のキャッシュは、`main` の実行ごとと毎日の実行で新しく保存し、プルリクエストでは `main` にキャッシュのないロックファイルのときだけ保存する | accepted | 2026-11-29 |
 
-<!-- i18n-source: README.md sha256:d23921bc5c0cf088eb7c39205a8d2972a70bab9f718a9e05b801acfad0d21f57 -->
+<!-- i18n-source: README.md sha256:d458870cdb02f58bbab4ecd3237bc005734f9fb73d1f0c5c8c5a5b93a50d77cb -->

@@ -63,3 +63,4 @@ Each record states one decision and the reason for it. A later record replaces a
 | [ADR-0055](ADR-0055-tell-the-cause-of-an-error-from-what-kortopi-can-read-after-it.md) | Tell the cause of an error from what kortopi can read after it | accepted | 2026-11-28 |
 | [ADR-0056](ADR-0056-give-the-operator-of-a-run-the-causes-that-kortopi-can-see.md) | Give the operator of a run the causes that kortopi can see | accepted | 2026-11-28 |
 | [ADR-0057](ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.md) | Pin in the plan as SQL every setting that changes how its literals read and that no literal can carry | accepted | 2026-11-29 |
+| [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-every-day-and-for-new-lockfiles.md) | Save a new cache of CI on every run of main and every day, and on a pull request for lockfiles that main has no cache of | accepted | 2026-11-29 |
