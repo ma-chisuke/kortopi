@@ -31,7 +31,7 @@ data/
 
 A name in a CSV path is exact, with its case.
 PostgreSQL folds an unquoted name to lower case, so a table created as `CREATE TABLE Facility.Rooms` is `facility.rooms`, and its file is `facility/rooms.csv`.
-A table, a schema, or a column whose name differs from a name of the database only in white space or case is an error ([A name in another case](#a-name-in-another-case)).
+A table, a schema, or a column whose name differs from a name of the database only in white space or case is an error ([A name in another case](#a-name-in-another-case)), and so is one whose name differs only in its Unicode normalization form ([A name in another Unicode form](#a-name-in-another-unicode-form)).
 Any other name that the database lacks waits for a schema change, unless the plan runs with `--no-pending` ([A misspelled name](#a-misspelled-name)).
 
 A partition and a partitioned table above it hold the same rows: a plan reads a partitioned table with the rows of its partitions.
@@ -225,13 +225,15 @@ The check does not look into the fields of a composite type, and it does not see
 
 kortopi skips, and never runs, what a dump writes around the rows:
 
-- `SET` statements and `SET CONSTRAINTS`;
+- `SET` statements, also `SET LOCAL` and `SET SESSION`, and `SET CONSTRAINTS`;
 - `SELECT pg_catalog.set_config(...)`;
 - `SELECT pg_catalog.setval(...)`: kortopi runs no `setval` of a file; an apply moves the sequence of a column that it writes values into by its own rules ([kortopi apply](apply.md#sequences));
 - the lines of the psql meta-commands `\restrict` and `\unrestrict`;
 - comments.
 
-A `SET` of one of these settings to another value than a plan pins is an error, because the values of the file would then mean something other than what kortopi loads:
+kortopi reads every value of a file in the settings that a plan pins ([How values are compared](comparison.md#the-settings-of-the-session)), whatever the file sets.
+So a `SET` of a setting that changes what a value of the file means is an error when it sets another value than kortopi reads in, because the values of the file would then mean something other than what kortopi loads.
+The error names the file, the line of the statement, the setting and the value that the statement gives it, and what to do instead:
 
 | Setting | Accepted values |
 |---|---|
@@ -240,9 +242,37 @@ A `SET` of one of these settings to another value than a plan pins is an error, 
 | `TimeZone`, also through `SET TIME ZONE` | `UTC` or `Etc/UTC` in any case, or an offset of `0` |
 | `DateStyle` | `ISO`, alone or with `MDY`, in any order and case |
 | `IntervalStyle` | `postgres`, in any case |
+| `array_nulls` | `on`, and the other spellings of true |
+| `timezone_abbreviations` | `Default`, as written |
+| `lc_monetary` | `C` or `POSIX`, as written |
+| `search_path`, also through `SET SCHEMA` | a path that names no schema before `pg_catalog`, `DEFAULT`, and `FROM CURRENT` |
 
-This holds also for `pg_catalog.set_config`.
-Write the values so that they need no setting instead: a timestamp with its offset, as `'2026-04-01 09:00:00+09'`, a date as `YYYY-MM-DD`, and an interval as `'1 day 02:00:00'`.
+This holds also for `SET LOCAL`, `SET SESSION`, and `pg_catalog.set_config`.
+`TO DEFAULT`, `FROM CURRENT`, and `set_config` with NULL give a setting the value of the session, which the file does not show, so they are errors for every setting of the table but `search_path`.
+Where PostgreSQL itself reads the statement otherwise than it looks, the error says so: a name of `timezone_abbreviations` or `lc_monetary` without quotes, which PostgreSQL folds to lower case, or in another case, which it refuses; `Default` without quotes, which is the keyword `DEFAULT`; NULL; and a string of `set_config` that is not a list of schemas that PostgreSQL reads.
+Write the values so that they need no setting instead: a timestamp with its offset, as `'2026-04-01 09:00:00+09'`, not an abbreviation of a time zone, a date as `YYYY-MM-DD`, an interval as `'1 day 02:00:00'`, an element of an array that is the text NULL as `"NULL"`, and `money` in the form of the C locale, as `'1234.56'`.
+
+PostgreSQL looks for a type and an operator in `pg_catalog` before the schemas of the search path, unless the path names `pg_catalog` after another schema.
+kortopi reads a file with the search path set to `pg_catalog` alone ([Values](#values)), so a path that names no schema before `pg_catalog` finds a cast of the file where kortopi finds it, or finds a type that kortopi does not find, which is an error of the plan.
+A path that names a schema before `pg_catalog`, as `public, pg_catalog`, would find a type of that schema before the type of `pg_catalog` of the same name, so it is an error.
+
+kortopi decides on the statement alone and does not look into the values of the file, so it also refuses some statements under which the file would mean the same: `TO DEFAULT` when the value of the session is the one that kortopi reads in, `lc_monetary` set to a locale that reads `money` as C does, such as `en_US.utf8`, and a path with a schema before `pg_catalog` in a file that holds no cast without a schema and no sign before a number.
+Remove such a statement: the file means the same without it.
+
+A setting that can only make PostgreSQL refuse a value that kortopi reads, or warn about it, is skipped, because the file means to `psql` what the plan shows, or fails there:
+
+- `xmloption`, also through `SET XML OPTION`: under `document`, PostgreSQL refuses an `xml` value that is a fragment, and under `content`, which kortopi reads in, it accepts a whole document as well, with a `DOCTYPE` too; both store the text as written;
+- `backslash_quote`, which refuses `\'` in a string when it is off, and `escape_string_warning`, which only warns.
+
+Every other setting is skipped, because it does not change what a value of the file means:
+
+- the settings that `pg_dump` writes at the head of a dump: `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, `transaction_timeout`, `check_function_bodies`, `client_min_messages`, and `row_security`, which decides which rows a query sees, and, in a dump of the schema too, `default_tablespace` and `default_table_access_method`;
+- the settings that decide how a value prints, not how it reads: `bytea_output`, `extra_float_digits`, and `quote_all_identifiers`;
+- the settings that only functions read, which a value of a declaration cannot call: `lc_numeric` and `lc_time`, for `to_char` and `to_number`, `default_text_search_config`, for `to_tsvector` and the other functions of text search, and `xmlbinary`, for the functions of `xml`;
+- `transform_null_equals`, which changes only a comparison with `= NULL`, which a value cannot hold;
+- the settings of the session and of the transaction, such as `session_replication_role`, `SET ROLE`, `SET SESSION AUTHORIZATION`, and `SET TRANSACTION`.
+
+`RESET` is an error ([Statements that are errors](#statements-that-are-errors)).
 
 ### Statements that are errors
 
@@ -345,7 +375,7 @@ Every other table stops the apply as before.
 - A table of the setting needs no file that declares it, and no section of its own. A declared table may be named too: the apply still compares it again before its commit, so it must still end as declared.
 - A name may be an ordinary table, a partitioned table, or a materialized view, whose rows a trigger that refreshes it changes.
 - A partitioned table covers its partitions at every depth. A partition named alone covers nothing, since the apply counts the rows of a partition with its partitioned table at the top of the tree; a plan says so, and names the table to name instead.
-- A name that the database has no table of is no error, so the setting can name a table that a schema change will add, or that one environment lacks. A plan with rows to delete says so.
+- A name that the database has no table of is no error, so the setting can name a table that a schema change will add, or that one environment lacks. A plan with rows to delete says so. A name that differs from a table of the database only in its Unicode normalization form is an error of such a plan, since the setting would not cover that table ([A name in another Unicode form](#a-name-in-another-unicode-form)).
 - A table whose schema or name holds a dot cannot be named, as it cannot be declared.
 
 Naming a table gives up a check for it: the apply can no longer tell a row that the plan shows as deleted, and that a trigger kept with an update, from other work of the trigger, so the output can say more than happened there ([Tables that may change beyond the plan](apply.md#tables-that-may-change-beyond-the-plan)). Name only the tables that a trigger changes on purpose.
@@ -451,6 +481,18 @@ kortopi: data/seed.sql:1: facility.events, column starts_at: the word now, which
 kortopi: data/seed.sql:1: TimeZone must stay UTC, but this statement sets it to 'Asia/Tokyo': write the offset in each value, as in '2026-04-01 09:00:00+09', and remove the statement
 ```
 
+### A SET of array_nulls
+
+```text
+kortopi: data/seed.sql:1: array_nulls must stay on, but this statement sets it to off: write an element that is the text NULL in double quotes, as in '{a,"NULL"}', and remove the statement
+```
+
+### A search path with a schema before pg_catalog
+
+```text
+kortopi: data/seed.sql:1: search_path must name no schema before pg_catalog, but this statement sets it to public, pg_catalog: remove the statement: kortopi reads the names of a SQL file with the search path set to pg_catalog, where PostgreSQL would look for a type or an operator of the file in a schema before pg_catalog first, so write a cast to a type of another schema with its schema
+```
+
 ### A column named twice in an INSERT
 
 ```text
@@ -519,6 +561,26 @@ A column, a table, or a schema that the database lacks is such a mistake, not a 
 Only the declared name is trimmed.
 The names of tables and schemas fold ASCII letters only, and the names of columns fold every letter.
 A table of a schema that exists as it is written is compared with the tables of that schema alone: a new table there still waits for the schema change, also when another schema whose name differs only in case has a table of that name.
+
+### A name in another Unicode form
+
+```text
+kortopi: data/shop/ガス.csv: table shop."カ\u3099ス" does not exist, but table shop.ガス does, whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: rename the file, or, on a file system that stores names in another form, declare the rows in a SQL file
+kortopi: data/shop/rates.csv: column "カ\u3099ス" is not a column of table shop.rates, but column "ガス" is, whose name differs only in its Unicode normalization form (NFD in the file, NFC in the table): write the name as the table has it
+```
+
+A file system or an archive that stores names in the decomposed form, NFD, writes ガス as カ, the voiced sound mark `U+3099`, and ス, while a schema change writes it in the composed form, NFC, as ガ and ス.
+The two print the same in a terminal, but PostgreSQL holds them as two names, so kortopi takes neither for the other.
+A table, a schema, or a column that the database lacks is a mistake, not a name that waits for a schema change, when its name equals a name of the database once both are in NFC, alone or together with the white space and the case of [A name in another case](#a-name-in-another-case).
+The error prints the name or the path that is not in NFC in double quotes, with each character that NFC would replace as an escape, as a plan prints such a value ([kortopi plan](plan.md#values-and-names)), and says in which form each name is written.
+
+- Rename the file, or the directory of its schema, so that its name is that of the database. `ls | od -c` shows the bytes of a name. When a file of that name declares the table already, the error names it: declare the rows of both in that file.
+- A file system that stores every name in one form cannot hold a file whose name is in the other: declare the rows of such a table in a SQL file, whose `INSERT` names the table. A table without rows cannot be declared in a file there.
+- The same holds for a name in an `INSERT` of a SQL file, and for the columns of `key` and `on_insert` in `kortopi.toml`.
+- A table of a schema that exists as it is written waits for the schema change, as above, unless the schema whose name differs from it only in its form holds a table of its name: the two schemas print the same, so that is the same mistake.
+- Settings for a table that no file declares, the schemas of `--schema`, and the tables of `allow_unplanned_changes` name the table or the schema of the declaration or of the database whose name differs from them only in their form.
+- PostgreSQL normalizes the names of tables and schemas only in a database in the encoding `UTF8`. In `SQL_ASCII`, and in an encoding that has the combining marks of a decomposed name, such as `WIN1258` for `U+0301`, a table or a schema in another form still waits for the schema change. In an encoding that lacks a character of a declared name, such as `LATIN1` or `EUC_JP` for a combining mark, the plan stops with the error of PostgreSQL, which names no file: `character with byte sequence 0xcc 0x81 in encoding "UTF8" has no equivalent in encoding "LATIN1"`. The names of columns are compared in NFC in every encoding.
+- The server normalizes with the Unicode of its version: 14.0 for PostgreSQL 15, 15.0 for 16, 15.1 for 17, and 16.0 for 18. A name with a character that a later version added may not be found on an older server, and then waits for the schema change. It is never taken for another name.
 
 ### A misspelled name
 

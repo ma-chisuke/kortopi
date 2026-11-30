@@ -83,6 +83,10 @@ type UnplannedTable struct {
 	// Top names, for a partition, the partitioned table at the top of its
 	// tree. It is the zero name for a table that is no partition.
 	Top declaration.TableName
+	// Near holds, for a name that the database has no table of, the tables
+	// and materialized views whose names differ from it only in their
+	// Unicode normalization form: the name is then a mistake (ADR-0059).
+	Near []declaration.TableName
 }
 
 // Partition reports whether the table is a partition.
@@ -137,7 +141,8 @@ type TableInfo struct {
 	Partitions []declaration.TableName
 	// NearNames holds, for a table that does not exist, the tables of the
 	// database whose schema and name equal the declared ones once white space
-	// is trimmed and case is folded. NearSchemas holds, when no such table
+	// is trimmed, both are in Unicode normalization form NFC, and case is
+	// folded (ADR-0031, ADR-0059). NearSchemas holds, when no such table
 	// exists and the declared schema does not exist either, the schemas that
 	// equal it in the same way. A name that differs from a name of the
 	// database only so is more likely a mistake than a table that waits for

@@ -31,7 +31,7 @@ data/
 
 CSV のパスの名前は、大文字と小文字も含めてそのまま使う。
 PostgreSQL は引用符のない名前を小文字にするので、`CREATE TABLE Facility.Rooms` で作ったテーブルは `facility.rooms` であり、そのファイルは `facility/rooms.csv` である。
-テーブル・スキーマ・列の名前が、データベースの名前と空白か大小だけで違っていれば、エラーである（[大小の違う名前](#大小の違う名前)）。
+テーブル・スキーマ・列の名前が、データベースの名前と空白か大小だけで違っていれば、エラーである（[大小の違う名前](#大小の違う名前)）。Unicode の正規化形式だけで違っていても、エラーである（[Unicode の形の違う名前](#unicode-の形の違う名前)）。
 データベースにないそのほかの名前は、計画を `--no-pending` 付きで実行しない限り、スキーマの変更を待つ（[綴りを誤った名前](#綴りを誤った名前)）。
 
 パーティションと、その上にあるパーティションテーブルは、同じ行を持つ。計画は、パーティションテーブルをそのパーティションの行とともに読むからである。
@@ -225,13 +225,15 @@ kortopi は、2か所でこれらを見つける。
 
 ダンプが行の前後に書く次のものは、読み飛ばし、決して実行しない。
 
-- `SET` 文と `SET CONSTRAINTS`
+- `SET` 文（`SET LOCAL` と `SET SESSION` も）と `SET CONSTRAINTS`
 - `SELECT pg_catalog.set_config(...)`
 - `SELECT pg_catalog.setval(...)`。kortopi はファイルの `setval` を実行しない。apply は、自分が値を書く列のシーケンスを、自分の規則で進める（[kortopi apply](apply.ja.md#シーケンス)）。
 - psql のメタコマンド `\restrict` と `\unrestrict` の行
 - コメント
 
-ただし、次の設定を、計画が固定する値以外にする `SET` はエラーである。ファイルの値の意味が、kortopi の読み込むものと変わってしまうからである。
+kortopi は、ファイルが何を設定していても、ファイルのどの値も計画が固定する設定で読む（[値の比べ方](comparison.ja.md#セッションの設定)）。
+そのため、ファイルの値の意味を変える設定を、kortopi が読むときの値以外にする `SET` はエラーである。ファイルの値の意味が、kortopi の読み込むものと変わってしまうからである。
+エラーは、ファイル、文の行、文が設定する設定と値、代わりにすることを示す。
 
 | 設定 | 受け付ける値 |
 |---|---|
@@ -240,9 +242,37 @@ kortopi は、2か所でこれらを見つける。
 | `TimeZone`（`SET TIME ZONE` も） | `UTC` か `Etc/UTC`（大文字と小文字は問わない）、またはオフセット `0` |
 | `DateStyle` | `ISO` だけか、`ISO` と `MDY`（順番と大文字・小文字は問わない） |
 | `IntervalStyle` | `postgres`（大文字と小文字は問わない） |
+| `array_nulls` | `on` と、真を表すほかの書き方 |
+| `timezone_abbreviations` | 書いたとおりの `Default` |
+| `lc_monetary` | 書いたとおりの `C` か `POSIX` |
+| `search_path`（`SET SCHEMA` も） | `pg_catalog` より前にスキーマを挙げないパス、`DEFAULT`、`FROM CURRENT` |
 
-`pg_catalog.set_config` でも同じである。
-代わりに、設定に頼らない形で値を書く。タイムスタンプは `'2026-04-01 09:00:00+09'` のようにオフセット付きで、日付は `YYYY-MM-DD` で、期間は `'1 day 02:00:00'` のように書く。
+`SET LOCAL`・`SET SESSION`・`pg_catalog.set_config` でも同じである。
+`TO DEFAULT`・`FROM CURRENT`・NULL を与える `set_config` は、設定にセッションの値を与える。その値はファイルからは分からないので、表の設定のうち `search_path` 以外ではエラーである。
+文の見た目とは違うように PostgreSQL 自身がその文を読むときは、エラーはそのことを示す。引用符のない `timezone_abbreviations` や `lc_monetary` の名前は、PostgreSQL が小文字にし、大文字と小文字の違う名前は PostgreSQL が拒む。引用符のない `Default` はキーワード `DEFAULT` である。NULL と、PostgreSQL の読めるスキーマのリストでない `set_config` の文字列についても示す。
+代わりに、設定に頼らない形で値を書く。タイムスタンプはタイムゾーンの略称でなく `'2026-04-01 09:00:00+09'` のようにオフセット付きで、日付は `YYYY-MM-DD` で、期間は `'1 day 02:00:00'` のように書く。テキスト `NULL` である配列の要素は `"NULL"` と書き、`money` は `'1234.56'` のように C ロケールの形で書く。
+
+PostgreSQL は、型と演算子を、検索パスのスキーマより先に `pg_catalog` で探す。ただし、パスが `pg_catalog` をほかのスキーマのあとに挙げるときは別である。
+kortopi は、検索パスを `pg_catalog` だけにしてファイルを読む（[値](#値)）。そのため、`pg_catalog` より前にスキーマを挙げないパスは、ファイルのキャストの型を kortopi と同じところに見つけるか、kortopi の見つけない型を見つける。後者は計画のエラーになる。
+`public, pg_catalog` のように `pg_catalog` より前にスキーマを挙げるパスは、`pg_catalog` の型より先に、そのスキーマの同じ名前の型を見つけてしまうので、エラーである。
+
+kortopi は文だけで決め、ファイルの値の中は見ない。そのため、それがなくてもファイルの意味が同じである文も拒む。セッションの値が kortopi の読むときの値であるときの `TO DEFAULT` がそうである。`en_US.utf8` のように、`money` を C と同じく読むロケールを設定する `lc_monetary` も同じである。スキーマのないキャストも数の前の符号も持たないファイルで、`pg_catalog` より前にスキーマを挙げるパスも同じである。
+こうした文は取り除く。それがなくても、ファイルの意味は同じである。
+
+PostgreSQL に、kortopi の読む値を拒ませるか、それについて警告させることしかできない設定は、読み飛ばす。そうした文を持つファイルは、`psql` でも計画の示すものを意味するか、`psql` で失敗するからである。
+
+- `xmloption`（`SET XML OPTION` も）。`document` のもとでは、PostgreSQL は断片である `xml` の値を拒む。kortopi が読むときの `content` のもとでは、`DOCTYPE` を持つものも含めて文書全体も受け付ける。どちらでも、書いたとおりのテキストを入れる。
+- off のとき文字列の中の `\'` を拒む `backslash_quote` と、警告するだけの `escape_string_warning`。
+
+ほかの設定はすべて読み飛ばす。ファイルの値の意味を変えないからである。
+
+- `pg_dump` がダンプの冒頭に書く設定。`statement_timeout`・`lock_timeout`・`idle_in_transaction_session_timeout`・`transaction_timeout` がそうである。`check_function_bodies`・`client_min_messages` と、問い合わせが見る行を決める `row_security` も同じである。スキーマも含むダンプでは `default_tablespace` と `default_table_access_method` も書く。
+- 値の読み方ではなく、出力のしかたを決める設定。`bytea_output`・`extra_float_digits`・`quote_all_identifiers` である。
+- 関数だけが読む設定。宣言の値は関数を呼べない。`lc_numeric` と `lc_time` は `to_char` と `to_number` のための設定である。`default_text_search_config` は `to_tsvector` などの全文検索の関数のため、`xmlbinary` は `xml` の関数のための設定である。
+- `= NULL` との比較だけを変える `transform_null_equals`。値はその比較を持てない。
+- セッションとトランザクションの設定。`session_replication_role`・`SET ROLE`・`SET SESSION AUTHORIZATION`・`SET TRANSACTION` などである。
+
+`RESET` はエラーである（[エラーになる文](#エラーになる文)）。
 
 ### エラーになる文
 
@@ -346,7 +376,7 @@ mode = "sync"
 - この設定のテーブルは、それを宣言するファイルも、自分の節も要らない。宣言したテーブルを挙げてもよい。apply は今までどおりコミットの前にそれをもう一度比べるので、そのテーブルは宣言のとおりに終わらなければならない。
 - 名前は、通常のテーブル、パーティションテーブル、マテリアライズドビューのどれでもよい。マテリアライズドビューの行は、それをリフレッシュするトリガーが変える。
 - パーティションテーブルは、すべての段のパーティションを含む。パーティションだけを挙げても何も含まない。apply はパーティションの行を、そのツリーの最上位のパーティションテーブルと一緒に数えるからである。計画はそれを伝え、代わりに挙げるテーブルを挙げる。
-- データベースにその名前のテーブルがないことは、誤りではない。そのため、スキーマの変更が足すテーブルや、ある環境にないテーブルも挙げられる。削除する行を持つ計画はそれを伝える。
+- データベースにその名前のテーブルがないことは、誤りではない。そのため、スキーマの変更が足すテーブルや、ある環境にないテーブルも挙げられる。削除する行を持つ計画はそれを伝える。データベースのテーブルと Unicode の正規化形式だけが違う名前は、そうした計画のエラーである。この設定はそのテーブルを対象にしないからである（[Unicode の形の違う名前](#unicode-の形の違う名前)）。
 - スキーマか名前にドットを含むテーブルは、宣言できないのと同じく、挙げられない。
 
 テーブルを挙げると、そのテーブルについて1つの検査を手放す。計画が削除すると示し、トリガーが更新して残した行を、apply はトリガーのほかの働きと見分けられなくなる。
@@ -453,6 +483,18 @@ kortopi: data/seed.sql:1: facility.events, column starts_at: the word now, which
 kortopi: data/seed.sql:1: TimeZone must stay UTC, but this statement sets it to 'Asia/Tokyo': write the offset in each value, as in '2026-04-01 09:00:00+09', and remove the statement
 ```
 
+### array_nulls の SET
+
+```text
+kortopi: data/seed.sql:1: array_nulls must stay on, but this statement sets it to off: write an element that is the text NULL in double quotes, as in '{a,"NULL"}', and remove the statement
+```
+
+### pg_catalog より前にスキーマを挙げる検索パス
+
+```text
+kortopi: data/seed.sql:1: search_path must name no schema before pg_catalog, but this statement sets it to public, pg_catalog: remove the statement: kortopi reads the names of a SQL file with the search path set to pg_catalog, where PostgreSQL would look for a type or an operator of the file in a schema before pg_catalog first, so write a cast to a type of another schema with its schema
+```
+
 ### INSERT で2回挙げた列
 
 ```text
@@ -521,6 +563,26 @@ kortopi: data/Facility/rooms.csv: schema "Facility" of table Facility.rooms does
 空白を取り除くのは、宣言した名前だけである。
 テーブルとスキーマの名前は ASCII の文字の大小だけを同一視し、列の名前はすべての文字の大小を同一視する。
 そのとおりの名前で存在するスキーマのテーブルは、そのスキーマのテーブルとだけ比べる。そのため、そこへの新しいテーブルは、大小だけが違う名前の別のスキーマに同じ名前のテーブルがあっても、引き続きスキーマの変更を待つ。
+
+### Unicode の形の違う名前
+
+```text
+kortopi: data/shop/ガス.csv: table shop."カ\u3099ス" does not exist, but table shop.ガス does, whose name differs only in its Unicode normalization form (NFD in the path of the file, NFC in the database): write the name as the database has it: rename the file, or, on a file system that stores names in another form, declare the rows in a SQL file
+kortopi: data/shop/rates.csv: column "カ\u3099ス" is not a column of table shop.rates, but column "ガス" is, whose name differs only in its Unicode normalization form (NFD in the file, NFC in the table): write the name as the table has it
+```
+
+名前を分解した形（NFD）で保存するファイルシステムやアーカイブは、ガスを、カ・濁点 `U+3099`・スとして書く。一方、スキーマの変更は、合成した形（NFC）で、ガとスとして書く。
+2つは端末では同じに表示されるが、PostgreSQL は2つを別の名前として持つ。そのため kortopi は、どちらも他方とみなさない。
+データベースにないテーブル・スキーマ・列は、両方を NFC にするとデータベースの名前と等しいなら、スキーマの変更を待つ名前ではなく誤りである。形だけの違いでも、[大小の違う名前](#大小の違う名前)の空白や大小の違いと重なっていても、同じである。
+エラーは、NFC でない名前やパスを二重引用符で囲み、NFC が置き換える文字をエスケープで示す。計画がそうした値を示すのと同じである（[kortopi plan](plan.ja.md#値と名前)）。さらに、それぞれの名前がどの形で書かれているかを告げる。
+
+- ファイルか、そのスキーマのディレクトリを改名し、名前をデータベースのものにする。名前のバイトは `ls | od -c` で見られる。その名前のファイルがすでにそのテーブルを宣言していれば、エラーがそのファイルを挙げる。そのときは、両方の行をそのファイルで宣言する。
+- すべての名前を1つの形で保存するファイルシステムには、もう一方の形の名前のファイルを置けない。そうしたテーブルの行は、`INSERT` がテーブルを名指す SQL ファイルで宣言する。そこでは、行のないテーブルはファイルで宣言できない。
+- SQL ファイルの `INSERT` の名前と、`kortopi.toml` の `key` と `on_insert` の列も同じである。
+- そのとおりの名前で存在するスキーマのテーブルは、上のとおりスキーマの変更を待つ。ただし、それと形だけが違う名前のスキーマがその名前のテーブルを持てば、同じ誤りである。2つのスキーマは同じに表示されるからである。
+- どのファイルも宣言しないテーブルの設定、`--schema` のスキーマ、`allow_unplanned_changes` のテーブルについては、エラーが、それと形だけが違う名前の、宣言またはデータベースのテーブルやスキーマを挙げる。
+- PostgreSQL がテーブルとスキーマの名前を正規化するのは、エンコーディングが `UTF8` のデータベースだけである。`SQL_ASCII` と、分解した形の名前の結合文字を持つエンコーディング（`U+0301` に対する `WIN1258` など）では、形の違うテーブルやスキーマは、引き続きスキーマの変更を待つ。宣言した名前の文字を持たないエンコーディング（結合文字に対する `LATIN1` や `EUC_JP` など）では、計画は PostgreSQL のエラーで止まる。そのエラーはファイルを挙げない。`character with byte sequence 0xcc 0x81 in encoding "UTF8" has no equivalent in encoding "LATIN1"` などである。列の名前は、どのエンコーディングでも NFC で比べる。
+- サーバーは、そのバージョンの Unicode で正規化する。PostgreSQL 15 は 14.0、16 は 15.0、17 は 15.1、18 は 16.0 である。後のバージョンで加わった文字を含む名前は、古いサーバーでは見つからないことがあり、そのときはスキーマの変更を待つ。別の名前とみなされることはない。
 
 ### 綴りを誤った名前
 
@@ -651,4 +713,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:e7c095eb965d95bac1ef4ecf302de67dd08c0fb99f4ebc80e8d4bb5b5981a13c -->
+<!-- i18n-source: declaration.md sha256:23dce8036974dc0a65ada4e4e05945500b663728f9533ce882d5e9c0f9199038 -->

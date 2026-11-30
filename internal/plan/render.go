@@ -8,8 +8,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"golang.org/x/text/unicode/norm"
-
 	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
@@ -342,6 +340,17 @@ func FormatTable(n declaration.TableName) string {
 	return FormatName(n.Schema) + "." + FormatName(n.Name)
 }
 
+// TableText returns the name of a table as a message that printed it as it
+// is prints it now: as it is when both parts are in NFC, and as FormatTable
+// prints it otherwise, so that a name in another Unicode normalization form
+// shows its escapes (ADR-0059).
+func TableText(n declaration.TableName) string {
+	if declaration.NotNFC(n.Schema) || declaration.NotNFC(n.Name) {
+		return FormatTable(n)
+	}
+	return n.String()
+}
+
 // formatValue returns a value as a plan prints it. A value that is not in
 // Unicode normalization form NFC, such as カ followed by the combining mark
 // U+3099, or the sign U+212B, prints in a terminal as the value in NFC does,
@@ -352,43 +361,23 @@ func formatValue(v Value) string {
 	switch {
 	case v.Null:
 		return "NULL"
-	case utf8.ValidString(v.Text) && !norm.NFC.IsNormalString(v.Text):
-		return quoteCombining(v.Text)
+	case declaration.NotNFC(v.Text):
+		return declaration.QuoteNFC(v.Text)
 	case v.Text == "" || v.Text == "NULL" || needsQuotes(v.Text, " =\"'"):
 		return strconv.Quote(v.Text)
 	}
 	return v.Text
 }
 
-// quoteCombining returns s in double quotes, as strconv.Quote does, but for
-// each character that NFC would replace, which it writes as an escape, \u
-// and four hexadecimal digits, or \U and eight: a character that combines
-// with the one before it, and one that is not in NFC by itself, such as
-// U+212B, which NFC replaces with U+00C5. A string is in NFC when it holds
-// neither, so a value that is not shows at least one escape.
-func quoteCombining(s string) string {
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range s {
-		if c := string(r); !norm.NFC.PropertiesString(c).BoundaryBefore() || !norm.NFC.IsNormalString(c) {
-			if r > 0xFFFF {
-				fmt.Fprintf(&b, `\U%08x`, r)
-			} else {
-				fmt.Fprintf(&b, `\u%04x`, r)
-			}
-			continue
-		}
-		q := strconv.Quote(string(r))
-		b.WriteString(q[1 : len(q)-1])
-	}
-	b.WriteByte('"')
-	return b.String()
-}
-
 // FormatName returns the name of a schema, a table, or a column as a plan
 // prints it: in double quotes with the escapes of Go when it has a character
-// that the layout uses or that does not print.
+// that the layout uses or that does not print. A name that is not in NFC
+// prints as such a value does, with each character that NFC would replace as
+// an escape, so that it shows apart from the name in NFC (ADR-0059).
 func FormatName(s string) string {
+	if declaration.NotNFC(s) {
+		return declaration.QuoteNFC(s)
+	}
 	if s == "" || needsQuotes(s, " =\"'.,:()") {
 		return strconv.Quote(s)
 	}

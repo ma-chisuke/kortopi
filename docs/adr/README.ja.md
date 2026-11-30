@@ -62,7 +62,11 @@
 | [ADR-0054](ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md) | 宣言したパーティションを、そのツリーの外部キーで順序づける | accepted | 2026-11-28 |
 | [ADR-0055](ADR-0055-tell-the-cause-of-an-error-from-what-kortopi-can-read-after-it.ja.md) | エラーの原因を、そのあとで kortopi が読めるものから伝える | accepted | 2026-11-28 |
 | [ADR-0056](ADR-0056-give-the-operator-of-a-run-the-causes-that-kortopi-can-see.ja.md) | 実行の運用者に、kortopi に見える原因を伝える | accepted | 2026-11-28 |
+| [ADR-0057](ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) | SQL としての計画では、リテラルの読み方を変え、リテラルでは運べない設定をすべて固定する | accepted | 2026-11-29 |
+| [ADR-0058](ADR-0058-refuse-a-set-of-a-sql-declaration-that-changes-what-its-values-mean.ja.md) | SQL の宣言の値の意味を変える SET は、kortopi が読むときの値にするのでなければ拒む | accepted | 2026-11-29 |
+| [ADR-0059](ADR-0059-stop-on-names-that-differ-from-the-database-only-in-their-unicode-form.ja.md) | データベースの名前と Unicode の正規化形式だけが違う名前で止まる | accepted | 2026-11-29 |
+| [ADR-0060](ADR-0060-give-each-host-of-a-list-the-password-of-its-own-line-of-the-password-file.ja.md) | 一覧の各ホストに、パスワードファイルの自分の行のパスワードを渡す | accepted | 2026-11-29 |
 | [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-every-day-and-for-new-lockfiles.ja.md) | CI のキャッシュは、`main` の実行ごとと毎日の実行で新しく保存し、プルリクエストでは `main` にキャッシュのないロックファイルのときだけ保存する | accepted | 2026-11-29 |
 | [ADR-0062](ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.ja.md) | sslmode と sslrootcert を libpq と同じに読み、ルート証明書なしにはサーバーを検証しない | accepted | 2026-12-01 |
 
-<!-- i18n-source: README.md sha256:586881300d9435c870c4b0d793ca7b6e625ea28a132e9b8efa22aea8a347fc0e -->
+<!-- i18n-source: README.md sha256:9ef2da1dc1f8a91e6db9b416eb6c89baec960d4252113e54cad5be24be3177a0 -->

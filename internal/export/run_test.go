@@ -128,6 +128,10 @@ func database() *fakeDB {
 		tn("part.events_2026_06"): subPartition,
 		// A name that does not exist, in another case than a table that does.
 		tn("Billing.plans"): {NearNames: []declaration.TableName{tn("billing.plans")}},
+		// The table ガス with the column ガ, in NFC, and a name of ガス in NFD
+		// that does not exist (ADR-0059).
+		tn("misc.\u30ac\u30b9"):       table("id", "\u30ac"),
+		tn("misc.\u30ab\u3099\u30b9"): {NearNames: []declaration.TableName{tn("misc.\u30ac\u30b9")}},
 	}, empty: []string{"nothing"}}
 }
 
@@ -349,15 +353,22 @@ func TestRunModes(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	writeFiles(t, dir, map[string]string{"facility/rooms.csv": "id\n"})
+	writeFiles(t, dir, map[string]string{"facility/rooms.csv": "id\n", "billing/plans.csv": "id\n"})
 	rooms := filepath.Join(dir, "facility", "rooms.csv")
 	if err := os.Chmod(rooms, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A declared file that its owner may not write is replaced all the
+	// same, and keeps its mode.
+	plans := filepath.Join(dir, "billing", "plans.csv")
+	if err := os.Chmod(plans, 0o400); err != nil {
+		t.Fatal(err)
+	}
 	decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+		{Name: tn("billing.plans"), Columns: []string{"id"}, Format: declaration.CSV, File: "billing/plans.csv"},
 		{Name: tn("facility.rooms"), Columns: []string{"id"}, Format: declaration.CSV, File: "facility/rooms.csv"},
 	}}
-	opts := Options{Schemas: []string{"facility"}, Format: declaration.CSV, Overwrite: true}
+	opts := Options{Schemas: []string{"facility"}, Tables: []declaration.TableName{tn("billing.plans")}, Format: declaration.CSV, Overwrite: true}
 	if _, err := Run(t.Context(), decl, nil, database(), opts, io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +381,7 @@ func TestRunModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = probe.Close()
-	for path, want := range map[string]fs.FileMode{rooms: 0o600, filepath.Join(dir, "facility", "room_types.csv"): umasked.Mode().Perm()} {
+	for path, want := range map[string]fs.FileMode{rooms: 0o600, plans: 0o400, filepath.Join(dir, "facility", "room_types.csv"): umasked.Mode().Perm()} {
 		fi, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
@@ -388,7 +399,9 @@ func TestRunErrors(t *testing.T) {
 
 	csv, sql := declaration.CSV, declaration.SQL
 	rooms := declaration.Table{Name: tn("facility.rooms"), Columns: []string{"id", "room_type"}, Format: csv, File: "facility/rooms.csv"}
-	files := map[string]string{"facility/rooms.csv": "id,room_type\n", "facility/room_types.csv": "code,gen,floor\n", "seed.sql": "rows\n"}
+	files := map[string]string{"facility/rooms.csv": "id,room_type\n", "facility/room_types.csv": "code,gen,floor\n", "seed.sql": "rows\n",
+		"misc/\u30ac\u30b9.csv": "ID,\u30ab\u3099\n",
+	}
 	tests := []struct {
 		name     string
 		decl     []declaration.Table
@@ -471,6 +484,30 @@ func TestRunErrors(t *testing.T) {
 			name: "a file in the place of a new table that it does not declare",
 			opts: Options{Tables: []declaration.TableName{tn("facility.rooms")}, Format: csv},
 			want: "DIR/facility/rooms.csv: the file exists, and it does not declare table facility.rooms: move the file, or name it in the export of the tables that it declares",
+		},
+		{
+			// The two names print the same, so the one in NFD shows its
+			// escape (ADR-0059).
+			name: "a table in another Unicode normalization form than a table that exists",
+			opts: Options{Tables: []declaration.TableName{tn("misc.\u30ab\u3099\u30b9")}, Format: csv},
+			want: `table misc."` + "\u30ab" + `\u3099` + "\u30b9" + `" does not exist, but table misc.` + "\u30ac\u30b9" + ` does, ` +
+				`whose name differs only in its Unicode normalization form (NFD in --table, NFC in the database): write the name as the database has it`,
+		},
+		{
+			name: "declared columns in another case or form than columns of the table",
+			decl: []declaration.Table{{Name: tn("misc.\u30ac\u30b9"), Columns: []string{"ID", "\u30ab\u3099"}, Format: csv, File: "misc/\u30ac\u30b9.csv"}},
+			opts: Options{Tables: []declaration.TableName{tn("misc.\u30ac\u30b9")}, Format: csv, Overwrite: true},
+			want: `DIR/misc/` + "\u30ac\u30b9" + `.csv: column "ID" is not a column of table misc.` + "\u30ac\u30b9" + `, but column "id" is, ` +
+				`whose name differs only in white space or case: write the name as the table has it` + "\n" +
+				`DIR/misc/` + "\u30ac\u30b9" + `.csv: column "` + "\u30ab" + `\u3099" is not a column of table misc.` + "\u30ac\u30b9" + `, but column "` + "\u30ac" + `" is, ` +
+				`whose name differs only in its Unicode normalization form (NFD in the file, NFC in the table): write the name as the table has it`,
+		},
+		{
+			name:     "a key of the settings in another form than a column of the table",
+			settings: config.New(map[declaration.TableName]config.Table{tn("misc.\u30ac\u30b9"): {Key: []string{"\u30ab\u3099"}}}),
+			opts:     Options{Tables: []declaration.TableName{tn("misc.\u30ac\u30b9")}, Format: csv},
+			want: `DIR/kortopi.toml: key of table misc.` + "\u30ac\u30b9" + ` names column "` + "\u30ab" + `\u3099", which is not a column of the table, but column "` + "\u30ac" + `" is, ` +
+				`whose name differs only in its Unicode normalization form (NFD in kortopi.toml, NFC in the table): write the name as the table has it`,
 		},
 		{
 			name:     "a key of the settings that the table does not have",
@@ -671,16 +708,49 @@ func TestRunFileRules(t *testing.T) {
 				"export them into two directories, or rename one of them",
 		},
 		{
+			// Names in NFC print as they are, also with a space.
+			name:   "two tables with spaces in two cases",
+			tables: map[declaration.TableName]plan.TableInfo{name("Has Space", "T b"): table("id"), name("Has Space", "t B"): table("id")},
+			opts:   Options{Schemas: []string{"Has Space"}, Format: csv},
+			want: "tables Has Space.T b and Has Space.t B would be written to DIR/Has Space/T b.csv and DIR/Has Space/t B.csv, " +
+				"which are one file on a file system that ignores case or the form of Unicode characters: export them into two directories, or rename one of them",
+		},
+		{
 			name:   "two tables in two cases",
 			tables: map[declaration.TableName]plan.TableInfo{name("s", "Rooms"): table("id"), name("s", "rooms"): table("id")},
 			opts:   Options{Schemas: []string{"s"}, Format: sql},
 			want:   "tables s.Rooms and s.rooms would be written to DIR/s/Rooms.sql and DIR/s/rooms.sql, which are one file",
 		},
 		{
+			// The name in NFD shows its escape (ADR-0059).
 			name:   "two forms of one name",
-			tables: map[declaration.TableName]plan.TableInfo{name("s", "café"): table("id"), name("s", "café"): table("id")},
+			tables: map[declaration.TableName]plan.TableInfo{name("s", "café"): table("id"), name("s", "cafe\u0301"): table("id")},
 			opts:   Options{Schemas: []string{"s"}, Format: csv},
-			want:   "tables s.café and s.café would be written to",
+			want: `tables s."cafe\u0301" and s.` + "café" + ` would be written to "DIR/s/cafe\u0301.csv" and DIR/s/` + "café" + `.csv, ` +
+				"whose names differ only in their Unicode normalization form, and which are one file on a file system that normalizes names: export them into two directories, or rename one of them",
+		},
+		{
+			name:   "a file of the data directory in another form",
+			tables: map[declaration.TableName]plan.TableInfo{name("s", "\u30ac\u30b9"): table("id")},
+			files:  map[string]string{"s/\u30ab\u3099\u30b9.csv": "id\n"},
+			opts:   Options{Schemas: []string{"s"}, Format: csv},
+			want: "table s.\u30ac\u30b9 would be written to DIR/s/\u30ac\u30b9.csv, but " + `"DIR/s/` + "\u30ab" + `\u3099` + "\u30b9" + `.csv" exists, ` +
+				"whose name differs from it only in its Unicode normalization form (NFD in the directory, NFC in the database), " +
+				"and which is the same name on a file system that normalizes names: rename one of them, or export into another directory; " +
+				"where the file system stores every name in one form, no rename helps: export the table with --format sql, whose INSERT statements name the table; " +
+				"a table without rows cannot be declared in a file there",
+		},
+		{
+			// A directory of the path, which a SQL file needs too.
+			name:   "a directory of the data directory in another form",
+			tables: map[declaration.TableName]plan.TableInfo{name("\u30c7", "t"): table("id")},
+			files:  map[string]string{"\u30c6\u3099/other.csv": "id\n"},
+			opts:   Options{Schemas: []string{"\u30c7"}, Format: sql},
+			want: "table \u30c7.t would be written to DIR/\u30c7/t.sql, but " + `"DIR/` + "\u30c6" + `\u3099" exists, ` +
+				"whose name differs from it only in its Unicode normalization form (NFD in the directory, NFC in the database), " +
+				"and which is the same name on a file system that normalizes names: rename one of them, or export into another directory; " +
+				"where the file system stores every name in one form, no rename helps: no format helps either, since every file of the table goes into this directory: " +
+				"export into a directory on a file system that keeps names as they are written",
 		},
 		{
 			name:   "a directory of the data directory in another case",

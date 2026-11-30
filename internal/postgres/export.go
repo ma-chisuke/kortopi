@@ -28,7 +28,10 @@ func (s *Session) Tables(ctx context.Context, schemas []string) (_ []declaration
 	names := slices.Clone(schemas)
 	slices.Sort(names)
 	names = slices.Compact(names)
-	rows, err := s.tx.Query(ctx, `SELECT r.schema, n.oid IS NOT NULL, c.relname::pg_catalog.text
+	rows, err := s.tx.Query(ctx, `SELECT r.schema, n.oid IS NOT NULL, c.relname::pg_catalog.text,
+			CASE WHEN n.oid IS NULL THEN ARRAY(SELECT o.nspname::pg_catalog.text FROM pg_catalog.pg_namespace AS o
+				WHERE (`+nfcSQL("o.nspname::pg_catalog.text")+`) = (`+nfcSQL("r.schema")+`)
+				ORDER BY o.nspname COLLATE pg_catalog."C") END
 		FROM pg_catalog.unnest($1::pg_catalog.text[]) AS r(schema)
 		LEFT JOIN pg_catalog.pg_namespace AS n ON n.nspname = r.schema
 		LEFT JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relkind IN ('r', 'p') AND NOT c.relispartition
@@ -43,12 +46,22 @@ func (s *Session) Tables(ctx context.Context, schemas []string) (_ []declaration
 		var schema string
 		var exists bool
 		var table *string
-		if err := rows.Scan(&schema, &exists, &table); err != nil {
+		var near []string
+		if err := rows.Scan(&schema, &exists, &table, &near); err != nil {
 			return nil, fmt.Errorf("read the tables of the schemas: %w", err)
 		}
 		switch {
+		case !exists && len(near) > 0:
+			// The names print the same (ADR-0059).
+			quoted := make([]string, len(near))
+			for i, n := range near {
+				quoted[i] = "schema " + declaration.QuoteName(n)
+			}
+			errs = append(errs, fmt.Errorf("schema %s does not exist in database %q, but %s does, whose name differs only in its Unicode normalization form (%s): "+
+				"name the schema as the database has it",
+				declaration.QuoteName(schema), s.databaseName, strings.Join(quoted, " or "), declaration.Forms(schema, "--schema", near, "the database")))
 		case !exists:
-			errs = append(errs, fmt.Errorf("schema %q does not exist in database %q", schema, s.databaseName))
+			errs = append(errs, fmt.Errorf("schema %s does not exist in database %q", declaration.QuoteName(schema), s.databaseName))
 		case table != nil:
 			tables = append(tables, declaration.TableName{Schema: schema, Name: *table})
 		}

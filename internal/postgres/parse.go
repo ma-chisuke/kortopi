@@ -33,10 +33,11 @@ var _ declaration.SQLParser = Parser{}
 // It skips the statements that pg_dump writes around the rows: SET, SELECT
 // pg_catalog.set_config(...), SELECT pg_catalog.setval(...), and the lines of
 // the psql meta-commands \restrict and \unrestrict. A skipped statement that
-// sets standard_conforming_strings to anything but on, or client_encoding to
-// anything but UTF8, is an error, because it would change what the strings of
-// the file mean. Every other statement, and every clause or value that a
-// declaration cannot hold, is an error that names the file and the line.
+// sets a setting that changes what the values of the file mean to another
+// value than kortopi reads them in, such as standard_conforming_strings to
+// anything but on or array_nulls to off, is an error (parseSettings). Every
+// other statement, and every clause or value that a declaration cannot hold,
+// is an error that names the file and the line.
 func (p Parser) ParseInserts(file string, src []byte) (inserts []declaration.Insert, err error) {
 	// The parser runs in WebAssembly, and it panics when it cannot go on,
 	// for example when a very large file exhausts its memory.

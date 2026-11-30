@@ -18,19 +18,18 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgservicefile"
 )
 
 // fakeSystem is a platform of a test: its operating system, environment,
-// home directory of the user database, files that exist, and service files
-// by their paths.
+// home directory of the user database, files that exist, the content of
+// some of them by their paths, and pipes.
 type fakeSystem struct {
 	goos     string
 	env      map[string]string
 	userHome string
 	files    []string
 	services map[string]string
+	pipes    []string
 }
 
 func (f fakeSystem) platform() platform {
@@ -43,18 +42,22 @@ func (f fakeSystem) platform() platform {
 			}
 			return f.userHome, nil
 		},
-		stat: func(name string) error {
-			if slices.Contains(f.files, name) {
-				return nil
+		stat: func(name string) (fs.FileMode, error) {
+			_, content := f.services[name]
+			switch {
+			case slices.Contains(f.pipes, name):
+				return fs.ModeNamedPipe, nil
+			case content || slices.Contains(f.files, name):
+				return 0, nil
 			}
-			return &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
+			return 0, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
 		},
-		services: func(name string) (*pgservicefile.Servicefile, error) {
+		readFile: func(name string) ([]byte, error) {
 			content, ok := f.services[name]
 			if !ok {
 				return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 			}
-			return pgservicefile.ParseServicefile(strings.NewReader(content))
+			return []byte(content), nil
 		},
 	}
 }
@@ -102,14 +105,24 @@ func weakSystem(rootFrom, modeFrom, mode string) string {
 		"set " + modeFrom + " to verify-full, or name the certificate of the authority that signed the certificate of the server in " + rootFrom + " instead"
 }
 
-// check returns the error of the settings that libpq refuses, as
-// connConfigOn checks them, when tls is true for a connection to a host over
-// TCP.
+// check returns the error of the settings that kortopi refuses, as
+// readConnection checks them, when tls is true for a connection to a host
+// over TCP.
 func (s tlsSettings) check(tls bool) error {
-	if err := s.checkSystem(); err != nil {
+	if err := s.checkSettings(); err != nil {
 		return err
 	}
 	return s.checkRoot(tls)
+}
+
+// readSettings reads the service and the settings of TLS, as readConnection
+// does.
+func readSettings(settings map[string]string, p platform) (tlsSettings, error) {
+	service, err := readService(settings, p)
+	if err != nil {
+		return tlsSettings{}, err
+	}
+	return readTLSSettings(settings, service, p)
 }
 
 // The settings of TLS, as libpq 16 to 18 reads them, each row as
@@ -120,6 +133,9 @@ func (s tlsSettings) check(tls bool) error {
 // Unix socket, which has no TLS.
 func TestTLSSettings(t *testing.T) {
 	t.Parallel()
+	// The service files of Windows, as the driver joins their paths.
+	winHome, winAppData := `C:\Users\app`, `C:\Users\app\AppData\Roaming`
+	winAppService, winHomeService := filepath.Join(winAppData, "postgresql", ".pg_service.conf"), filepath.Join(winHome, ".pg_service.conf")
 	tests := []struct {
 		name     string
 		system   fakeSystem
@@ -274,15 +290,30 @@ func TestTLSSettings(t *testing.T) {
 		},
 		{
 			name: "Windows, the service file in APPDATA",
-			system: fakeSystem{goos: "windows", env: map[string]string{"APPDATA": `C:\Users\app\AppData\Roaming`, "USERPROFILE": `C:\Users\app`, "PGSERVICE": "sys"}, files: []string{`C:\Users\app\.pg_service.conf`, `C:\Users\app\AppData\Roaming\postgresql\.pg_service.conf`},
-				services: map[string]string{`C:\Users\app\AppData\Roaming\postgresql\.pg_service.conf`: "[sys]\nsslrootcert=system\n", `C:\Users\app\.pg_service.conf`: "[sys]\nsslmode=require\n"}},
+			system: fakeSystem{goos: "windows", env: map[string]string{"APPDATA": winAppData, "USERPROFILE": winHome, "PGSERVICE": "sys"},
+				services: map[string]string{winAppService: "[sys]\nsslrootcert=system\n", winHomeService: "[sys]\nsslmode=require\n"}},
 			wantMode: "verify-full", wantRoot: "system",
 		},
 		{
-			name: "Windows, the service file in the home directory only",
-			system: fakeSystem{goos: "windows", env: map[string]string{"APPDATA": `C:\Users\app\AppData\Roaming`, "USERPROFILE": `C:\Users\app`, "PGSERVICE": "sys"}, files: []string{`C:\Users\app\.pg_service.conf`},
-				services: map[string]string{`C:\Users\app\.pg_service.conf`: "[sys]\nsslrootcert=system\n"}},
+			name:     "Windows, the service file in the home directory only",
+			system:   fakeSystem{goos: "windows", env: map[string]string{"APPDATA": winAppData, "USERPROFILE": winHome, "PGSERVICE": "sys"}, services: map[string]string{winHomeService: "[sys]\nsslrootcert=system\n"}},
 			wantMode: "verify-full", wantRoot: "system",
+		},
+
+		// kortopi reads a service file before the driver does, and reads a
+		// pipe neither twice nor at all.
+		{
+			name:   "a service file that is a pipe",
+			system: fakeSystem{goos: "linux", env: map[string]string{"HOME": "/home/app", "PGSERVICE": "deploy", "PGSERVICEFILE": "/dev/fd/63"}, pipes: []string{"/dev/fd/63"}},
+			wantErr: `read the connection settings: the service file "/dev/fd/63", which PGSERVICEFILE names, is not a regular file: ` +
+				"kortopi reads the settings of TLS and the passwords of a service itself, before its driver, and so reads only a regular file, which reads the same twice: " +
+				"give the service in a regular file",
+		},
+		{
+			name: "a default service file that is a pipe", system: fakeSystem{goos: "linux", env: map[string]string{"HOME": "/home/app", "PGSERVICE": "deploy"}, pipes: []string{"/home/app/.pg_service.conf"}},
+			wantErr: `read the connection settings: the service file "/home/app/.pg_service.conf", the default one, is not a regular file: ` +
+				"kortopi reads the settings of TLS and the passwords of a service itself, before its driver, and so reads only a regular file, which reads the same twice: " +
+				"give the service in a regular file",
 		},
 
 		// The driver refuses an sslmode that it does not know, as libpq
@@ -293,11 +324,10 @@ func TestTLSSettings(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			s, err := readTLSSettings(tt.settings, tt.system.platform())
-			if err != nil {
-				t.Fatal(err)
+			s, err := readSettings(tt.settings, tt.system.platform())
+			if err == nil {
+				err = s.check(!tt.unix)
 			}
-			err = s.check(!tt.unix)
 			if tt.wantErr != "" {
 				if err == nil || err.Error() != tt.wantErr {
 					t.Errorf("check() = %v\nwant %s", err, tt.wantErr)
@@ -318,11 +348,11 @@ func TestTLSSettings(t *testing.T) {
 // read, is an error of its own; the driver names it first.
 func TestTLSSettingsOfAServiceThatIsMissing(t *testing.T) {
 	t.Parallel()
-	if _, err := readTLSSettings(nil, linux(nil).withServices("other", "[deploy]\n").platform()); err == nil {
+	if _, err := readSettings(nil, linux(nil).withServices("other", "[deploy]\n").platform()); err == nil {
 		t.Error("readTLSSettings with a service that the file lacks = nil")
 	}
 	sys := linux(map[string]string{"PGSERVICE": "deploy", "PGSERVICEFILE": "/nowhere"})
-	if _, err := readTLSSettings(nil, sys.platform()); err == nil {
+	if _, err := readSettings(nil, sys.platform()); err == nil {
 		t.Error("readTLSSettings with a service file that does not exist = nil")
 	}
 }
@@ -502,7 +532,7 @@ func TestConnConfigTLS(t *testing.T) {
 			return os.Getenv(key)
 		}
 		p.userHome = func() (string, error) { return users, nil }
-		cfg, err := Options{settings: map[string]string{"sslmode": "verify-ca"}}.connConfigOn(p)
+		cfg, _, err := Options{settings: map[string]string{"sslmode": "verify-ca"}}.readConnection(p)
 		if err != nil {
 			t.Fatal(err)
 		}

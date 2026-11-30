@@ -37,6 +37,10 @@ type Options struct {
 	// Notes gets what the user should know about a table that is exported
 	// all the same, such as a table without a key. It may be nil.
 	Notes io.Writer
+	// list, when it is not nil, lists the entries of a directory in place of
+	// os.ReadDir, so that a test can be a file system that stores names in
+	// another form (staging.list).
+	list func(dir string) ([]fs.DirEntry, error)
 }
 
 // Result is what an export wrote.
@@ -126,12 +130,8 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 		info, ok := infos[name]
 		if !ok || !info.Exists {
 			if len(info.NearNames) > 0 {
-				near := make([]string, len(info.NearNames))
-				for i, n := range info.NearNames {
-					near[i] = "table " + plan.FormatTable(n)
-				}
-				errs = append(errs, fmt.Errorf("table %s does not exist, but %s does, whose name differs only in white space or case: write the name as the database has it",
-					plan.FormatTable(name), strings.Join(near, " or ")))
+				errs = append(errs, fmt.Errorf("table %s does not exist, but %s: write the name as the database has it",
+					plan.FormatTable(name), plan.NearTables(name, info.NearNames, "--table")))
 				continue
 			}
 			errs = append(errs, fmt.Errorf("table %s does not exist: correct the name, or apply the schema first", name))
@@ -159,7 +159,7 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 		}
 	}
 
-	files := &staging{dir: decl.Dir}
+	files := &staging{dir: decl.Dir, list: opts.list}
 	if err := files.write(ctx, db, jobs); err != nil {
 		files.discard()
 		return nil, errors.Join(err, errors.New("no file was written"))
@@ -315,7 +315,11 @@ func prepare(decl *declaration.Declaration, declared map[declaration.TableName]*
 		}
 		for _, c := range dt.Columns {
 			col, ok := byName[c]
+			near := plan.NearColumns(info.Columns, c)
 			switch {
+			case !ok && len(near) > 0:
+				errs = append(errs, fmt.Errorf("%s: column %s is not a column of table %s, but %s: write the name as the table has it",
+					j.path, declaration.QuoteName(c), name, plan.NearColumnsText(c, "the file", near)))
 			case !ok:
 				errs = append(errs, fmt.Errorf("%s: column %q is not a column of table %s: remove it from the file, or apply the schema first", j.path, c, name))
 			case col.Generated:
@@ -366,10 +370,16 @@ func prepare(decl *declaration.Declaration, declared map[declaration.TableName]*
 		key = info.PrimaryKey
 	}
 	for _, c := range key {
-		if _, ok := byName[c]; !ok {
-			errs = append(errs, fmt.Errorf("%s: key of table %s names column %q, which the table does not have: correct the key",
-				filepath.Join(decl.Dir, config.FileName), name, c))
+		if _, ok := byName[c]; ok {
+			continue
 		}
+		if near := plan.NearColumns(info.Columns, c); len(near) > 0 {
+			errs = append(errs, fmt.Errorf("%s: key of table %s names column %s, which is not a column of the table, but %s: write the name as the table has it",
+				filepath.Join(decl.Dir, config.FileName), name, declaration.QuoteName(c), plan.NearColumnsText(c, config.FileName, near)))
+			continue
+		}
+		errs = append(errs, fmt.Errorf("%s: key of table %s names column %q, which the table does not have: correct the key",
+			filepath.Join(decl.Dir, config.FileName), name, c))
 	}
 	// A key column that on_insert names would be left out of a new file,
 	// and a plan of any file stops on it: the export stops first, with the
@@ -459,9 +469,10 @@ func partitions(dir string, names []declaration.TableName, infos map[declaration
 // quotedName writes the name of a table with each part in double quotes,
 // with the escapes of Go, as plan.FormatName quotes a name that it must
 // quote, so that a separator, a space, or a control character in a name
-// that cannot be a file shows without ambiguity.
+// that cannot be a file shows without ambiguity, and so does a character
+// that NFC would replace.
 func quotedName(name declaration.TableName) string {
-	return strconv.Quote(name.Schema) + "." + strconv.Quote(name.Name)
+	return declaration.QuoteName(name.Schema) + "." + declaration.QuoteName(name.Name)
 }
 
 // notAFileName says why name cannot be a part of a path on every file

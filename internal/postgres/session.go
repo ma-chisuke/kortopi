@@ -58,10 +58,13 @@ type Options struct {
 	// (dialect.Options.GiveUp). It may be nil.
 	GiveUp <-chan struct{}
 
-	// settings are the settings of the connection of Dialect.settings, by the
-	// keywords of libpq, which connString writes before the fields of the
-	// connection above. An empty value counts as unset.
+	// settings are the settings of the connection of Dialect.settings, which
+	// connString writes before the fields of the connection above.
 	settings map[string]string
+	// passwords is where the hosts of the connection take their passwords
+	// from (ADR-0060). Connect sets it; without it, every host gets the
+	// password of the configuration.
+	passwords *hostPasswords
 	// cancelWait, when it is not zero, replaces the constant of the same
 	// name, so that a test can wait less.
 	cancelWait time.Duration
@@ -277,48 +280,58 @@ var _ plan.Database = (*Session)(nil)
 // Connect connects to the database that opts name, and starts the
 // transaction of the plan or the apply.
 func Connect(ctx context.Context, opts Options) (*Session, error) {
-	cfg, err := opts.connConfig()
+	cfg, passwords, err := opts.readConnection(hostPlatform())
 	if err != nil {
 		return nil, err
 	}
 	opts.timeout = connectTimeoutSource(cfg.ConnectTimeout)
+	opts.passwords = passwords
 	return ConnectConfig(ctx, cfg, opts)
 }
 
 // connConfig returns the connection settings that o names, completed from
 // the environment variables and the password file of libpq.
 func (o Options) connConfig() (*pgx.ConnConfig, error) {
-	return o.connConfigOn(hostPlatform())
+	cfg, _, err := o.readConnection(hostPlatform())
+	return cfg, err
 }
 
-// connConfigOn returns the connection settings that o names, as connConfig
-// does, with the defaults of libpq on p. It refuses the settings of TLS that
-// libpq refuses, before anything is sent: sslrootcert system with an sslmode
-// other than verify-full before the driver reads the settings, as libpq
-// does, and verify-ca or verify-full without a root certificate file once
-// the driver says which hosts it reaches over TCP. It gives the driver the
-// root certificate file that libpq would read, the default one included, so
-// that the driver looks for none of its own (ADR-0062).
-func (o Options) connConfigOn(p platform) (*pgx.ConnConfig, error) {
-	ssl, sslErr := readTLSSettings(o.settings, p)
+// readConnection returns the connection settings that o names, as connConfig
+// does, with the defaults of libpq on p, and where its hosts take their
+// passwords from (hostPasswords). It reads the service once, for the
+// settings that kortopi reads itself (readService).
+//
+// It refuses the settings of TLS that libpq refuses, before anything is
+// sent: as libpq does, sslrootcert system with an sslmode other than
+// verify-full before the driver reads the settings, and verify-ca or
+// verify-full without a root certificate file once the driver says which
+// hosts it reaches over TCP. It gives the driver the root certificate file
+// that libpq would read, the default one included, so that the driver looks
+// for none of its own (ADR-0062).
+func (o Options) readConnection(p platform) (*pgx.ConnConfig, *hostPasswords, error) {
+	service, err := readService(o.settings, p)
+	if err != nil {
+		return nil, nil, err
+	}
+	ssl, sslErr := readTLSSettings(o.settings, service, p)
 	connString := o.connString()
 	if sslErr == nil {
-		if err := ssl.checkSystem(); err != nil {
-			return nil, err
+		if err := ssl.checkSettings(); err != nil {
+			return nil, nil, err
 		}
-		connString = strings.TrimSpace(connString + " " + keywordValue("sslrootcert", ssl.rootFile()))
+		connString = strings.TrimSpace(connString + " " + ssl.driverSettings())
 	}
 	cfg, err := pgx.ParseConfig(connString)
 	if err != nil {
 		if sslErr == nil {
 			if rootErr := ssl.rootFileError(err); rootErr != nil {
-				return nil, rootErr
+				return nil, nil, rootErr
 			}
 		}
-		return nil, settingsError(err)
+		return nil, nil, settingsError(err)
 	}
 	if sslErr != nil {
-		return nil, sslErr
+		return nil, nil, sslErr
 	}
 	// libpq reads these settings as names, and the errors of a connection
 	// repeat them. A connection string there may hold a password, so it is
@@ -329,7 +342,7 @@ func (o Options) connConfigOn(p platform) (*pgx.ConnConfig, error) {
 		{"database", cfg.Database, "PGDATABASE", "--dbname"},
 	} {
 		if strings.Contains(f.value, "://") || strings.Contains(f.value, "=") {
-			return nil, fmt.Errorf("the %s of the connection looks like a connection string, which may hold a password: "+
+			return nil, nil, fmt.Errorf("the %s of the connection looks like a connection string, which may hold a password: "+
 				"give only the name of the %s, in %s or %s, and the other settings in their own environment variables of libpq",
 				f.what, f.what, f.env, f.flag)
 		}
@@ -337,12 +350,12 @@ func (o Options) connConfigOn(p platform) (*pgx.ConnConfig, error) {
 	// Without a name, the server would take the name of the user for the
 	// name of the database, and fail on a database that does not exist.
 	if cfg.Database == "" {
-		return nil, errors.New("the name of the database is missing: give it with --dbname or in PGDATABASE, or as dbname in the service that PGSERVICE names")
+		return nil, nil, errors.New("the name of the database is missing: give it with --dbname or in PGDATABASE, or as dbname in the service that PGSERVICE names")
 	}
 	if err := ssl.checkRoot(usesTLS(cfg)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return cfg, nil
+	return cfg, o.hostPasswords(cfg, service, p), nil
 }
 
 // errInvalidSSLMode is the error of an sslmode that libpq does not know.
@@ -412,16 +425,17 @@ const missingPassword = "no password was given: give it in PGPASSWORD, or in the
 // allow an attempt without TLS, such a refusal is left out if a later
 // attempt to the same host failed for another reason; an attempt that says
 // the same as an earlier one is left out too. An attempt whose password the
-// server refused, when the settings held none, says that no password was
-// given. password tells whether the settings held a password, from any
-// source. An attempt that the connect timeout ended says so, with the
-// settings that timeout names (timeoutSource.text).
+// server refused, when the settings held none for its host, says that no
+// password was given. given tells, for the text of an attempt, whether the
+// settings held a password for its host, from any source. An attempt that
+// the connect timeout ended says so, with the settings that timeout names
+// (timeoutSource.text).
 //
 // The driver gives the attempts to one address, which follow one another,
 // one connect timeout, as for the attempt with TLS and the one without it of
 // sslmode prefer: an attempt after one that the timeout ended had no time
 // left, and fails at once, and its line says so instead.
-func connectError(err error, password bool, timeout timeoutSource) error {
+func connectError(err error, given func(attempt string) bool, timeout timeoutSource) error {
 	var connectErr *pgconn.ConnectError
 	if !errors.As(err, &connectErr) {
 		return fmt.Errorf("connect to the database: %w", err)
@@ -431,7 +445,7 @@ func connectError(err error, password bool, timeout timeoutSource) error {
 		plain = plain || f.TLSConfig == nil
 	}
 	attempts := attemptsOf(connectErr.Unwrap())
-	lines := attemptCauses(attempts, password, plain)
+	lines := attemptCauses(attempts, given, plain)
 	for i, a := range attemptsAfterCauses(attempts, lines) {
 		if a < 0 || !connectTimedOut(attempts[a]) {
 			continue
@@ -577,8 +591,9 @@ func (e *prefixedError) Unwrap() error {
 // attempt, the retry without TLS, gives the cause. With sslmode require,
 // every refusal of TLS is a cause and stays. An attempt that says the same as
 // an earlier one is left out. A refused password, when the settings held
-// none, gets missingPassword after it.
-func attemptCauses(attempts []error, password, plain bool) []string {
+// none for the host of the attempt, as given tells by the text of the
+// attempt, gets missingPassword after it.
+func attemptCauses(attempts []error, given func(attempt string) bool, plain bool) []string {
 	var lines []string
 	for i, a := range attempts {
 		text := strings.ReplaceAll(a.Error(), "\n", " ")
@@ -588,7 +603,7 @@ func attemptCauses(attempts []error, password, plain bool) []string {
 			continue
 		}
 		var pgErr *pgconn.PgError
-		if !password && errors.As(a, &pgErr) && pgErr.Code == invalidPassword {
+		if errors.As(a, &pgErr) && pgErr.Code == invalidPassword && !given(text) {
 			text += ": " + missingPassword
 		}
 		if !slices.Contains(lines, text) {
@@ -616,12 +631,13 @@ func attemptHost(text string) string {
 	return text[start+2 : end]
 }
 
-// connString returns the settings of o, by their keywords in order, and the
+// connString returns the settings of o, sorted by their keywords, and the
 // fields of the connection of o that are set as a connection string of
 // keywords and values. pgx takes the other settings from the environment,
-// and looks up the password for the final host, port, database, and user.
-// Of two values of a keyword, pgx takes the later: the fields come last, so
-// that they override the settings, as they override the environment.
+// and looks up the password for the first host, which kortopi replaces with
+// the password of each host (hostPasswords). Of two values of a keyword, pgx
+// takes the later: the fields come last, so that they override the
+// settings, as they override the environment.
 func (o Options) connString() string {
 	fields := [...][2]string{
 		{"host", o.Host},
@@ -631,9 +647,7 @@ func (o Options) connString() string {
 	}
 	var parts []string
 	for _, keyword := range slices.Sorted(maps.Keys(o.settings)) {
-		if value := o.settings[keyword]; value != "" {
-			parts = append(parts, keywordValue(keyword, value))
-		}
+		parts = append(parts, keywordValue(keyword, o.settings[keyword]))
 	}
 	for _, f := range fields {
 		if f[1] != "" {
@@ -686,9 +700,27 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 		notes = &serverNotes{w: opts.Notes}
 	}
 	cfg.OnNotice = notes.receive
-	conn, err := pgx.ConnectConfig(ctx, cfg)
+	// given tells whether the attempt of an error had a password: with the
+	// passwords of the hosts, that of its host.
+	given := func(string) bool { return cfg.Password != "" }
+	var attempts *hostAttempts
+	connectCtx := ctx
+	if opts.passwords != nil {
+		attempts = opts.passwords.attempts(cfg)
+		given = attempts.given
+		connectCtx = attemptsContext(ctx, attempts)
+	}
+	conn, err := pgx.ConnectConfig(connectCtx, cfg)
+	if attempts != nil {
+		attempts.finish()
+	}
 	if err != nil {
-		return nil, connectError(err, cfg.Password != "", opts.timeout)
+		return nil, connectError(err, given, opts.timeout)
+	}
+	if attempts != nil {
+		// The second session of an apply reaches the server of this one, and
+		// authenticates as this one did (ADR-0048).
+		config.Password = attempts.connected()
 	}
 	s := &Session{
 		conn: conn, dir: opts.Dir, notes: notes, ownNotes: ownNotes, tables: make(map[declaration.TableName]*tableMeta), major: serverMajor(conn),

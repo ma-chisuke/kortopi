@@ -9,7 +9,6 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -333,7 +332,7 @@ func difference(a, b []string) (added, lacked []string) {
 func quoteAll(names []string) string {
 	quoted := make([]string, len(names))
 	for i, n := range names {
-		quoted[i] = strconv.Quote(n)
+		quoted[i] = QuoteName(n)
 	}
 	return strings.Join(quoted, ", ")
 }

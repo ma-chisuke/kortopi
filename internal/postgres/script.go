@@ -16,17 +16,23 @@ import (
 var _ script.Database = (*Session)(nil)
 
 // settingsStatements pin, until the end of the transaction, the settings that
-// change how a session reads the literals of a script: client_encoding for
-// text that is not ASCII, since a script is UTF-8; lc_monetary for money,
-// which the session that printed it read and wrote under C; and xmloption
-// for xml that is content rather than a document. A session reads each
-// statement in the encoding that is set when the statement arrives, so the
-// statements take effect for the statements after them when a client sends
-// them one at a time, as psql does.
+// change how a session reads the literals of a script, which no form of a
+// literal can do without (ADR-0057): client_encoding for text that is not
+// ASCII, since a script is UTF-8; lc_monetary for money, which the session
+// that printed it read and wrote under C; xmloption for xml that is content
+// rather than a document; array_nulls for an array with a NULL element,
+// which reads as the text NULL when it is off; and timezone_abbreviations for
+// a date or a time before the Christian era, whose BC a set of abbreviations
+// that the server holds can name as a zone. A session reads each statement in
+// the encoding that is set when the statement arrives, so the statements take
+// effect for the statements after them when a client sends them one at a
+// time, as psql does.
 var settingsStatements = []string{
 	"SET LOCAL client_encoding = 'UTF8';",
 	"SET LOCAL lc_monetary = 'C';",
 	"SET LOCAL xmloption = content;",
+	"SET LOCAL array_nulls = on;",
+	"SET LOCAL timezone_abbreviations = 'Default';",
 }
 
 // WriteStatements writes the statements of one step of a plan as SQL, with

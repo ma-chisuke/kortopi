@@ -145,6 +145,17 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 | `PGAPPNAME` | セッションの `application_name`。`pg_stat_activity` に表示される。既定は `kortopi` である。 |
 | `PGOPTIONS` | セッションの設定。`-c statement_timeout=5min` のように `-c name=value` の形で書く。後で述べるとおり、トランザクションモードのコネクションプーラーの後ろでは届かない。 |
 
+パスワードファイルは、libpq と同じく、サーバーごとに `host:port:database:user:password` の行を持つ（[パスワードファイル](https://www.postgresql.org/docs/current/libpq-pgpass.html)）。kortopi は、次に挙げる違いを除き、libpq と同じようにそれを読む。
+
+- 各ホストは、接続のホスト・ポート・データベース・ユーザーに合う最初の行のパスワードを得る。`*` だけのフィールドは何にでも合う。バックスラッシュは、続く文字（コロンやバックスラッシュなど）をフィールドの一部にし、それ自体は取り除かれる。そのため `pa\ss` は `pass` である。`#` で始まる行はコメントだが、空白で始まる行はコメントではない。
+- パスワードは、バックスラッシュでエスケープしていないコロンまでの行の残りであり、空白やタブも含む。ホストの前に空白のある行は、どのホストにも合わない。
+- ホストがないときと、`/var/run/postgresql`・`/private/tmp`・`/tmp` の Unix ソケットは、ホスト `localhost` に合う。これらは、ホストがないときに kortopi がサーバーのソケットを探すディレクトリである。ほかのディレクトリのソケットは、そのディレクトリに合う。libpq が合わせるのは、それがビルドされたときの1つの既定のディレクトリだけなので、kortopi が `localhost` の行を取るところで、`psql` は `/tmp` の行を取ることがある。
+- `PGPASSWORD` かサービスにあるパスワードがファイルに優先し、そのときファイルは読まない。
+- 各ホストに自分の行を渡すのは、通常のファイルだけである。libpq も通常のファイルしか読まない。`PGPASSFILE=<(...)` のパイプなど、通常のファイルでないパスワードファイルやサービスファイルは、最初のホストの行のパスワードをすべてのホストに渡す。接続を始めるときに kortopi が読めないファイルも同じである。
+- libpq はグループやほかの利用者が読めるパスワードファイルを警告を出して無視するが、kortopi はそれも読む。
+
+これらの決まりは、この版で新しくなった。以前は kortopi のドライバーが独自の読み方でファイルを読んでいたので、当時使えたファイルが、今後は別のパスワードを渡すか、パスワードを渡さないことがある。既存のファイルでは次の点を確かめる。パスワードのあとの空白やタブは、今後はパスワードの一部である。ホストの前に空白のある行は、今後はどのホストにも合わない。コロンとバックスラッシュ以外の文字の前のバックスラッシュは、今後は取り除かれる。バックスラッシュでエスケープしていないパスワードのコロンは、今後はそこでパスワードを終わらせる。ホストの一覧では、後の各ホストがどの行に合うかを、下に述べるとおり確かめる。
+
 `PGOPTIONS` の設定は、kortopi が固定する設定を変えない（[値の比べ方](comparison.ja.md#セッションの設定)）。
 kortopi は、セッションが始まったあとで、自分のトランザクションの中でそれらを固定する。そのため、`-c TimeZone=Asia/Tokyo` や `-c search_path=app` は計画の何も変えない。
 apply も固定した設定で読み、比べる。ただし書き込みは、`PGOPTIONS` の設定も含めたセッションの設定で行う（[kortopi apply](apply.ja.md#書き込みの設定)）。
@@ -159,7 +170,8 @@ kortopi apply --dir data
 
 - 何も応答しないホストは、`PGCONNECT_TIMEOUT` が試みを終えるまで、それがなければオペレーティングシステムが許すだけ、後のホストを待たせる。
 - 種類の違うサーバーへの試みは失敗する。どれも見つからなかった実行のエラーは、ホストごとに理由を挙げる。`ValidateConnect failed: server is not in hot standby mode` などである。
-- パスワードファイルからは一覧の最初のホストのパスワードを取り、それをすべてのホストに使う。libpq はホストごとの行を使うが、kortopi は後のホストの行を使わない。最初のホストの行を書くか、`PGPASSWORD` でパスワードを与える。
+- 一覧の各ホストは、そのポートとともに、libpq と同じくパスワードファイルの自分の行のパスワードを得る。サービスのホストとポートも同じである。`PGPASSWORD` かサービスにあるパスワードは、すべてのホストに渡る。以前は、最初のホストの行がそのパスワードをすべてのホストに渡していた。その行だけを持つパスワードファイルは、今後は後のホストにパスワードを渡さない。後のホストは、それに合う行を何であれ取る。`*` の行、古い行、別のポートの行などである。そこのパスワードが誤っていれば、以前は接続できた実行で認証が失敗する。ホストごとの行か、ホストを `*` とした行を、そのサーバーのパスワードで書く。
+- パスワードを得なかったホストの認証をサーバーが拒んだときは、その試みの行が、パスワードが与えられなかったと告げる。誤ったパスワードを得たホストの行は、そう終わらない。
 
 トランザクションモードのコネクションプーラーの後ろでは、`PGOPTIONS` のような接続の起動パラメータはサーバーに届かない。プーラーはそれを拒んで実行が接続できなくなるか、何も言わずに捨てる。
 セッションの設定も、全般にそこでは保たれない。トランザクションごとに、別のサーバーとの接続で動くことがあるからである。
@@ -537,6 +549,7 @@ Known after the schema is applied: 1 table, 1 column.
   別のスキーマにある型へスキーマなしでキャストすると、かわりにそのスキーマを挙げるヒントが付く（[宣言のファイル](declaration.ja.md#値)）。
 
 データベースの名前と空白か大小だけが違う名前は、スキーマの変更を待たない。それは誤りであり、計画は止まる（[宣言のファイル](declaration.ja.md#大小の違う名前)）。
+Unicode の正規化形式だけが違う名前も同じである。名前を分解した形で保存するファイルシステムは、ファイル名をそうした形で書く。2つの名前は同じに表示される（[宣言のファイル](declaration.ja.md#unicode-の形の違う名前)）。
 そのほかの綴りを誤ったテーブルや列の名前は、`sort_order` を `sortorder` と書いたときのように、スキーマの変更を待つものと同じに見える。そのため、レビューではこれらの行を読む。
 
 #### スキーマを適用済みのとき
@@ -551,7 +564,7 @@ kortopi: data/facility/room_types.csv: column "capacty" of table facility.room_t
 ```
 
 - そうしたテーブルと列には、1つごとにエラーを1つ出す。エラーは、それを宣言したファイルと、宣言が指す名前を挙げる。CSV ファイルなら書いたとおりの名前であり、SQL ファイルなら PostgreSQL が読んだとおりの名前で、引用符のない名前は小文字になる。これらのエラーは、計画がどの行も読み込む前に見つけるほかの誤りと一緒に出る（[エラー](#エラー)）。計画は終了コード 1 で終わり、標準出力には何も出さない。
-- データベースの名前と空白か大小だけが違う名前は、フラグがないときと同じく、それ自体のエラーになる。
+- データベースの名前と空白・大小・Unicode の正規化形式だけが違う名前は、フラグがないときと同じく、それ自体のエラーになる。
 - 宣言したテーブルと列がすべてあれば、出力と終了コードはフラグなしの計画と同じである。
 - このフラグは、`--format sql`・`--exit-code`・`--schema` と組み合わせて使える。`--schema` は、検査するテーブルを絞る。
 - apply には、このフラグはない。apply は、データベースにないテーブルや列があれば必ず止まり、何も変えない（[kortopi apply](apply.ja.md#データベースにないテーブルや列)）。`kortopi apply --no-pending` は、そう告げるエラーになる。
@@ -738,6 +751,9 @@ NFC の値は、これまでどおりに示す。
   column "new, column": known after the schema is applied
 ```
 
+NFC でない名前は、そうした値と同じく、二重引用符で囲んでエスケープを付けて示す。NFC の名前と見分けられるようにするためである。`shop."カ\u3099ス" (upsert, key: id)` となる。
+NFC の名前は、これまでどおりに示す。
+
 出力は色のないテキストであり、端末でも、CI のログでも、ファイルでも同じである。
 
 ## 計画を SQL として出力する
@@ -757,6 +773,8 @@ NFC の値は、これまでどおりに示す。
 SET LOCAL client_encoding = 'UTF8';
 SET LOCAL lc_monetary = 'C';
 SET LOCAL xmloption = content;
+SET LOCAL array_nulls = on;
+SET LOCAL timezone_abbreviations = 'Default';
 
 -- catalog.plans: 1 to insert, 1 to update
 INSERT INTO "catalog"."plans" ("code", "name", "price") VALUES
@@ -790,7 +808,7 @@ INSERT INTO "facility"."rooms" ("id", "room_type", "note") VALUES
   ```
 
   冒頭のコメントのあとには、スキーマの変更を待つテーブルと列を、1行ずつコメントで示す。そのあとに、宣言にない保存された行を持つテーブルのグループをコメントで示す。挙げるテーブルは多くとも5つで、残りは1行で数える（[宣言にない保存された行](#宣言にない保存された行)）。
-- コメントに続く3つの `SET LOCAL` の文は、スクリプトのリテラルの読み方を変える設定を、トランザクションの終わりまで固定する（[スクリプトの値](#スクリプトの値)）。スクリプトが `on_insert` の値を持つときは、コメントが「but those of on_insert」と添えて、それらの値を設定が固定しないことを示す。セッションは、それらの値を自分の設定で読む。
+- コメントに続く5つの `SET LOCAL` の文は、スクリプトのリテラルの読み方を変える設定を、トランザクションの終わりまで固定する（[スクリプトの値](#スクリプトの値)）。スクリプトが `on_insert` の値を持つときは、コメントが「but those of on_insert」と添えて、それらの値を設定が固定しないことを示す。セッションは、それらの値を自分の設定で読む。
 - 適用が循環の外部キーを遅らせるときは、`SET CONSTRAINTS ... DEFERRED` が続く（[kortopi apply](apply.ja.md#外部キーと循環)）。それは各キーを、それを定義するテーブルのスキーマで名指しする。宣言したパーティションがキーを持つパーティションテーブルも同じである。そのため、スクリプトを動かすロールにはそのスキーマの `USAGE` が要り、計画はそれを確かめない。スキーマのほかのテーブルが、同じ名前の遅らせられない制約を持てば、計画は適用と同じエラーで失敗する（[kortopi apply](apply.ja.md#同じ名前の制約)）。
 - 適用が断る循環には、代わりにコメントが付く。それは循環のテーブルと各キーを1回ずつ挙げ、テーブルの行が互いを順に要するとき、順番によらず文の一部がそのキーで失敗すると伝える。
 - テーブルは、適用の順に、参照されるテーブルから参照するテーブルへと続く。各テーブルの上には、件数のコメント1行を置く。テーブルの挿入する行には `INSERT` を1つ書き、各行をそれぞれ1行に置く。更新する行ごとに `UPDATE` を1つ書き、値の違う列だけを設定する。
@@ -845,7 +863,8 @@ psql --single-transaction -v ON_ERROR_STOP=1 -f rows.sql
 ```
 
 `--single-transaction` はファイルを1つのトランザクションで実行し、`ON_ERROR_STOP=1` は最初のエラーで止める。そのため、トランザクションはロールバックされる。
-スクリプトの文は、それを実行するセッションの設定で動く。ただし、スクリプトが固定する `client_encoding`・`lc_monetary`・`xmloption` は別である。そのため、文が発火させる既定値とトリガーは、そのセッションの設定を見る。適用の書き込みも同じように自分のセッションの設定を見るが、固定したままにするのは `client_encoding` だけである（[kortopi apply](apply.ja.md#書き込みの設定)）。`money` の値を表示するトリガーや `xml` の断片を読むトリガーは、スクリプトのもとでは `C` と `content` を見る。適用のもとでは、セッションの値を見る。
+スクリプトの文は、それを実行するセッションの設定で動く。ただし、スクリプトが固定する `client_encoding`・`lc_monetary`・`xmloption`・`array_nulls`・`timezone_abbreviations` は別である。そのため、文が発火させる既定値とトリガーは、そのセッションの設定を見る。適用の書き込みも同じように自分のセッションの設定を見るが、固定したままにするのは `client_encoding` だけである（[kortopi apply](apply.ja.md#書き込みの設定)）。対象は、`money` の値を表示するトリガーと、`xml` の断片・配列のテキスト・タイムゾーンの略称を読むトリガーである。これらは、スクリプトのもとでは `lc_monetary` の `C`、`xmloption` の `content`、`array_nulls` の `on`、`timezone_abbreviations` の `Default` を見る。適用のもとでは、セッションの値を見る。PostgreSQL 18 では、`TimeZone` のタイムゾーンの略称が組より先に来るが、スクリプトは `TimeZone` を固定しない。
+スクリプトが固定する設定はトランザクションの終わりまで続く。そのため、マイグレーションの残りのように、同じトランザクションでスクリプトのあとに動く SQL も、自分の値をその設定で読む。
 版管理のマイグレーションの道具は、ふつう各ファイルをそれぞれのトランザクションで実行する。使う道具がそうするかを確かめる。
 `SET LOCAL` の文には、そのトランザクションが要る。トランザクションの外では、警告を出すだけである。
 `SET LOCAL client_encoding` が効くのは、クライアントがそのあとに別のメッセージとして送る文である。`psql` はそう送る。スクリプト全体を1つのメッセージで送るクライアントでは、スクリプトはすでにそのクライアントの符号化方式で読まれている。そのため、そうしたクライアントは `client_encoding` を UTF8 にして接続する必要がある。データベースのドライバーは、ふつうそうする。
@@ -887,11 +906,27 @@ psql --single-transaction -v ON_ERROR_STOP=1 -f rows.sql
 
 `on_insert` の値は、計画が出力した値ではなく、`kortopi.toml` に書いた文字列である（[挿入のときだけ設定する値](#挿入のときだけ設定する値)）。
 PostgreSQL はそれを、スクリプトの実行時に、実行するセッションの設定で読む。`now` は計画の時刻ではなく、そのトランザクションの時刻になる。また、オフセットのないタイムスタンプのように意味が設定に左右される値は、apply とは違う値として読まれることがある。apply は、計画が固定する設定でその値を読むからである。
-こうした値は、どのセッションでも同じに読めるように書く。タイムスタンプにはオフセットを付け、日付は `YYYY-MM-DD` で書く。
+PostgreSQL 18 では、こうした値の中のタイムゾーンの略称を、まずそのセッションの `TimeZone` のタイムゾーンの略称として読む。`on_insert = { at = "2026-01-01 00:00:00 CST" }` は、`Asia/Shanghai` で動くスクリプトでは中国標準時として UTC の `2025-12-31 16:00:00` になる。適用では、アメリカの中部標準時として UTC の `2026-01-01 06:00:00` になる。
+こうした値は、どのセッションでも同じに読めるように書く。タイムスタンプには略称でなくオフセットを付け、日付は `YYYY-MM-DD` で書く。
 
-リテラルの読み方を変える設定のうち3つは、どんなリテラルにも運べない。ASCII でないテキストの `client_encoding`、`money` の `lc_monetary`、文書全体でなく断片である `xml` の値の `xmloption` である。
+リテラルの読み方を変える設定のうち5つは、どんなリテラルにも運べない。
+
+- `client_encoding`：ASCII でないテキストの読み方を決める。
+- `lc_monetary`：`money` の読み方を決める。
+- `xmloption`：文書全体でなく断片である `xml` の値の読み方を決める。
+- `array_nulls`：NULL の要素を持つ配列の読み方を決める。off なら、`{a,NULL}` を `a` とテキスト `NULL` の配列と読む。
+- `timezone_abbreviations`：紀元前の日付や時刻の読み方を決める。PostgreSQL は、語を自分の語より先にタイムゾーンの略称の中から探し、サーバーが持つ略称の組は `BC` を略称にできる。PostgreSQL の同梱する組には、そうするものはない。
+
 スクリプトは、計画が値を読んだときと同じに、それらを `SET LOCAL` で固定する。
+値の読み方を変えるほかの設定は、スクリプトのリテラルの意味を変えないので、スクリプトは手を付けない。`DateStyle`・`IntervalStyle`・`TimeZone`・`standard_conforming_strings` がそうである。
+`backslash_quote`・`lc_numeric`・`lc_time`・`default_text_search_config` も同じである。
 kortopi のテストを動かすサーバーには C と en_US のロケールしかなく、どちらも `money` を同じに書く。そのため、テストが示すのは、`lc_monetary` の固定がそこで害にならないことだけである。
+
+`search_path` は、ある種類の値だけを変える。データベースのオブジェクトを名前で指す型の値であり、`regclass`・`regtype`・`regproc`・`regconfig` などがそうである。配列・ドメイン・複合型の中でも同じである。
+計画は検索パスを `pg_catalog` にして読むので、`pg_catalog` のオブジェクトをスキーマなしで出力する。スクリプトを実行するセッションは、その名前を自分の検索パスで読む。
+スクリプトはパスを固定しない。文の既定値とトリガーは、適用のものと同じく、そのパスで動くからである。
+例を挙げる。スキーマ `s` に `s.text`・`s.pg_class`・`s.english`・`s.now()` があるとする。スクリプトは、`regtype`・`regclass`・`regconfig`・`regproc` の列に `'text'`・`'pg_class'`・`'english'`・`'now'` を書く。`PGOPTIONS='-c search_path=s,pg_catalog'` のもとでは、それらは `s.text`・`s.pg_class`・`s.english`・`s.now` になる。適用は `pg_catalog` のオブジェクトを書き、次の計画はその違いを示す。
+そうした値を持つスクリプトは、既定の `"$user", public` のように、`pg_catalog` より前にスキーマを挙げない検索パスで実行する。
 
 正しい UTF-8 でない値は、UTF-8 のスクリプトには書けないので、エラーである。そうした値は、符号化方式 `SQL_ASCII` のデータベースなら持てる。
 
@@ -921,7 +956,7 @@ kortopi: write the plan as SQL: table s.t: column "v" holds a value that is not 
 kortopi は、次の順に検査する。
 
 1. `kortopi.toml` と宣言のファイルを読み、`--schema` で計画を絞る。ここでの誤りは、データベースへ接続する前に報告し、最初の誤りで計画を止める。
-2. 接続してカタログを読み、テーブルごとに照合キー・宣言した列・モードを検査する。パーティションをその上にあるパーティションテーブルと一緒に宣言していないこと、宣言した名前がデータベースの名前と空白か大小だけで違っていないこと、apply の文を書き換えるルールをどのテーブルも持たないこと（[宣言のファイル](declaration.ja.md#ルールを持つテーブル)）も検査する。`--no-pending` があれば、宣言したテーブルと列がすべてデータベースにあることも検査する。`on_insert` の列も検査し、その値を PostgreSQL に読ませる。すべてのテーブルのすべての誤りを、まとめて報告する。一意キーがあっても、行を照合できないときは、エラーがそのキーと理由を示す。そのインデックスが列とは違う照合順序や演算子クラスを使うとき、部分的なとき、式を持つとき、有効でないとき、そしてキーが `DEFERRABLE` のときである（[宣言のファイル](declaration.ja.md#行を照合できないキー)）。
+2. 接続してカタログを読み、テーブルごとに照合キー・宣言した列・モードを検査する。パーティションをその上にあるパーティションテーブルと一緒に宣言していないことも検査する。宣言した名前がデータベースの名前と空白・大小・Unicode の正規化形式だけで違っていないこと、apply の文を書き換えるルールをどのテーブルも持たないこと（[宣言のファイル](declaration.ja.md#ルールを持つテーブル)）も検査する。`--no-pending` があれば、宣言したテーブルと列がすべてデータベースにあることも検査する。`on_insert` の列も検査し、その値を PostgreSQL に読ませる。すべてのテーブルのすべての誤りを、まとめて報告する。一意キーがあっても、行を照合できないときは、エラーがそのキーと理由を示す。そのインデックスが列とは違う照合順序や演算子クラスを使うとき、部分的なとき、式を持つとき、有効でないとき、そしてキーが `DEFERRABLE` のときである（[宣言のファイル](declaration.ja.md#行を照合できないキー)）。
 3. テーブルを1つずつ読み込んで比べる。最初のエラーで計画を止める。権限の不足・行単位セキュリティ・列の受け付けない値・2つの行が持つキー・キーや NOT NULL の列の NULL がこれにあたる。日付や時刻の列の現在の時刻を表す語、計画が始まったあとにほかのセッションが変えたテーブル（[実行中のスキーマの変更](#実行中のスキーマの変更)）、データベースのほかのエラーも同じである。
 4. 各テーブルの挿入する行が、`NOT NULL` で既定値のないどの列にも値を得られることを検査する。宣言も `on_insert` も挙げないそうした列は誤りである。すべてのテーブルの誤りをまとめて報告し、手順 3 のエラーで計画が止まったときは、そのエラーより前に置く。
 5. 削除する行があるときは、それを参照する外部キーをたどる。削除が消す宣言した行や、削除が宣言した列を NULL か既定値にする宣言した行は誤りであり、手順 4 の誤りと一緒に報告する（[kortopi apply](apply.ja.md#削除とぶつかる宣言した行)）。
@@ -963,6 +998,6 @@ fi
 `|| status=$?` は、`set -e` のシェルが終了コード 2 で止まらないようにする。`grep` が行を見つけないときも、シェルは止まらない。その `grep` は `if` の条件だからである。
 失敗した計画はエラーを標準エラー出力へ出す。定期実行のログは、そのエラーもそのまま含む。
 
-この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md) にある。
+この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:910bde6da53fefb827b612ca574565bf2f23fd8c60124a322b706bba2e5e5eae -->
+<!-- i18n-source: plan.md sha256:e23b195665855e20141567df55210d0875134f0dac65cbfab47dc3a24ceb002d -->

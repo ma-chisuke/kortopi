@@ -145,6 +145,17 @@ Besides the host, the port, the user, the database, and the password, kortopi ta
 | `PGAPPNAME` | The `application_name` of the session, which `pg_stat_activity` shows: `kortopi` by default. |
 | `PGOPTIONS` | Settings of the session, written as `-c name=value`, such as `-c statement_timeout=5min`. Not behind a connection pooler in transaction mode, as below. |
 
+The password file holds a line `host:port:database:user:password` for each server, as for libpq ([The password file](https://www.postgresql.org/docs/current/libpq-pgpass.html)), and kortopi reads it as libpq does, but where this list says otherwise:
+
+- Each host gets the password of the first line that matches the host, the port, the database, and the user of the connection. `*` alone matches anything. A backslash makes the character after it part of the field, as a colon or a backslash, and is dropped, so `pa\ss` is `pass`. A line that starts with `#` is a comment, but not one that starts with a space.
+- The password is the rest of the line up to a colon that no backslash escapes, spaces and tabs included. A line with spaces before the host matches no host.
+- No host, and a Unix socket in `/var/run/postgresql`, `/private/tmp`, or `/tmp`, the directories where kortopi looks for the socket of a server when no host is given, match the host `localhost`. A socket in another directory matches that directory. libpq maps only the one default directory that it was built with, so `psql` can take the line of `/tmp` where kortopi takes that of `localhost`.
+- A password in `PGPASSWORD`, or in the service, wins over the file, which is then not read.
+- Only a regular file gives each host its own line, as libpq reads none but a regular file. A password file or a service file that is not one, such as a pipe of `PGPASSFILE=<(...)`, gives the password of the line of the first host to every host, and so does a file that kortopi cannot read when it starts to connect.
+- Unlike libpq, which ignores a password file that the group or others may read, with a warning, kortopi reads it.
+
+These rules are new in this version: before, the driver of kortopi read the file in its own way, and a file that worked then can give another password, or none, now. In an existing file, check a space or a tab after a password, which is now part of it; spaces before a host, which now make the line match no host; a backslash before a character other than a colon or a backslash, which is now dropped; and a colon in a password that no backslash escapes, which now ends the password. With a list of hosts, check which line each later host matches, as below.
+
 A setting in `PGOPTIONS` does not change a setting that kortopi pins ([How values are compared](comparison.md#the-settings-of-the-session)).
 kortopi pins them inside its transaction, after the session has started, so `-c TimeZone=Asia/Tokyo` or `-c search_path=app` changes nothing in a plan.
 An apply reads and compares in the pinned settings too, but writes with the settings of the session, those of `PGOPTIONS` included ([kortopi apply](apply.md#the-settings-of-the-writes)).
@@ -159,7 +170,8 @@ kortopi apply --dir data
 
 - A host that answers nothing holds up the hosts after it until `PGCONNECT_TIMEOUT` ends the attempt, or, without it, as long as the operating system lets the attempt wait.
 - A server of another kind fails its attempt, and the error of a run that finds none names the reason for each host, such as `ValidateConnect failed: server is not in hot standby mode`.
-- The password file gives the password of the first host of the list, which goes to every host: unlike libpq, which takes the line of each host, kortopi uses no line of a later host. Write the line of the first host, or give the password in `PGPASSWORD`.
+- Each host of the list, with its port, gets the password of its own line of the password file, as in libpq, also the hosts and the ports of a service. A password in `PGPASSWORD`, or in the service, goes to every host. Before, the line of the first host gave its password to every host: a password file that holds that line alone gives no password to a later host now, and a later host takes whatever line matches it, a line with `*`, an outdated line, or a line of another port, so a wrong password there fails the authentication where the run connected before. Write a line for each host, or one with `*` for the host, with the password of that server.
+- When the server refuses the authentication of a host that got no password, the line of that attempt says that no password was given; a host that got a wrong one gets no such ending.
 
 Behind a connection pooler in transaction mode, the start-up parameters of a connection, such as `PGOPTIONS`, do not reach the server: the pooler refuses them, and the run cannot connect, or drops them without a word.
 The settings of a session in general do not hold there, because each transaction may run on another server connection.
@@ -537,6 +549,7 @@ Known after the schema is applied: 1 table, 1 column.
   A cast without the schema of a type that another schema has gets a hint that names that schema instead ([Declaration files](declaration.md#values)).
 
 A name that differs from a name of the database only in white space or case does not wait: it is a mistake, and the plan stops ([Declaration files](declaration.md#a-name-in-another-case)).
+So does a name that differs only in its Unicode normalization form, as a file system that stores names in the decomposed form writes a file name, although the two print the same ([Declaration files](declaration.md#a-name-in-another-unicode-form)).
 Any other misspelled table or column name, such as `sortorder` for `sort_order`, looks the same as one that waits for a schema change, so read these lines in a review.
 
 #### Where the schema is applied
@@ -551,7 +564,7 @@ kortopi: data/facility/room_types.csv: column "capacty" of table facility.room_t
 ```
 
 - Each such table and column gets one error, with the file that declares it and the name as the declaration names it: as a CSV file writes it, or as PostgreSQL reads a SQL file, with an unquoted name in lower case. The errors come with the other mistakes that a plan finds before it loads any row ([Errors](#errors)), and the plan exits with status 1 and prints nothing on standard output.
-- A name that differs from a name of the database only in white space or case gets its own error, as without the flag.
+- A name that differs from a name of the database only in white space, case, or Unicode normalization form gets its own error, as without the flag.
 - When every declared table and column exists, the output and the exit status are those of a plan without the flag.
 - The flag works with `--format sql`, with `--exit-code`, and with `--schema`, which narrows the tables that it checks.
 - An apply has no such flag: it always stops on a table or a column that the database lacks, and changes nothing ([kortopi apply](apply.md#a-table-or-a-column-that-the-database-lacks)). `kortopi apply --no-pending` is an error that says so.
@@ -733,6 +746,9 @@ The name of a schema, a table, or a column prints in quotes in the same way when
   column "new, column": known after the schema is applied
 ```
 
+A name that is not in NFC prints as such a value does, in double quotes with its escapes, so that it shows apart from the name in NFC: `shop."カ\u3099ス" (upsert, key: id)`.
+A name in NFC prints as before.
+
 The output is plain text with no color, the same in a terminal, in a CI log, and in a file.
 
 ## Print the plan as SQL
@@ -752,6 +768,8 @@ The plan of three tables in [Read the output](#read-the-output), as SQL:
 SET LOCAL client_encoding = 'UTF8';
 SET LOCAL lc_monetary = 'C';
 SET LOCAL xmloption = content;
+SET LOCAL array_nulls = on;
+SET LOCAL timezone_abbreviations = 'Default';
 
 -- catalog.plans: 1 to insert, 1 to update
 INSERT INTO "catalog"."plans" ("code", "name", "price") VALUES
@@ -779,7 +797,7 @@ INSERT INTO "facility"."rooms" ("id", "room_type", "note") VALUES
 ### Read the script
 
 - The header says where the script comes from: the data directory, and the database by its name alone, never a host, a user, or a password. It is the difference at the moment of the plan, and its counts are those of the plan, with the lines that sum up what the deletions also do through foreign keys, the lines of `allow_unplanned_changes` ([What the deletions also do](#what-the-deletions-also-do)), and the stored rows that the declaration lacks. When the setting covers a table, one more line says `The script does not check or report what the deletions change beyond the plan; an apply reports it, and counts its deletions against --max-delete.` After the header come the tables and the columns that wait for a schema change, one comment line each, and after them, as comments, the group of the tables that hold stored rows that the declaration lacks, with five tables at most and a line that counts the others ([Stored rows that the declaration lacks](#stored-rows-that-the-declaration-lacks)).
-- After a comment, three `SET LOCAL` statements pin, until the end of the transaction, the settings that change how a literal of the script reads ([Values in the script](#values-in-the-script)). When the script holds values of `on_insert`, the comment says that the settings make the values mean what they meant to the plan "but those of on_insert", which the session reads in its own settings.
+- After a comment, five `SET LOCAL` statements pin, until the end of the transaction, the settings that change how a literal of the script reads ([Values in the script](#values-in-the-script)). When the script holds values of `on_insert`, the comment says that the settings make the values mean what they meant to the plan "but those of on_insert", which the session reads in its own settings.
 - When an apply would defer foreign keys of a cycle, a `SET CONSTRAINTS ... DEFERRED` follows ([kortopi apply](apply.md#foreign-keys-and-cycles)). It names each key in the schema of the table that defines it, also the partitioned table whose key a declared partition holds, so the role that runs the script needs `USAGE` on that schema, which the plan does not check. When another table of the schema has a constraint of the same name that is not deferrable, the plan fails with the error of an apply ([kortopi apply](apply.md#a-constraint-of-the-same-name)).
 - A cycle that an apply would refuse gets a comment instead, which names its tables and each of its keys once, and says that when the rows of the tables need each other in turn, some statements fail on these keys whatever the order.
 - The tables follow in the order of an apply, from referenced tables to referencing ones, each under a comment line with its counts. A table gets one `INSERT` for its rows to insert, each row on a line of its own, and one `UPDATE` for each row to update, which sets only the columns that differ.
@@ -834,7 +852,8 @@ psql --single-transaction -v ON_ERROR_STOP=1 -f rows.sql
 ```
 
 `--single-transaction` runs the file in one transaction, and `ON_ERROR_STOP=1` stops at the first error, so that the transaction is rolled back.
-The statements run with the settings of the session that runs them, but `client_encoding`, `lc_monetary`, and `xmloption`, which the script pins, so the defaults and the triggers that they fire see those settings. The writes of an apply see the settings of their own session in the same way, but keep only `client_encoding` pinned ([kortopi apply](apply.md#the-settings-of-the-writes)): a trigger that prints a `money` value or reads an `xml` fragment sees `C` and `content` under the script, and the values of the session under an apply.
+The statements run with the settings of the session that runs them, but `client_encoding`, `lc_monetary`, `xmloption`, `array_nulls`, and `timezone_abbreviations`, which the script pins, so the defaults and the triggers that they fire see those settings. The writes of an apply see the settings of their own session in the same way, but keep only `client_encoding` pinned ([kortopi apply](apply.md#the-settings-of-the-writes)): a trigger that prints a `money` value, or reads an `xml` fragment, the text of an array, or an abbreviation of a time zone, sees `lc_monetary` `C`, `xmloption` `content`, `array_nulls` `on`, and `timezone_abbreviations` `Default` under the script, and the values of the session under an apply. On PostgreSQL 18, an abbreviation of the zone of `TimeZone` comes before the set, and the script does not pin `TimeZone`.
+The settings that the script pins hold until the end of the transaction, so the SQL that runs after the script in the same transaction, such as the rest of a migration, reads its own values in them too.
 A tool of versioned migrations usually runs each file in a transaction of its own; check that yours does.
 The `SET LOCAL` statements need the transaction: outside one, they only warn.
 `SET LOCAL client_encoding` applies to the statements that the client sends after it as messages of their own, as `psql` does. A client that sends the whole script as one message has had it read in its own encoding already, so it must connect with `client_encoding` set to UTF8, as database drivers usually do.
@@ -876,11 +895,26 @@ A key that finds a row is cast to the type of its column, with the schema of the
 
 A value of `on_insert` is the text that `kortopi.toml` writes, not a value as a plan prints it ([Values that only an insert sets](#values-that-only-an-insert-sets)).
 PostgreSQL reads it when the script runs, in the settings of the session that runs it: `now` is the time of that transaction, not of the plan, and a value whose meaning depends on the settings, such as a timestamp without an offset, can read otherwise than in an apply, which reads it in the settings that a plan pins.
-Write such a value so that it reads the same in any session: a timestamp with its offset, and a date as `YYYY-MM-DD`.
+On PostgreSQL 18, an abbreviation of a time zone in such a value reads first as an abbreviation of the zone of the `TimeZone` of that session: with `on_insert = { at = "2026-01-01 00:00:00 CST" }`, a script that runs in `Asia/Shanghai` stores `2025-12-31 16:00:00` UTC, China Standard Time, where an apply stores `2026-01-01 06:00:00` UTC, the Central Standard Time of America.
+Write such a value so that it reads the same in any session: a timestamp with its offset, not an abbreviation, and a date as `YYYY-MM-DD`.
 
-Three settings change how a literal reads, and no literal can carry them: `client_encoding` for text that is not ASCII, `lc_monetary` for `money`, and `xmloption` for an `xml` value that is a fragment rather than a whole document.
+Five settings change how a literal reads, and no literal can carry them:
+
+- `client_encoding`, for text that is not ASCII;
+- `lc_monetary`, for `money`;
+- `xmloption`, for an `xml` value that is a fragment rather than a whole document;
+- `array_nulls`, for an array with a NULL element: when it is off, `{a,NULL}` reads as an array of `a` and the text `NULL`;
+- `timezone_abbreviations`, for a date or a time before the Christian era: PostgreSQL looks a word up among the abbreviations of time zones before its own words, and a set of abbreviations that the server holds can name `BC`. None of the sets that PostgreSQL ships does.
+
 The script pins them with `SET LOCAL`, as the plan read the values.
+Every other setting that changes how a value reads, such as `DateStyle`, `IntervalStyle`, `TimeZone`, `standard_conforming_strings`, `backslash_quote`, `lc_numeric`, `lc_time`, and `default_text_search_config`, leaves the literals of the script as they are, and the script leaves it alone.
 The tests of kortopi run on servers with only the locales C and en_US, which write `money` the same way, so they show only that pinning `lc_monetary` does no harm there.
+
+`search_path` changes one kind of value: a value of a type that names an object of the database, such as `regclass`, `regtype`, `regproc`, or `regconfig`, also inside an array, a domain, or a composite type.
+A plan reads with the search path set to `pg_catalog`, so it prints an object of `pg_catalog` without its schema, and the session that runs the script reads the name in its own search path.
+The script does not pin the path, because the defaults and the triggers of its statements run in it, as those of an apply do.
+With a schema `s` that holds `s.text`, `s.pg_class`, `s.english`, and `s.now()`, a script that writes `'text'`, `'pg_class'`, `'english'`, and `'now'` into columns of `regtype`, `regclass`, `regconfig`, and `regproc` stores `s.text`, `s.pg_class`, `s.english`, and `s.now` under `PGOPTIONS='-c search_path=s,pg_catalog'`, where an apply stores the objects of `pg_catalog`, and the next plan shows the difference.
+Run a script that holds such values in a search path that names no schema before `pg_catalog`, such as the default `"$user", public`.
 
 A value that is not valid UTF-8, which a database in the encoding `SQL_ASCII` can hold, cannot be written in a UTF-8 script, and is an error:
 
@@ -910,7 +944,7 @@ A failed plan prints nothing on standard output.
 kortopi checks in this order:
 
 1. It reads `kortopi.toml` and the files of the declaration, and narrows the plan with `--schema`. A mistake here is reported before kortopi connects to a database, and the first mistake stops the plan.
-2. It connects, reads the catalogs, and checks the match key, the declared columns, and the mode of every table, that no partition is declared together with a partitioned table above it, that no declared name differs from a name of the database only in white space or case, and that no table has a rule that would rewrite the statements of an apply ([Declaration files](declaration.md#a-table-with-a-rule)). With `--no-pending`, it also checks that the database has every declared table and column. It checks the columns of `on_insert` too, and lets PostgreSQL read their values. Every mistake of every table is reported together. A unique key that exists but cannot match rows, because its index uses another collation or operator class than its column, is partial, holds an expression, or is not valid, or because it is `DEFERRABLE`, is named in the error with the reason ([Declaration files](declaration.md#a-key-that-cannot-match-rows)).
+2. It connects, reads the catalogs, and checks the match key, the declared columns, and the mode of every table, that no partition is declared together with a partitioned table above it, that no declared name differs from a name of the database only in white space, case, or Unicode normalization form, and that no table has a rule that would rewrite the statements of an apply ([Declaration files](declaration.md#a-table-with-a-rule)). With `--no-pending`, it also checks that the database has every declared table and column. It checks the columns of `on_insert` too, and lets PostgreSQL read their values. Every mistake of every table is reported together. A unique key that exists but cannot match rows, because its index uses another collation or operator class than its column, is partial, holds an expression, or is not valid, or because it is `DEFERRABLE`, is named in the error with the reason ([Declaration files](declaration.md#a-key-that-cannot-match-rows)).
 3. It loads and compares the tables one at a time. The first error stops the plan: a missing privilege, row-level security, a value that its column rejects, a key that two rows hold, NULL in a key or in a NOT NULL column, a word for the current time in a date or time column, a table that another session changed after the plan began ([A schema change during a run](#a-schema-change-during-a-run)), or another error of the database.
 4. It checks that the rows to insert of each table get a value for every column that is `NOT NULL` and has no default. A column that neither the declaration nor `on_insert` names is a mistake, and the mistakes of all tables are reported together, before an error of step 3 if one stopped the plan.
 5. When rows are to be deleted, it follows the foreign keys that reference them. A declared row that the deletions would delete, or whose declared column they would set to NULL or to its default, is a mistake, reported with those of step 4 ([kortopi apply](apply.md#declared-rows-in-the-way)).
@@ -952,4 +986,4 @@ fi
 The `|| status=$?` keeps a shell with `set -e` from stopping on status 2, and a `grep` that finds no line does not stop it either, because it is the condition of the `if`.
 A plan that fails prints its error on standard error, which the job prints to its log as it comes.
 
-The reasons for this behavior are in [ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.md), [ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.md), [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.md), [ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.md), [ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.md), [ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.md), [ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.md), and [ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.md). The later decisions about it are in [ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.md), [ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.md), and [ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.md).
+The reasons for this behavior are in [ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.md), [ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.md), [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.md), [ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.md), [ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.md), [ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.md), [ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.md), and [ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.md). The later decisions about it are in [ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.md), [ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.md), [ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.md), and [ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.md).

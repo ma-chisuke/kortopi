@@ -11,13 +11,13 @@ import (
 // registers (ADR-0036). The zero value is ready to use.
 type Dialect struct {
 	// settings are settings of the connection by the keywords of libpq, such
-	// as password and sslmode, which a session takes as it takes the
-	// environment variables of libpq, and in their place: they override the
-	// environment, and the flags of the connection override them. An empty
-	// value counts as unset. The command leaves them empty. Only the
-	// integration tests set them, through WithSettings, so that a test of
-	// the command leaves the environment of its process, which the tests
-	// that run in parallel share, alone (ADR-0052).
+	// as password and sslmode, each with a value that is not empty, which a
+	// session takes as it takes the environment variables of libpq, and in
+	// their place: they override the environment, and the flags of the
+	// connection override them. The command leaves them empty. Only the
+	// integration tests set them, through WithSettings, so that a test of the
+	// command leaves the environment of its process, which the tests that run
+	// in parallel share, alone (ADR-0052).
 	settings map[string]string
 }
 

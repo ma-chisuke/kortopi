@@ -4,13 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
-	"os/user"
-	"runtime"
 	"slices"
 	"strings"
 
-	"github.com/jackc/pgservicefile"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -32,46 +28,6 @@ const rootCertSystem = "system"
 
 // sslModes are the values of sslmode that libpq knows.
 var sslModes = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
-
-// platform is what the defaults of libpq and the driver depend on: the
-// operating system, the environment, the user database, and the files. A
-// connection reads those of the process (hostPlatform); a test gives one of
-// its own.
-type platform struct {
-	// goos is the operating system, as runtime.GOOS names it.
-	goos string
-	// getenv returns the value of an environment variable, or "" when it is
-	// not set.
-	getenv func(key string) string
-	// userHome returns the home directory that the user database gives the
-	// user of the process, which libpq takes on a system other than Windows
-	// when HOME is not set.
-	userHome func() (string, error)
-	// stat returns an error when there is no file at name.
-	stat func(name string) error
-	// services reads the service file at name.
-	services func(name string) (*pgservicefile.Servicefile, error)
-}
-
-// hostPlatform returns the platform of the process.
-func hostPlatform() platform {
-	return platform{
-		goos:   runtime.GOOS,
-		getenv: os.Getenv,
-		userHome: func() (string, error) {
-			u, err := user.Current()
-			if err != nil {
-				return "", err
-			}
-			return u.HomeDir, nil
-		},
-		stat: func(name string) error {
-			_, err := os.Stat(name)
-			return err
-		},
-		services: pgservicefile.ReadServicefile,
-	}
-}
 
 // sslSetting is the value of sslmode or sslrootcert, and where it is set.
 type sslSetting struct {
@@ -104,44 +60,23 @@ type tlsSettings struct {
 }
 
 // readTLSSettings returns sslmode and sslrootcert as libpq reads them: from
-// settings, the settings of the dialect, then from the service that the
-// settings or PGSERVICE name, then from PGSSLMODE and PGSSLROOTCERT. An
-// empty value of the settings or of a variable is unset, as the driver reads
-// it; a keyword of the service with an empty value is set, and hides the
-// variable, as in libpq and the driver. The service file is the one that the
-// driver reads (defaultServiceFile). Without a setting that names a root
-// certificate file, the file is the default one of libpq
-// (defaultRootCert).
-func readTLSSettings(settings map[string]string, p platform) (tlsSettings, error) {
-	var service map[string]string
-	name := settings["service"]
-	if name == "" {
-		name = p.getenv("PGSERVICE")
-	}
-	if name != "" {
-		file := settings["servicefile"]
-		if file == "" {
-			file = p.getenv("PGSERVICEFILE")
-		}
-		if file == "" {
-			file = defaultServiceFile(p)
-		}
-		services, err := p.services(file)
-		if err != nil {
-			return tlsSettings{}, fmt.Errorf("read the connection settings: read the service file %s: %w", file, err)
-		}
-		found, err := services.GetService(name)
-		if err != nil {
-			return tlsSettings{}, fmt.Errorf("read the connection settings: the service that PGSERVICE names is not in the service file %s: correct the name of the service", file)
-		}
-		service = found.Settings
+// settings, the settings of the dialect, then from service, the service of
+// the connection (readService), then from PGSSLMODE and PGSSLROOTCERT. A
+// keyword of the service with an empty value is set, and hides the
+// variable, as in libpq and the driver. Without a setting that names a root
+// certificate file, the file is the default one of libpq (libpqDirectory).
+// It returns an error when kortopi could not read the service; the driver
+// stops on it first, with its own error.
+func readTLSSettings(settings map[string]string, service libpqService, p platform) (tlsSettings, error) {
+	if service.unread != nil {
+		return tlsSettings{}, fmt.Errorf("read the connection settings: read service %q of the service file %s: %w", service.name, quoteFile(service.file), service.unread)
 	}
 	lookup := func(keyword, variable string) sslSetting {
-		if v := settings[keyword]; v != "" {
+		if v, ok := settings[keyword]; ok {
 			return sslSetting{value: v, set: true, from: variable}
 		}
-		if v, ok := service[keyword]; ok {
-			return sslSetting{value: v, set: true, from: fmt.Sprintf("%s in service %q", keyword, name)}
+		if v, ok := service.settings[keyword]; ok {
+			return sslSetting{value: v, set: true, from: fmt.Sprintf("%s in service %q", keyword, service.name)}
 		}
 		if v := p.getenv(variable); v != "" {
 			return sslSetting{value: v, set: true, from: variable}
@@ -150,31 +85,36 @@ func readTLSSettings(settings map[string]string, p platform) (tlsSettings, error
 	}
 	s := tlsSettings{mode: lookup("sslmode", "PGSSLMODE"), root: lookup("sslrootcert", "PGSSLROOTCERT")}
 	if s.root.value == "" {
-		s.defaultRoot, s.noDefault, s.defaultName = defaultRootCert(p)
-		s.defaultFound = s.defaultRoot != "" && p.stat(s.defaultRoot) == nil
+		dir, noDir, name, sep := libpqDirectory(p)
+		s.defaultName, s.noDefault = name+sep+"root.crt", noDir
+		if dir != "" {
+			s.defaultRoot = dir + sep + "root.crt"
+			s.defaultFound = p.exists(s.defaultRoot)
+		}
 	}
 	return s, nil
 }
 
-// defaultRootCert returns the root certificate file that libpq reads when no
-// setting names one, or why it has none, and how a message names it. libpq
-// looks in the home directory, which is HOME, or, when HOME is not set or
-// empty, the home directory that the user database gives the user; on
+// libpqDirectory returns the directory in which libpq looks for the root
+// certificate file when no setting names one, or why it has none, with how
+// a message names it and the separator of its paths. libpq looks in
+// .postgresql in the home directory, which is HOME, or, when HOME is not set
+// or empty, the home directory that the user database gives the user; on
 // Windows, it looks in the directory postgresql of the application data of
 // the user. libpq asks Windows for that directory, which APPDATA names
 // unless the environment of the process changed it; kortopi reads APPDATA,
 // as the driver does for its other files there. libpq writes the path with
 // a slash on Windows too; kortopi writes the separator of the system.
-func defaultRootCert(p platform) (file, noDefault, name string) {
+func libpqDirectory(p platform) (dir, noDir, name, sep string) {
 	if p.goos == "windows" {
-		name = `%APPDATA%\postgresql\root.crt`
+		name, sep = `%APPDATA%\postgresql`, `\`
 		appData := p.getenv("APPDATA")
 		if appData == "" {
-			return "", "APPDATA is not set", name
+			return "", "APPDATA is not set", name, sep
 		}
-		return appData + `\postgresql\root.crt`, "", name
+		return appData + `\postgresql`, "", name, sep
 	}
-	name = "~/.postgresql/root.crt"
+	name, sep = "~/.postgresql", "/"
 	home := p.getenv("HOME")
 	if home == "" {
 		if h, err := p.userHome(); err == nil {
@@ -182,34 +122,9 @@ func defaultRootCert(p platform) (file, noDefault, name string) {
 		}
 	}
 	if home == "" {
-		return "", "HOME is not set, and the user database gives no home directory", name
+		return "", "HOME is not set, and the user database gives no home directory", name, sep
 	}
-	return home + "/.postgresql/root.crt", "", name
-}
-
-// defaultServiceFile returns the service file that the driver reads when
-// neither the settings nor PGSERVICEFILE name one: .pg_service.conf in the
-// home directory, HOME, or USERPROFILE on Windows, where the driver prefers
-// postgresql\.pg_service.conf in APPDATA, as libpq does, unless only the one
-// in the home directory exists. It returns "" when there is none to read.
-func defaultServiceFile(p platform) string {
-	sep, homeVariable := "/", "HOME"
-	if p.goos == "windows" {
-		sep, homeVariable = `\`, "USERPROFILE"
-	}
-	inHome := ""
-	if home := p.getenv(homeVariable); home != "" {
-		inHome = home + sep + ".pg_service.conf"
-	}
-	appData := p.getenv("APPDATA")
-	if p.goos != "windows" || appData == "" {
-		return inHome
-	}
-	file := appData + `\postgresql\.pg_service.conf`
-	if err := p.stat(file); inHome != "" && errors.Is(err, fs.ErrNotExist) && p.stat(inHome) == nil {
-		return inHome
-	}
-	return file
+	return home + "/.postgresql", "", name, sep
 }
 
 // sslMode returns the sslmode of the connection: the one that a setting
@@ -238,12 +153,20 @@ func (s tlsSettings) rootFile() string {
 	return ""
 }
 
-// checkSystem returns the error of sslrootcert system with an sslmode other
-// than verify-full, which libpq refuses as it reads the settings, before it
-// connects, over a Unix socket too. It is the error of an sslmode that libpq
-// does not know, when there is one, as in libpq. It needs nothing of the
-// driver, which turns such an sslmode into verify-full.
-func (s tlsSettings) checkSystem() error {
+// driverSettings returns the settings of TLS that kortopi gives the driver,
+// as keywords and values after those of the connection: the root
+// certificate file of the connection, so that the driver looks for none of
+// its own.
+func (s tlsSettings) driverSettings() string {
+	return keywordValue("sslrootcert", s.rootFile())
+}
+
+// checkSettings returns the error of the settings that libpq refuses as it
+// reads them, before it connects, over a Unix socket too: sslrootcert system
+// with an sslmode other than verify-full, which the driver would turn into
+// verify-full. It is the error of an sslmode that libpq does not know, when
+// there is one with system, as in libpq.
+func (s tlsSettings) checkSettings() error {
 	mode := s.sslMode()
 	switch {
 	case s.root.value != rootCertSystem || mode == "verify-full":
@@ -259,7 +182,9 @@ func (s tlsSettings) checkSystem() error {
 // checkRoot returns the error of sslmode verify-ca or verify-full without a
 // root certificate file, when tls is true, as for a connection to a host
 // over TCP. libpq looks for the file as it starts TLS: over a Unix socket,
-// which has no TLS, it reads none.
+// which has no TLS, it reads none. kortopi decides before it tries any
+// host, so it refuses a list of hosts that holds a Unix socket and a host
+// over TCP, where libpq can connect over the socket.
 func (s tlsSettings) checkRoot(tls bool) error {
 	mode := s.sslMode()
 	if !tls || (mode != "verify-ca" && mode != "verify-full") || s.rootFile() != "" {
