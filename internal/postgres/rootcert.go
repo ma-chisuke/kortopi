@@ -161,8 +161,10 @@ func readTLSSettings(settings map[string]string, p platform) (tlsSettings, error
 // looks in the home directory, which is HOME, or, when HOME is not set or
 // empty, the home directory that the user database gives the user; on
 // Windows, it looks in the directory postgresql of the application data of
-// the user, which APPDATA names. libpq writes the path with a slash on
-// Windows too; kortopi writes the separator of the system.
+// the user. libpq asks Windows for that directory, which APPDATA names
+// unless the environment of the process changed it; kortopi reads APPDATA,
+// as the driver does for its other files there. libpq writes the path with
+// a slash on Windows too; kortopi writes the separator of the system.
 func defaultRootCert(p platform) (file, noDefault, name string) {
 	if p.goos == "windows" {
 		name = `%APPDATA%\postgresql\root.crt`
