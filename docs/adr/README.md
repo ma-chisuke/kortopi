@@ -63,3 +63,4 @@ Each record states one decision and the reason for it. A later record replaces a
 | [ADR-0055](ADR-0055-tell-the-cause-of-an-error-from-what-kortopi-can-read-after-it.md) | Tell the cause of an error from what kortopi can read after it | accepted | 2026-11-28 |
 | [ADR-0056](ADR-0056-give-the-operator-of-a-run-the-causes-that-kortopi-can-see.md) | Give the operator of a run the causes that kortopi can see | accepted | 2026-11-28 |
 | [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-every-day-and-for-new-lockfiles.md) | Save a new cache of CI on every run of main and every day, and on a pull request for lockfiles that main has no cache of | accepted | 2026-11-29 |
+| [ADR-0062](ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.md) | Read sslmode and sslrootcert as libpq does, and verify no server without a root certificate | accepted | 2026-12-01 |

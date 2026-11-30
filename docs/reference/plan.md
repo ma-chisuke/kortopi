@@ -137,8 +137,9 @@ Besides the host, the port, the user, the database, and the password, kortopi ta
 |---|---|
 | `PGPASSFILE` | The password file, `~/.pgpass` by default, with a line for each host, port, database, and user. |
 | `PGSERVICE`, `PGSERVICEFILE` | A service of the service file, `~/.pg_service.conf` by default, which may hold every setting of the connection. |
-| `PGSSLMODE` | `disable`, `allow`, `prefer` (the default), `require`, `verify-ca`, or `verify-full`. |
-| `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY` | The certificate of the authority that must have signed the certificate of the server, and the certificate and the key of the client. With `verify-ca` or `verify-full`, and neither `PGSSLROOTCERT` nor `~/.postgresql/root.crt`, kortopi trusts the authorities of the system, where libpq refuses to connect: give `PGSSLROOTCERT` the certificate of your authority, to trust it alone. `PGSSLROOTCERT=system` trusts the authorities of the system, as in libpq. |
+| `PGSSLMODE` | `disable`, `allow`, `prefer` (the default), `require`, `verify-ca`, or `verify-full` ([Verify the server](#verify-the-server)). |
+| `PGSSLROOTCERT` | The root certificate file: the certificate of the authority that must have signed the certificate of the server, `~/.postgresql/root.crt` by default, or `%APPDATA%\postgresql\root.crt` on Windows. `system` trusts the authorities of the system instead, with `verify-full` only. `verify-ca` and `verify-full` need a root certificate file, as in libpq. |
+| `PGSSLCERT`, `PGSSLKEY` | The certificate and the key of the client. |
 | `PGCONNECT_TIMEOUT` | The longest time, in seconds, that an attempt to connect may take. Without it, an attempt waits as long as the operating system lets it: an attempt to an address that answered nothing ended after about 150 seconds in a test, on macOS and in a Linux container alike. Set it for a run that no one watches, such as to 10. |
 | `PGTARGETSESSIONATTRS` | The kind of server to keep, among the hosts of a list: `read-write` or `primary` for the primary, which a plan and an apply need, `standby` or `prefer-standby` for a standby, which an export can read ([kortopi export](export.md#export-from-a-standby)), and `read-only`, as in libpq. `any`, the default, keeps the first server that accepts the connection. |
 | `PGAPPNAME` | The `application_name` of the session, which `pg_stat_activity` shows: `kortopi` by default. |
@@ -169,6 +170,35 @@ kortopi probes an idle connection after 10 seconds, every 5 seconds, and drops i
 The probes go only on a connection with no data that waits for the server to acknowledge it: when the cut comes just after kortopi sent a statement or `COMMIT`, before the server acknowledged it, the wait is left to the retransmissions of TCP, which can take many minutes. The second interrupt ends that wait too.
 A service file can change this with the settings of libpq for it, which have no environment variables: `keepalives=0` turns the probes off, and `keepalives_idle`, `keepalives_interval`, and `keepalives_count` set the idle time in seconds, the interval in seconds, and the number of probes, where 0, or a negative value, keeps the value of the system, as in libpq.
 These probes tell kortopi that the server is gone. What the server keeps of a session whose client is gone is in [Run kortopi from scripts](automation.md#a-run-that-breaks-off).
+
+### Verify the server
+
+kortopi reads `PGSSLMODE` and `PGSSLROOTCERT`, and `sslmode` and `sslrootcert` of the service, which win over them, as libpq 16 and later does, so that they mean the same as for `psql` ([ADR-0062](../adr/ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.md)).
+`verify-ca` checks that an authority of the root certificate file signed the certificate of the server, and `verify-full` checks the name of the server too.
+
+With `verify-ca` or `verify-full` and no root certificate file, neither one that `PGSSLROOTCERT` names nor the default one, kortopi stops before it connects, and names the file that it looked for:
+
+```text
+kortopi: read the connection settings: sslmode verify-full verifies the certificate of the server against a root certificate, and root certificate file "/home/deployer/.postgresql/root.crt" does not exist, nor does PGSSLROOTCERT name another: name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT, or set PGSSLROOTCERT to system to trust the authorities of the system, which needs sslmode verify-full, or set PGSSLMODE to a mode that does not verify the server
+```
+
+- The default file is in the home directory, `HOME`, or, when `HOME` is not set, the home directory that the user database gives. On Windows, it is in `postgresql` in the directory that `APPDATA` names.
+- Over a Unix socket, which has no TLS, nothing is verified, and no root certificate file is needed.
+- A setup that relied on the authorities of the system without naming them, which kortopi trusted then, sets `PGSSLROOTCERT=system` with `PGSSLMODE=verify-full`.
+
+`PGSSLROOTCERT=system` trusts the authorities of the system. It goes with `verify-full` only, which it makes the default when no setting gives an `sslmode`. With any other `sslmode`, kortopi stops before it connects:
+
+```text
+kortopi: read the connection settings: PGSSLROOTCERT is system, which trusts the authorities of the system, and libpq allows that only with sslmode verify-full, but PGSSLMODE is "require": set PGSSLMODE to verify-full, or name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT instead
+```
+
+With the other modes:
+
+- `require` with a root certificate file, one that `PGSSLROOTCERT` names or the default one, accepts only a server whose certificate an authority of the file signed, as `verify-ca` does, and as in libpq.
+- `prefer` and `allow` verify nothing. libpq verifies the server against a root certificate file that exists, and connects without TLS when the verification fails.
+- A root certificate file that `PGSSLROOTCERT` names and that does not exist or cannot be read stops kortopi with every `sslmode`, for a host over TCP. libpq reads it only to verify the server, and goes on without it with `require`, `prefer`, and `allow`.
+
+The second connection of an apply, which reads for the check after the deletions, is made with the same settings, and verifies the server as the first does ([kortopi apply](apply.md#what-an-apply-needs)).
 
 ### Wait for a lock
 
