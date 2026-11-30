@@ -288,9 +288,37 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 // connConfig returns the connection settings that o names, completed from
 // the environment variables and the password file of libpq.
 func (o Options) connConfig() (*pgx.ConnConfig, error) {
-	cfg, err := pgx.ParseConfig(o.connString())
+	return o.connConfigOn(hostPlatform())
+}
+
+// connConfigOn returns the connection settings that o names, as connConfig
+// does, with the defaults of libpq on p. It refuses the settings of TLS that
+// libpq refuses, before anything is sent: sslrootcert system with an sslmode
+// other than verify-full before the driver reads the settings, as libpq
+// does, and verify-ca or verify-full without a root certificate file once
+// the driver says which hosts it reaches over TCP. It gives the driver the
+// root certificate file that libpq would read, the default one included, so
+// that the driver looks for none of its own (ADR-0062).
+func (o Options) connConfigOn(p platform) (*pgx.ConnConfig, error) {
+	ssl, sslErr := readTLSSettings(o.settings, p)
+	connString := o.connString()
+	if sslErr == nil {
+		if err := ssl.checkSystem(); err != nil {
+			return nil, err
+		}
+		connString = strings.TrimSpace(connString + " " + keywordValue("sslrootcert", ssl.rootFile()))
+	}
+	cfg, err := pgx.ParseConfig(connString)
 	if err != nil {
+		if sslErr == nil {
+			if rootErr := ssl.rootFileError(err); rootErr != nil {
+				return nil, rootErr
+			}
+		}
 		return nil, settingsError(err)
+	}
+	if sslErr != nil {
+		return nil, sslErr
 	}
 	// libpq reads these settings as names, and the errors of a connection
 	// repeat them. A connection string there may hold a password, so it is
@@ -311,8 +339,15 @@ func (o Options) connConfig() (*pgx.ConnConfig, error) {
 	if cfg.Database == "" {
 		return nil, errors.New("the name of the database is missing: give it with --dbname or in PGDATABASE, or as dbname in the service that PGSERVICE names")
 	}
+	if err := ssl.checkRoot(usesTLS(cfg)); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
+
+// errInvalidSSLMode is the error of an sslmode that libpq does not know.
+var errInvalidSSLMode = errors.New("read the connection settings: the SSL mode is not one that libpq knows: " +
+	"set PGSSLMODE, or sslmode in the service that PGSERVICE names, to disable, allow, prefer, require, verify-ca, or verify-full")
 
 // settingsError turns an error of the driver about the settings of the
 // connection into one that says which setting is wrong. It leaves out the
@@ -332,8 +367,7 @@ func settingsError(err error) error {
 	case strings.HasPrefix(msg, "invalid port"):
 		return errors.New("read the connection settings: the port is not a number from 1 to 65535: correct PGPORT, or the port of the service that PGSERVICE names")
 	case strings.Contains(msg, "sslmode is invalid"):
-		return errors.New("read the connection settings: the SSL mode is not one that libpq knows: " +
-			"set PGSSLMODE, or sslmode in the service that PGSERVICE names, to disable, allow, prefer, require, verify-ca, or verify-full")
+		return errInvalidSSLMode
 	case strings.HasPrefix(msg, "invalid connect_timeout"):
 		return errors.New("read the connection settings: the connection timeout is not a whole number of seconds: correct PGCONNECT_TIMEOUT, or connect_timeout in the service that PGSERVICE names")
 	case strings.Contains(msg, "unable to find service"):
