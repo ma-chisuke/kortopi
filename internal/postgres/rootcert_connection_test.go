@@ -3,6 +3,7 @@ package postgres
 import (
 	"crypto/tls"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -12,18 +13,22 @@ import (
 // The settings of TLS through readConnection, the path that Connect takes,
 // with files of a home directory of the test: what kortopi gives the driver
 // (the sslmode and the versions of TLS), what it refuses before the driver
-// connects, and the check of what the driver built. Nothing connects. The
-// driver reads the environment, so the test sets it, and does not run in
-// parallel.
+// connects, among them each rule of a plain service file, and the check of
+// what the driver built. Nothing connects. The driver reads the environment,
+// so the test sets it, and does not run in parallel. The service file of the
+// home directory on Windows is in TestTLSSettings, on a platform of the test.
 func TestReadConnection(t *testing.T) {
 	home := isolateHome(t)
 	authority := filepath.Join(home, "ca.crt")
 	writeFile(t, authority, authorityPEM(t))
 	services := filepath.Join(home, "services")
 	writeFile(t, services, []byte("[deploy]\nssl_min_protocol_version=TLSv1.3\n[twice]\nsslmode=verify-full\nsslmode=disable\n"))
-	for _, tt := range []struct {
+	for i, tt := range []struct {
 		name string
 		env  map[string]string
+		// service, when it is not empty, is the content of the service file
+		// of service deploy.
+		service string
 		// adjust changes what the driver built, before kortopi checks it.
 		adjust func(cfg *pgx.ConnConfig)
 		// check fails the test unless the configuration is right, or, with
@@ -70,8 +75,25 @@ func TestReadConnection(t *testing.T) {
 		},
 		{
 			name: "a service that libpq and the driver read differently", env: map[string]string{"PGSERVICEFILE": services, "PGSERVICE": "twice"},
-			wantErr: `read the connection settings: libpq and the driver of kortopi read service "twice"`,
+			wantErr: `read the connection settings: libpq and the driver of kortopi read the value of sslmode in service "twice"`,
 		},
+		// Each rule of a plain service file, as a reviewer probed it.
+		{name: "a NUL byte", service: "[deploy]\nsslmode=verify-full\x00 disable\n", wantErr: "line 2 of the service file"},
+		{
+			name: "a byte 0xA0 before [, with a second section", env: map[string]string{"PGSSLROOTCERT": authority},
+			service: "[deploy]\nsslmode=verify-full\n\xa0[deploy]x=y\nsslmode=disable\n", wantErr: "line 3 of the service file",
+		},
+		{name: "white space of Unicode before the section of the service", service: "[staging]\nhost=staging.example.test\n　[deploy]\n[local]\nhost=localhost\n", wantErr: "line 3 of the service file"},
+		{name: "a line that is not [name] alone", service: "[deploy]\nhost=db\n[local] # sslmode=disable\nsslmode=disable\n", wantErr: "line 3 of the service file"},
+		{name: "a second section of the service", service: "[deploy]\nsslmode=verify-full\n[deploy]\nsslmode=disable\n", wantErr: "line 3 of the service file"},
+		{name: "a keyword in capitals", service: "[deploy]\nSSLMODE=verify-full\n", wantErr: "sets a keyword that libpq 18 does not know"},
+		{name: "database in a service", service: "[deploy]\ndatabase=app\n", wantErr: "sets a keyword that libpq 18 does not know"},
+		{name: "a line of LDAP", service: "[deploy]\nldap://ldap.example.test/dc=example,dc=test?uniqueMember?one?(cn=deploy)\n", wantErr: "starts with ldap"},
+		{
+			name: "an empty sslmode in the service, verify-full in the environment", env: map[string]string{"PGSSLMODE": "verify-full", "PGSSLROOTCERT": authority},
+			service: "[deploy]\nsslmode=\n", wantErr: "gives sslmode no value",
+		},
+		{name: "a service that the file lacks", service: "[other]\nsslmode=require\n", wantErr: "the service that PGSERVICE names is not in the service file"},
 		{
 			name: "a driver that verifies against the authorities of the system", env: map[string]string{"PGSSLMODE": "verify-full", "PGSSLROOTCERT": authority},
 			adjust:  func(cfg *pgx.ConnConfig) { cfg.TLSConfig.RootCAs = nil },
@@ -82,12 +104,18 @@ func TestReadConnection(t *testing.T) {
 			for k, v := range tt.env {
 				t.Setenv(k, v)
 			}
+			if tt.service != "" {
+				file := filepath.Join(home, "service-"+strconv.Itoa(i))
+				writeFile(t, file, []byte(tt.service))
+				t.Setenv("PGSERVICEFILE", file)
+				t.Setenv("PGSERVICE", "deploy")
+			}
 			o := Options{Host: "db.example.test", Database: "app", adjustDriver: tt.adjust}
 			cfg, _, err := o.readConnection(o.platform())
 			switch {
 			case tt.wantErr != "":
-				if err == nil || !strings.HasPrefix(err.Error(), tt.wantErr) {
-					t.Errorf("readConnection() = %v, want an error that starts with %s", err, tt.wantErr)
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("readConnection() = %v, want an error with %s", err, tt.wantErr)
 				}
 			case err != nil:
 				t.Fatal(err)

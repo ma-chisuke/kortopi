@@ -268,11 +268,11 @@ func TestTLS(t *testing.T) {
 				{name: "require without a root certificate", ssl: map[string]string{"sslmode": "require"}, sent: true},
 				{
 					name: "verify-ca without a root certificate", ssl: map[string]string{"sslmode": "verify-ca"},
-					wantErr: missingRoot("verify-ca", filepath.Join(home, ".postgresql", "root.crt"), "PGSSLROOTCERT", "PGSSLMODE"),
+					wantErr: missingRoot("verify-ca", filepath.Join(home, ".postgresql", "root.crt"), "PGSSLMODE"),
 				},
 				{
 					name: "verify-full without a root certificate", ssl: map[string]string{"sslmode": "verify-full"},
-					wantErr: missingRoot("verify-full", filepath.Join(home, ".postgresql", "root.crt"), "PGSSLROOTCERT", "PGSSLMODE"),
+					wantErr: missingRoot("verify-full", filepath.Join(home, ".postgresql", "root.crt"), "PGSSLMODE"),
 				},
 				{
 					name: "verify-full with a root certificate file that does not exist", ssl: map[string]string{"sslmode": "verify-full", "sslrootcert": filepath.Join(home, "missing.crt")},
@@ -282,7 +282,7 @@ func TestTLS(t *testing.T) {
 				{name: "system with verify-ca", ssl: map[string]string{"sslmode": "verify-ca", "sslrootcert": "system"}, wantErr: weakSystem("PGSSLROOTCERT", "PGSSLMODE", "verify-ca")},
 				{
 					name: "a service that sets sslmode twice", ssl: map[string]string{"service": "deploy", "servicefile": repeated},
-					wantErr: `libpq and the driver of kortopi read service "deploy" of the service file "` + repeated + `" differently, for "sslmode"`,
+					wantErr: `libpq and the driver of kortopi read the value of sslmode in service "deploy" of the service file "` + repeated + `" differently`,
 				},
 				{
 					name: "a service file that is not a regular file", ssl: map[string]string{"service": "deploy", "servicefile": home},

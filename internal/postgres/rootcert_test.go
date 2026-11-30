@@ -8,6 +8,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math/big"
 	"net"
@@ -87,13 +88,13 @@ const (
 )
 
 // missingRoot is the error of sslmode verify-ca or verify-full without a root
-// certificate file, when the default file, at path, does not exist: rootFrom
-// and modeFrom name the settings to change.
-func missingRoot(mode, path, rootFrom, modeFrom string) string {
+// certificate file, when the default file, at path, does not exist, and
+// PGSSLROOTCERT names none: modeFrom names the setting of the sslmode.
+func missingRoot(mode, path, modeFrom string) string {
 	return "read the connection settings: sslmode " + mode + " verifies the certificate of the server against a root certificate, and " +
-		"root certificate file \"" + path + "\" does not exist, nor does " + rootFrom + " name another: " +
-		"name the certificate of the authority that signed the certificate of the server in " + rootFrom + ", " +
-		"or set " + rootFrom + " to system to trust the authorities of the system, which needs sslmode verify-full, " +
+		"root certificate file \"" + path + "\" does not exist, nor does PGSSLROOTCERT name another: " +
+		"name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT, " +
+		"or set PGSSLROOTCERT to system to trust the authorities of the system, which needs sslmode verify-full, " +
 		"or set " + modeFrom + " to a mode that does not verify the server"
 }
 
@@ -139,9 +140,25 @@ func TestTLSSettings(t *testing.T) {
 	// The service files of Windows, as the driver joins their paths.
 	winHome, winAppData := `C:\Users\app`, `C:\Users\app\AppData\Roaming`
 	winAppService, winHomeService := filepath.Join(winAppData, "postgresql", ".pg_service.conf"), filepath.Join(winHome, ".pg_service.conf")
+	// The errors of a service file, for a line n of it, or of the service
+	// deploy in it.
+	line := func(n int, rest string) string {
+		return fmt.Sprintf(`read the connection settings: line %d of the service file "/etc/kortopi/services" %s`, n, rest)
+	}
+	inService := func(n int, rest string) string {
+		return fmt.Sprintf(`read the connection settings: line %d of service "deploy" in the service file "/etc/kortopi/services" %s`, n, rest)
+	}
+	const (
+		bracket  = "starts with [ and is not [name] alone, which libpq and the driver of kortopi read differently: write the name of the section between [ and ], and nothing after the ]"
+		nonASCII = "starts with a byte that is not ASCII, which libpq in some locales, or the driver of kortopi, may take for white space: start the line with an ASCII character"
+		unknown  = "sets a keyword that libpq 18 does not know, which libpq refuses: write a keyword of libpq, which libpq compares exactly, in lower case, or remove the line"
+	)
+	empty := func(keyword string) string {
+		return "gives " + keyword + " no value, and libpq takes the empty value over the environment: give it a value, or remove the line"
+	}
 	differ := func(keywords string) string {
-		return `read the connection settings: libpq and the driver of kortopi read service "deploy" of the service file "/etc/kortopi/services" differently, for ` + keywords + ": " +
-			"write the service in one section, set each keyword once, as keyword=value without spaces around the =, and start each section with a line that holds [name] alone"
+		return "read the connection settings: libpq and the driver of kortopi read the value of " + keywords + ` in service "deploy" of the service file "/etc/kortopi/services" differently: ` +
+			"set each keyword once, and write its value right after the =, without white space around it"
 	}
 	tests := []struct {
 		name     string
@@ -169,7 +186,7 @@ func TestTLSSettings(t *testing.T) {
 		// one, libpq refuses, naming the default file that it looked for.
 		{
 			name: "verify-ca without a root certificate", system: linux(map[string]string{"PGSSLMODE": "verify-ca"}),
-			wantErr: missingRoot("verify-ca", defaultRootOfApp, "PGSSLROOTCERT", "PGSSLMODE"),
+			wantErr: missingRoot("verify-ca", defaultRootOfApp, "PGSSLMODE"),
 		},
 		{
 			name: "verify-full without a root certificate", system: linux(map[string]string{"PGSSLMODE": "verify-full"}),
@@ -181,7 +198,7 @@ func TestTLSSettings(t *testing.T) {
 		},
 		{
 			name: "verify-full, PGSSLROOTCERT empty", system: linux(map[string]string{"PGSSLMODE": "verify-full", "PGSSLROOTCERT": ""}),
-			wantErr: missingRoot("verify-full", defaultRootOfApp, "PGSSLROOTCERT", "PGSSLMODE"),
+			wantErr: missingRoot("verify-full", defaultRootOfApp, "PGSSLMODE"),
 		},
 		{name: "verify-full without a root certificate, over a Unix socket", system: linux(map[string]string{"PGSSLMODE": "verify-full"}), unix: true, wantMode: "verify-full"},
 		{name: "verify-ca, with the default file", system: linux(map[string]string{"PGSSLMODE": "verify-ca"}, defaultRootOfApp), wantMode: "verify-ca", wantRoot: defaultRootOfApp},
@@ -227,14 +244,25 @@ func TestTLSSettings(t *testing.T) {
 		{
 			name:    "verify-full in the service, disable in the environment",
 			system:  linux(map[string]string{"PGSSLMODE": "disable"}).withServices("deploy", "[deploy]\nsslmode=verify-full\n"),
-			wantErr: missingRoot("verify-full", defaultRootOfApp, "PGSSLROOTCERT", `sslmode in service "deploy"`),
+			wantErr: missingRoot("verify-full", defaultRootOfApp, `sslmode in service "deploy"`),
+		},
+		// libpq takes an empty value of a service over the environment, and
+		// stops on an empty sslmode; kortopi refuses every empty value.
+		{
+			name:    "an empty sslrootcert in the service",
+			system:  linux(map[string]string{"PGSSLMODE": "verify-full", "PGSSLROOTCERT": authorityFile}).withServices("deploy", "[deploy]\nsslrootcert=  \n"),
+			wantErr: inService(2, empty("sslrootcert")),
 		},
 		{
-			name:    "an empty sslrootcert in the service hides the environment",
-			system:  linux(map[string]string{"PGSSLMODE": "verify-full", "PGSSLROOTCERT": authorityFile}).withServices("deploy", "[deploy]\nsslrootcert=\n"),
-			wantErr: missingRoot("verify-full", defaultRootOfApp, `sslrootcert in service "deploy"`, "PGSSLMODE"),
+			name:    "an empty sslmode in the service",
+			system:  linux(map[string]string{"PGSSLMODE": "verify-full", "PGSSLROOTCERT": authorityFile}).withServices("deploy", "[deploy]\nsslmode=\n"),
+			wantErr: inService(2, empty("sslmode")),
 		},
-		{name: "an empty sslrootcert in the service, with the default file", system: linux(map[string]string{"PGSSLROOTCERT": authorityFile}, defaultRootOfApp).withServices("deploy", "[deploy]\nsslrootcert=\n"), wantMode: "prefer", wantRoot: defaultRootOfApp},
+		{
+			name:    "an empty lowest version of TLS in the service",
+			system:  linux(map[string]string{"PGSSLMAXPROTOCOLVERSION": "TLSv1.1"}).withServices("deploy", "[deploy]\nssl_min_protocol_version=\n"),
+			wantErr: inService(2, empty("ssl_min_protocol_version")),
+		},
 		{
 			name:     "the settings of the dialect over the service",
 			system:   linux(nil).withServices("deploy", "[deploy]\nsslrootcert=system\nsslmode=require\n"),
@@ -261,7 +289,7 @@ func TestTLSSettings(t *testing.T) {
 		{
 			name:    "HOME not set, without the default file",
 			system:  fakeSystem{goos: "darwin", env: map[string]string{"PGSSLMODE": "verify-ca"}, userHome: "/Users/app"},
-			wantErr: missingRoot("verify-ca", "/Users/app/.postgresql/root.crt", "PGSSLROOTCERT", "PGSSLMODE"),
+			wantErr: missingRoot("verify-ca", "/Users/app/.postgresql/root.crt", "PGSSLMODE"),
 		},
 		{
 			name:   "no home directory",
@@ -279,7 +307,7 @@ func TestTLSSettings(t *testing.T) {
 		{
 			name:    "Windows",
 			system:  fakeSystem{goos: "windows", env: map[string]string{"PGSSLMODE": "verify-full", "HOME": "/home/app", "APPDATA": `C:\Users\app\AppData\Roaming`}, files: []string{defaultRootOfApp}},
-			wantErr: missingRoot("verify-full", `C:\Users\app\AppData\Roaming\postgresql\root.crt`, "PGSSLROOTCERT", "PGSSLMODE"),
+			wantErr: missingRoot("verify-full", `C:\Users\app\AppData\Roaming\postgresql\root.crt`, "PGSSLMODE"),
 		},
 		{
 			name:     "Windows, with the default file",
@@ -308,92 +336,106 @@ func TestTLSSettings(t *testing.T) {
 		},
 
 		// The driver reads the service file with another module than libpq,
-		// whose rules differ; kortopi reads the service as libpq does, and
-		// stops on a service for which the two give different settings.
+		// whose rules differ. kortopi accepts only a plain file, which the two
+		// read alike, and stops where it is not plain: anywhere in the file, a
+		// NUL byte, a line that starts with a byte that is not ASCII, and a
+		// line that starts with [ and is not [name] alone.
+		{name: "a NUL byte", system: linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-full\x00 disable\n"), wantErr: line(2, "holds a NUL byte, at which libpq ends the line and the driver of kortopi does not: remove the byte")},
+		{name: "a NUL byte in another service", system: linux(nil).withServices("deploy", "[other]\nhost=db\x00\n[deploy]\nsslmode=require\n"), wantErr: line(2, "holds a NUL byte, at which libpq ends the line and the driver of kortopi does not: remove the byte")},
+		{name: "a byte 0xA0 before [", system: linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-full\n\xa0[deploy]x=y\nsslmode=disable\n"), wantErr: line(3, nonASCII)},
 		{
-			name:    "a section that repeats",
-			system:  linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-full\n[other]\nhost=db\n[deploy]\nsslmode=disable\n"),
-			wantErr: differ(`"sslmode"`),
+			name:    "white space of Unicode before the section of the service",
+			system:  linux(nil).withServices("deploy", "[staging]\nhost=staging.example.test\n　[deploy]\n[local]\nhost=localhost\n"),
+			wantErr: line(3, nonASCII),
 		},
-		{
-			name:    "a keyword that repeats with another value",
-			system:  linux(nil).withServices("deploy", "# deploy\n[deploy]\nsslmode=verify-full\nsslmode=disable\n"),
-			wantErr: differ(`"sslmode"`),
-		},
-		{
-			name:    "a password that repeats with another value",
-			system:  linux(nil).withServices("deploy", "[deploy]\npassword=one\npassword=two\n"),
-			wantErr: differ(`"password"`),
-		},
-		{
-			name:     "a keyword that repeats with the same value",
-			system:   linux(map[string]string{"PGSSLROOTCERT": authorityFile}).withServices("deploy", "[deploy]\nsslmode=verify-full\nsslmode=verify-full\n"),
-			wantMode: "verify-full", wantRoot: authorityFile,
-		},
+		{name: "white space of Unicode before a comment", system: linux(nil).withServices("deploy", "[deploy]\nsslmode=require\n # for the laptop\n"), wantErr: line(3, nonASCII)},
 		{
 			name:    "a line that starts with [ and does not end with ]",
 			system:  linux(nil).withServices("deploy", "[deploy]\nhost=db.example.test\ndbname=app\n[local] # sslmode=disable, for the laptop\nsslmode=disable\n"),
-			wantErr: differ(`"[local] # sslmode", "sslmode"`),
+			wantErr: line(4, bracket),
 		},
+		{name: "a section whose ] another follows", system: linux(nil).withServices("deploy", "[other]\nhost=db\n[deploy]]\nsslmode=disable\n"), wantErr: line(3, bracket)},
 		{
 			name:     "white space before [",
 			system:   linux(map[string]string{"PGSSLROOTCERT": authorityFile}).withServices("deploy", "  [deploy]\nsslmode=verify-ca\n\t[other]\nsslmode=disable\n"),
 			wantMode: "verify-ca", wantRoot: authorityFile,
 		},
+		// A second section of the service, which the module reads in place of
+		// the first.
 		{
-			name:    "white space around =",
-			system:  linux(nil).withServices("deploy", "[deploy]\nsslmode = verify-full\n"),
-			wantErr: differ(`"sslmode", "sslmode "`),
-		},
-		{
-			name:    "a line before any section",
-			system:  linux(nil).withServices("deploy", "host=db.example.test\n[deploy]\nsslmode=verify-full\n"),
-			wantErr: `read the connection settings: the driver of kortopi cannot read the service file "/etc/kortopi/services": line 1 is not in a section: correct the line`,
-		},
-		// libpq does not parse the lines of another service; the module does.
-		{
-			name:    "a line without = in another service",
-			system:  linux(nil).withServices("deploy", "[other]\nhost db\n[deploy]\nsslmode=verify-full\n"),
-			wantErr: `read the connection settings: the driver of kortopi cannot read the service file "/etc/kortopi/services": unable to parse line 2: correct the line`,
+			name:   "a section that repeats",
+			system: linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-full\n[other]\nhost=db\n[deploy]\nsslmode=disable\n"),
+			wantErr: `read the connection settings: line 5 of the service file "/etc/kortopi/services" starts a second section of service "deploy", ` +
+				"which libpq does not read and the driver of kortopi reads in place of the first: write the service in one section",
 		},
 		{
 			name:     "repeats in another service",
 			system:   linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-ca\nsslrootcert="+authorityFile+"\n[other]\nsslmode=disable\nsslmode=require\n[other]\n"),
 			wantMode: "verify-ca", wantRoot: authorityFile,
 		},
-		// A keyword that libpq does not know is an error of libpq, which
-		// kortopi does not check: the driver sends it to the server.
-		{name: "a keyword that only libpq refuses", system: linux(nil).withServices("deploy", "[deploy]\nsearch_path=app\n"), wantMode: "prefer"},
-		// Where libpq stops on the file, kortopi stops, and names the line.
+		// In the section of the service, where libpq stops on a line, kortopi
+		// stops too, and names the line: a line without =, the keyword
+		// service, and a keyword that libpq does not know, which it compares
+		// exactly. kortopi also stops on a line of LDAP, and on an empty
+		// value.
 		{
 			name:    "a line without =",
 			system:  linux(nil).withServices("deploy", "[other]\nhost=db\n[deploy]\nsslmode verify-full\n"),
-			wantErr: `read the connection settings: line 4 of service "deploy" in the service file "/etc/kortopi/services" has no "=", which libpq does not read: write it as keyword=value`,
+			wantErr: inService(4, `has no "=", which libpq does not read: write it as keyword=value`),
+		},
+		{name: "a service in a service", system: linux(nil).withServices("deploy", "[deploy]\nservice=other\n"), wantErr: inService(2, "sets service, which libpq does not allow in a service: remove the line")},
+		{name: "a keyword in capitals", system: linux(nil).withServices("deploy", "[deploy]\nSSLMODE=verify-full\n"), wantErr: inService(2, unknown)},
+		{name: "white space around =", system: linux(nil).withServices("deploy", "[deploy]\nsslmode = verify-full\n"), wantErr: inService(2, unknown)},
+		{name: "a setting of the server", system: linux(nil).withServices("deploy", "[deploy]\nsearch_path=app\n"), wantErr: inService(2, unknown)},
+		{name: "database, which the driver takes for dbname", system: linux(nil).withServices("deploy", "[deploy]\ndatabase=app\n"), wantErr: inService(2, unknown)},
+		{name: "servicefile, which libpq 18 does not know", system: linux(nil).withServices("deploy", "[deploy]\nservicefile=/etc/kortopi/other\n"), wantErr: inService(2, unknown)},
+		{name: "a keyword of libpq 18", system: linux(nil).withServices("deploy", "[deploy]\napplication_name=kortopi\nsslnegotiation=postgres\n"), wantMode: "prefer"},
+		{
+			name:    "a line of LDAP",
+			system:  linux(nil).withServices("deploy", "[deploy]\nldap://ldap.example.test/dc=example,dc=test?uniqueMember?one?(cn=deploy)\nsslmode=require\n"),
+			wantErr: inService(2, "starts with ldap, which libpq takes for a lookup of the settings in LDAP, and kortopi cannot do one: write the settings in the service file instead"),
+		},
+		// Where libpq stops reading the file, the module reads on.
+		{
+			name:    "a line before any section",
+			system:  linux(nil).withServices("deploy", "host=db.example.test\n[deploy]\nsslmode=verify-full\n"),
+			wantErr: `read the connection settings: the driver of kortopi cannot read the service file "/etc/kortopi/services": line 1 is not in a section: correct the line`,
+		},
+		{
+			name:    "a line without = in another service",
+			system:  linux(nil).withServices("deploy", "[other]\nhost db\n[deploy]\nsslmode=verify-full\n"),
+			wantErr: `read the connection settings: the driver of kortopi cannot read the service file "/etc/kortopi/services": unable to parse line 2: correct the line`,
 		},
 		{
 			name:    "a line that is too long",
 			system:  linux(nil).withServices("deploy", "[deploy]\n# "+strings.Repeat("x", 1020)+"\nsslmode=verify-full\n"),
-			wantErr: `read the connection settings: line 2 of the service file "/etc/kortopi/services" is 1023 bytes or longer, which libpq does not read: shorten the line`,
+			wantErr: line(2, "is 1023 bytes or longer, counting its end of line, which libpq does not read: shorten the line"),
 		},
 		{name: "the longest line that libpq reads", system: linux(nil).withServices("deploy", "[deploy]\n# "+strings.Repeat("x", 1019)+"\n"), wantMode: "prefer"},
+		{name: "a long line after the service", system: linux(nil).withServices("deploy", "[deploy]\nsslmode=require\n[other]\n# "+strings.Repeat("x", 2000)+"\n"), wantMode: "require"},
+		// What can still differ on a plain file: the value of a keyword.
+		{name: "a keyword that repeats with another value", system: linux(nil).withServices("deploy", "# deploy\n[deploy]\nsslmode=verify-full\nsslmode=disable\n"), wantErr: differ("sslmode")},
+		{name: "a password that repeats with another value", system: linux(nil).withServices("deploy", "[deploy]\npassword=one\npassword=two\n"), wantErr: differ("password")},
 		{
-			name:    "a service in a service",
-			system:  linux(nil).withServices("deploy", "[deploy]\nservice=other\n"),
-			wantErr: `read the connection settings: line 2 of service "deploy" in the service file "/etc/kortopi/services" sets service, which libpq does not allow in a service: remove the line`,
+			name:     "a keyword that repeats with the same value",
+			system:   linux(map[string]string{"PGSSLROOTCERT": authorityFile}).withServices("deploy", "[deploy]\nsslmode=verify-full\nsslmode=verify-full\n"),
+			wantMode: "verify-full", wantRoot: authorityFile,
 		},
+		{name: "white space after =", system: linux(nil).withServices("deploy", "[deploy]\nsslmode= verify-full\n"), wantErr: differ("sslmode")},
+		{name: "white space of Unicode after a value", system: linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-full　\nhost=db\n"), wantErr: differ("sslmode")},
 		// kortopi reads a service file before the driver does, and reads a
 		// pipe neither twice nor at all.
 		{
 			name:   "a service file that is a pipe",
 			system: fakeSystem{goos: "linux", env: map[string]string{"HOME": "/home/app", "PGSERVICE": "deploy", "PGSERVICEFILE": "/dev/fd/63"}, pipes: []string{"/dev/fd/63"}},
 			wantErr: `read the connection settings: the service file "/dev/fd/63", which PGSERVICEFILE names, is not a regular file: ` +
-				"kortopi reads the settings of TLS and the passwords of a service itself, before its driver, and so reads only a regular file, which reads the same twice: " +
+				"kortopi reads the settings of TLS and the passwords of a service itself, before its driver, and so reads only a regular file, which reads the same twice unless something changes it in between: " +
 				"give the service in a regular file",
 		},
 		{
 			name: "a default service file that is a pipe", system: fakeSystem{goos: "linux", env: map[string]string{"HOME": "/home/app", "PGSERVICE": "deploy"}, pipes: []string{"/home/app/.pg_service.conf"}},
 			wantErr: `read the connection settings: the service file "/home/app/.pg_service.conf", the default one, is not a regular file: ` +
-				"kortopi reads the settings of TLS and the passwords of a service itself, before its driver, and so reads only a regular file, which reads the same twice: " +
+				"kortopi reads the settings of TLS and the passwords of a service itself, before its driver, and so reads only a regular file, which reads the same twice unless something changes it in between: " +
 				"give the service in a regular file",
 		},
 
@@ -482,7 +524,6 @@ func TestTLSSettings(t *testing.T) {
 		// The driver refuses an sslmode that it does not know, as libpq
 		// does; libpq says so before it looks at sslrootcert system.
 		{name: "an sslmode that libpq does not know", system: linux(map[string]string{"PGSSLMODE": "verify"}), wantMode: "verify"},
-		{name: "an sslmode that libpq does not know, with system", system: linux(map[string]string{"PGSSLMODE": "verify", "PGSSLROOTCERT": "system"}), wantErr: errInvalidSSLMode.Error()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -643,7 +684,7 @@ func TestConnConfigTLS(t *testing.T) {
 	t.Run("no root certificate", func(t *testing.T) {
 		for _, mode := range []string{"verify-ca", "verify-full"} {
 			_, err := Options{settings: map[string]string{"sslmode": mode}}.connConfig()
-			if want := missingRoot(mode, defaultFile, "PGSSLROOTCERT", "PGSSLMODE"); err == nil || err.Error() != want {
+			if want := missingRoot(mode, defaultFile, "PGSSLMODE"); err == nil || err.Error() != want {
 				t.Errorf("%s: connConfig() = %v\nwant %s", mode, err, want)
 			}
 		}

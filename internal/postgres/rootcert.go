@@ -93,12 +93,13 @@ type tlsSettings struct {
 // readTLSSettings returns the settings of TLS as libpq reads them: from
 // settings, the settings of the dialect, then from service, the service of
 // the connection (readService), then from the variables of libpq, such as
-// PGSSLMODE and PGSSLROOTCERT. A keyword of the service with an empty value
-// is set, and hides the variable, as in libpq and the driver. Without
-// sslmode, a value of PGREQUIRESSL that starts with 1 gives require, as in
-// libpq. Without a setting that names a root certificate file, the file is
-// the default one of libpq (libpqDirectory). It returns an error when kortopi could not read the
-// service; the driver stops on it first, with its own error.
+// PGSSLMODE and PGSSLROOTCERT. A service gives no empty value
+// (libpqSettings), and kortopi takes a variable that is set but empty as
+// unset, where libpq takes the empty value. Without sslmode, a value of
+// PGREQUIRESSL that starts with 1 gives require, as in libpq. Without a
+// setting that names a root certificate file, the file is the default one of
+// libpq (libpqDirectory). It returns an error when kortopi could not read the
+// service.
 func readTLSSettings(settings map[string]string, service libpqService, p platform) (tlsSettings, error) {
 	if service.unread != nil {
 		return tlsSettings{}, fmt.Errorf("read the connection settings: read service %q of the service file %s: %w", service.name, quoteFile(service.file), service.unread)
@@ -217,8 +218,10 @@ func (s tlsSettings) driverSettings() string {
 }
 
 // tlsVersionRange returns the lowest and the highest version of TLS of the
-// connection: TLS 1.2 when no setting gives the lowest, as libpq takes it,
-// and 0 when none gives the highest, which leaves it to Go.
+// connection: TLS 1.2 when no setting gives the lowest, as libpq takes it
+// when the setting is unset, and 0 when none gives the highest, which leaves
+// it to Go. kortopi takes TLS 1.2 also for a variable that is set but empty,
+// where libpq sets no lowest; a service cannot give an empty one.
 func (s tlsSettings) tlsVersionRange() (lowest, highest uint16) {
 	lowest = tls.VersionTLS12
 	if v, ok := tlsVersions[strings.ToLower(s.minVersion.value)]; ok {
