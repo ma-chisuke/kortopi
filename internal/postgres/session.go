@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -57,9 +58,10 @@ type Options struct {
 	// (dialect.Options.GiveUp). It may be nil.
 	GiveUp <-chan struct{}
 
-	// settings are the settings of the connection of Dialect.settings, which
-	// connString writes before the fields of the connection above.
-	settings string
+	// settings are the settings of the connection of Dialect.settings, by the
+	// keywords of libpq, which connString writes before the fields of the
+	// connection above. An empty value counts as unset.
+	settings map[string]string
 	// cancelWait, when it is not zero, replaces the constant of the same
 	// name, so that a test can wait less.
 	cancelWait time.Duration
@@ -580,12 +582,12 @@ func attemptHost(text string) string {
 	return text[start+2 : end]
 }
 
-// connString returns the settings of o and the fields of the connection of o
-// that are set as a connection string of keywords and values. pgx takes the
-// other settings from the environment, and looks up the password for the
-// final host, port, database, and user. Of two values of a keyword, pgx
-// takes the later: the fields come last, so that they override the
-// settings, as they override the environment.
+// connString returns the settings of o, by their keywords in order, and the
+// fields of the connection of o that are set as a connection string of
+// keywords and values. pgx takes the other settings from the environment,
+// and looks up the password for the final host, port, database, and user.
+// Of two values of a keyword, pgx takes the later: the fields come last, so
+// that they override the settings, as they override the environment.
 func (o Options) connString() string {
 	fields := [...][2]string{
 		{"host", o.Host},
@@ -594,8 +596,10 @@ func (o Options) connString() string {
 		{"dbname", o.Database},
 	}
 	var parts []string
-	if o.settings != "" {
-		parts = append(parts, o.settings)
+	for _, keyword := range slices.Sorted(maps.Keys(o.settings)) {
+		if value := o.settings[keyword]; value != "" {
+			parts = append(parts, keywordValue(keyword, value))
+		}
 	}
 	for _, f := range fields {
 		if f[1] != "" {

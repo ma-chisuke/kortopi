@@ -2,11 +2,7 @@
 
 package postgres
 
-import (
-	"maps"
-	"slices"
-	"strings"
-)
+import "maps"
 
 // WithSettings returns the dialect whose sessions take settings, by the
 // keywords of libpq, such as password, sslmode, connect_timeout, and
@@ -20,11 +16,5 @@ import (
 // environment of the process alone: the tests that run in parallel share it
 // (ADR-0052).
 func WithSettings(settings map[string]string) Dialect {
-	var parts []string
-	for _, keyword := range slices.Sorted(maps.Keys(settings)) {
-		if value := settings[keyword]; value != "" {
-			parts = append(parts, keywordValue(keyword, value))
-		}
-	}
-	return Dialect{settings: strings.Join(parts, " ")}
+	return Dialect{settings: maps.Clone(settings)}
 }

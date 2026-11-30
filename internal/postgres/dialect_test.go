@@ -33,7 +33,7 @@ func TestDialectOpen(t *testing.T) {
 		{name: "user", opts: dialect.Options{User: "app password=secret", Database: "shop"}, wantErr: "the user of the connection looks like a connection string"},
 		{name: "apply and export", opts: dialect.Options{Database: "shop", Apply: true, Export: true}, wantErr: "a session is for an apply or for an export, not for both"},
 		// The settings of the dialect reach the connection.
-		{name: "settings", dialect: Dialect{settings: "port='not a port'"}, opts: dialect.Options{Database: "shop"}, wantErr: "read the connection settings: the port is not a number"},
+		{name: "settings", dialect: Dialect{settings: map[string]string{"port": "not a port"}}, opts: dialect.Options{Database: "shop"}, wantErr: "read the connection settings: the port is not a number"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -59,7 +59,7 @@ func TestDialectOptions(t *testing.T) {
 		Host: "db.example.test", Port: "6543", User: "deployer", Database: "shop",
 		Dir: "data", Apply: true, Export: true, Wait: wait, Notes: notes, LockTimeout: 1500 * time.Millisecond, GiveUp: giveUp,
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("options() = %+v, want %+v", got, want)
 	}
 	// A new field of dialect.Options has to be passed on, and set above.

@@ -31,10 +31,10 @@ func TestOptionsConnString(t *testing.T) {
 			"host='h' port='5433' user='u' dbname='app'",
 		},
 		{Options{User: `o'brien`, Database: `back\slash and space`}, `user='o\'brien' dbname='back\\slash and space'`},
-		// The settings of the dialect come first, so that the fields
-		// override them.
-		{Options{settings: "password='pw' sslmode='disable'"}, "password='pw' sslmode='disable'"},
-		{Options{Host: "h", settings: "host='other' password='pw'"}, "host='other' password='pw' host='h'"},
+		// The settings of the dialect come first, by their keywords in
+		// order, so that the fields override them. An empty one is unset.
+		{Options{settings: map[string]string{"sslmode": "disable", "password": "pw", "options": ""}}, "password='pw' sslmode='disable'"},
+		{Options{Host: "h", settings: map[string]string{"host": "other", "password": "pw"}}, "host='other' password='pw' host='h'"},
 	}
 	for _, tt := range tests {
 		if got := tt.opts.connString(); got != tt.want {
@@ -91,7 +91,9 @@ func TestOptionsConnConfig(t *testing.T) {
 
 	// The settings of the dialect override the environment, and the fields
 	// override the settings.
-	cfg, err = Options{Host: "flaghost", settings: "host='sethost' dbname='setdb' password='setpassword' options='-c lock_timeout=2s'"}.connConfig()
+	cfg, err = Options{Host: "flaghost", settings: map[string]string{
+		"host": "sethost", "dbname": "setdb", "password": "setpassword", "options": "-c lock_timeout=2s",
+	}}.connConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,6 +370,9 @@ func TestConnectErrorOfATimeout(t *testing.T) {
 	if err := os.WriteFile(services, []byte(service), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	connection := func(sslmode string) map[string]string {
+		return map[string]string{"host": "127.0.0.1", "port": port, "user": "app", "dbname": "app", "sslmode": sslmode, "connect_timeout": "1"}
+	}
 	start := "cannot connect to database \"app\" as user \"app\":\n  127.0.0.1:" + port + " (127.0.0.1): failed to receive message: timeout: context deadline exceeded: " +
 		"a connection was made, but the server did not finish the start of the session within 1s, the time that "
 	check := " allows: check that this host and port are those of the server, that the server, or a connection pooler in front of it, " +
@@ -380,12 +385,12 @@ func TestConnectErrorOfATimeout(t *testing.T) {
 	}{
 		{
 			name: "PGCONNECT_TIMEOUT",
-			opts: Options{settings: "host=127.0.0.1 port=" + port + " user=app dbname=app sslmode=disable connect_timeout=1"},
+			opts: Options{settings: connection("disable")},
 			want: start + "PGCONNECT_TIMEOUT" + check + "PGCONNECT_TIMEOUT",
 		},
 		{
 			name: "sslmode prefer",
-			opts: Options{settings: "host=127.0.0.1 port=" + port + " user=app dbname=app sslmode=prefer connect_timeout=1"},
+			opts: Options{settings: connection("prefer")},
 			want: "cannot connect to database \"app\" as user \"app\":\n  127.0.0.1:" + port + " (127.0.0.1): tls error: timeout: context deadline exceeded: " +
 				"a connection was made, but the server did not finish the start of the session within 1s, the time that PGCONNECT_TIMEOUT" + check + "PGCONNECT_TIMEOUT\n" +
 				"  127.0.0.1:" + port + " (127.0.0.1): dial error: timeout: context deadline exceeded: " +
