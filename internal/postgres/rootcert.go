@@ -209,15 +209,11 @@ func (s tlsSettings) verifies() bool {
 
 // driverSettings returns the settings of TLS that kortopi gives the driver,
 // as keywords and values after those of the connection: the root
-// certificate file of the connection, so that the driver looks for none of
-// its own, and the sslmode that PGREQUIRESSL gives, which the driver does
-// not read.
+// certificate file and the sslmode that kortopi decided, so that the driver
+// takes neither from a reading of its own of the settings, as of the
+// service file, nor from defaults of its own.
 func (s tlsSettings) driverSettings() string {
-	out := keywordValue("sslrootcert", s.rootFile())
-	if s.mode.from == fromRequireSSL {
-		out += " " + keywordValue("sslmode", s.mode.value)
-	}
-	return out
+	return keywordValue("sslrootcert", s.rootFile()) + " " + keywordValue("sslmode", s.sslMode())
 }
 
 // tlsVersionRange returns the lowest and the highest version of TLS of the
@@ -337,14 +333,19 @@ func driverHosts(cfg *pgx.ConnConfig) []*pgconn.FallbackConfig {
 	return append([]*pgconn.FallbackConfig{first}, cfg.Fallbacks...)
 }
 
-// checkDriver returns an error when the configuration that the driver built,
-// cfg, would not verify the server of a host over TCP as kortopi decided:
-// over TLS, against the root certificate of the settings, and against no
-// other authority. kortopi and the driver read the settings alike, so this
-// holds; the check makes a difference between them, as after a change of the
-// driver or of a file between the two reads, stop the run instead of
-// trusting the authorities of the system, or nothing.
+// checkDriver returns an error when the TLS configuration that the driver
+// built, cfg, does not match what kortopi decided for a host over TCP. When
+// kortopi verifies the server, the configuration must use TLS and verify the
+// chain of the certificate of the server; with verify-full, it must also
+// check the name of the host. A configuration that verifies the server, when
+// kortopi does or not, must hold authorities of its own, unless sslrootcert
+// is system: with none, Go would take those of the system. It does not
+// compare the authorities with those of the root certificate file. kortopi
+// gives the driver its sslmode and its root certificate file, so this holds;
+// the check makes a later difference between them, as after a change of the
+// driver, stop the run.
 func (s tlsSettings) checkDriver(cfg *pgx.ConnConfig) error {
+	mode := s.sslMode()
 	for _, h := range driverHosts(cfg) {
 		if network, _ := pgconn.NetworkAddress(h.Host, h.Port); network == "unix" {
 			continue
@@ -357,14 +358,19 @@ func (s tlsSettings) checkDriver(cfg *pgx.ConnConfig) error {
 			would = "connect without TLS"
 		case s.verifies() && !driverVerifies:
 			would = "connect without verifying the server"
+		case mode == "verify-full" && (tc.InsecureSkipVerify || tc.ServerName != h.Host):
+			would = "verify the server without checking its name"
 		case (s.verifies() || driverVerifies) && tc.RootCAs == nil && s.root.value != rootCertSystem:
 			would = "verify the server against the authorities of the system, which no setting names"
 		default:
 			continue
 		}
-		return fmt.Errorf("read the connection settings: kortopi and its driver read the settings of TLS differently: for host %q, kortopi verifies the server with sslmode %s, "+
-			"and the driver would %s, so kortopi stops: a file of the settings may have changed while kortopi read it, so run it again, "+
-			"and if this happens again, kortopi does not read these settings as its driver does", h.Host, s.sslMode(), would)
+		verb := "verifies"
+		if !s.verifies() {
+			verb = "does not verify"
+		}
+		return fmt.Errorf("read the connection settings: kortopi and its driver read the settings of TLS differently: for host %q, with sslmode %s, kortopi %s the server, "+
+			"and the driver would %s, so kortopi stops: kortopi does not read these settings as its driver does", h.Host, mode, verb, would)
 	}
 	return nil
 }

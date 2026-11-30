@@ -21,26 +21,29 @@ func driverConfig(t *testing.T, conn string) *pgx.ConnConfig {
 	return cfg
 }
 
-// The configuration that the driver built must verify the server of each
-// host over TCP as kortopi decided, against the root certificate of the
-// settings: one that trusts the authorities of the system, which no setting
-// names, verifies nothing, or has no TLS stops the run. The configurations
-// are those that the driver builds for other settings than those of kortopi,
-// as when a file changed between the two reads. The driver reads the
-// environment, so the test hides it, and does not run in parallel.
+// The configuration that the driver built must match what kortopi decided
+// for each host over TCP: with verify-ca and verify-full, TLS that verifies
+// the chain of the certificate of the server against authorities of its
+// own, and with verify-full the name of the host too. One that trusts the
+// authorities of the system, which no setting names, verifies nothing, or
+// has no TLS stops the run. The configurations are those that the driver
+// builds for other settings than those of kortopi. The driver reads the
+// environment, so the test hides it, and does not run in parallel. No row
+// gives the driver sslrootcert system, which would make Go read the
+// authorities of the system for the rest of the process, before TestTLS.
 func TestCheckDriver(t *testing.T) {
 	isolateHome(t)
 	authority := filepath.Join(t.TempDir(), "ca.crt")
 	writeFile(t, authority, authorityPEM(t))
-	named := tlsSettings{mode: sslSetting{value: "verify-full", set: true}, root: sslSetting{value: authority, set: true}}
+	full := tlsSettings{mode: sslSetting{value: "verify-full", set: true}, root: sslSetting{value: authority, set: true}}
+	ca := tlsSettings{mode: sslSetting{value: "verify-ca", set: true}, root: sslSetting{value: authority, set: true}}
 	require := tlsSettings{mode: sslSetting{value: "require", set: true}, root: sslSetting{value: authority, set: true}}
 	system := tlsSettings{root: sslSetting{value: rootCertSystem, set: true}}
 	prefer := tlsSettings{}
 	host := "host=db.example.test dbname=app "
-	stops := func(mode, would string) string {
-		return `read the connection settings: kortopi and its driver read the settings of TLS differently: for host "db.example.test", kortopi verifies the server with sslmode ` +
-			mode + ", and the driver would " + would + ", so kortopi stops: a file of the settings may have changed while kortopi read it, so run it again, " +
-			"and if this happens again, kortopi does not read these settings as its driver does"
+	stops := func(mode, verb, would string) string {
+		return `read the connection settings: kortopi and its driver read the settings of TLS differently: for host "db.example.test", with sslmode ` +
+			mode + ", kortopi " + verb + " the server, and the driver would " + would + ", so kortopi stops: kortopi does not read these settings as its driver does"
 	}
 	const againstSystem = "verify the server against the authorities of the system, which no setting names"
 	withPlainFallback := func(cfg *pgx.ConnConfig) *pgx.ConnConfig {
@@ -53,21 +56,24 @@ func TestCheckDriver(t *testing.T) {
 		cfg  *pgx.ConnConfig
 		want string
 	}{
-		{"verify-full against the root certificate", named, driverConfig(t, host+"sslmode=verify-full sslrootcert="+authority), ""},
-		{"verify-full against the authorities of the system", named, driverConfig(t, host+"sslmode=verify-full sslrootcert=''"), stops("verify-full", againstSystem)},
-		{"verify-ca against the authorities of the system", named, driverConfig(t, host+"sslmode=verify-ca sslrootcert=''"), stops("verify-full", againstSystem)},
-		{"verify-full without verification", named, driverConfig(t, host+"sslmode=require sslrootcert=''"), stops("verify-full", "connect without verifying the server")},
-		{"verify-full without TLS", named, driverConfig(t, host+"sslmode=disable sslrootcert=''"), stops("verify-full", "connect without TLS")},
+		{"verify-full against the root certificate", full, driverConfig(t, host+"sslmode=verify-full sslrootcert="+authority), ""},
+		{"verify-full against the authorities of the system", full, driverConfig(t, host+"sslmode=verify-full sslrootcert=''"), stops("verify-full", "verifies", againstSystem)},
+		{"verify-full, and a driver that verifies the chain alone", full, driverConfig(t, host+"sslmode=verify-ca sslrootcert="+authority), stops("verify-full", "verifies", "verify the server without checking its name")},
+		{"verify-full, and a driver of require with the file", full, driverConfig(t, host+"sslmode=require sslrootcert="+authority), stops("verify-full", "verifies", "verify the server without checking its name")},
+		{"verify-full without verification", full, driverConfig(t, host+"sslmode=require sslrootcert=''"), stops("verify-full", "verifies", "connect without verifying the server")},
+		{"verify-full without TLS", full, driverConfig(t, host+"sslmode=disable sslrootcert=''"), stops("verify-full", "verifies", "connect without TLS")},
 		{
-			"verify-full without TLS on a fallback", named,
-			withPlainFallback(driverConfig(t, host+"sslmode=verify-full sslrootcert="+authority)), stops("verify-full", "connect without TLS"),
+			"verify-full without TLS on a fallback", full,
+			withPlainFallback(driverConfig(t, host+"sslmode=verify-full sslrootcert="+authority)), stops("verify-full", "verifies", "connect without TLS"),
 		},
-		{"require with a root certificate, without verification", require, driverConfig(t, host+"sslmode=require sslrootcert=''"), stops("require", "connect without verifying the server")},
+		{"verify-ca against the root certificate", ca, driverConfig(t, host+"sslmode=verify-ca sslrootcert="+authority), ""},
+		{"verify-ca against the authorities of the system", ca, driverConfig(t, host+"sslmode=verify-ca sslrootcert=''"), stops("verify-ca", "verifies", againstSystem)},
+		{"require with a root certificate, without verification", require, driverConfig(t, host+"sslmode=require sslrootcert=''"), stops("require", "verifies", "connect without verifying the server")},
 		{"require with a root certificate, against it", require, driverConfig(t, host+"sslmode=require sslrootcert="+authority), ""},
-		{"system", system, driverConfig(t, host+"sslmode=verify-full sslrootcert=system"), ""},
+		{"system, which has no authorities of its own to hold", system, driverConfig(t, host+"sslmode=verify-full sslrootcert=''"), ""},
 		{"prefer", prefer, driverConfig(t, host+"sslmode=prefer sslrootcert=''"), ""},
-		{"prefer, and a driver that verifies against the system", prefer, driverConfig(t, host+"sslmode=verify-full sslrootcert=''"), stops("prefer", againstSystem)},
-		{"over a Unix socket", named, driverConfig(t, "host=/var/run/postgresql dbname=app sslmode=verify-full sslrootcert=''"), ""},
+		{"prefer, and a driver that verifies against the system", prefer, driverConfig(t, host+"sslmode=verify-full sslrootcert=''"), stops("prefer", "does not verify", againstSystem)},
+		{"over a Unix socket", full, driverConfig(t, "host=/var/run/postgresql dbname=app sslmode=verify-full sslrootcert=''"), ""},
 	}
 	for _, tt := range tests {
 		err := tt.s.checkDriver(tt.cfg)
