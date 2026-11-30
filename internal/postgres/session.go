@@ -65,6 +65,11 @@ type Options struct {
 	// from (ADR-0060). Connect sets it; without it, every host gets the
 	// password of the configuration.
 	passwords *hostPasswords
+	// home, when it is not empty, is the home directory of a test, which the
+	// settings that kortopi reads itself take in place of HOME, USERPROFILE,
+	// and APPDATA (platform), so that a test that runs in parallel with
+	// others leaves the files of this machine alone.
+	home string
 	// cancelWait, when it is not zero, replaces the constant of the same
 	// name, so that a test can wait less.
 	cancelWait time.Duration
@@ -280,7 +285,7 @@ var _ plan.Database = (*Session)(nil)
 // Connect connects to the database that opts name, and starts the
 // transaction of the plan or the apply.
 func Connect(ctx context.Context, opts Options) (*Session, error) {
-	cfg, passwords, err := opts.readConnection(hostPlatform())
+	cfg, passwords, err := opts.readConnection(opts.platform())
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +297,7 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 // connConfig returns the connection settings that o names, completed from
 // the environment variables and the password file of libpq.
 func (o Options) connConfig() (*pgx.ConnConfig, error) {
-	cfg, _, err := o.readConnection(hostPlatform())
+	cfg, _, err := o.readConnection(o.platform())
 	return cfg, err
 }
 

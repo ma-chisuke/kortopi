@@ -19,6 +19,9 @@ type Dialect struct {
 	// command leaves the environment of its process, which the tests that run
 	// in parallel share, alone (ADR-0052).
 	settings map[string]string
+	// home is the home directory of a test (Options.home), which only the
+	// integration tests set, through WithHome.
+	home string
 }
 
 var (
@@ -41,7 +44,7 @@ func (Dialect) Parser() declaration.SQLParser {
 // field of the connection falls back to the environment variables of libpq.
 func (d Dialect) Open(ctx context.Context, opts dialect.Options) (dialect.Session, error) {
 	o := options(opts)
-	o.settings = d.settings
+	o.settings, o.home = d.settings, d.home
 	s, err := Connect(ctx, o)
 	if err != nil {
 		// A nil *Session in the interface would not be nil.

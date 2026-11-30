@@ -22,3 +22,14 @@ func WithSettings(settings map[string]string) Dialect {
 	}
 	return Dialect{settings: set}
 }
+
+// WithHome returns the dialect whose sessions take home for the home
+// directory of the user, in place of HOME, USERPROFILE, and APPDATA, in the
+// settings that kortopi reads itself, such as the default root certificate
+// file. A test of the command gives it a directory of its own, so that the
+// files of this machine change nothing, without setting the environment
+// (ADR-0052).
+func (d Dialect) WithHome(home string) Dialect {
+	d.home = home
+	return d
+}

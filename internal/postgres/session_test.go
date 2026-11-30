@@ -53,8 +53,14 @@ func clearLibpqEnvironment(t *testing.T) {
 			t.Setenv(name, "")
 		}
 	}
-	// pgx reads the password file from the home directory by default.
+	// pgx reads the password file from the home directory by default, and
+	// kortopi reads the default root certificate file and the default
+	// certificate revocation list there: the test has a home of its own.
 	t.Setenv("PGPASSFILE", filepath.Join(t.TempDir(), "none"))
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", home)
 }
 
 // The fields of Options override the variables of libpq, and the password

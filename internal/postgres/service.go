@@ -74,6 +74,23 @@ func hostPlatform() platform {
 	}
 }
 
+// platform returns the platform of the connection that o names: that of
+// the process, with the home directory of a test in place of HOME,
+// USERPROFILE, and APPDATA when o has one.
+func (o Options) platform() platform {
+	p := hostPlatform()
+	if o.home != "" {
+		getenv := p.getenv
+		p.getenv = func(key string) string {
+			if key == "HOME" || key == "USERPROFILE" || key == "APPDATA" {
+				return o.home
+			}
+			return getenv(key)
+		}
+	}
+	return p
+}
+
 // exists reports whether there is a file at name.
 func (p platform) exists(name string) bool {
 	_, err := p.stat(name)
