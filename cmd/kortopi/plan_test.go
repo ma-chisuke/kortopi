@@ -611,3 +611,43 @@ func TestRunPlanCSVFileInADirectoryBelow(t *testing.T) {
 		t.Errorf("kortopi plan = %d, %q, %q, %d connections, want %d, no output, %q, and no connection", code, stdout, stderr, fd.calls, exitError, want)
 	}
 }
+
+// Issue 55: a SET in a SQL file of a setting that changes what the values of
+// the file mean, to another value than kortopi reads them in, stops the plan
+// before it connects, with the file, the line, the statement, and what to do,
+// because kortopi reads the values otherwise than psql does.
+func TestRunPlanSettingOfTheValuesInASQLFile(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		file string
+		want string
+	}{
+		{
+			name: "array_nulls",
+			file: "SET array_nulls = off;\nINSERT INTO app.tags (id, labels) VALUES (1, '{a,NULL}');\n",
+			want: `kortopi: FILE:1: array_nulls must stay on, but this statement sets it to off: ` +
+				`write an element that is the text NULL in double quotes, as in '{a,"NULL"}', and remove the statement` + "\n",
+		},
+		{
+			name: "timezone_abbreviations",
+			file: "SET timezone_abbreviations = 'Australia';\nINSERT INTO app.events (id, at) VALUES (1, '2026-01-01 00:00:00 EST');\n",
+			want: "kortopi: FILE:1: timezone_abbreviations must stay Default, but this statement sets it to 'Australia': " +
+				"write the offset in each value instead of an abbreviation of a time zone, as in '2026-01-01 00:00:00+10', and remove the statement\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := writeFiles(t, map[string]string{"tags.sql": tt.file})
+			fd := &fakeDialect{session: &fakeSession{}}
+			code, stdout, stderr := runTest(t, []string{"plan", "--dir", dir}, fd.registry(t))
+			want := strings.ReplaceAll(tt.want, "FILE", filepath.Join(dir, "tags.sql"))
+			if code != exitError || stdout != "" || stderr != want || fd.calls != 0 {
+				t.Errorf("kortopi plan = %d, %q, %q, %d connections, want %d, no output, %q, and no connection", code, stdout, stderr, fd.calls, exitError, want)
+			}
+		})
+	}
+}

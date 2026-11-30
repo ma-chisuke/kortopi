@@ -225,13 +225,15 @@ kortopi は、2か所でこれらを見つける。
 
 ダンプが行の前後に書く次のものは、読み飛ばし、決して実行しない。
 
-- `SET` 文と `SET CONSTRAINTS`
+- `SET` 文（`SET LOCAL` と `SET SESSION` も）と `SET CONSTRAINTS`
 - `SELECT pg_catalog.set_config(...)`
 - `SELECT pg_catalog.setval(...)`。kortopi はファイルの `setval` を実行しない。apply は、自分が値を書く列のシーケンスを、自分の規則で進める（[kortopi apply](apply.ja.md#シーケンス)）。
 - psql のメタコマンド `\restrict` と `\unrestrict` の行
 - コメント
 
-ただし、次の設定を、計画が固定する値以外にする `SET` はエラーである。ファイルの値の意味が、kortopi の読み込むものと変わってしまうからである。
+kortopi は、ファイルが何を設定していても、ファイルのどの値も計画が固定する設定で読む（[値の比べ方](comparison.ja.md#セッションの設定)）。
+そのため、ファイルの値の意味を変える設定を、kortopi が読むときの値以外にする `SET` はエラーである。ファイルの値の意味が、kortopi の読み込むものと変わってしまうからである。
+エラーは、ファイル、文の行、文が設定する設定と値、代わりにすることを示す。
 
 | 設定 | 受け付ける値 |
 |---|---|
@@ -240,9 +242,37 @@ kortopi は、2か所でこれらを見つける。
 | `TimeZone`（`SET TIME ZONE` も） | `UTC` か `Etc/UTC`（大文字と小文字は問わない）、またはオフセット `0` |
 | `DateStyle` | `ISO` だけか、`ISO` と `MDY`（順番と大文字・小文字は問わない） |
 | `IntervalStyle` | `postgres`（大文字と小文字は問わない） |
+| `array_nulls` | `on` と、真を表すほかの書き方 |
+| `timezone_abbreviations` | 書いたとおりの `Default` |
+| `lc_monetary` | 書いたとおりの `C` か `POSIX` |
+| `search_path`（`SET SCHEMA` も） | `pg_catalog` より前にスキーマを挙げないパス、`DEFAULT`、`FROM CURRENT` |
 
-`pg_catalog.set_config` でも同じである。
-代わりに、設定に頼らない形で値を書く。タイムスタンプは `'2026-04-01 09:00:00+09'` のようにオフセット付きで、日付は `YYYY-MM-DD` で、期間は `'1 day 02:00:00'` のように書く。
+`SET LOCAL`・`SET SESSION`・`pg_catalog.set_config` でも同じである。
+`TO DEFAULT`・`FROM CURRENT`・NULL を与える `set_config` は、設定にセッションの値を与える。その値はファイルからは分からないので、表の設定のうち `search_path` 以外ではエラーである。
+文の見た目とは違うように PostgreSQL 自身がその文を読むときは、エラーはそのことを示す。引用符のない `timezone_abbreviations` や `lc_monetary` の名前は、PostgreSQL が小文字にし、大文字と小文字の違う名前は PostgreSQL が拒む。引用符のない `Default` はキーワード `DEFAULT` である。NULL と、PostgreSQL の読めるスキーマのリストでない `set_config` の文字列についても示す。
+代わりに、設定に頼らない形で値を書く。タイムスタンプはタイムゾーンの略称でなく `'2026-04-01 09:00:00+09'` のようにオフセット付きで、日付は `YYYY-MM-DD` で、期間は `'1 day 02:00:00'` のように書く。テキスト `NULL` である配列の要素は `"NULL"` と書き、`money` は `'1234.56'` のように C ロケールの形で書く。
+
+PostgreSQL は、型と演算子を、検索パスのスキーマより先に `pg_catalog` で探す。ただし、パスが `pg_catalog` をほかのスキーマのあとに挙げるときは別である。
+kortopi は、検索パスを `pg_catalog` だけにしてファイルを読む（[値](#値)）。そのため、`pg_catalog` より前にスキーマを挙げないパスは、ファイルのキャストの型を kortopi と同じところに見つけるか、kortopi の見つけない型を見つける。後者は計画のエラーになる。
+`public, pg_catalog` のように `pg_catalog` より前にスキーマを挙げるパスは、`pg_catalog` の型より先に、そのスキーマの同じ名前の型を見つけてしまうので、エラーである。
+
+kortopi は文だけで決め、ファイルの値の中は見ない。そのため、それがなくてもファイルの意味が同じである文も拒む。セッションの値が kortopi の読むときの値であるときの `TO DEFAULT` がそうである。`en_US.utf8` のように、`money` を C と同じく読むロケールを設定する `lc_monetary` も同じである。スキーマのないキャストも数の前の符号も持たないファイルで、`pg_catalog` より前にスキーマを挙げるパスも同じである。
+こうした文は取り除く。それがなくても、ファイルの意味は同じである。
+
+PostgreSQL に、kortopi の読む値を拒ませるか、それについて警告させることしかできない設定は、読み飛ばす。そうした文を持つファイルは、`psql` でも計画の示すものを意味するか、`psql` で失敗するからである。
+
+- `xmloption`（`SET XML OPTION` も）。`document` のもとでは、PostgreSQL は断片である `xml` の値を拒む。kortopi が読むときの `content` のもとでは、`DOCTYPE` を持つものも含めて文書全体も受け付ける。どちらでも、書いたとおりのテキストを入れる。
+- off のとき文字列の中の `\'` を拒む `backslash_quote` と、警告するだけの `escape_string_warning`。
+
+ほかの設定はすべて読み飛ばす。ファイルの値の意味を変えないからである。
+
+- `pg_dump` がダンプの冒頭に書く設定。`statement_timeout`・`lock_timeout`・`idle_in_transaction_session_timeout`・`transaction_timeout` がそうである。`check_function_bodies`・`client_min_messages` と、問い合わせが見る行を決める `row_security` も同じである。スキーマも含むダンプでは `default_tablespace` と `default_table_access_method` も書く。
+- 値の読み方ではなく、出力のしかたを決める設定。`bytea_output`・`extra_float_digits`・`quote_all_identifiers` である。
+- 関数だけが読む設定。宣言の値は関数を呼べない。`lc_numeric` と `lc_time` は `to_char` と `to_number` のための設定である。`default_text_search_config` は `to_tsvector` などの全文検索の関数のため、`xmlbinary` は `xml` の関数のための設定である。
+- `= NULL` との比較だけを変える `transform_null_equals`。値はその比較を持てない。
+- セッションとトランザクションの設定。`session_replication_role`・`SET ROLE`・`SET SESSION AUTHORIZATION`・`SET TRANSACTION` などである。
+
+`RESET` はエラーである（[エラーになる文](#エラーになる文)）。
 
 ### エラーになる文
 
@@ -451,6 +481,18 @@ kortopi: data/seed.sql:1: facility.events, column starts_at: the word now, which
 
 ```text
 kortopi: data/seed.sql:1: TimeZone must stay UTC, but this statement sets it to 'Asia/Tokyo': write the offset in each value, as in '2026-04-01 09:00:00+09', and remove the statement
+```
+
+### array_nulls の SET
+
+```text
+kortopi: data/seed.sql:1: array_nulls must stay on, but this statement sets it to off: write an element that is the text NULL in double quotes, as in '{a,"NULL"}', and remove the statement
+```
+
+### pg_catalog より前にスキーマを挙げる検索パス
+
+```text
+kortopi: data/seed.sql:1: search_path must name no schema before pg_catalog, but this statement sets it to public, pg_catalog: remove the statement: kortopi reads the names of a SQL file with the search path set to pg_catalog, where PostgreSQL would look for a type or an operator of the file in a schema before pg_catalog first, so write a cast to a type of another schema with its schema
 ```
 
 ### INSERT で2回挙げた列
@@ -671,4 +713,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:06cfd1955fd7225b21e2f73b7c98eb2f746377ce6284cc9e5b2213416504534e -->
+<!-- i18n-source: declaration.md sha256:23dce8036974dc0a65ada4e4e05945500b663728f9533ce882d5e9c0f9199038 -->

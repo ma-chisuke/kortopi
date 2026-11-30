@@ -62,6 +62,9 @@
 | [ADR-0054](ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md) | 宣言したパーティションを、そのツリーの外部キーで順序づける | accepted | 2026-11-28 |
 | [ADR-0055](ADR-0055-tell-the-cause-of-an-error-from-what-kortopi-can-read-after-it.ja.md) | エラーの原因を、そのあとで kortopi が読めるものから伝える | accepted | 2026-11-28 |
 | [ADR-0056](ADR-0056-give-the-operator-of-a-run-the-causes-that-kortopi-can-see.ja.md) | 実行の運用者に、kortopi に見える原因を伝える | accepted | 2026-11-28 |
+| [ADR-0057](ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) | SQL としての計画では、リテラルの読み方を変え、リテラルでは運べない設定をすべて固定する | accepted | 2026-11-29 |
+| [ADR-0058](ADR-0058-refuse-a-set-of-a-sql-declaration-that-changes-what-its-values-mean.ja.md) | SQL の宣言の値の意味を変える SET は、kortopi が読むときの値にするのでなければ拒む | accepted | 2026-11-29 |
 | [ADR-0059](ADR-0059-stop-on-names-that-differ-from-the-database-only-in-their-unicode-form.ja.md) | データベースの名前と Unicode の正規化形式だけが違う名前で止まる | accepted | 2026-11-29 |
+| [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-every-day-and-for-new-lockfiles.ja.md) | CI のキャッシュは、`main` の実行ごとと毎日の実行で新しく保存し、プルリクエストでは `main` にキャッシュのないロックファイルのときだけ保存する | accepted | 2026-11-29 |
 
-<!-- i18n-source: README.md sha256:911f0eca083375918af9c659aff293a2a294d67bbbf2cea1f7c0e9395e25ffcb -->
+<!-- i18n-source: README.md sha256:cbdb0e1276d92c0349a9ae00339e65877640ea479af94ec285c3099ce71986a8 -->

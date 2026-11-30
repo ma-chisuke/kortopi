@@ -225,13 +225,15 @@ The check does not look into the fields of a composite type, and it does not see
 
 kortopi skips, and never runs, what a dump writes around the rows:
 
-- `SET` statements and `SET CONSTRAINTS`;
+- `SET` statements, also `SET LOCAL` and `SET SESSION`, and `SET CONSTRAINTS`;
 - `SELECT pg_catalog.set_config(...)`;
 - `SELECT pg_catalog.setval(...)`: kortopi runs no `setval` of a file; an apply moves the sequence of a column that it writes values into by its own rules ([kortopi apply](apply.md#sequences));
 - the lines of the psql meta-commands `\restrict` and `\unrestrict`;
 - comments.
 
-A `SET` of one of these settings to another value than a plan pins is an error, because the values of the file would then mean something other than what kortopi loads:
+kortopi reads every value of a file in the settings that a plan pins ([How values are compared](comparison.md#the-settings-of-the-session)), whatever the file sets.
+So a `SET` of a setting that changes what a value of the file means is an error when it sets another value than kortopi reads in, because the values of the file would then mean something other than what kortopi loads.
+The error names the file, the line of the statement, the setting and the value that the statement gives it, and what to do instead:
 
 | Setting | Accepted values |
 |---|---|
@@ -240,9 +242,37 @@ A `SET` of one of these settings to another value than a plan pins is an error, 
 | `TimeZone`, also through `SET TIME ZONE` | `UTC` or `Etc/UTC` in any case, or an offset of `0` |
 | `DateStyle` | `ISO`, alone or with `MDY`, in any order and case |
 | `IntervalStyle` | `postgres`, in any case |
+| `array_nulls` | `on`, and the other spellings of true |
+| `timezone_abbreviations` | `Default`, as written |
+| `lc_monetary` | `C` or `POSIX`, as written |
+| `search_path`, also through `SET SCHEMA` | a path that names no schema before `pg_catalog`, `DEFAULT`, and `FROM CURRENT` |
 
-This holds also for `pg_catalog.set_config`.
-Write the values so that they need no setting instead: a timestamp with its offset, as `'2026-04-01 09:00:00+09'`, a date as `YYYY-MM-DD`, and an interval as `'1 day 02:00:00'`.
+This holds also for `SET LOCAL`, `SET SESSION`, and `pg_catalog.set_config`.
+`TO DEFAULT`, `FROM CURRENT`, and `set_config` with NULL give a setting the value of the session, which the file does not show, so they are errors for every setting of the table but `search_path`.
+Where PostgreSQL itself reads the statement otherwise than it looks, the error says so: a name of `timezone_abbreviations` or `lc_monetary` without quotes, which PostgreSQL folds to lower case, or in another case, which it refuses; `Default` without quotes, which is the keyword `DEFAULT`; NULL; and a string of `set_config` that is not a list of schemas that PostgreSQL reads.
+Write the values so that they need no setting instead: a timestamp with its offset, as `'2026-04-01 09:00:00+09'`, not an abbreviation of a time zone, a date as `YYYY-MM-DD`, an interval as `'1 day 02:00:00'`, an element of an array that is the text NULL as `"NULL"`, and `money` in the form of the C locale, as `'1234.56'`.
+
+PostgreSQL looks for a type and an operator in `pg_catalog` before the schemas of the search path, unless the path names `pg_catalog` after another schema.
+kortopi reads a file with the search path set to `pg_catalog` alone ([Values](#values)), so a path that names no schema before `pg_catalog` finds a cast of the file where kortopi finds it, or finds a type that kortopi does not find, which is an error of the plan.
+A path that names a schema before `pg_catalog`, as `public, pg_catalog`, would find a type of that schema before the type of `pg_catalog` of the same name, so it is an error.
+
+kortopi decides on the statement alone and does not look into the values of the file, so it also refuses some statements under which the file would mean the same: `TO DEFAULT` when the value of the session is the one that kortopi reads in, `lc_monetary` set to a locale that reads `money` as C does, such as `en_US.utf8`, and a path with a schema before `pg_catalog` in a file that holds no cast without a schema and no sign before a number.
+Remove such a statement: the file means the same without it.
+
+A setting that can only make PostgreSQL refuse a value that kortopi reads, or warn about it, is skipped, because the file means to `psql` what the plan shows, or fails there:
+
+- `xmloption`, also through `SET XML OPTION`: under `document`, PostgreSQL refuses an `xml` value that is a fragment, and under `content`, which kortopi reads in, it accepts a whole document as well, with a `DOCTYPE` too; both store the text as written;
+- `backslash_quote`, which refuses `\'` in a string when it is off, and `escape_string_warning`, which only warns.
+
+Every other setting is skipped, because it does not change what a value of the file means:
+
+- the settings that `pg_dump` writes at the head of a dump: `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, `transaction_timeout`, `check_function_bodies`, `client_min_messages`, and `row_security`, which decides which rows a query sees, and, in a dump of the schema too, `default_tablespace` and `default_table_access_method`;
+- the settings that decide how a value prints, not how it reads: `bytea_output`, `extra_float_digits`, and `quote_all_identifiers`;
+- the settings that only functions read, which a value of a declaration cannot call: `lc_numeric` and `lc_time`, for `to_char` and `to_number`, `default_text_search_config`, for `to_tsvector` and the other functions of text search, and `xmlbinary`, for the functions of `xml`;
+- `transform_null_equals`, which changes only a comparison with `= NULL`, which a value cannot hold;
+- the settings of the session and of the transaction, such as `session_replication_role`, `SET ROLE`, `SET SESSION AUTHORIZATION`, and `SET TRANSACTION`.
+
+`RESET` is an error ([Statements that are errors](#statements-that-are-errors)).
 
 ### Statements that are errors
 
@@ -449,6 +479,18 @@ kortopi: data/seed.sql:1: facility.events, column starts_at: the word now, which
 
 ```text
 kortopi: data/seed.sql:1: TimeZone must stay UTC, but this statement sets it to 'Asia/Tokyo': write the offset in each value, as in '2026-04-01 09:00:00+09', and remove the statement
+```
+
+### A SET of array_nulls
+
+```text
+kortopi: data/seed.sql:1: array_nulls must stay on, but this statement sets it to off: write an element that is the text NULL in double quotes, as in '{a,"NULL"}', and remove the statement
+```
+
+### A search path with a schema before pg_catalog
+
+```text
+kortopi: data/seed.sql:1: search_path must name no schema before pg_catalog, but this statement sets it to public, pg_catalog: remove the statement: kortopi reads the names of a SQL file with the search path set to pg_catalog, where PostgreSQL would look for a type or an operator of the file in a schema before pg_catalog first, so write a cast to a type of another schema with its schema
 ```
 
 ### A column named twice in an INSERT

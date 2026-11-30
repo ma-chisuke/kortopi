@@ -16,7 +16,7 @@ The release needs no secret. The workflow uses the token that GitHub gives each 
 ## Cut a release
 
 1. Choose the version. It is a semantic version with a leading `v`, such as `v0.1.0`, and stays below `v2` while the module path has no `/v2` suffix. A version with a pre-release part, such as `v0.1.0-rc.1`, becomes a pre-release.
-2. Wait until CI has passed on the commit of `main` that you release. The gate of the release checks the result of the check `check` on that commit, and fails while CI still runs.
+2. Wait until CI has passed on the commit of `main` that you release. The gate of the release checks the result of the check `check` on that commit, and fails while CI still runs. CI also runs on `main` every day (ADR-0061), and the gate reads the newest result, so a scheduled run that failed on the commit stops its release. If a test that fails now and then failed, run the failed jobs again; if a new advisory failed it, they fail again, and only a newer commit, with the fix, can be released.
 3. Optionally, build the release on your machine first. The archives land in `dist/`:
 
    ```sh
