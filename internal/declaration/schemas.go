@@ -1,6 +1,7 @@
 package declaration
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 )
@@ -30,11 +31,33 @@ func (d *Declaration) OnlySchemas(schemas []string) (*Declaration, error) {
 		}
 	}
 	if len(unknown) > 0 {
-		subject := "schema"
-		if len(unknown) > 1 {
-			subject = "schemas"
+		// A declared schema whose name differs from a named one only in its
+		// Unicode normalization form prints the same, so the error says so
+		// (ADR-0059).
+		var errs []error
+		var others []string
+		for _, s := range unknown {
+			var near []string
+			for _, d := range declared {
+				if SameNFC(s, d) {
+					near = append(near, d)
+				}
+			}
+			if len(near) == 0 {
+				others = append(others, s)
+				continue
+			}
+			errs = append(errs, fmt.Errorf("the declaration has no table in schema %s, but it has tables in schema %s, whose name differs only in its Unicode normalization form (%s): "+
+				"name the schema as the declaration does", QuoteName(s), quoteAll(near), Forms(s, "--schema", near, "the declaration")))
 		}
-		return nil, fmt.Errorf("the declaration has no table in %s %s: the declared schemas are %s", subject, quoteAll(unknown), quoteAll(declared))
+		if len(others) > 0 {
+			subject := "schema"
+			if len(others) > 1 {
+				subject = "schemas"
+			}
+			errs = append(errs, fmt.Errorf("the declaration has no table in %s %s: the declared schemas are %s", subject, quoteAll(others), quoteAll(declared)))
+		}
+		return nil, errors.Join(errs...)
 	}
 	only := &Declaration{Dir: d.Dir}
 	for _, t := range d.Tables {

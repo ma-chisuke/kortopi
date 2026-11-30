@@ -64,6 +64,7 @@
 | [ADR-0056](ADR-0056-give-the-operator-of-a-run-the-causes-that-kortopi-can-see.ja.md) | 実行の運用者に、kortopi に見える原因を伝える | accepted | 2026-11-28 |
 | [ADR-0057](ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) | SQL としての計画では、リテラルの読み方を変え、リテラルでは運べない設定をすべて固定する | accepted | 2026-11-29 |
 | [ADR-0058](ADR-0058-refuse-a-set-of-a-sql-declaration-that-changes-what-its-values-mean.ja.md) | SQL の宣言の値の意味を変える SET は、kortopi が読むときの値にするのでなければ拒む | accepted | 2026-11-29 |
+| [ADR-0059](ADR-0059-stop-on-names-that-differ-from-the-database-only-in-their-unicode-form.ja.md) | データベースの名前と Unicode の正規化形式だけが違う名前で止まる | accepted | 2026-11-29 |
 | [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-every-day-and-for-new-lockfiles.ja.md) | CI のキャッシュは、`main` の実行ごとと毎日の実行で新しく保存し、プルリクエストでは `main` にキャッシュのないロックファイルのときだけ保存する | accepted | 2026-11-29 |
 
-<!-- i18n-source: README.md sha256:a79defebcb87fb23e9bdc9b9e3add08283316be4cc93c2ae1ae4608464f04da1 -->
+<!-- i18n-source: README.md sha256:cbdb0e1276d92c0349a9ae00339e65877640ea479af94ec285c3099ce71986a8 -->

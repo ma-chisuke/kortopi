@@ -2,6 +2,7 @@ package plan
 
 import (
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -118,6 +119,21 @@ func TestBuildUnplanned(t *testing.T) {
 	none := config.New(map[declaration.TableName]config.Table{tableT: {Mode: config.ModeSync}})
 	if p, err := Build(t.Context(), decl, none, db, Options{}); err != nil || db.unplannedCalls != nil || p.Unplanned != nil {
 		t.Errorf("Build() without the setting: Unplanned calls %v, plan %+v, error %v", db.unplannedCalls, p, err)
+	}
+
+	// A name that the database lacks, but that differs from a table of the
+	// database only in its Unicode normalization form, is a mistake: the two
+	// print the same, and the setting would not cover the table (ADR-0059).
+	// ガス is U+30AC U+30B9 in NFC, and U+30AB U+3099 U+30B9 in NFD.
+	gasNFC, gasNFD := name("shop", "\u30ac\u30b9"), name("shop", "\u30ab\u3099\u30b9")
+	db.unplanned[gasNFC] = UnplannedTable{Name: gasNFC, Missing: true, Near: []declaration.TableName{gasNFD}}
+	near := config.New(map[declaration.TableName]config.Table{tableT: {Mode: config.ModeSync}}, gasNFC, archive)
+	_, err = Build(t.Context(), &declaration.Declaration{Dir: "data", Tables: decl.Tables}, near, db, Options{})
+	wantErr := filepath.FromSlash("data/kortopi.toml") + `: allow_unplanned_changes names table shop.` + "\u30ac\u30b9" + `, which does not exist, ` +
+		`but table shop."` + "\u30ab" + `\u3099` + "\u30b9" + `" does, whose name differs only in its Unicode normalization form (NFC in kortopi.toml, NFD in the database): ` +
+		`write the name as the database has it`
+	if err == nil || err.Error() != wantErr {
+		t.Errorf("Build() with a name in another form = %v, want %q", err, wantErr)
 	}
 
 	// An error of the database stops the plan.
@@ -254,5 +270,26 @@ func TestBuildConflicts(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Build() error =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A name that is not in NFC prints one way in the error of a conflict, with
+// its escapes, wherever the error names it: the foreign key, its columns,
+// the columns that it sets, and the tables (ADR-0059).
+func TestConflictErrorOfNamesInAnotherForm(t *testing.T) {
+	t.Parallel()
+
+	column := "r" + gaNFD
+	printed := `"r` + "\u30ab" + `\u3099"`
+	c := Conflict{
+		Table: tableU, Columns: []string{column}, Constraint: "u_" + column + "_fkey", References: declaration.TableName{Schema: "a", Name: gasNFD},
+		OnDelete: "SET NULL", Set: []string{column}, Total: 1,
+		Rows: []ConflictRow{{Key: []Value{{Text: "2"}}, GoesColumns: []string{column}, Goes: []Value{{Text: "old"}}}},
+	}
+	want := `data/b/u.csv: the declared row of table b.u references a row that the deletions remove, through foreign key "u_r` + "\u30ab" + `\u3099_fkey" (` + printed + `) ` +
+		`to table a.` + gasPrinted + `, so ON DELETE SET NULL would set its declared column ` + printed + ` to NULL, and the declaration contradicts itself: ` +
+		`id=2 references ` + printed + `=old: remove the row from the declaration too, or point it at a row that stays`
+	if err := ConflictError("data/b/u.csv", []string{"id"}, c); err.Error() != want {
+		t.Errorf("ConflictError() =\n%v\nwant\n%s", err, want)
 	}
 }

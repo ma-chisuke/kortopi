@@ -319,6 +319,18 @@ func TestRender(t *testing.T) {
 			}}},
 		},
 		{
+			// A name that is not in NFC prints with the escapes of the
+			// characters that NFC would replace, as such a value does
+			// (ADR-0059): the table ガス and the column ガ in NFD, and the
+			// sign U+212B.
+			name: "names_not_in_nfc",
+			plan: &Plan{Tables: []Table{{
+				Name: name("app", "\u30ab\u3099\u30b9"), Mode: config.ModeUpsert,
+				Key: []string{"id"}, Compare: []string{"\u30ab\u3099"}, PendingColumns: []string{"\u212b"},
+				Diff: TableDiff{Inserts: []Row{{Key: values("1"), Values: values("a")}}},
+			}}},
+		},
+		{
 			name: "pending",
 			plan: &Plan{Tables: []Table{
 				{Name: name("app", "empty"), Mode: config.ModeUpsert, PendingTable: true},

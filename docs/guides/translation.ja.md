@@ -191,6 +191,8 @@
 | summary（計画の末尾の） | 要約 |
 | golden file, golden test | ゴールデンファイル、ゴールデンテスト |
 | escape（出力した値の文字の） | エスケープ |
+| Unicode normalization form（NFC、NFD） | Unicode の正規化形式 |
+| decomposed form、composed form（Unicode の文字の） | 分解した形、合成した形 |
 | row-level security, policy（行単位セキュリティの） | 行単位セキュリティ、ポリシー |
 | owner（テーブルの） | 所有者 |
 | connection string | 接続文字列 |
@@ -300,4 +302,4 @@
 | advisory（既知の脆弱性の） | 勧告 |
 | cold（実行に要るエントリのないキャッシュ）, start cold | 冷えた、冷えた状態から始まる |
 
-<!-- i18n-source: translation.md sha256:b374f0574e49e03e5be3659a615de8c3482c5f69d56c40ea9ef81f03bef9d069 -->
+<!-- i18n-source: translation.md sha256:b382995ad018c278b35f68f3bf448d7ef9315a95f8006b95b883799090bbd346 -->

@@ -87,15 +87,33 @@ func Load(dir string) (*Settings, error) {
 // declared does not hold. A misspelled name would otherwise leave the table on
 // the defaults without a word. Pass the names of the whole declaration, before
 // it is narrowed to some schemas.
+//
+// When a declared table has a name that differs only in its Unicode
+// normalization form, the two names print the same, so the error names that
+// table too, and shows the escapes of the name that is not in NFC (ADR-0059).
 func (s *Settings) CheckDeclared(declared []declaration.TableName) error {
 	known := make(map[declaration.TableName]bool, len(declared))
 	for _, name := range declared {
 		known[name] = true
 	}
 	for _, name := range s.Names() {
-		if !known[name] {
-			return fmt.Errorf("%s: table %q has settings, but no file declares it: correct the name, or remove its settings", s.file, name.String())
+		if known[name] {
+			continue
 		}
+		var near []declaration.TableName
+		var quoted []string
+		for _, d := range declared {
+			if d.SameNFC(name) {
+				near = append(near, d)
+				quoted = append(quoted, "table "+declaration.QuoteName(d.String()))
+			}
+		}
+		if len(near) == 0 {
+			return fmt.Errorf("%s: table %s has settings, but no file declares it: correct the name, or remove its settings", s.file, declaration.QuoteName(name.String()))
+		}
+		return fmt.Errorf("%s: table %s has settings, but no file declares it, and a file declares %s, whose name differs only in its Unicode normalization form (%s): "+
+			"write the name alike in both, as the database has it",
+			s.file, declaration.QuoteName(name.String()), strings.Join(quoted, " or "), declaration.TableForms(name, FileName, near, "the files"))
 	}
 	return nil
 }

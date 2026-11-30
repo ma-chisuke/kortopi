@@ -191,6 +191,8 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | summary (at the end of a plan) | 要約 |
 | golden file, golden test | ゴールデンファイル、ゴールデンテスト |
 | escape (of a character in a printed value) | エスケープ |
+| Unicode normalization form (NFC, NFD) | Unicode の正規化形式 |
+| decomposed form, composed form (of a character, in Unicode) | 分解した形、合成した形 |
 | row-level security, policy (of row-level security) | 行単位セキュリティ、ポリシー |
 | owner (of a table) | 所有者 |
 | connection string | 接続文字列 |

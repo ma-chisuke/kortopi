@@ -25,7 +25,7 @@ type tableMeta struct {
 	partitions []declaration.TableName
 	// nearNames and nearSchemas hold, for a table that does not exist, the
 	// tables and the schemas whose names differ from the named ones only in
-	// white space or case.
+	// white space, case, or Unicode normalization form.
 	nearNames   []declaration.TableName
 	nearSchemas []string
 	// rowSecurity is true when row-level security applies to the role of
@@ -366,13 +366,16 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 
 // readNearNames fills in, for each named table that does not exist, the
 // tables whose schema and name equal the named ones once the white space
-// around the named ones is trimmed and case is folded, or else the schemas
-// that equal its schema so. When the named schema exists as it is written,
-// only its own tables count, and no other schema does: a table that waits for
-// the schema change may well be added to a schema that exists. It is one
-// query, and only when a named table does not exist. Both sides fold in the
-// collation "C", which folds the case of ASCII letters only, as PostgreSQL
-// folds a name that is not quoted.
+// around the named ones is trimmed, both sides are in Unicode normalization
+// form NFC, and case is folded, or else the schemas that equal its schema so.
+// When the named schema exists as it is written, only its own tables count,
+// and no other schema does but one whose name differs only in its Unicode
+// normalization form, which prints the same (nearNames): a table that waits
+// for the schema change may well be added to a schema that exists. It is one
+// query, and only when a
+// named table does not exist. Both sides fold in the collation "C", which
+// folds the case of ASCII letters only, as PostgreSQL folds a name that is
+// not quoted, and are normalized by PostgreSQL (nfcSQL).
 func (s *Session) readNearNames(ctx context.Context, metas map[declaration.TableName]*tableMeta) error {
 	var missing []*tableMeta
 	var schemas, tables []string
@@ -389,9 +392,9 @@ func (s *Session) readNearNames(ctx context.Context, metas map[declaration.Table
 	rows, err := s.tx.Query(ctx, `SELECT r.i, n.nspname::pg_catalog.text, c.relname::pg_catalog.text
 		FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) WITH ORDINALITY AS r(nspname, relname, i)
 		JOIN pg_catalog.pg_namespace AS n
-			ON pg_catalog.lower(n.nspname::pg_catalog.text COLLATE pg_catalog."C") = pg_catalog.lower(r.nspname COLLATE pg_catalog."C")
+			ON pg_catalog.lower((`+nfcSQL("n.nspname::pg_catalog.text")+`) COLLATE pg_catalog."C") = pg_catalog.lower((`+nfcSQL("r.nspname")+`) COLLATE pg_catalog."C")
 		LEFT JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relkind IN ('r', 'p')
-			AND pg_catalog.lower(c.relname::pg_catalog.text COLLATE pg_catalog."C") = pg_catalog.lower(r.relname COLLATE pg_catalog."C")
+			AND pg_catalog.lower((`+nfcSQL("c.relname::pg_catalog.text")+`) COLLATE pg_catalog."C") = pg_catalog.lower((`+nfcSQL("r.relname")+`) COLLATE pg_catalog."C")
 		ORDER BY r.i, n.nspname COLLATE pg_catalog."C", c.relname COLLATE pg_catalog."C"`, schemas, tables)
 	if err != nil {
 		return fmt.Errorf("look for names that differ only in case: %w", err)
@@ -416,6 +419,14 @@ func (s *Session) readNearNames(ctx context.Context, metas map[declaration.Table
 	return nil
 }
 
+// nfcSQL returns the SQL of the text expr in Unicode normalization form NFC
+// in a database whose encoding is UTF8. PostgreSQL normalizes text only in
+// that encoding, and expr stays as it is in another one, such as SQL_ASCII,
+// whose names kortopi then compares as they are (ADR-0059).
+func nfcSQL(expr string) string {
+	return "CASE WHEN pg_catalog.getdatabaseencoding() = 'UTF8' THEN pg_catalog.normalize(" + expr + ", 'NFC') ELSE " + expr + " END"
+}
+
 // nearRow is a row of the query of readNearNames: a schema whose name
 // equals the named one once case is folded, and a table of it whose name
 // equals the named one so, or nil.
@@ -425,16 +436,20 @@ type nearRow struct {
 }
 
 // nearNames returns, from the rows that the query found for the named table
-// name, the tables whose names differ from it only in white space or case,
-// or else the schemas that do. When the named schema exists as it is
-// written, only its own tables count, and no schema does.
+// name, the tables whose names differ from it only in white space, case, or
+// Unicode normalization form, or else the schemas that do. When the named
+// schema exists as it is written, only its own tables count, and those of a
+// schema whose name differs from it only in its form, and no schema does.
 func nearNames(name declaration.TableName, found []nearRow) ([]declaration.TableName, []string) {
 	exact := slices.ContainsFunc(found, func(n nearRow) bool { return n.schema == name.Schema })
 	var tables []declaration.TableName
 	var schemas []string
 	for _, n := range found {
+		// A schema whose name differs from the named one only in its
+		// Unicode normalization form prints the same, so its tables count
+		// also when the named schema exists as it is written (ADR-0059).
 		switch {
-		case n.table != nil && (!exact || n.schema == name.Schema):
+		case n.table != nil && (!exact || n.schema == name.Schema || declaration.SameNFC(n.schema, name.Schema)):
 			tables = append(tables, declaration.TableName{Schema: n.schema, Name: *n.table})
 		case n.table == nil && !exact:
 			schemas = append(schemas, n.schema)
