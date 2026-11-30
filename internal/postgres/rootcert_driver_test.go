@@ -1,6 +1,8 @@
 package postgres
 
 import (
+	"crypto/tls"
+	"maps"
 	"path/filepath"
 	"testing"
 
@@ -72,5 +74,23 @@ func TestCheckDriver(t *testing.T) {
 		if (err == nil) != (tt.want == "") || (err != nil && err.Error() != tt.want) {
 			t.Errorf("%s: checkDriver() = %v\nwant %s", tt.name, err, tt.want)
 		}
+	}
+}
+
+// The versions of TLS reach every host that the driver tries with TLS, and
+// leave the settings of the session, which the server would refuse.
+func TestApplyToDriver(t *testing.T) {
+	t.Parallel()
+	cfg := &pgx.ConnConfig{}
+	cfg.Host, cfg.Port, cfg.TLSConfig = "db.example.test", 5432, &tls.Config{ServerName: "db.example.test"}
+	cfg.Fallbacks = []*pgconn.FallbackConfig{{Host: "db.example.test", Port: 5432}}
+	cfg.RuntimeParams = map[string]string{"ssl_min_protocol_version": "TLSv1.3", "sslcrl": "/x", "application_name": "kortopi"}
+	s := tlsSettings{minVersion: sslSetting{value: "tlsv1.3", set: true}, maxVersion: sslSetting{value: "TLSv1.3", set: true}}
+	s.applyToDriver(cfg)
+	if cfg.TLSConfig.MinVersion != tls.VersionTLS13 || cfg.TLSConfig.MaxVersion != tls.VersionTLS13 || cfg.Fallbacks[0].TLSConfig != nil {
+		t.Errorf("versions %x to %x, fallback %v", cfg.TLSConfig.MinVersion, cfg.TLSConfig.MaxVersion, cfg.Fallbacks[0].TLSConfig)
+	}
+	if want := map[string]string{"application_name": "kortopi"}; !maps.Equal(cfg.RuntimeParams, want) {
+		t.Errorf("settings of the session %v, want %v", cfg.RuntimeParams, want)
 	}
 }

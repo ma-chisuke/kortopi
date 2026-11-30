@@ -356,6 +356,10 @@ func (o Options) readConnection(p platform) (*pgx.ConnConfig, *hostPasswords, er
 	if err := ssl.checkRoot(usesTLS(cfg)); err != nil {
 		return nil, nil, err
 	}
+	if err := ssl.checkCRL(usesTLS(cfg)); err != nil {
+		return nil, nil, err
+	}
+	ssl.applyToDriver(cfg)
 	if err := ssl.checkDriver(cfg); err != nil {
 		return nil, nil, err
 	}

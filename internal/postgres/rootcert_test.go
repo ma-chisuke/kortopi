@@ -112,7 +112,10 @@ func (s tlsSettings) check(tls bool) error {
 	if err := s.checkSettings(); err != nil {
 		return err
 	}
-	return s.checkRoot(tls)
+	if err := s.checkRoot(tls); err != nil {
+		return err
+	}
+	return s.checkCRL(tls)
 }
 
 // readSettings reads the service and the settings of TLS, as readConnection
@@ -345,6 +348,55 @@ func TestTLSSettings(t *testing.T) {
 			wantErr: `read the connection settings: the service file "/home/app/.pg_service.conf", the default one, is not a regular file: ` +
 				"kortopi reads the settings of TLS and the passwords of a service itself, before its driver, and so reads only a regular file, which reads the same twice: " +
 				"give the service in a regular file",
+		},
+
+		// PGREQUIRESSL=1 is require when no setting gives an sslmode.
+		{name: "PGREQUIRESSL", system: linux(map[string]string{"PGREQUIRESSL": "1"}), wantMode: "require"},
+		{name: "PGREQUIRESSL other than 1", system: linux(map[string]string{"PGREQUIRESSL": "0"}), wantMode: "prefer"},
+		{name: "PGREQUIRESSL with PGSSLMODE", system: linux(map[string]string{"PGREQUIRESSL": "1", "PGSSLMODE": "disable"}), wantMode: "disable"},
+		{
+			name: "PGREQUIRESSL with system", system: linux(map[string]string{"PGREQUIRESSL": "1", "PGSSLROOTCERT": "system"}),
+			wantErr: "read the connection settings: PGSSLROOTCERT is system, which trusts the authorities of the system, " +
+				`and libpq allows that only with sslmode verify-full, but the sslmode that PGREQUIRESSL=1 gives is "require": ` +
+				"set PGSSLMODE to verify-full, or name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT instead",
+		},
+
+		// libpq checks the certificate of the server against a certificate
+		// revocation list with a root certificate file; kortopi cannot.
+		{
+			name: "a revocation list", system: linux(map[string]string{"PGSSLMODE": "verify-full", "PGSSLROOTCERT": authorityFile, "PGSSLCRL": "/etc/kortopi/root.crl"}),
+			wantErr: "read the connection settings: PGSSLCRL names a certificate revocation list, against which libpq checks the certificate of the server, " +
+				"and kortopi cannot check one: unset PGSSLCRL to connect without that check",
+		},
+		{
+			name: "a directory of revocation lists in the service", system: linux(map[string]string{"PGSSLROOTCERT": authorityFile}).withServices("deploy", "[deploy]\nsslcrldir=/etc/kortopi/crl\n"),
+			wantErr: `read the connection settings: sslcrldir in service "deploy" names a certificate revocation list, against which libpq checks the certificate of the server, ` +
+				`and kortopi cannot check one: unset sslcrldir in service "deploy" to connect without that check`,
+		},
+		{
+			name: "the default revocation list", system: linux(map[string]string{"PGSSLMODE": "require"}, defaultRootOfApp, "/home/app/.postgresql/root.crl"),
+			wantErr: `read the connection settings: certificate revocation list "/home/app/.postgresql/root.crl" exists, which libpq reads with the root certificate file ` +
+				"and checks the certificate of the server against, and kortopi cannot check one: move the file away to connect without that check",
+		},
+		{name: "a revocation list without a root certificate file", system: linux(map[string]string{"PGSSLMODE": "require", "PGSSLCRL": "/etc/kortopi/root.crl"}), wantMode: "require"},
+		{name: "a revocation list with system", system: linux(map[string]string{"PGSSLROOTCERT": "system", "PGSSLCRL": "/etc/kortopi/root.crl"}), wantMode: "verify-full", wantRoot: "system"},
+		{name: "a revocation list over a Unix socket", system: linux(map[string]string{"PGSSLROOTCERT": authorityFile, "PGSSLCRL": "/etc/kortopi/root.crl"}), unix: true, wantMode: "prefer", wantRoot: authorityFile},
+		{
+			name: "the default revocation list with a named file", system: linux(map[string]string{"PGSSLROOTCERT": authorityFile}, "/home/app/.postgresql/root.crl"),
+			wantErr: `read the connection settings: certificate revocation list "/home/app/.postgresql/root.crl" exists, which libpq reads with the root certificate file ` +
+				"and checks the certificate of the server against, and kortopi cannot check one: move the file away to connect without that check",
+		},
+		{name: "the default revocation list without a root certificate file", system: linux(map[string]string{"PGSSLMODE": "require"}, "/home/app/.postgresql/root.crl"), wantMode: "require"},
+
+		// The versions of TLS, which libpq checks before it connects.
+		{name: "versions of TLS", system: linux(map[string]string{"PGSSLMINPROTOCOLVERSION": "tlsv1.3", "PGSSLMAXPROTOCOLVERSION": "TLSv1.3"}), wantMode: "prefer"},
+		{
+			name: "a version of TLS that libpq does not know", system: linux(map[string]string{"PGSSLMINPROTOCOLVERSION": "TLSv1.4"}),
+			wantErr: "read the connection settings: the version of TLS in PGSSLMINPROTOCOLVERSION is not one that libpq knows: set it to TLSv1, TLSv1.1, TLSv1.2, or TLSv1.3",
+		},
+		{
+			name: "a minimum version of TLS above the maximum", system: linux(map[string]string{"PGSSLMINPROTOCOLVERSION": "TLSv1.3"}).withServices("deploy", "[deploy]\nssl_max_protocol_version=TLSv1.2\n"),
+			wantErr: `read the connection settings: the version of TLS in PGSSLMINPROTOCOLVERSION is above the one in ssl_max_protocol_version in service "deploy": correct one of them`,
 		},
 
 		// The driver refuses an sslmode that it does not know, as libpq

@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,17 +12,17 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// This file reads the settings that decide which authorities the TLS of a
-// connection trusts, sslmode and sslrootcert, as libpq 16 and later reads
-// them, so that they mean in kortopi what they mean in the programs of
-// PostgreSQL (ADR-0062). The driver reads them too, but trusts the
-// authorities of the system when sslmode verify-ca or verify-full finds no
-// root certificate, where libpq refuses to connect, and turns sslrootcert
-// system with any sslmode into verify-full, where libpq refuses every sslmode
-// but verify-full. kortopi refuses what libpq refuses, before the driver
-// sends anything, gives the driver the root certificate file that libpq
-// would read, and checks that what the driver built verifies the server as
-// kortopi decided.
+// This file reads the settings that decide how the TLS of a connection
+// verifies the server, as libpq 16 and later reads them, so that they mean
+// in kortopi what they mean in the programs of PostgreSQL (ADR-0062). The
+// driver reads some of them too, but trusts the authorities of the system
+// when sslmode verify-ca or verify-full finds no root certificate, where
+// libpq refuses to connect, and turns sslrootcert system with any sslmode
+// into verify-full, where libpq refuses every sslmode but verify-full; it
+// does not read the others. kortopi refuses what libpq refuses, before the
+// driver sends anything, gives the driver the root certificate file that
+// libpq would read, and checks that what the driver built verifies the
+// server as kortopi decided.
 
 // rootCertSystem is the value of sslrootcert that trusts the authorities of
 // the system instead of those of a file.
@@ -30,7 +31,24 @@ const rootCertSystem = "system"
 // sslModes are the values of sslmode that libpq knows.
 var sslModes = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
 
-// sslSetting is the value of sslmode or sslrootcert, and where it is set.
+// tlsVersions are the values of ssl_min_protocol_version and
+// ssl_max_protocol_version that libpq knows, in any case.
+var tlsVersions = map[string]uint16{
+	"tlsv1":   tls.VersionTLS10,
+	"tlsv1.1": tls.VersionTLS11,
+	"tlsv1.2": tls.VersionTLS12,
+	"tlsv1.3": tls.VersionTLS13,
+}
+
+// fromRequireSSL names the sslmode that PGREQUIRESSL gives, for messages.
+const fromRequireSSL = "the sslmode that PGREQUIRESSL=1 gives"
+
+// libpqOnly are the keywords of the settings of TLS that kortopi reads and
+// the driver does not: it would send them to the server as settings of the
+// session, which the server refuses.
+var libpqOnly = []string{"sslcrl", "sslcrldir", "ssl_min_protocol_version", "ssl_max_protocol_version"}
+
+// sslSetting is the value of a setting of TLS, and where it is set.
 type sslSetting struct {
 	// value is the value, and set is true when a setting gives one, even an
 	// empty one, as a service file can.
@@ -40,12 +58,18 @@ type sslSetting struct {
 	// PGSSLMODE, or the keyword in the service, such as sslmode in service
 	// "deploy". When no setting gives a value, it names the variable.
 	from string
+	// change names the setting to change for another value: from, but
+	// PGSSLMODE for the sslmode that PGREQUIRESSL gives.
+	change string
 }
 
-// tlsSettings are the settings that decide which authorities the TLS of a
-// connection trusts.
+// tlsSettings are the settings that decide how the TLS of a connection
+// verifies the server.
 type tlsSettings struct {
 	mode, root sslSetting
+	// crl and crlDir are sslcrl and sslcrldir, and minVersion and maxVersion
+	// ssl_min_protocol_version and ssl_max_protocol_version.
+	crl, crlDir, minVersion, maxVersion sslSetting
 	// defaultRoot is the root certificate file that libpq reads when no
 	// setting names one, and defaultFound is true when there is a file
 	// there. When the directory of the file is not known, defaultRoot is
@@ -58,54 +82,73 @@ type tlsSettings struct {
 	// does: ~/.postgresql/root.crt, or %APPDATA%\postgresql\root.crt on
 	// Windows.
 	defaultName string
+	// defaultCRL is the certificate revocation list that libpq reads with a
+	// root certificate file when neither sslcrl nor sslcrldir is set, in the
+	// directory of the default root certificate file, when there is a file
+	// there, or "".
+	defaultCRL string
 }
 
-// readTLSSettings returns sslmode and sslrootcert as libpq reads them: from
+// readTLSSettings returns the settings of TLS as libpq reads them: from
 // settings, the settings of the dialect, then from service, the service of
-// the connection (readService), then from PGSSLMODE and PGSSLROOTCERT. A
-// keyword of the service with an empty value is set, and hides the
-// variable, as in libpq and the driver. Without a setting that names a root
-// certificate file, the file is the default one of libpq (libpqDirectory).
-// It returns an error when kortopi could not read the service; the driver
-// stops on it first, with its own error.
+// the connection (readService), then from the variables of libpq, such as
+// PGSSLMODE and PGSSLROOTCERT. A keyword of the service with an empty value
+// is set, and hides the variable, as in libpq and the driver. Without
+// sslmode, PGREQUIRESSL=1 gives require, as in libpq. Without a setting that
+// names a root certificate file, the file is the default one of libpq
+// (libpqDirectory). It returns an error when kortopi could not read the
+// service; the driver stops on it first, with its own error.
 func readTLSSettings(settings map[string]string, service libpqService, p platform) (tlsSettings, error) {
 	if service.unread != nil {
 		return tlsSettings{}, fmt.Errorf("read the connection settings: read service %q of the service file %s: %w", service.name, quoteFile(service.file), service.unread)
 	}
 	lookup := func(keyword, variable string) sslSetting {
 		if v, ok := settings[keyword]; ok {
-			return sslSetting{value: v, set: true, from: variable}
+			return sslSetting{value: v, set: true, from: variable, change: variable}
 		}
 		if v, ok := service.settings[keyword]; ok {
-			return sslSetting{value: v, set: true, from: fmt.Sprintf("%s in service %q", keyword, service.name)}
+			from := fmt.Sprintf("%s in service %q", keyword, service.name)
+			return sslSetting{value: v, set: true, from: from, change: from}
 		}
 		if v := p.getenv(variable); v != "" {
-			return sslSetting{value: v, set: true, from: variable}
+			return sslSetting{value: v, set: true, from: variable, change: variable}
 		}
-		return sslSetting{from: variable}
+		return sslSetting{from: variable, change: variable}
 	}
-	s := tlsSettings{mode: lookup("sslmode", "PGSSLMODE"), root: lookup("sslrootcert", "PGSSLROOTCERT")}
+	s := tlsSettings{
+		mode: lookup("sslmode", "PGSSLMODE"), root: lookup("sslrootcert", "PGSSLROOTCERT"),
+		crl: lookup("sslcrl", "PGSSLCRL"), crlDir: lookup("sslcrldir", "PGSSLCRLDIR"),
+		minVersion: lookup("ssl_min_protocol_version", "PGSSLMINPROTOCOLVERSION"),
+		maxVersion: lookup("ssl_max_protocol_version", "PGSSLMAXPROTOCOLVERSION"),
+	}
+	if !s.mode.set && strings.HasPrefix(p.getenv("PGREQUIRESSL"), "1") {
+		s.mode = sslSetting{value: "require", set: true, from: fromRequireSSL, change: "PGSSLMODE"}
+	}
+	dir, noDir, name, sep := libpqDirectory(p)
 	if s.root.value == "" {
-		dir, noDir, name, sep := libpqDirectory(p)
 		s.defaultName, s.noDefault = name+sep+"root.crt", noDir
 		if dir != "" {
 			s.defaultRoot = dir + sep + "root.crt"
 			s.defaultFound = p.exists(s.defaultRoot)
 		}
 	}
+	if dir != "" && s.crl.value == "" && s.crlDir.value == "" && p.exists(dir+sep+"root.crl") {
+		s.defaultCRL = dir + sep + "root.crl"
+	}
 	return s, nil
 }
 
 // libpqDirectory returns the directory in which libpq looks for the root
-// certificate file when no setting names one, or why it has none, with how
-// a message names it and the separator of its paths. libpq looks in
-// .postgresql in the home directory, which is HOME, or, when HOME is not set
-// or empty, the home directory that the user database gives the user; on
-// Windows, it looks in the directory postgresql of the application data of
-// the user. libpq asks Windows for that directory, which APPDATA names
-// unless the environment of the process changed it; kortopi reads APPDATA,
-// as the driver does for its other files there. libpq writes the path with
-// a slash on Windows too; kortopi writes the separator of the system.
+// certificate file and the certificate revocation list when no setting names
+// them, or why it has none, with how a message names it and the separator of
+// its paths. libpq looks in .postgresql in the home directory, which is
+// HOME, or, when HOME is not set or empty, the home directory that the user
+// database gives the user; on Windows, it looks in the directory postgresql
+// of the application data of the user. libpq asks Windows for that
+// directory, which APPDATA names unless the environment of the process
+// changed it; kortopi reads APPDATA, as the driver does for its other files
+// there. libpq writes the path with a slash on Windows too; kortopi writes
+// the separator of the system.
 func libpqDirectory(p platform) (dir, noDir, name, sep string) {
 	if p.goos == "windows" {
 		name, sep = `%APPDATA%\postgresql`, `\`
@@ -165,17 +208,31 @@ func (s tlsSettings) verifies() bool {
 // driverSettings returns the settings of TLS that kortopi gives the driver,
 // as keywords and values after those of the connection: the root
 // certificate file of the connection, so that the driver looks for none of
-// its own.
+// its own, and the sslmode that PGREQUIRESSL gives, which the driver does
+// not read.
 func (s tlsSettings) driverSettings() string {
-	return keywordValue("sslrootcert", s.rootFile())
+	out := keywordValue("sslrootcert", s.rootFile())
+	if s.mode.from == fromRequireSSL {
+		out += " " + keywordValue("sslmode", s.mode.value)
+	}
+	return out
 }
 
 // checkSettings returns the error of the settings that libpq refuses as it
 // reads them, before it connects, over a Unix socket too: sslrootcert system
 // with an sslmode other than verify-full, which the driver would turn into
-// verify-full. It is the error of an sslmode that libpq does not know, when
-// there is one with system, as in libpq.
+// verify-full, and a minimum or a maximum version of TLS that libpq does not
+// know, or a minimum above the maximum. It is the error of an sslmode that
+// libpq does not know, when there is one with system, as in libpq.
 func (s tlsSettings) checkSettings() error {
+	for _, v := range []sslSetting{s.minVersion, s.maxVersion} {
+		if _, ok := tlsVersions[strings.ToLower(v.value)]; v.value != "" && !ok {
+			return fmt.Errorf("read the connection settings: the version of TLS in %s is not one that libpq knows: set it to TLSv1, TLSv1.1, TLSv1.2, or TLSv1.3", v.from)
+		}
+	}
+	if lo, hi := tlsVersions[strings.ToLower(s.minVersion.value)], tlsVersions[strings.ToLower(s.maxVersion.value)]; lo != 0 && hi != 0 && lo > hi {
+		return fmt.Errorf("read the connection settings: the version of TLS in %s is above the one in %s: correct one of them", s.minVersion.from, s.maxVersion.from)
+	}
 	mode := s.sslMode()
 	switch {
 	case s.root.value != rootCertSystem || mode == "verify-full":
@@ -185,7 +242,7 @@ func (s tlsSettings) checkSettings() error {
 	}
 	return fmt.Errorf("read the connection settings: %s is system, which trusts the authorities of the system, and libpq allows that only with sslmode verify-full, but %s is %q: "+
 		"set %s to verify-full, or name the certificate of the authority that signed the certificate of the server in %s instead",
-		s.root.from, s.mode.from, s.mode.value, s.mode.from, s.root.from)
+		s.root.from, s.mode.from, s.mode.value, s.mode.change, s.root.from)
 }
 
 // checkRoot returns the error of sslmode verify-ca or verify-full without a
@@ -207,7 +264,50 @@ func (s tlsSettings) checkRoot(tls bool) error {
 		"name the certificate of the authority that signed the certificate of the server in %s, "+
 		"or set %s to system to trust the authorities of the system, which needs sslmode verify-full, "+
 		"or set %s to a mode that does not verify the server",
-		mode, missing, s.root.from, s.root.from, s.mode.from)
+		mode, missing, s.root.from, s.root.from, s.mode.change)
+}
+
+// checkCRL returns the error of a certificate revocation list that libpq
+// would check the certificate of the server against, which kortopi cannot,
+// when tls is true: one that sslcrl or sslcrldir names, or the default one,
+// with a root certificate file. libpq reads the list with the file, and not
+// with sslrootcert system.
+func (s tlsSettings) checkCRL(tls bool) error {
+	if root := s.rootFile(); !tls || root == "" || root == rootCertSystem {
+		return nil
+	}
+	for _, v := range []sslSetting{s.crl, s.crlDir} {
+		if v.value != "" {
+			return fmt.Errorf("read the connection settings: %s names a certificate revocation list, against which libpq checks the certificate of the server, "+
+				"and kortopi cannot check one: unset %s to connect without that check", v.from, v.change)
+		}
+	}
+	if s.defaultCRL != "" {
+		return fmt.Errorf("read the connection settings: certificate revocation list %s exists, which libpq reads with the root certificate file "+
+			"and checks the certificate of the server against, and kortopi cannot check one: move the file away to connect without that check", quoteFile(s.defaultCRL))
+	}
+	return nil
+}
+
+// applyToDriver gives the configuration of the driver, cfg, the versions of
+// TLS of the settings, which the driver does not read, for each host that it
+// tries with TLS, and takes out of the settings of the session those that
+// the driver took for settings of the server (libpqOnly).
+func (s tlsSettings) applyToDriver(cfg *pgx.ConnConfig) {
+	for _, h := range driverHosts(cfg) {
+		if h.TLSConfig == nil {
+			continue
+		}
+		if v := tlsVersions[strings.ToLower(s.minVersion.value)]; v != 0 {
+			h.TLSConfig.MinVersion = v
+		}
+		if v := tlsVersions[strings.ToLower(s.maxVersion.value)]; v != 0 {
+			h.TLSConfig.MaxVersion = v
+		}
+	}
+	for _, keyword := range libpqOnly {
+		delete(cfg.RuntimeParams, keyword)
+	}
 }
 
 // driverHosts returns the host of cfg and those of its fallbacks, each with
