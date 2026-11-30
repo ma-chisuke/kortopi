@@ -391,14 +391,17 @@ func TestTLSSettings(t *testing.T) {
 				"give the service in a regular file",
 		},
 
-		// PGREQUIRESSL=1 is require when no setting gives an sslmode.
+		// A value of PGREQUIRESSL that starts with 1 is require when neither
+		// PGSSLMODE nor the service sets an sslmode.
 		{name: "PGREQUIRESSL", system: linux(map[string]string{"PGREQUIRESSL": "1"}), wantMode: "require"},
+		{name: "PGREQUIRESSL that starts with 1", system: linux(map[string]string{"PGREQUIRESSL": "1yes"}), wantMode: "require"},
 		{name: "PGREQUIRESSL other than 1", system: linux(map[string]string{"PGREQUIRESSL": "0"}), wantMode: "prefer"},
 		{name: "PGREQUIRESSL with PGSSLMODE", system: linux(map[string]string{"PGREQUIRESSL": "1", "PGSSLMODE": "disable"}), wantMode: "disable"},
+		{name: "PGREQUIRESSL with an sslmode of the service", system: linux(map[string]string{"PGREQUIRESSL": "1"}).withServices("deploy", "[deploy]\nsslmode=allow\n"), wantMode: "allow"},
 		{
 			name: "PGREQUIRESSL with system", system: linux(map[string]string{"PGREQUIRESSL": "1", "PGSSLROOTCERT": "system"}),
 			wantErr: "read the connection settings: PGSSLROOTCERT is system, which trusts the authorities of the system, " +
-				`and libpq allows that only with sslmode verify-full, but the sslmode that PGREQUIRESSL=1 gives is "require": ` +
+				`and libpq allows that only with sslmode verify-full, but the sslmode that PGREQUIRESSL gives is "require": ` +
 				"set PGSSLMODE to verify-full, or name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT instead",
 		},
 

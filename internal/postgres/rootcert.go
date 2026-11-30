@@ -41,7 +41,7 @@ var tlsVersions = map[string]uint16{
 }
 
 // fromRequireSSL names the sslmode that PGREQUIRESSL gives, for messages.
-const fromRequireSSL = "the sslmode that PGREQUIRESSL=1 gives"
+const fromRequireSSL = "the sslmode that PGREQUIRESSL gives"
 
 // libpqOnly are the keywords of the settings of TLS that kortopi reads and
 // the driver does not: it would send them to the server as settings of the
@@ -94,9 +94,9 @@ type tlsSettings struct {
 // the connection (readService), then from the variables of libpq, such as
 // PGSSLMODE and PGSSLROOTCERT. A keyword of the service with an empty value
 // is set, and hides the variable, as in libpq and the driver. Without
-// sslmode, PGREQUIRESSL=1 gives require, as in libpq. Without a setting that
-// names a root certificate file, the file is the default one of libpq
-// (libpqDirectory). It returns an error when kortopi could not read the
+// sslmode, a value of PGREQUIRESSL that starts with 1 gives require, as in
+// libpq. Without a setting that names a root certificate file, the file is
+// the default one of libpq (libpqDirectory). It returns an error when kortopi could not read the
 // service; the driver stops on it first, with its own error.
 func readTLSSettings(settings map[string]string, service libpqService, p platform) (tlsSettings, error) {
 	if service.unread != nil {
