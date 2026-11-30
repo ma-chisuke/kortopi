@@ -67,9 +67,10 @@ type sslSetting struct {
 // verifies the server.
 type tlsSettings struct {
 	mode, root sslSetting
-	// crl and crlDir are sslcrl and sslcrldir, and minVersion and maxVersion
-	// ssl_min_protocol_version and ssl_max_protocol_version.
-	crl, crlDir, minVersion, maxVersion sslSetting
+	// crl and crlDir are sslcrl and sslcrldir, minVersion and maxVersion
+	// ssl_min_protocol_version and ssl_max_protocol_version, and negotiation
+	// sslnegotiation.
+	crl, crlDir, minVersion, maxVersion, negotiation sslSetting
 	// defaultRoot is the root certificate file that libpq reads when no
 	// setting names one, and defaultFound is true when there is a file
 	// there. When the directory of the file is not known, defaultRoot is
@@ -118,8 +119,9 @@ func readTLSSettings(settings map[string]string, service libpqService, p platfor
 	s := tlsSettings{
 		mode: lookup("sslmode", "PGSSLMODE"), root: lookup("sslrootcert", "PGSSLROOTCERT"),
 		crl: lookup("sslcrl", "PGSSLCRL"), crlDir: lookup("sslcrldir", "PGSSLCRLDIR"),
-		minVersion: lookup("ssl_min_protocol_version", "PGSSLMINPROTOCOLVERSION"),
-		maxVersion: lookup("ssl_max_protocol_version", "PGSSLMAXPROTOCOLVERSION"),
+		minVersion:  lookup("ssl_min_protocol_version", "PGSSLMINPROTOCOLVERSION"),
+		maxVersion:  lookup("ssl_max_protocol_version", "PGSSLMAXPROTOCOLVERSION"),
+		negotiation: lookup("sslnegotiation", "PGSSLNEGOTIATION"),
 	}
 	if !s.mode.set && strings.HasPrefix(p.getenv("PGREQUIRESSL"), "1") {
 		s.mode = sslSetting{value: "require", set: true, from: fromRequireSSL, change: "PGSSLMODE"}
@@ -232,10 +234,12 @@ func (s tlsSettings) tlsVersionRange() (lowest, highest uint16) {
 // checkSettings returns the error of the settings that libpq refuses as it
 // reads them, before it connects, over a Unix socket too: a minimum or a
 // maximum version of TLS that libpq does not know, or a minimum above the
-// maximum, where the minimum is TLS 1.2 when no setting gives one; and
-// sslrootcert system with an sslmode other than verify-full, which the
-// driver would turn into verify-full. It is the error of an sslmode that
-// libpq does not know, when there is one with system, as in libpq.
+// maximum, where the minimum is TLS 1.2 when no setting gives one;
+// sslnegotiation direct with an sslmode other than require, verify-ca, or
+// verify-full, as libpq 17 and later refuse it; and sslrootcert system with
+// an sslmode other than verify-full, which the driver would turn into
+// verify-full. It is the error of an sslmode that libpq does not know, when
+// there is one with system, as in libpq.
 func (s tlsSettings) checkSettings() error {
 	for _, v := range []sslSetting{s.minVersion, s.maxVersion} {
 		if _, ok := tlsVersions[strings.ToLower(v.value)]; v.value != "" && !ok {
@@ -250,6 +254,10 @@ func (s tlsSettings) checkSettings() error {
 			"raise it, or set the lowest in PGSSLMINPROTOCOLVERSION too", s.maxVersion.from)
 	}
 	mode := s.sslMode()
+	if s.negotiation.value == "direct" && mode != "require" && mode != "verify-ca" && mode != "verify-full" {
+		return fmt.Errorf("read the connection settings: %s is direct, which libpq 17 and later allow only with sslmode require, verify-ca, or verify-full, but sslmode is %q: "+
+			"set %s to require, verify-ca, or verify-full", s.negotiation.from, mode, s.mode.change)
+	}
 	switch {
 	case s.root.value != rootCertSystem || mode == "verify-full":
 		return nil

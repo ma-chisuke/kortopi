@@ -454,6 +454,25 @@ func TestTLSSettings(t *testing.T) {
 			wantMode: "prefer",
 		},
 
+		// sslnegotiation direct, which libpq 17 and later allow only with an
+		// sslmode that requires TLS, over a Unix socket too.
+		{name: "direct with require", system: linux(map[string]string{"PGSSLNEGOTIATION": "direct", "PGSSLMODE": "require"}), wantMode: "require"},
+		{
+			name: "direct without an sslmode", system: linux(map[string]string{"PGSSLNEGOTIATION": "direct"}),
+			wantErr: `read the connection settings: PGSSLNEGOTIATION is direct, which libpq 17 and later allow only with sslmode require, verify-ca, or verify-full, but sslmode is "prefer": ` +
+				"set PGSSLMODE to require, verify-ca, or verify-full",
+		},
+		{
+			name: "direct in the service, with allow", system: linux(map[string]string{"PGSSLMODE": "allow"}).withServices("deploy", "[deploy]\nsslnegotiation=direct\n"),
+			wantErr: `read the connection settings: sslnegotiation in service "deploy" is direct, which libpq 17 and later allow only with sslmode require, verify-ca, or verify-full, but sslmode is "allow": ` +
+				"set PGSSLMODE to require, verify-ca, or verify-full",
+		},
+		{
+			name: "direct with disable, over a Unix socket", system: linux(map[string]string{"PGSSLNEGOTIATION": "direct", "PGSSLMODE": "disable"}), unix: true,
+			wantErr: `read the connection settings: PGSSLNEGOTIATION is direct, which libpq 17 and later allow only with sslmode require, verify-ca, or verify-full, but sslmode is "disable": ` +
+				"set PGSSLMODE to require, verify-ca, or verify-full",
+		},
+
 		// The driver refuses an sslmode that it does not know, as libpq
 		// does; libpq says so before it looks at sslrootcert system.
 		{name: "an sslmode that libpq does not know", system: linux(map[string]string{"PGSSLMODE": "verify"}), wantMode: "verify"},
