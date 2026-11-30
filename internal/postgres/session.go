@@ -307,7 +307,8 @@ func (o Options) connConfig() (*pgx.ConnConfig, error) {
 // verify-full without a root certificate file once the driver says which
 // hosts it reaches over TCP. It gives the driver the root certificate file
 // that libpq would read, the default one included, so that the driver looks
-// for none of its own (ADR-0062).
+// for none of its own, and checks that the driver verifies the server as
+// kortopi decided (ADR-0062).
 func (o Options) readConnection(p platform) (*pgx.ConnConfig, *hostPasswords, error) {
 	service, err := readService(o.settings, p)
 	if err != nil {
@@ -353,6 +354,9 @@ func (o Options) readConnection(p platform) (*pgx.ConnConfig, *hostPasswords, er
 		return nil, nil, errors.New("the name of the database is missing: give it with --dbname or in PGDATABASE, or as dbname in the service that PGSERVICE names")
 	}
 	if err := ssl.checkRoot(usesTLS(cfg)); err != nil {
+		return nil, nil, err
+	}
+	if err := ssl.checkDriver(cfg); err != nil {
 		return nil, nil, err
 	}
 	return cfg, o.hostPasswords(cfg, service, p), nil

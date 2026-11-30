@@ -19,8 +19,9 @@ import (
 // root certificate, where libpq refuses to connect, and turns sslrootcert
 // system with any sslmode into verify-full, where libpq refuses every sslmode
 // but verify-full. kortopi refuses what libpq refuses, before the driver
-// sends anything, and gives the driver the root certificate file that libpq
-// would read.
+// sends anything, gives the driver the root certificate file that libpq
+// would read, and checks that what the driver built verifies the server as
+// kortopi decided.
 
 // rootCertSystem is the value of sslrootcert that trusts the authorities of
 // the system instead of those of a file.
@@ -153,6 +154,14 @@ func (s tlsSettings) rootFile() string {
 	return ""
 }
 
+// verifies reports whether the connection verifies the certificate of the
+// server: with verify-ca or verify-full, and with require and a root
+// certificate file, as in libpq.
+func (s tlsSettings) verifies() bool {
+	mode := s.sslMode()
+	return mode == "verify-ca" || mode == "verify-full" || (mode == "require" && s.rootFile() != "")
+}
+
 // driverSettings returns the settings of TLS that kortopi gives the driver,
 // as keywords and values after those of the connection: the root
 // certificate file of the connection, so that the driver looks for none of
@@ -201,6 +210,45 @@ func (s tlsSettings) checkRoot(tls bool) error {
 		mode, missing, s.root.from, s.root.from, s.mode.from)
 }
 
+// driverHosts returns the host of cfg and those of its fallbacks, each with
+// its TLS configuration: those of cfg itself for the first.
+func driverHosts(cfg *pgx.ConnConfig) []*pgconn.FallbackConfig {
+	first := &pgconn.FallbackConfig{Host: cfg.Host, Port: cfg.Port, TLSConfig: cfg.TLSConfig}
+	return append([]*pgconn.FallbackConfig{first}, cfg.Fallbacks...)
+}
+
+// checkDriver returns an error when the configuration that the driver built,
+// cfg, would not verify the server of a host over TCP as kortopi decided:
+// over TLS, against the root certificate of the settings, and against no
+// other authority. kortopi and the driver read the settings alike, so this
+// holds; the check makes a difference between them, as after a change of the
+// driver or of a file between the two reads, stop the run instead of
+// trusting the authorities of the system, or nothing.
+func (s tlsSettings) checkDriver(cfg *pgx.ConnConfig) error {
+	for _, h := range driverHosts(cfg) {
+		if network, _ := pgconn.NetworkAddress(h.Host, h.Port); network == "unix" {
+			continue
+		}
+		tc := h.TLSConfig
+		driverVerifies := tc != nil && (!tc.InsecureSkipVerify || tc.VerifyPeerCertificate != nil)
+		var would string
+		switch {
+		case s.verifies() && tc == nil:
+			would = "connect without TLS"
+		case s.verifies() && !driverVerifies:
+			would = "connect without verifying the server"
+		case (s.verifies() || driverVerifies) && tc.RootCAs == nil && s.root.value != rootCertSystem:
+			would = "verify the server against the authorities of the system, which no setting names"
+		default:
+			continue
+		}
+		return fmt.Errorf("read the connection settings: kortopi and its driver read the settings of TLS differently: for host %q, kortopi verifies the server with sslmode %s, "+
+			"and the driver would %s, so kortopi stops: a file of the settings may have changed while kortopi read it, so run it again, "+
+			"and if this happens again, kortopi does not read these settings as its driver does", h.Host, s.sslMode(), would)
+	}
+	return nil
+}
+
 // rootFileError returns the error of the root certificate file of the
 // connection that the driver could not read, from the error of the driver,
 // or nil when err is about something else. The driver reads the file for
@@ -245,5 +293,5 @@ func quoteFile(path string) string {
 // unless sslmode is disable. The driver, as libpq, reaches a Unix socket
 // without TLS.
 func usesTLS(cfg *pgx.ConnConfig) bool {
-	return cfg.TLSConfig != nil || slices.ContainsFunc(cfg.Fallbacks, func(f *pgconn.FallbackConfig) bool { return f.TLSConfig != nil })
+	return slices.ContainsFunc(driverHosts(cfg), func(f *pgconn.FallbackConfig) bool { return f.TLSConfig != nil })
 }
