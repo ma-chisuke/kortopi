@@ -25,10 +25,13 @@ func WithSettings(settings map[string]string) Dialect {
 
 // WithHome returns the dialect whose sessions take home for the home
 // directory of the user, in place of HOME, USERPROFILE, and APPDATA, in the
-// settings that kortopi reads itself, such as the default root certificate
-// file. A test of the command gives it a directory of its own, so that the
-// files of this machine change nothing, without setting the environment
-// (ADR-0052).
+// files that kortopi reads itself: the default root certificate file and
+// certificate revocation list, and the default service file and password
+// file as kortopi reads them. The driver still takes its own defaults from
+// the home directory of the process: the certificate and the key of the
+// client, the password file when no password is given, and the service file.
+// A test of the command gives it a directory of its own, without setting
+// the environment (ADR-0052).
 func (d Dialect) WithHome(home string) Dialect {
 	d.home = home
 	return d

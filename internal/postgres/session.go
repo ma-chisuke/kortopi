@@ -66,9 +66,10 @@ type Options struct {
 	// password of the configuration.
 	passwords *hostPasswords
 	// home, when it is not empty, is the home directory of a test, which the
-	// settings that kortopi reads itself take in place of HOME, USERPROFILE,
+	// files that kortopi reads itself take in place of HOME, USERPROFILE,
 	// and APPDATA (platform), so that a test that runs in parallel with
-	// others leaves the files of this machine alone.
+	// others reads none of those of this machine. The driver still reads its
+	// own defaults from the home directory of the process.
 	home string
 	// adjustDriver, when it is not nil, changes the configuration that the
 	// driver built, before kortopi checks it (tlsSettings.checkDriver), so
