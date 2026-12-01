@@ -219,7 +219,7 @@ kortopi cannot check the certificate of the server against a certificate revocat
 
 The service file:
 
-- kortopi reads the service file once for a connection, before its driver, for these settings and for the passwords. A service file that is not a regular file, such as a pipe of `PGSERVICEFILE=<(...)`, stops kortopi before anything reads it, where `psql` connects: give the service in a regular file. On Windows, the file `.pg_service.conf` in the home directory, which the driver reads when there is none in the directory of the application data of the user, and which libpq never reads, stops kortopi too: move it to `%APPDATA%\postgresql\.pg_service.conf`, or name it in `PGSERVICEFILE`. kortopi opens the service file, the password file, and the default root certificate file at their paths as given, as the system does: a symbolic link followed by `..` leads to the parent of the target of the link.
+- kortopi reads the service file once for a connection, before its driver, for these settings and for the passwords. A service file that is not a regular file, such as a pipe of `PGSERVICEFILE=<(...)`, stops kortopi before anything reads it, where `psql` connects: give the service in a regular file. On Windows, the file `.pg_service.conf` in the home directory, which the driver reads when there is none in the directory of the application data of the user, and which libpq never reads, stops kortopi too: move it to `%APPDATA%\postgresql\.pg_service.conf`, or name it in `PGSERVICEFILE`. kortopi opens the service file, the password file, and the default root certificate file at their paths as given, as the system does: outside Windows, a symbolic link followed by `..` leads to the parent of the target of the link, and on Windows, which resolves `..` in the text of the path, to the directory of the link.
 - kortopi accepts only a plain service file, for which it knows no difference between libpq and its driver. It reads the file line by line, as libpq does, without the white space of the C locale at both ends of a line, and stops before it connects, with an error that names the file and the line, and no value, on:
   - anywhere in the file: a control byte other than tab, line feed, and carriage return, such as a NUL byte, or 0x1A, at which libpq ends the file on Windows; a line that starts with a byte of 0x80 or above; and a line that starts with `[` and is not `[name]` alone, such as `[local] # for the laptop`;
   - a line of 1023 bytes or more, counting its end of line, up to the end of the section of the service, which libpq refuses too;
@@ -258,6 +258,7 @@ Other differences from libpq:
 - An empty `PGSERVICE` is unset for kortopi, which reads no service, where libpq looks for a section with an empty name and stops without one.
 - An empty `PGSERVICEFILE` is unset for kortopi, which reads the default service file, where libpq stops, as on a file that does not exist.
 - An empty `PGSSLNEGOTIATION` is unset for kortopi, where libpq 17 and later stop on it.
+- An empty `PGGSSENCMODE` is unset for kortopi, and an error for libpq.
 - An empty `PGSSLMINPROTOCOLVERSION` is unset for kortopi, which takes `TLSv1.2` as the lowest version, where libpq sets no lowest.
 - `tcp_user_timeout` in a service goes to the server as a setting of the session, which sets the timeout of the socket of the server, where libpq sets that of its own socket.
 - A line before any section, or a line without `=` in another service, which libpq does not read, stops kortopi with the error of the module of its driver, where `psql` connects; so does a line of 64 KiB or more, not counting its end of line, after the section of the service.
@@ -265,7 +266,8 @@ Other differences from libpq:
 - kortopi does not read the service file of the whole system, `pg_service.conf` in `PGSYSCONFDIR`, which libpq reads when the service file of the user lacks the service, or when the user has no default service file: kortopi then stops. A `PGSERVICEFILE` that does not exist stops libpq too.
 - With `HOME` not set, libpq reads the service file in the home directory that the user database gives; kortopi and its driver read none, and stop on a service.
 - On Windows, libpq reads the service file in text mode, and counts the end of a line as one byte: a line of 1021 bytes and CR LF is read by libpq, and refused by kortopi.
-- The default service file and password file are those of the driver, whose paths are a clean of `HOME/.pg_service.conf` and `HOME/.pgpass`; libpq opens the paths as written, which lead elsewhere when `HOME` holds a symbolic link followed by `..`.
+- The default service file and password file are those of the driver, whose paths are a clean of `HOME/.pg_service.conf` and `HOME/.pgpass`; libpq opens the paths as written, which lead elsewhere outside Windows when `HOME` holds a symbolic link followed by `..`.
+- With `PGGSSENCMODE=prefer`, which is also the default of libpq built with GSSAPI, libpq encrypts with GSS when it has a credential cache and the server accepts, where kortopi never encrypts with GSS.
 - The authorities of `PGSSLROOTCERT=system` can differ: libpq loads the default certificate paths that it was built with, and Go, on macOS and Windows, asks the verifier of the platform, unless `SSL_CERT_FILE` or `SSL_CERT_DIR` is set.
 
 ### Wait for a lock

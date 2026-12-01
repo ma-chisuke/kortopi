@@ -221,7 +221,7 @@ kortopi は、サーバーの証明書を証明書失効リストに照らして
 
 サービスファイルについては、次のとおりである。
 
-- kortopi は、これらの設定とパスワードのために、接続ごとに1回、ドライバーより前にサービスファイルを読む。`PGSERVICEFILE=<(...)` のパイプなど、通常のファイルでないサービスファイルは、何かがそれを読む前に kortopi を止める。`psql` はそれで接続する。サービスは通常のファイルで与える。Windows では、ホームディレクトリの `.pg_service.conf` も kortopi を止める。利用者のアプリケーションデータのディレクトリにファイルがないときにドライバーが読み、libpq は決して読まないファイルである。`%APPDATA%\postgresql\.pg_service.conf` に移すか、`PGSERVICEFILE` で指定する。kortopi は、サービスファイル・パスワードファイル・既定のルート証明書のファイルを、与えられたとおりのパスでシステムと同じに開く。`..` の前にシンボリックリンクがあれば、リンクの指す先の親に行く。
+- kortopi は、これらの設定とパスワードのために、接続ごとに1回、ドライバーより前にサービスファイルを読む。`PGSERVICEFILE=<(...)` のパイプなど、通常のファイルでないサービスファイルは、何かがそれを読む前に kortopi を止める。`psql` はそれで接続する。サービスは通常のファイルで与える。Windows では、ホームディレクトリの `.pg_service.conf` も kortopi を止める。利用者のアプリケーションデータのディレクトリにファイルがないときにドライバーが読み、libpq は決して読まないファイルである。`%APPDATA%\postgresql\.pg_service.conf` に移すか、`PGSERVICEFILE` で指定する。kortopi は、サービスファイル・パスワードファイル・既定のルート証明書のファイルを、与えられたとおりのパスでシステムと同じに開く。Windows 以外では、`..` の前にシンボリックリンクがあれば、リンクの指す先の親に行く。パスの文字列の上で `..` を解決する Windows では、リンクのあるディレクトリに行く。
 - kortopi が受け入れるのは、libpq とドライバーとで kortopi が読み方の違いを知らない、単純な形のサービスファイルだけである。kortopi は libpq と同じく行ごとに読み、行の両端にある C ロケールの空白は行に含めない。次のものでは接続する前に止まり、エラーはファイルと行を挙げ、値は挙げない。
   - ファイルのどこにあっても、次のもので止まる。タブ・改行・復帰以外の制御バイト・0x80 以上のバイトで始まる行・`[` で始まり `[name]` だけでない行（`[local] # for the laptop` など）である。制御バイトには、NUL バイトや、Windows の libpq がファイルの終わりとする 0x1A がある。
   - サービスのセクションの終わりまでは、行末を数えて 1023 バイト以上の行で止まる。libpq もその行を拒む。
@@ -260,6 +260,7 @@ libpq とのほかの違いは、次のとおりである。
 - 空の `PGSERVICE` は、kortopi では設定されていないのと同じで、kortopi はサービスを読まない。libpq は空の名前のセクションを探し、なければ止まる。
 - 空の `PGSERVICEFILE` は、kortopi では設定されていないのと同じで、kortopi は既定のサービスファイルを読む。libpq は、存在しないファイルと同じく止まる。
 - 空の `PGSSLNEGOTIATION` は、kortopi では設定されていないのと同じで、libpq 17 以降はそれで止まる。
+- 空の `PGGSSENCMODE` は、kortopi では設定されていないのと同じで、libpq ではエラーになる。
 - 空の `PGSSLMINPROTOCOLVERSION` は、kortopi では設定されていないのと同じで、kortopi は最小のバージョンを `TLSv1.2` とする。libpq は最小を設けない。
 - サービスの `tcp_user_timeout` は、セッションの設定としてサーバーに届き、サーバーのソケットのタイムアウトを設定する。libpq は自分のソケットのものを設定する。
 - どのセクションよりも前の行と、別のサービスの `=` のない行を、libpq は読まない。kortopi はそこでドライバーのモジュールのエラーで止まり、`psql` は接続する。サービスのセクションのあとの、行末を数えずに 64 KiB 以上の行も同じである。
@@ -267,7 +268,8 @@ libpq とのほかの違いは、次のとおりである。
 - kortopi は、システム全体のサービスファイル（`PGSYSCONFDIR` の `pg_service.conf`）を読まない。libpq は、利用者のサービスファイルにサービスがないか、利用者に既定のサービスファイルがないとき、それを読む。そのとき kortopi は止まる。存在しない `PGSERVICEFILE` では、libpq も止まる。
 - `HOME` が設定されていないとき、libpq はユーザーデータベースが示すホームディレクトリのサービスファイルを読む。kortopi もドライバーもどれも読まず、サービスを指定していれば止まる。
 - Windows では、libpq はサービスファイルをテキストモードで読み、行末を1バイトと数える。1021 バイトに CR LF の付いた行を、libpq は読み、kortopi は拒む。
-- 既定のサービスファイルとパスワードファイルは、ドライバーのものである。そのパスは、`HOME/.pg_service.conf` と `HOME/.pgpass` を整えたものである。libpq は書かれたとおりのパスを開くので、`HOME` が `..` の前にシンボリックリンクを持つときは別のファイルになる。
+- 既定のサービスファイルとパスワードファイルは、ドライバーのものである。そのパスは、`HOME/.pg_service.conf` と `HOME/.pgpass` を整えたものである。libpq は書かれたとおりのパスを開くので、Windows 以外で `HOME` が `..` の前にシンボリックリンクを持つときは別のファイルになる。
+- `PGGSSENCMODE=prefer` は、GSSAPI とともに組み立てた libpq の既定でもある。そのとき libpq は、資格情報のキャッシュがあり、サーバーが受け入れれば、GSS で暗号化する。kortopi は GSS で暗号化しない。
 - `PGSSLROOTCERT=system` の認証局は違うことがある。libpq は、組み立てたときの既定の証明書のパスを読み込む。macOS と Windows の Go は、`SSL_CERT_FILE` も `SSL_CERT_DIR` も設定されていなければ、プラットフォームの検証に問い合わせる。
 
 ### ロックを待つとき
@@ -1058,4 +1060,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:aeb3db155b41cb27543ea3a60bf31cfa195babb294bcf3d6e57399bb50abf9f3 -->
+<!-- i18n-source: plan.md sha256:a0865d16f787d551cc762c1b66f1bf2e9dea6b5b594799c9df3b861c539ca806 -->
