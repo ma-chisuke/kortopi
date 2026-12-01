@@ -153,6 +153,7 @@ func TestTLSSettings(t *testing.T) {
 	const (
 		bracket  = "starts with [ and is not [name] alone, which libpq and the driver of kortopi read differently: write the name of the section between [ and ], and nothing after the ]"
 		nonASCII = "starts with a byte that is not ASCII, which libpq in some locales, or the driver of kortopi, may take for white space: start the line with an ASCII character"
+		control  = "holds a control byte other than tab, line feed, and carriage return, such as a NUL byte, at which libpq ends the line, or 0x1A, at which libpq ends the file on Windows: remove the byte"
 		unknown  = "sets a keyword that libpq 18 does not know, which libpq refuses: write a keyword of libpq, which libpq compares exactly, in lower case, or remove the line"
 	)
 	empty := func(keyword string) string {
@@ -354,8 +355,11 @@ func TestTLSSettings(t *testing.T) {
 		// read alike, and stops where it is not plain: anywhere in the file, a
 		// NUL byte, a line that starts with a byte that is not ASCII, and a
 		// line that starts with [ and is not [name] alone.
-		{name: "a NUL byte", system: linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-full\x00 disable\n"), wantErr: line(2, "holds a NUL byte, at which libpq ends the line and the driver of kortopi does not: remove the byte")},
-		{name: "a NUL byte in another service", system: linux(nil).withServices("deploy", "[other]\nhost=db\x00\n[deploy]\nsslmode=require\n"), wantErr: line(2, "holds a NUL byte, at which libpq ends the line and the driver of kortopi does not: remove the byte")},
+		{name: "a NUL byte", system: linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-full\x00 disable\n"), wantErr: line(2, control)},
+		{name: "a NUL byte in another service", system: linux(nil).withServices("deploy", "[other]\nhost=db\x00\n[deploy]\nsslmode=require\n"), wantErr: line(2, control)},
+		{name: "0x1A, the end of the file on Windows", system: linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-full\n#\x1a\r\nsslmode=disable\n"), wantErr: line(3, control)},
+		{name: "a vertical tab", system: linux(nil).withServices("deploy", "[deploy]\n\vsslmode=verify-full\n"), wantErr: line(2, control)},
+		{name: "a byte 0x7F", system: linux(nil).withServices("deploy", "[other]\nhost=db\x7f\n[deploy]\n"), wantErr: line(2, control)},
 		{name: "a byte 0xA0 before [", system: linux(nil).withServices("deploy", "[deploy]\nsslmode=verify-full\n\xa0[deploy]x=y\nsslmode=disable\n"), wantErr: line(3, nonASCII)},
 		{
 			name:    "white space of Unicode before the section of the service",

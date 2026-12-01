@@ -96,6 +96,7 @@ func TestReadConnection(t *testing.T) {
 			service: "[deploy]\nsslmode=\n", wantErr: "gives sslmode no value",
 		},
 		{name: "sslnegotiation Direct, with prefer", service: "[deploy]\nsslnegotiation=Direct\n", wantErr: `sslnegotiation in service "deploy" is neither postgres nor direct`},
+		{name: "0x1A, the end of the file on Windows", service: "[deploy]\nsslmode=verify-full\n#\x1a\r\nsslmode=disable\n", wantErr: "line 3 of the service file"},
 		{name: "a service that the file lacks", service: "[other]\nsslmode=require\n", wantErr: "the service that PGSERVICE names is not in the service file"},
 		{
 			name: "a driver that verifies against the authorities of the system", env: map[string]string{"PGSSLMODE": "verify-full", "PGSSLROOTCERT": authority},

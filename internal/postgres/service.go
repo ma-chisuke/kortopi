@@ -286,17 +286,26 @@ var libpqKeywords = []string{
 	"scram_client_key", "scram_server_key", "oauth_issuer", "oauth_client_id", "oauth_client_secret", "oauth_scope", "sslkeylogfile",
 }
 
+// isControl reports whether r is a control byte that a service file may not
+// hold: one of 0x00 to 0x1F, other than tab, line feed, and carriage return,
+// or 0x7F.
+func isControl(r rune) bool {
+	return (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f
+}
+
 // libpqSettings returns the settings of the service s in the service file
 // src, or nil when the file lacks the service. kortopi reads the file line
 // by line, as libpq does, without the white space of the C locale at both
 // ends of a line; it skips an empty line and one that starts with #, and
 // takes the first value of a keyword, as libpq does. It accepts only a plain
 // file, which libpq and the module of the driver read alike, and refuses:
-//   - anywhere in the file, a NUL byte, at which libpq ends the line and the
-//     module does not; a line that starts with a byte of 0x80 or above, which
-//     libpq in some locales, or the module, may take for white space; and a
-//     line that starts with [ and is not [name] alone, which the two read as
-//     sections of different names, or as a section and a setting;
+//   - anywhere in the file, a control byte other than tab, line feed, and
+//     carriage return, such as a NUL byte, at which libpq ends the line and
+//     the module does not, or 0x1A, at which libpq ends the file on Windows;
+//     a line that starts with a byte of 0x80 or above, which libpq in some
+//     locales, or the module, may take for white space; and a line that
+//     starts with [ and is not [name] alone, which the two read as sections
+//     of different names, or as a section and a setting;
 //   - up to the end of the first section of the service, where libpq stops
 //     reading, a line of 1023 bytes or more, counting its end of line, which
 //     libpq does not read;
@@ -317,8 +326,9 @@ func (s libpqService) libpqSettings(src []byte) (map[string]string, error) {
 	for i, raw := range strings.SplitAfter(string(src), "\n") {
 		n, line := i+1, strings.Trim(raw, space)
 		switch {
-		case strings.IndexByte(raw, 0) >= 0:
-			return nil, refuseService("line %d of the service file %s holds a NUL byte, at which libpq ends the line and the driver of kortopi does not: remove the byte", n, file)
+		case strings.IndexFunc(raw, isControl) >= 0:
+			return nil, refuseService("line %d of the service file %s holds a control byte other than tab, line feed, and carriage return, "+
+				"such as a NUL byte, at which libpq ends the line, or 0x1A, at which libpq ends the file on Windows: remove the byte", n, file)
 		case reading && len(raw) >= 1023:
 			return nil, refuseService("line %d of the service file %s is 1023 bytes or longer, counting its end of line, which libpq does not read: shorten the line", n, file)
 		case line != "" && line[0] >= 0x80:
