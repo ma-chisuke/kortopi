@@ -131,18 +131,25 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 
 ### 接続の設定
 
-ホスト・ポート・ユーザー・データベース・パスワードのほかに、kortopi は次の libpq の環境変数を受け付ける。読むのは kortopi のドライバーである。
+ホスト・ポート・ユーザー・データベース・パスワードのほかに、kortopi は次の libpq の環境変数を受け付ける。読むのは kortopi のドライバーである。ただし、TLS の設定には kortopi が自分で読むものがある（[サーバーの検証](#サーバーの検証)）。
 
 | 変数 | 用途 |
 |---|---|
 | `PGPASSFILE` | パスワードファイル。既定は `~/.pgpass` で、ホスト・ポート・データベース・ユーザーごとに1行を持つ。 |
-| `PGSERVICE`、`PGSERVICEFILE` | サービスファイルのサービス。サービスファイルの既定は `~/.pg_service.conf` で、接続のすべての設定を持てる。 |
-| `PGSSLMODE` | `disable`・`allow`・`prefer`（既定）・`require`・`verify-ca`・`verify-full` のどれか。 |
-| `PGSSLROOTCERT`、`PGSSLCERT`、`PGSSLKEY` | サーバーの証明書に署名しているべき認証局の証明書と、クライアントの証明書と鍵。`verify-ca` か `verify-full` で、`PGSSLROOTCERT` も `~/.postgresql/root.crt` もないとき、kortopi はシステムの認証局を信頼する。libpq は、このとき接続を拒む。自分の認証局だけを信頼するには、その証明書を `PGSSLROOTCERT` に与える。`PGSSLROOTCERT=system` は、libpq と同じくシステムの認証局を信頼する。 |
+| `PGSERVICE`、`PGSERVICEFILE` | サービスファイルのサービス。サービスファイルの既定は `~/.pg_service.conf` で、Windows では利用者のアプリケーションデータのディレクトリの `postgresql\.pg_service.conf` である。サービスは接続のすべての設定を持てる（[サーバーの検証](#サーバーの検証)）。 |
+| `PGSSLMODE` | `disable`・`allow`・`prefer`（既定）・`require`・`verify-ca`・`verify-full` のどれか（[サーバーの検証](#サーバーの検証)）。 |
+| `PGSSLROOTCERT` | ルート証明書のファイル。サーバーの証明書に署名しているべき認証局の証明書で、既定は `~/.postgresql/root.crt`、Windows では利用者のアプリケーションデータのディレクトリの `postgresql\root.crt` である。`system` は、その代わりにシステムの認証局を信頼する。これは `verify-full` とだけ組み合わせられる。libpq と同じく、`verify-ca` と `verify-full` にはルート証明書のファイルが要る。 |
+| `PGSSLCERT`、`PGSSLKEY` | クライアントの証明書と鍵。 |
+| `PGSSLCRL`、`PGSSLCRLDIR` | 証明書失効リスト。kortopi はこれを確かめられず、ルート証明書のファイルがあるときは代わりに止まる。存在しないリストでも止まる。 |
+| `PGSSLMINPROTOCOLVERSION`、`PGSSLMAXPROTOCOLVERSION` | TLS の最小と最大のバージョン。`TLSv1`・`TLSv1.1`・`TLSv1.2`・`TLSv1.3` のどれか。最小を設定していないとき、最小は `TLSv1.2` である。 |
+| `PGSSLNEGOTIATION` | 既定の `postgres` か `direct` を、小文字で書く。libpq 17 以降と同じく、`direct` は `require`・`verify-ca`・`verify-full` とだけ組み合わせられる。 |
+| `PGREQUIRESSL` | `PGSSLMODE` もサービスも `sslmode` を設定しないとき、`1` で始まる値は `sslmode` の `require` を表す。 |
 | `PGCONNECT_TIMEOUT` | 接続の1回の試みにかけてよい最長の秒数。ないときは、オペレーティングシステムが許すだけ待つ。ある試験では、何も応答しないアドレスへの試みは約 150 秒で終わった。macOS でも Linux のコンテナでも同じだった。誰も見ていない実行では、10 などに設定する。 |
 | `PGTARGETSESSIONATTRS` | ホストの一覧のうち、残すサーバーの種類。計画と apply が要するプライマリには `read-write` か `primary`、スタンバイには `standby` か `prefer-standby` を使う。書き出しはスタンバイを読める（[kortopi export](export.ja.md#スタンバイからの書き出し)）。libpq と同じく `read-only` もある。既定の `any` は、接続を受け付けた最初のサーバーを残す。 |
 | `PGAPPNAME` | セッションの `application_name`。`pg_stat_activity` に表示される。既定は `kortopi` である。 |
 | `PGOPTIONS` | セッションの設定。`-c statement_timeout=5min` のように `-c name=value` の形で書く。後で述べるとおり、トランザクションモードのコネクションプーラーの後ろでは届かない。 |
+
+`PGHOSTADDR` か `PGREQUIREPEER` に値を設定したとき、または `PGGSSENCMODE` が `disable` と `prefer` 以外のとき、kortopi は接続する前に止まる。ドライバーはどれも読まないので、`PGHOSTADDR` では kortopi は libpq とは別のサーバーへ接続してしまう。`PGREQUIREPEER` ではソケットのサーバーを動かすユーザーを確かめず、`PGGSSENCMODE=require` では libpq が求める GSS の暗号化を使わない。ホストは `PGHOST` で指定し、ほかは外す。サービスの中の、kortopi もドライバーも使わない libpq のキーワード（`hostaddr`・`requirepeer`・`gssencmode` など）も、kortopi を止める（[サーバーの検証](#サーバーの検証)）。`PGLOADBALANCEHOSTS`・`PGKRBSRVNAME`・`PGGSSLIB`・`PGGSSDELEGATION`・`PGSSLCOMPRESSION` は何も変えない。
 
 パスワードファイルは、libpq と同じく、サーバーごとに `host:port:database:user:password` の行を持つ（[パスワードファイル](https://www.postgresql.org/docs/current/libpq-pgpass.html)）。kortopi は、次に挙げる違いを除き、libpq と同じようにそれを読む。
 
@@ -150,7 +157,7 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 - パスワードは、バックスラッシュでエスケープしていないコロンまでの行の残りであり、空白やタブも含む。ホストの前に空白のある行は、どのホストにも合わない。
 - ホストがないときと、`/var/run/postgresql`・`/private/tmp`・`/tmp` の Unix ソケットは、ホスト `localhost` に合う。これらは、ホストがないときに kortopi がサーバーのソケットを探すディレクトリである。ほかのディレクトリのソケットは、そのディレクトリに合う。libpq が合わせるのは、それがビルドされたときの1つの既定のディレクトリだけなので、kortopi が `localhost` の行を取るところで、`psql` は `/tmp` の行を取ることがある。
 - `PGPASSWORD` かサービスにあるパスワードがファイルに優先し、そのときファイルは読まない。
-- 各ホストに自分の行を渡すのは、通常のファイルだけである。libpq も通常のファイルしか読まない。`PGPASSFILE=<(...)` のパイプなど、通常のファイルでないパスワードファイルやサービスファイルは、最初のホストの行のパスワードをすべてのホストに渡す。接続を始めるときに kortopi が読めないファイルも同じである。
+- 各ホストに自分の行を渡すのは、通常のファイルだけである。libpq も通常のファイルしか読まない。`PGPASSFILE=<(...)` のパイプなど、通常のファイルでないパスワードファイルは、最初のホストの行のパスワードをすべてのホストに渡す。接続を始めるときに kortopi が読めないファイルも同じである。通常のファイルでないサービスファイルは、kortopi を止める（[サーバーの検証](#サーバーの検証)）。
 - libpq はグループやほかの利用者が読めるパスワードファイルを警告を出して無視するが、kortopi はそれも読む。
 
 これらの決まりは、この版で新しくなった。以前は kortopi のドライバーが独自の読み方でファイルを読んでいたので、当時使えたファイルが、今後は別のパスワードを渡すか、パスワードを渡さないことがある。既存のファイルでは次の点を確かめる。パスワードのあとの空白やタブは、今後はパスワードの一部である。ホストの前に空白のある行は、今後はどのホストにも合わない。コロンとバックスラッシュ以外の文字の前のバックスラッシュは、今後は取り除かれる。バックスラッシュでエスケープしていないパスワードのコロンは、今後はそこでパスワードを終わらせる。ホストの一覧では、後の各ホストがどの行に合うかを、下に述べるとおり確かめる。
@@ -181,6 +188,89 @@ kortopi は、通信のない接続に 10 秒後からプローブを送り、5 
 プローブを送るのは、サーバーの確認応答を待つデータのない接続だけである。kortopi が文や `COMMIT` を送った直後、サーバーが確認応答する前に切れたときは、待つのは TCP の再送に委ねられ、何分もかかることがある。その待ちも、2度目の割り込みで終わらせられる。
 サービスファイルでは、そのための libpq の設定でこれを変えられる。これらの設定に環境変数はない。`keepalives=0` はプローブを止める。`keepalives_idle`・`keepalives_interval`・`keepalives_count` は、待つ秒数・間隔の秒数・プローブの回数を設定する。libpq と同じく、0 と負の値はシステムの値を保つ。
 これらのプローブは、サーバーがいなくなったことを kortopi に知らせる。クライアントのいなくなったセッションをサーバーがどう保つかは、[スクリプトから kortopi を実行する](automation.ja.md#途中で途切れた実行)にある。
+
+### サーバーの検証
+
+kortopi は、TLS の設定を libpq 16 以降と同じに読む。そのため、これらの設定は `psql` に対するのと同じ意味を持つ（[ADR-0062](../adr/ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.ja.md)）。読む変数は `PGSSLMODE`・`PGSSLROOTCERT`・`PGSSLCRL`・`PGSSLCRLDIR`・`PGSSLMINPROTOCOLVERSION`・`PGSSLMAXPROTOCOLVERSION`・`PGSSLNEGOTIATION` である。
+サービスにあるそれらのキーワードは、変数に優先する。
+`PGSSLMODE` もサービスも `sslmode` を設定しないとき、`1` で始まる `PGREQUIRESSL` の値は `require` を与える。以前の kortopi は `PGREQUIRESSL` を無視していた。今は、TLS のないサーバーへの接続は失敗し、既定のルート証明書のファイルがあれば、サーバーの証明書の連鎖が検証される。
+`verify-ca` は、サーバーの証明書にルート証明書のファイルの認証局が署名したことを確かめる。`verify-full` は、さらにサーバーの名前も確かめる。
+
+`verify-ca` か `verify-full` で、ルート証明書のファイルがない、つまり `PGSSLROOTCERT` が指すファイルも既定のファイルもないとき、kortopi は接続する前に止まり、探したファイルを挙げる。
+
+```text
+kortopi: read the connection settings: sslmode verify-full verifies the certificate of the server against a root certificate, and root certificate file "/home/deployer/.postgresql/root.crt" does not exist, nor does PGSSLROOTCERT name another: name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT, or set PGSSLROOTCERT to system to trust the authorities of the system, which needs sslmode verify-full, or set PGSSLMODE to a mode that does not verify the server
+```
+
+- 既定のファイルは、ホームディレクトリにある。ホームディレクトリは `HOME` で、`HOME` が設定されていないときはユーザーデータベースが示すホームディレクトリである。Windows では、利用者のアプリケーションデータのディレクトリの中の `postgresql` にある。kortopi はそのディレクトリを `APPDATA` から取り、libpq はシステムに問い合わせる。
+- TLS のない Unix ソケットでは、何も検証せず、ルート証明書のファイルも要らない。kortopi はどのホストを試すよりも前に決めるので、Unix ソケットと TCP のホストを含む一覧（`PGHOST=/var/run/postgresql,db.example.test` など）では止まる。`psql` はソケットで接続する。
+- システムの認証局を名指しせずに頼っていた構成（以前の kortopi はそれらを信頼していた）は、`PGSSLMODE=verify-full` とともに `PGSSLROOTCERT=system` を設定する。
+
+`PGSSLROOTCERT=system` は、システムの認証局を信頼する。組み合わせられるのは `verify-full` だけで、どの設定も `sslmode` を与えないときは `verify-full` が既定になる。ほかの `sslmode` では、kortopi は接続する前に止まる。
+
+```text
+kortopi: read the connection settings: PGSSLROOTCERT is system, which trusts the authorities of the system, and libpq allows that only with sslmode verify-full, but PGSSLMODE is "require": set PGSSLMODE to verify-full, or name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT instead
+```
+
+`PGSSLNEGOTIATION` は `postgres` か `direct` を取り、libpq 17 以降はそれを完全一致で比べる。ほかの値（`Direct` など）は、kortopi を接続する前に止める。ドライバーはそれを `postgres` としていた。`direct` は、libpq 17 以降と同じく `require`・`verify-ca`・`verify-full` とだけ組み合わせられる。ほかの `sslmode` や `sslmode` なしでは、kortopi は接続する前に止まる。以前は接続しており、`allow` と `disable` では TLS なしで接続していた。`direct` では、サーバーが TLS のハンドシェイクでプロトコル `postgresql` を選ばなければ、kortopi は何かを送る前にハンドシェイクを止める。libpq 17 以降と同じである。libpq 15 と 16 はこの設定を知らない。
+
+kortopi は、サーバーの証明書を証明書失効リストに照らして確かめられない。ルート証明書のファイルと TCP のホストがあるときは、次のリストが kortopi を接続する前に止める。`PGSSLCRL` か `PGSSLCRLDIR` が指すリスト（存在しないものも含む）と、既定のルート証明書のファイルの隣に既定の `root.crl` があるときのそれである。libpq は、読み込めるリストに照らしてサーバーを確かめ、存在しないリストは無視する。`sslmode` を一度も設定しなかった実行も、これで止まる。既定の `prefer` で、`~/.postgresql/root.crt` と `~/.postgresql/root.crl` の両方があるときである。その確認なしで接続するには、設定を外すか、ファイルを移す。
+
+`PGSSLMINPROTOCOLVERSION` と `PGSSLMAXPROTOCOLVERSION` は、`TLSv1`・`TLSv1.1`・`TLSv1.2`・`TLSv1.3` を大文字か小文字かを問わず取る。
+そして、libpq と同じく接続の TLS のバージョンを限る。どの設定も最小を与えないとき、最小は libpq と同じく `TLSv1.2` である。kortopi は空の `PGSSLMINPROTOCOLVERSION` を設定されていないものとし、libpq は最小を設けない。サービスは空の最小を与えない。以前の kortopi はこれらを無視していた。今は、libpq の知らない値は実行を止め、最大より上の最小も止める。`PGSSLMAXPROTOCOLVERSION=TLSv1.1` だけのときがその例である。サーバーが満たせない範囲は、ハンドシェイクを失敗させる。
+
+サービスファイルについては、次のとおりである。
+
+- kortopi は、これらの設定とパスワードのために、接続ごとに1回、ドライバーより前にサービスファイルを読む。`PGSERVICEFILE=<(...)` のパイプなど、通常のファイルでないサービスファイルは、何かがそれを読む前に kortopi を止める。`psql` はそれで接続する。サービスは通常のファイルで与える。Windows では、ホームディレクトリの `.pg_service.conf` も kortopi を止める。利用者のアプリケーションデータのディレクトリにファイルがないときにドライバーが読み、libpq は決して読まないファイルである。`%APPDATA%\postgresql\.pg_service.conf` に移すか、`PGSERVICEFILE` で指定する。kortopi は、サービスファイル・パスワードファイル・既定のルート証明書のファイルを、与えられたとおりのパスでシステムと同じに開く。Windows 以外では、`..` の前にシンボリックリンクがあれば、リンクの指す先の親に行く。パスの文字列の上で `..` を解決する Windows では、リンクのあるディレクトリに行く。
+- kortopi が受け入れるのは、libpq とドライバーとで kortopi が読み方の違いを知らない、単純な形のサービスファイルだけである。kortopi は libpq と同じく行ごとに読み、行の両端にある C ロケールの空白は行に含めない。次のものでは接続する前に止まり、エラーはファイルと行を挙げ、値は挙げない。
+  - ファイルのどこにあっても、次のもので止まる。タブ・改行・復帰以外の制御バイト・0x80 以上のバイトで始まる行・`[` で始まり `[name]` だけでない行（`[local] # for the laptop` など）である。制御バイトには、NUL バイトや、Windows の libpq がファイルの終わりとする 0x1A がある。
+  - サービスのセクションの終わりまでは、行末を数えて 1023 バイト以上の行で止まる。libpq もその行を拒む。
+  - サービスの2つ目のセクションで止まる。
+  - サービスのセクションの中では、`ldap` で始まる行・`=` のない行・`=` の前の空白・`service` を設定する行・libpq 18 の知らないキーワード・値のないキーワードで止まる。`host = db.example.test` のような `=` の前の空白を、libpq はキーワードの一部とする。libpq はキーワードを完全一致で比べるので、`SSLMODE` や `database` や、`search_path` などサーバーの設定は知らないキーワードである。kortopi もドライバーも使わない libpq のキーワード（`hostaddr`・`requirepeer`・`gssencmode` など）でも止まる。ドライバーはそれを、セッションの設定としてサーバーへ送ってしまう。値のないキーワードは、libpq では環境変数に優先する。
+
+  ```text
+  kortopi: read the connection settings: line 3 of service "deploy" in the service file "/home/deployer/.pg_service.conf" sets a keyword that libpq 18 does not know, which libpq refuses: write a keyword of libpq, which libpq compares exactly, in lower case, or remove the line
+  ```
+
+- kortopi は、ドライバーと同じにもファイルを読む。ドライバーはキーワードの最後の値を残し、値のまわりの空白を取り除く。libpq は最初の値を残し、空白も残す。2つの読み方がサービスのキーワードに違う値を与えるとき、kortopi は止まり、キーワードを挙げ、値は挙げない。パスワードのあとに貼り付けたノーブレークスペースで終わる値も、その例である。
+
+  ```text
+  kortopi: read the connection settings: libpq and the driver of kortopi read the value of sslmode in service "deploy" of the service file "/home/deployer/.pg_service.conf" differently: set each keyword once, and write its value right after the =, without white space around it
+  ```
+
+- これらの決まりは新しい。以前は kortopi のドライバーが読んでいた、単純な形でないサービスファイルは、今は実行を止める。kortopi は libpq 18 のキーワードを知っているので、のちの libpq が加えるキーワードは、kortopi のリリースがそれを知るまで実行を止める。
+
+ほかのモードでは次のとおりである。
+
+- `require` は、ルート証明書のファイル（`PGSSLROOTCERT` が指すものか既定のもの）があるとき、そのファイルの認証局が証明書に署名したサーバーだけを受け入れる。`verify-ca` と同じであり、libpq とも同じである。
+- `prefer` は、何も検証しない。libpq は、ルート証明書のファイルがあればそれに対してサーバーを検証し、検証に失敗すると TLS なしで接続する。
+- `allow` は、libpq と同じくまず TLS なしで試し、TLS でもう一度試すときは何も検証しない。libpq はそのとき、ルート証明書のファイルがあればそれに対してサーバーを検証し、検証の失敗は接続の失敗になる。
+- `PGSSLROOTCERT` が指すルート証明書のファイルが存在しないか読めないとき、TCP のホストに対しては、kortopi はどの `sslmode` でも止まる。既定のファイルも、存在して PEM でないか読めなければ、`disable` と `prefer` を含めて同じである。libpq はファイルをサーバーの検証のためにだけ読む。指したファイルが存在しなくても `require`・`prefer`・`allow` では続け、既定のファイルが読めないときは `disable` では接続し、`prefer` では TLS なしで接続する。
+
+apply の2つ目の接続（削除のあとの検査のために読む）は同じ設定で作られ、1つ目と同じくサーバーを検証する（[kortopi apply](apply.ja.md#apply-に要るもの)）。
+kortopi は、自分の決めた `sslmode` とルート証明書のファイルをドライバーに渡す。そして TCP の各ホストについて、ドライバーが組み立てたものを確かめる。kortopi がサーバーを検証するときは、TLS を使い、Go の検証を有効にしているか、証明書を確かめるドライバー自身の処理を設定していることである。`verify-full` では、ホストの名前による Go の検証である。さらに、自分の認証局を持つことも確かめるが、それをファイルのものとは比べない。
+
+libpq とのほかの違いは、次のとおりである。
+
+- 一覧の1つのホストで検証に失敗すると、kortopi は次のホストを試す。libpq は止まる。
+- 名前を Common Name にだけ持つサーバーの証明書を、kortopi は `verify-full` で拒み、末尾にドットのあるホスト名を受け入れる。`psql` はその逆である。
+- 中間証明書や、認証局が署名したサーバーの証明書だけを持つルート証明書のファイルを、kortopi は受け入れるが、`psql` は拒む。自身で署名したサーバーの証明書は、どちらも受け入れる。
+- `sslsni=0` と `verify-full` では、kortopi は TLS のハンドシェイクでサーバーの名前を送る。
+- 空の `PGSSLMODE` は、kortopi では設定されていないのと同じで、`psql` はそれで止まる。
+- 空の `PGSERVICE` は、kortopi では設定されていないのと同じで、kortopi はサービスを読まない。libpq は空の名前のセクションを探し、なければ止まる。
+- 空の `PGSERVICEFILE` は、kortopi では設定されていないのと同じで、kortopi は既定のサービスファイルを読む。libpq は、存在しないファイルと同じく止まる。
+- 空の `PGSSLNEGOTIATION` は、kortopi では設定されていないのと同じで、libpq 17 以降はそれで止まる。
+- 空の `PGGSSENCMODE` は、kortopi では設定されていないのと同じで、libpq ではエラーになる。
+- 空の `PGSSLMINPROTOCOLVERSION` は、kortopi では設定されていないのと同じで、kortopi は最小のバージョンを `TLSv1.2` とする。libpq は最小を設けない。
+- サービスの `tcp_user_timeout` は、セッションの設定としてサーバーに届き、サーバーのソケットのタイムアウトを設定する。libpq は自分のソケットのものを設定する。
+- どのセクションよりも前の行と、別のサービスの `=` のない行を、libpq は読まない。kortopi はそこでドライバーのモジュールのエラーで止まり、`psql` は接続する。サービスのセクションのあとの、行末を数えずに 64 KiB 以上の行も同じである。
+- libpq は、プロセスのロケールの空白を行の両端から取り除く。その空白は、一部のシステムでは U+00A0 などの文字のバイトを含む。kortopi は C ロケールの空白だけを取り除くので、そうしたバイトで終わる値は違いうる。
+- kortopi は、システム全体のサービスファイル（`PGSYSCONFDIR` の `pg_service.conf`）を読まない。libpq は、利用者のサービスファイルにサービスがないか、利用者に既定のサービスファイルがないとき、それを読む。そのとき kortopi は止まる。存在しない `PGSERVICEFILE` では、libpq も止まる。
+- `HOME` が設定されていないとき、libpq はユーザーデータベースが示すホームディレクトリのサービスファイルを読む。kortopi もドライバーもどれも読まず、サービスを指定していれば止まる。
+- Windows では、libpq はサービスファイルをテキストモードで読み、行末を1バイトと数える。1021 バイトに CR LF の付いた行を、libpq は読み、kortopi は拒む。
+- 既定のサービスファイルとパスワードファイルは、ドライバーのものである。そのパスは、`HOME/.pg_service.conf` と `HOME/.pgpass` を整えたものである。libpq は書かれたとおりのパスを開くので、Windows 以外で `HOME` が `..` の前にシンボリックリンクを持つときは別のファイルになる。
+- `PGGSSENCMODE=prefer` は、GSSAPI とともに組み立てた libpq の既定でもある。そのとき libpq は、資格情報のキャッシュがあり、サーバーが受け入れれば、GSS で暗号化する。kortopi は GSS で暗号化しない。
+- `PGSSLROOTCERT=system` の認証局は違うことがある。libpq は、組み立てたときの既定の証明書のパスを読み込む。macOS と Windows の Go は、`SSL_CERT_FILE` も `SSL_CERT_DIR` も設定されていなければ、プラットフォームの検証に問い合わせる。
 
 ### ロックを待つとき
 
@@ -970,4 +1060,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:7dbaa6d3da8ee55ff070332b15c1eada19aadf68b04d9297b508a23d14de6801 -->
+<!-- i18n-source: plan.md sha256:a0865d16f787d551cc762c1b66f1bf2e9dea6b5b594799c9df3b861c539ca806 -->

@@ -102,7 +102,7 @@ func startServers(ctx context.Context) ([]*Server, error) {
 					errs[i] = fmt.Errorf("start %s: %v", image, r)
 				}
 			}()
-			started[i], errs[i] = startServer(ctx, image)
+			started[i], errs[i] = startServer(ctx, image, nil)
 		})
 	}
 	wg.Wait()
@@ -115,15 +115,16 @@ func startServers(ctx context.Context) ([]*Server, error) {
 	return out, errors.Join(errs...)
 }
 
-// startServer starts the server of image, with the settings of the server
+// startServer starts the server of image, with the options of the container
+// that customize returns, such as files, and the settings of the server
 // that args give after those of runContainer, and checks its major version.
-func startServer(ctx context.Context, image string, args ...string) (*Server, error) {
+func startServer(ctx context.Context, image string, customize func() []testcontainers.ContainerCustomizer, args ...string) (*Server, error) {
 	tag := image[strings.Index(image, ":")+1 : strings.Index(image, "@")]
 	major, err := strconv.Atoi(strings.Split(tag, ".")[0])
 	if err != nil {
 		return nil, fmt.Errorf("image %s: the tag does not start with the major version", image)
 	}
-	ctr, err := runContainer(ctx, image, args...)
+	ctr, err := runContainer(ctx, image, customize, args...)
 	if err != nil {
 		return nil, fmt.Errorf("start %s: %w", image, err)
 	}
@@ -156,15 +157,19 @@ func startServer(ctx context.Context, image string, args ...string) (*Server, er
 // still be starting when another looks for it.
 const startAttempts = 3
 
-// runContainer starts the container of image, with the settings of the
-// server that args give after its own, and tries again when the start fails.
-func runContainer(ctx context.Context, image string, args ...string) (*tcpostgres.PostgresContainer, error) {
+// runContainer starts the container of image, with the options of the
+// container that customize returns, when it is not nil, and the settings of
+// the server that args give after its own, and tries again when the start
+// fails. It calls customize for each attempt: an option can hold what an
+// attempt uses up, such as the reader of a file, which a later attempt
+// would copy empty.
+func runContainer(ctx context.Context, image string, customize func() []testcontainers.ContainerCustomizer, args ...string) (*tcpostgres.PostgresContainer, error) {
 	var errs []error
 	for attempt := range startAttempts {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt) * 2 * time.Second)
 		}
-		ctr, err := tcpostgres.Run(ctx, image,
+		opts := []testcontainers.ContainerCustomizer{
 			tcpostgres.BasicWaitStrategies(),
 			// The servers hold nothing worth keeping, so they do not wait for
 			// the disk: a fresh database per test is then cheap.
@@ -174,7 +179,11 @@ func runContainer(ctx context.Context, image string, args ...string) (*tcpostgre
 				"-c", "synchronous_commit=off",
 				"-c", "full_page_writes=off",
 			}, args...)...),
-		)
+		}
+		if customize != nil {
+			opts = append(opts, customize()...)
+		}
+		ctr, err := tcpostgres.Run(ctx, image, opts...)
 		if err == nil {
 			return ctr, nil
 		}
@@ -194,7 +203,14 @@ func runContainer(ctx context.Context, image string, args ...string) (*tcpostgre
 // off, as on every server of the tests, unless they set it.
 func (s *Server) Start(t *testing.T, args ...string) *Server {
 	t.Helper()
-	srv, err := startServer(t.Context(), s.image, args...)
+	return s.start(t, nil, args...)
+}
+
+// start starts a server of its own for one test, as Start does, with the
+// options of the container that customize returns for each attempt.
+func (s *Server) start(t *testing.T, customize func() []testcontainers.ContainerCustomizer, args ...string) *Server {
+	t.Helper()
+	srv, err := startServer(t.Context(), s.image, customize, args...)
 	if srv != nil {
 		t.Cleanup(func() { stopServers([]*Server{srv}) })
 	}
@@ -202,6 +218,12 @@ func (s *Server) Start(t *testing.T, args ...string) *Server {
 		t.Fatal(err)
 	}
 	return srv
+}
+
+// Host returns the host at which the tests reach the server, such as
+// localhost, as the settings of its databases name it.
+func (s *Server) Host() string {
+	return s.config.Host
 }
 
 // stopServers stops the containers of the servers.

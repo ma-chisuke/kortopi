@@ -97,11 +97,10 @@ func TestPassfileHost(t *testing.T) {
 // nil when every host keeps the password that the driver found.
 func passwordsOf(t *testing.T, o Options) []string {
 	t.Helper()
-	cfg, err := o.connConfig()
+	cfg, p, err := o.readConnection(hostPlatform())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := o.hostPasswords(cfg)
 	if p == nil {
 		return nil
 	}
@@ -184,10 +183,12 @@ func TestHostPasswords(t *testing.T) {
 		t.Errorf("a password of a service: %q, want %q", got, want)
 	}
 	// A service file that kortopi cannot read leaves every host the
-	// password of the driver.
-	t.Setenv("PGSERVICEFILE", "")
-	if _, ok := (Options{}).service(libpqFiles{servicefile: filepath.Join(dir, "missing")}); ok {
-		t.Errorf("service() of a missing file = ok")
+	// password of the driver, which stops on it.
+	t.Setenv("PGSERVICEFILE", filepath.Join(dir, "missing"))
+	if s, err := readService(nil, hostPlatform()); err != nil || s.unread == nil {
+		t.Errorf("readService() of a missing file = %+v, %v, want it unread", s, err)
+	} else if p := (Options{}).hostPasswords(&pgx.ConnConfig{}, s, hostPlatform()); p != nil {
+		t.Errorf("hostPasswords() of a missing service file = %+v, want the password of the driver", p)
 	}
 	t.Setenv("PGSERVICEFILE", "")
 	t.Setenv("PGSERVICE", "")
@@ -235,12 +236,15 @@ func TestHostPasswords(t *testing.T) {
 			t.Errorf("with a password file that cannot be read: %q, want the password of the driver", got)
 		}
 	}
-	// Likewise a service file that is gone since the driver read it.
+	// A service file that is not a regular file, here a directory, stops
+	// the run before the driver reads it (ADR-0062).
 	t.Setenv("PGPASSFILE", passfile)
 	t.Setenv("PGSERVICE", "two")
-	if _, ok := (Options{}).service(libpqFiles{servicefile: dir}); ok {
-		t.Errorf("service() of a directory = ok")
+	t.Setenv("PGSERVICEFILE", dir)
+	if _, err := readService(nil, hostPlatform()); err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+		t.Errorf("readService() of a directory = %v, want the error of a file that is not a regular file", err)
 	}
+	t.Setenv("PGSERVICEFILE", "")
 	t.Setenv("PGSERVICE", "")
 }
 

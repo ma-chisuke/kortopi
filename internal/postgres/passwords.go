@@ -4,17 +4,12 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"io/fs"
 	"net"
-	"os"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
-	"github.com/jackc/pgservicefile"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -144,131 +139,49 @@ func (p *hostPasswords) of(host string, port uint16) string {
 	return password
 }
 
-// libpqFiles are the paths that the driver takes by default for the password
-// file and the service file.
-type libpqFiles struct {
-	passfile, servicefile string
-}
-
-// defaultFiles returns the password file and the service file that the
-// driver takes by default on the system goos, as its defaultSettings does,
-// with the value of the environment variable APPDATA, the home directory
-// home, "" when there is none, and exists, which tells whether a file is
-// there. On Windows, the files are in the directory postgresql of APPDATA,
-// and the service file is ~/.pg_service.conf when APPDATA is not set, or
-// when the file of APPDATA does not exist and that one does. Elsewhere,
-// they are ~/.pgpass and ~/.pg_service.conf.
-func defaultFiles(goos, appData, home string, exists func(string) bool) libpqFiles {
-	var f libpqFiles
-	if goos != "windows" {
-		if home != "" {
-			f.passfile, f.servicefile = filepath.Join(home, ".pgpass"), filepath.Join(home, ".pg_service.conf")
-		}
-		return f
-	}
-	if appData != "" {
-		f.passfile, f.servicefile = filepath.Join(appData, "postgresql", "pgpass.conf"), filepath.Join(appData, "postgresql", ".pg_service.conf")
-	}
-	if home != "" {
-		homeService := filepath.Join(home, ".pg_service.conf")
-		if f.servicefile == "" || (!exists(f.servicefile) && exists(homeService)) {
-			f.servicefile = homeService
-		}
-	}
-	return f
-}
-
-// systemDefaultFiles returns the files of defaultFiles for this process.
-func systemDefaultFiles() libpqFiles {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = ""
-	}
-	return defaultFiles(runtime.GOOS, os.Getenv("APPDATA"), home, func(path string) bool {
-		_, err := fs.Stat(os.DirFS(filepath.Dir(path)), filepath.Base(path))
-		return err == nil
-	})
-}
-
 // hostPasswords returns where the hosts of the connection that o names, whose
 // configuration is cfg, take their passwords from, by the settings that the
 // driver reads and with the precedence that it gives them: a setting of o,
-// then of the service that the settings name, then of the environment, then
-// the default of the driver. A password comes from password of the settings
-// or the service, or from PGPASSWORD; the password file from passfile of the
-// settings or the service, from PGPASSFILE, or from the default.
+// then of service, the service of the connection (readService), then of the
+// environment of p, then the default of the driver. A password comes from
+// password of the settings or the service, or from PGPASSWORD; the password
+// file from passfile of the settings or the service, from PGPASSFILE, or from
+// the default.
 //
 // It returns nil, so that every host gets the one password that the driver
 // found, as before (ADR-0060), when kortopi cannot read the files as the
-// driver did: when the service file or the password file is not a regular
-// file, such as a pipe, which the driver has read already and which another
-// read would find empty or wait on, and libpq reads only a regular file; and
-// when kortopi cannot stat or read one of them, as when it is gone since the
-// driver read it.
-func (o Options) hostPasswords(cfg *pgx.ConnConfig) *hostPasswords {
-	defaults := systemDefaultFiles()
-	service, ok := o.service(defaults)
-	if !ok {
+// driver did: when the password file is not a regular file, such as a pipe,
+// which the driver has read already and which another read would find empty
+// or wait on, and libpq reads only a regular file; and when kortopi cannot
+// stat or read the password file or the service, as when one is gone since
+// the driver read it.
+func (o Options) hostPasswords(cfg *pgx.ConnConfig, service libpqService, p platform) *hostPasswords {
+	if service.unread != nil {
 		return nil
 	}
 	setting := func(keyword, env, fallback string) string {
 		if v, ok := o.settings[keyword]; ok {
 			return v
 		}
-		if v, ok := service[keyword]; ok {
+		if v, ok := service.settings[keyword]; ok {
 			return v
 		}
-		return cmp.Or(os.Getenv(env), fallback)
+		return cmp.Or(p.getenv(env), fallback)
 	}
-	p := &hostPasswords{database: cfg.Database, user: cfg.User}
-	if p.given = setting("password", "PGPASSWORD", ""); p.given != "" {
-		return p
+	h := &hostPasswords{database: cfg.Database, user: cfg.User}
+	if h.given = setting("password", "PGPASSWORD", ""); h.given != "" {
+		return h
 	}
-	path := setting("passfile", "PGPASSFILE", defaults.passfile)
-	if !isRegularFile(path) {
+	path := setting("passfile", "PGPASSFILE", p.defaultFiles().passfile)
+	if mode, err := p.stat(path); err != nil || !mode.IsRegular() {
 		return nil
 	}
-	src, err := os.ReadFile(filepath.Clean(path))
+	src, err := p.readFile(path)
 	if err != nil {
 		return nil
 	}
-	p.file = src
-	return p
-}
-
-// isRegularFile reports whether path names a regular file, also through a
-// symbolic link, which kortopi can stat.
-func isRegularFile(path string) bool {
-	if path == "" {
-		return false
-	}
-	info, err := fs.Stat(os.DirFS(filepath.Dir(path)), filepath.Base(path))
-	return err == nil && info.Mode().IsRegular()
-}
-
-// service returns the settings of the service that the settings of o, or
-// PGSERVICE, name, from the service file of the settings, of
-// PGSERVICEFILE, or of defaults, as the driver reads them, no setting
-// without a service, and false when it cannot read them, also when the
-// service file is not a regular file, which it does not open.
-func (o Options) service(defaults libpqFiles) (map[string]string, bool) {
-	name := cmp.Or(o.settings["service"], os.Getenv("PGSERVICE"))
-	if name == "" {
-		return map[string]string{}, true
-	}
-	path := cmp.Or(o.settings["servicefile"], os.Getenv("PGSERVICEFILE"), defaults.servicefile)
-	if !isRegularFile(path) {
-		return nil, false
-	}
-	file, err := pgservicefile.ReadServicefile(filepath.Clean(path))
-	if err != nil {
-		return nil, false
-	}
-	s, err := file.GetService(name)
-	if err != nil {
-		return nil, false
-	}
-	return s.Settings, true
+	h.file = src
+	return h
 }
 
 // hostEntry is a host of a configuration or of its fallbacks, with its port

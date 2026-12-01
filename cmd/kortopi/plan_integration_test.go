@@ -176,13 +176,15 @@ func connectFromEnvironment(t *testing.T, db *pgtest.DB) *e2e {
 }
 
 // dialects returns the dialects of the command: PostgreSQL with the settings
-// of e, or, without them, the dialects that main builds.
+// of e and a home directory of the test for the files that kortopi reads
+// itself, such as the default root certificate file (postgres.WithHome), or,
+// without settings, the dialects that main builds.
 func (e *e2e) dialects(t *testing.T) *dialect.Registry {
 	t.Helper()
 	if e.settings == nil {
 		return buildDialects(t)
 	}
-	r, err := dialect.NewRegistry(postgres.WithSettings(e.settings))
+	r, err := dialect.NewRegistry(postgres.WithSettings(e.settings).WithHome(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}

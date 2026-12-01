@@ -5,6 +5,7 @@ package postgres
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -39,12 +40,12 @@ func driverPasswordAlone(t *testing.T, password string) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		cfg, err := (Options{}).connConfig()
+		cfg, p, err := (Options{}).readConnection(hostPlatform())
 		if err != nil {
 			done <- result{err: err}
 			return
 		}
-		done <- result{password: cfg.Password, p: (Options{}).hostPasswords(cfg)}
+		done <- result{password: cfg.Password, p: p}
 	}()
 	select {
 	case r := <-done:
@@ -56,11 +57,14 @@ func driverPasswordAlone(t *testing.T, password string) {
 	}
 }
 
-// A password file or a service file that is a pipe, as PGPASSFILE=<(...) of
-// a shell gives, is read by the driver alone, which takes the password of the
-// first host, as before: another read would find it empty, or wait for a
-// writer that never comes. Every host then gets that password. It sets the
-// environment, so it does not run in parallel with other tests.
+// A password file that is a pipe, as PGPASSFILE=<(...) of a shell gives, is
+// read by the driver alone, which takes the password of the first host, as
+// before: another read would find it empty, or wait for a writer that never
+// comes. Every host then gets that password. A service file that is a pipe
+// stops the run before anything reads it: kortopi reads the settings of TLS
+// of the service before the driver, and cannot read a pipe twice
+// (ADR-0062). It sets the environment, so it does not run in parallel with
+// other tests.
 func TestHostPasswordsOfAPipe(t *testing.T) {
 	dir := isolatedEnvironment(t)
 	t.Setenv("PGUSER", "alice")
@@ -85,6 +89,25 @@ func TestHostPasswordsOfAPipe(t *testing.T) {
 		t.Setenv("PGHOST", "")
 		t.Setenv("PGSERVICEFILE", pipe)
 		t.Setenv("PGSERVICE", "svc")
-		driverPasswordAlone(t, "one")
+		// Nothing opens the pipe: the test lets its writer go.
+		t.Cleanup(func() {
+			if f, err := os.OpenFile(filepath.Clean(pipe), os.O_RDONLY|syscall.O_NONBLOCK, 0); err == nil {
+				_ = f.Close()
+			}
+		})
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := (Options{}).readConnection(hostPlatform())
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			want := `read the connection settings: the service file "` + pipe + `", which PGSERVICEFILE names, is not a regular file: `
+			if err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Errorf("readConnection() = %v, want an error that starts with %s", err, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the pipe was opened, and the open waits for a writer")
+		}
 	})
 }

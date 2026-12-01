@@ -301,5 +301,10 @@
 | build cache（Go の）, entry（ビルドのキャッシュの）, trim（ビルドのキャッシュを） | ビルドのキャッシュ、エントリ、刈り込む |
 | advisory（既知の脆弱性の） | 勧告 |
 | cold（実行に要るエントリのないキャッシュ）, start cold | 冷えた、冷えた状態から始まる |
+| certificate, root certificate, root certificate file（TLS の） | 証明書、ルート証明書、ルート証明書のファイル |
+| authority（証明書に署名する）, the authorities of the system | 認証局、システムの認証局 |
+| verify（サーバーや証明書を）, trust（認証局を） | 検証する、信頼する |
+| home directory, user database（オペレーティングシステムの） | ホームディレクトリ、ユーザーデータベース |
+| certificate revocation list, intermediate certificate（TLS の） | 証明書失効リスト、中間証明書 |
 
-<!-- i18n-source: translation.md sha256:b382995ad018c278b35f68f3bf448d7ef9315a95f8006b95b883799090bbd346 -->
+<!-- i18n-source: translation.md sha256:3dd568fd37da096a7da0963b8fdfe55fba7376b7bfc13abc72a22a0c7783f450 -->

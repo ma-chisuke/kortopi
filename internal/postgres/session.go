@@ -65,6 +65,16 @@ type Options struct {
 	// from (ADR-0060). Connect sets it; without it, every host gets the
 	// password of the configuration.
 	passwords *hostPasswords
+	// home, when it is not empty, is the home directory of a test, which the
+	// files that kortopi reads itself take in place of HOME, USERPROFILE,
+	// and APPDATA (platform), so that a test that runs in parallel with
+	// others reads none of those of this machine. The driver still reads its
+	// own defaults from the home directory of the process.
+	home string
+	// adjustDriver, when it is not nil, changes the configuration that the
+	// driver built, before kortopi checks it (tlsSettings.checkDriver), so
+	// that a test can make the two differ.
+	adjustDriver func(cfg *pgx.ConnConfig)
 	// cancelWait, when it is not zero, replaces the constant of the same
 	// name, so that a test can wait less.
 	cancelWait time.Duration
@@ -280,21 +290,62 @@ var _ plan.Database = (*Session)(nil)
 // Connect connects to the database that opts name, and starts the
 // transaction of the plan or the apply.
 func Connect(ctx context.Context, opts Options) (*Session, error) {
-	cfg, err := opts.connConfig()
+	cfg, passwords, err := opts.readConnection(opts.platform())
 	if err != nil {
 		return nil, err
 	}
 	opts.timeout = connectTimeoutSource(cfg.ConnectTimeout)
-	opts.passwords = opts.hostPasswords(cfg)
+	opts.passwords = passwords
 	return ConnectConfig(ctx, cfg, opts)
 }
 
 // connConfig returns the connection settings that o names, completed from
 // the environment variables and the password file of libpq.
 func (o Options) connConfig() (*pgx.ConnConfig, error) {
-	cfg, err := pgx.ParseConfig(o.connString())
+	cfg, _, err := o.readConnection(o.platform())
+	return cfg, err
+}
+
+// readConnection returns the connection settings that o names, as connConfig
+// does, with the defaults of libpq on p, and where its hosts take their
+// passwords from (hostPasswords). It reads the service once, for the
+// settings that kortopi reads itself (readService).
+//
+// It refuses the settings of TLS that libpq refuses, before anything is
+// sent: as libpq does, sslrootcert system with an sslmode other than
+// verify-full before the driver reads the settings, and verify-ca or
+// verify-full without a root certificate file once the driver says which
+// hosts it reaches over TCP. It gives the driver the root certificate file
+// that libpq would read, the default one included, so that the driver looks
+// for none of its own, and checks that the driver verifies the server as
+// kortopi decided (ADR-0062).
+func (o Options) readConnection(p platform) (*pgx.ConnConfig, *hostPasswords, error) {
+	if err := checkUnsupported(p); err != nil {
+		return nil, nil, err
+	}
+	service, err := readService(o.settings, p)
 	if err != nil {
-		return nil, settingsError(err)
+		return nil, nil, err
+	}
+	ssl, sslErr := readTLSSettings(o.settings, service, p)
+	connString := o.connString()
+	if sslErr == nil {
+		if err := ssl.checkSettings(); err != nil {
+			return nil, nil, err
+		}
+		connString = strings.TrimSpace(connString + " " + ssl.driverSettings())
+	}
+	cfg, err := pgx.ParseConfig(connString)
+	if err != nil {
+		if sslErr == nil {
+			if rootErr := ssl.rootFileError(err); rootErr != nil {
+				return nil, nil, rootErr
+			}
+		}
+		return nil, nil, settingsError(err)
+	}
+	if sslErr != nil {
+		return nil, nil, sslErr
 	}
 	// libpq reads these settings as names, and the errors of a connection
 	// repeat them. A connection string there may hold a password, so it is
@@ -305,7 +356,7 @@ func (o Options) connConfig() (*pgx.ConnConfig, error) {
 		{"database", cfg.Database, "PGDATABASE", "--dbname"},
 	} {
 		if strings.Contains(f.value, "://") || strings.Contains(f.value, "=") {
-			return nil, fmt.Errorf("the %s of the connection looks like a connection string, which may hold a password: "+
+			return nil, nil, fmt.Errorf("the %s of the connection looks like a connection string, which may hold a password: "+
 				"give only the name of the %s, in %s or %s, and the other settings in their own environment variables of libpq",
 				f.what, f.what, f.env, f.flag)
 		}
@@ -313,10 +364,27 @@ func (o Options) connConfig() (*pgx.ConnConfig, error) {
 	// Without a name, the server would take the name of the user for the
 	// name of the database, and fail on a database that does not exist.
 	if cfg.Database == "" {
-		return nil, errors.New("the name of the database is missing: give it with --dbname or in PGDATABASE, or as dbname in the service that PGSERVICE names")
+		return nil, nil, errors.New("the name of the database is missing: give it with --dbname or in PGDATABASE, or as dbname in the service that PGSERVICE names")
 	}
-	return cfg, nil
+	if err := ssl.checkRoot(usesTLS(cfg)); err != nil {
+		return nil, nil, err
+	}
+	if err := ssl.checkCRL(usesTLS(cfg)); err != nil {
+		return nil, nil, err
+	}
+	ssl.applyToDriver(cfg)
+	if o.adjustDriver != nil {
+		o.adjustDriver(cfg)
+	}
+	if err := ssl.checkDriver(cfg); err != nil {
+		return nil, nil, err
+	}
+	return cfg, o.hostPasswords(cfg, service, p), nil
 }
+
+// errInvalidSSLMode is the error of an sslmode that libpq does not know.
+var errInvalidSSLMode = errors.New("read the connection settings: the SSL mode is not one that libpq knows: " +
+	"set PGSSLMODE, or sslmode in the service that PGSERVICE names, to disable, allow, prefer, require, verify-ca, or verify-full")
 
 // settingsError turns an error of the driver about the settings of the
 // connection into one that says which setting is wrong. It leaves out the
@@ -336,8 +404,7 @@ func settingsError(err error) error {
 	case strings.HasPrefix(msg, "invalid port"):
 		return errors.New("read the connection settings: the port is not a number from 1 to 65535: correct PGPORT, or the port of the service that PGSERVICE names")
 	case strings.Contains(msg, "sslmode is invalid"):
-		return errors.New("read the connection settings: the SSL mode is not one that libpq knows: " +
-			"set PGSSLMODE, or sslmode in the service that PGSERVICE names, to disable, allow, prefer, require, verify-ca, or verify-full")
+		return errInvalidSSLMode
 	case strings.HasPrefix(msg, "invalid connect_timeout"):
 		return errors.New("read the connection settings: the connection timeout is not a whole number of seconds: correct PGCONNECT_TIMEOUT, or connect_timeout in the service that PGSERVICE names")
 	case strings.Contains(msg, "unable to find service"):

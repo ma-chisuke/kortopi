@@ -131,18 +131,25 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 
 ### Connection settings
 
-Besides the host, the port, the user, the database, and the password, kortopi takes these variables of libpq, which its driver reads:
+Besides the host, the port, the user, the database, and the password, kortopi takes these variables of libpq, which its driver reads, but for the settings of TLS that kortopi reads itself ([Verify the server](#verify-the-server)):
 
 | Variable | Use |
 |---|---|
 | `PGPASSFILE` | The password file, `~/.pgpass` by default, with a line for each host, port, database, and user. |
-| `PGSERVICE`, `PGSERVICEFILE` | A service of the service file, `~/.pg_service.conf` by default, which may hold every setting of the connection. |
-| `PGSSLMODE` | `disable`, `allow`, `prefer` (the default), `require`, `verify-ca`, or `verify-full`. |
-| `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY` | The certificate of the authority that must have signed the certificate of the server, and the certificate and the key of the client. With `verify-ca` or `verify-full`, and neither `PGSSLROOTCERT` nor `~/.postgresql/root.crt`, kortopi trusts the authorities of the system, where libpq refuses to connect: give `PGSSLROOTCERT` the certificate of your authority, to trust it alone. `PGSSLROOTCERT=system` trusts the authorities of the system, as in libpq. |
+| `PGSERVICE`, `PGSERVICEFILE` | A service of the service file, `~/.pg_service.conf` by default, or `postgresql\.pg_service.conf` in the directory of the application data of the user on Windows, which may hold every setting of the connection ([Verify the server](#verify-the-server)). |
+| `PGSSLMODE` | `disable`, `allow`, `prefer` (the default), `require`, `verify-ca`, or `verify-full` ([Verify the server](#verify-the-server)). |
+| `PGSSLROOTCERT` | The root certificate file: the certificate of the authority that must have signed the certificate of the server, `~/.postgresql/root.crt` by default, or `postgresql\root.crt` in the directory of the application data of the user on Windows. `system` trusts the authorities of the system instead, with `verify-full` only. `verify-ca` and `verify-full` need a root certificate file, as in libpq. |
+| `PGSSLCERT`, `PGSSLKEY` | The certificate and the key of the client. |
+| `PGSSLCRL`, `PGSSLCRLDIR` | A certificate revocation list, which kortopi cannot check: with a root certificate file, it stops instead, also on a list that does not exist. |
+| `PGSSLMINPROTOCOLVERSION`, `PGSSLMAXPROTOCOLVERSION` | The lowest and the highest version of TLS: `TLSv1`, `TLSv1.1`, `TLSv1.2`, or `TLSv1.3`. The lowest is `TLSv1.2` when it is unset. |
+| `PGSSLNEGOTIATION` | `postgres`, the default, or `direct`, in lower case, which goes with `require`, `verify-ca`, or `verify-full` only, as in libpq 17 and later. |
+| `PGREQUIRESSL` | A value that starts with `1` stands for `sslmode` `require` when neither `PGSSLMODE` nor the service sets an `sslmode`. |
 | `PGCONNECT_TIMEOUT` | The longest time, in seconds, that an attempt to connect may take. Without it, an attempt waits as long as the operating system lets it: an attempt to an address that answered nothing ended after about 150 seconds in a test, on macOS and in a Linux container alike. Set it for a run that no one watches, such as to 10. |
 | `PGTARGETSESSIONATTRS` | The kind of server to keep, among the hosts of a list: `read-write` or `primary` for the primary, which a plan and an apply need, `standby` or `prefer-standby` for a standby, which an export can read ([kortopi export](export.md#export-from-a-standby)), and `read-only`, as in libpq. `any`, the default, keeps the first server that accepts the connection. |
 | `PGAPPNAME` | The `application_name` of the session, which `pg_stat_activity` shows: `kortopi` by default. |
 | `PGOPTIONS` | Settings of the session, written as `-c name=value`, such as `-c statement_timeout=5min`. Not behind a connection pooler in transaction mode, as below. |
+
+kortopi stops before it connects when `PGHOSTADDR` or `PGREQUIREPEER` is set to a value, or `PGGSSENCMODE` to another value than `disable` and `prefer`: its driver reads none of them, and kortopi would connect to another server than libpq, without the check of the user that the server of a socket runs as, or without the encryption of GSS that libpq requires. Name the host in `PGHOST`, and unset the others. In a service, a keyword of libpq that neither kortopi nor its driver uses, such as `hostaddr`, `requirepeer`, or `gssencmode`, stops kortopi too ([Verify the server](#verify-the-server)). `PGLOADBALANCEHOSTS`, `PGKRBSRVNAME`, `PGGSSLIB`, `PGGSSDELEGATION`, and `PGSSLCOMPRESSION` change nothing.
 
 The password file holds a line `host:port:database:user:password` for each server, as for libpq ([The password file](https://www.postgresql.org/docs/current/libpq-pgpass.html)), and kortopi reads it as libpq does, but where this list says otherwise:
 
@@ -150,7 +157,7 @@ The password file holds a line `host:port:database:user:password` for each serve
 - The password is the rest of the line up to a colon that no backslash escapes, spaces and tabs included. A line with spaces before the host matches no host.
 - No host, and a Unix socket in `/var/run/postgresql`, `/private/tmp`, or `/tmp`, the directories where kortopi looks for the socket of a server when no host is given, match the host `localhost`. A socket in another directory matches that directory. libpq maps only the one default directory that it was built with, so `psql` can take the line of `/tmp` where kortopi takes that of `localhost`.
 - A password in `PGPASSWORD`, or in the service, wins over the file, which is then not read.
-- Only a regular file gives each host its own line, as libpq reads none but a regular file. A password file or a service file that is not one, such as a pipe of `PGPASSFILE=<(...)`, gives the password of the line of the first host to every host, and so does a file that kortopi cannot read when it starts to connect.
+- Only a regular file gives each host its own line, as libpq reads none but a regular file. A password file that is not one, such as a pipe of `PGPASSFILE=<(...)`, gives the password of the line of the first host to every host, and so does a file that kortopi cannot read when it starts to connect. A service file that is not a regular file stops kortopi ([Verify the server](#verify-the-server)).
 - Unlike libpq, which ignores a password file that the group or others may read, with a warning, kortopi reads it.
 
 These rules are new in this version: before, the driver of kortopi read the file in its own way, and a file that worked then can give another password, or none, now. In an existing file, check a space or a tab after a password, which is now part of it; spaces before a host, which now make the line match no host; a backslash before a character other than a colon or a backslash, which is now dropped; and a colon in a password that no backslash escapes, which now ends the password. With a list of hosts, check which line each later host matches, as below.
@@ -181,6 +188,87 @@ kortopi probes an idle connection after 10 seconds, every 5 seconds, and drops i
 The probes go only on a connection with no data that waits for the server to acknowledge it: when the cut comes just after kortopi sent a statement or `COMMIT`, before the server acknowledged it, the wait is left to the retransmissions of TCP, which can take many minutes. The second interrupt ends that wait too.
 A service file can change this with the settings of libpq for it, which have no environment variables: `keepalives=0` turns the probes off, and `keepalives_idle`, `keepalives_interval`, and `keepalives_count` set the idle time in seconds, the interval in seconds, and the number of probes, where 0, or a negative value, keeps the value of the system, as in libpq.
 These probes tell kortopi that the server is gone. What the server keeps of a session whose client is gone is in [Run kortopi from scripts](automation.md#a-run-that-breaks-off).
+
+### Verify the server
+
+kortopi reads the settings of TLS as libpq 16 and later does, so that they mean the same as for `psql` ([ADR-0062](../adr/ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.md)): `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCRL`, `PGSSLCRLDIR`, `PGSSLMINPROTOCOLVERSION`, `PGSSLMAXPROTOCOLVERSION`, and `PGSSLNEGOTIATION`, and their keywords in the service, which win over them.
+When neither `PGSSLMODE` nor the service sets an `sslmode`, a value of `PGREQUIRESSL` that starts with `1` gives `require`. kortopi ignored `PGREQUIRESSL` before: now a server without TLS fails, and with a default root certificate file, the chain of the certificate of the server is verified.
+`verify-ca` checks that an authority of the root certificate file signed the certificate of the server, and `verify-full` checks the name of the server too.
+
+With `verify-ca` or `verify-full` and no root certificate file, neither one that `PGSSLROOTCERT` names nor the default one, kortopi stops before it connects, and names the file that it looked for:
+
+```text
+kortopi: read the connection settings: sslmode verify-full verifies the certificate of the server against a root certificate, and root certificate file "/home/deployer/.postgresql/root.crt" does not exist, nor does PGSSLROOTCERT name another: name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT, or set PGSSLROOTCERT to system to trust the authorities of the system, which needs sslmode verify-full, or set PGSSLMODE to a mode that does not verify the server
+```
+
+- The default file is in the home directory, `HOME`, or, when `HOME` is not set, the home directory that the user database gives. On Windows, it is in `postgresql` in the directory of the application data of the user, which kortopi takes from `APPDATA`, where libpq asks the system for it.
+- Over a Unix socket, which has no TLS, nothing is verified, and no root certificate file is needed. kortopi decides before it tries any host, so a list of hosts that holds a Unix socket and a host over TCP, such as `PGHOST=/var/run/postgresql,db.example.test`, stops, where `psql` connects over the socket.
+- A setup that relied on the authorities of the system without naming them, which kortopi trusted then, sets `PGSSLROOTCERT=system` with `PGSSLMODE=verify-full`.
+
+`PGSSLROOTCERT=system` trusts the authorities of the system. It goes with `verify-full` only, which it makes the default when no setting gives an `sslmode`. With any other `sslmode`, kortopi stops before it connects:
+
+```text
+kortopi: read the connection settings: PGSSLROOTCERT is system, which trusts the authorities of the system, and libpq allows that only with sslmode verify-full, but PGSSLMODE is "require": set PGSSLMODE to verify-full, or name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT instead
+```
+
+`PGSSLNEGOTIATION` takes `postgres` or `direct`, which libpq 17 and later compare exactly: another value, such as `Direct`, stops kortopi before it connects, where its driver took it for `postgres`. `direct` goes with `require`, `verify-ca`, or `verify-full` only, as in libpq 17 and later: with another `sslmode`, or none, kortopi stops before it connects, where it connected before, with `allow` and `disable` without TLS. With `direct`, kortopi stops the handshake of TLS when the server does not select the protocol `postgresql`, before it sends anything, as libpq 17 and later do. libpq 15 and 16 do not know the setting.
+
+kortopi cannot check the certificate of the server against a certificate revocation list. With a root certificate file and a host over TCP, a list that `PGSSLCRL` or `PGSSLCRLDIR` names, also one that does not exist, or the default `root.crl` next to the default root certificate file when it exists, stops kortopi before it connects. libpq checks the server against a list that it can load, and ignores one that does not exist. This stops a run that never set an `sslmode` too: the default `prefer`, with both `~/.postgresql/root.crt` and `~/.postgresql/root.crl` there. Unset the setting, or move the file away, to connect without that check.
+
+`PGSSLMINPROTOCOLVERSION` and `PGSSLMAXPROTOCOLVERSION` take `TLSv1`, `TLSv1.1`, `TLSv1.2`, or `TLSv1.3`, in any case, and bound the versions of TLS of the connection, as in libpq. The lowest is `TLSv1.2` when no setting gives one, as libpq takes it. kortopi takes an empty `PGSSLMINPROTOCOLVERSION` for an unset one, where libpq sets no lowest, and a service gives no empty one. kortopi ignored them before: now a value that libpq does not know stops the run, and so does a lowest above the highest, as `PGSSLMAXPROTOCOLVERSION=TLSv1.1` alone, and a bound that the server cannot meet fails the handshake.
+
+The service file:
+
+- kortopi reads the service file once for a connection, before its driver, for these settings and for the passwords. A service file that is not a regular file, such as a pipe of `PGSERVICEFILE=<(...)`, stops kortopi before anything reads it, where `psql` connects: give the service in a regular file. On Windows, the file `.pg_service.conf` in the home directory, which the driver reads when there is none in the directory of the application data of the user, and which libpq never reads, stops kortopi too: move it to `%APPDATA%\postgresql\.pg_service.conf`, or name it in `PGSERVICEFILE`. kortopi opens the service file, the password file, and the default root certificate file at their paths as given, as the system does: outside Windows, a symbolic link followed by `..` leads to the parent of the target of the link, and on Windows, which resolves `..` in the text of the path, to the directory of the link.
+- kortopi accepts only a plain service file, for which it knows no difference between libpq and its driver. It reads the file line by line, as libpq does, without the white space of the C locale at both ends of a line, and stops before it connects, with an error that names the file and the line, and no value, on:
+  - anywhere in the file: a control byte other than tab, line feed, and carriage return, such as a NUL byte, or 0x1A, at which libpq ends the file on Windows; a line that starts with a byte of 0x80 or above; and a line that starts with `[` and is not `[name]` alone, such as `[local] # for the laptop`;
+  - a line of 1023 bytes or more, counting its end of line, up to the end of the section of the service, which libpq refuses too;
+  - a second section of the service;
+  - in the section of the service: a line that starts with `ldap`; a line without `=`; white space before the `=`, as in `host = db.example.test`, which libpq takes for a part of the keyword; a line that sets `service`; a keyword that libpq 18 does not know, which libpq compares exactly, such as `SSLMODE`, `database`, or a setting of the server such as `search_path`; a keyword of libpq that neither kortopi nor its driver uses, such as `hostaddr`, `requirepeer`, or `gssencmode`, which the driver would send to the server as a setting of the session; and a keyword without a value, which libpq takes over the environment.
+
+  ```text
+  kortopi: read the connection settings: line 3 of service "deploy" in the service file "/home/deployer/.pg_service.conf" sets a keyword that libpq 18 does not know, which libpq refuses: write a keyword of libpq, which libpq compares exactly, in lower case, or remove the line
+  ```
+
+- kortopi also reads the file as its driver does, which keeps the last value of a keyword and trims the white space around it, where libpq keeps the first value and the white space. When the two give a keyword of the service different values, as for a value that ends with a no-break space pasted after a password, kortopi stops, and names the keyword, and no value:
+
+  ```text
+  kortopi: read the connection settings: libpq and the driver of kortopi read the value of sslmode in service "deploy" of the service file "/home/deployer/.pg_service.conf" differently: set each keyword once, and write its value right after the =, without white space around it
+  ```
+
+- These rules are new: a service file that the driver of kortopi read before, and that is not plain, stops a run now. kortopi knows the keywords of libpq 18, so a keyword that a later libpq adds stops a run until a release of kortopi knows it.
+
+With the other modes:
+
+- `require` with a root certificate file, one that `PGSSLROOTCERT` names or the default one, accepts only a server whose certificate an authority of the file signed, as `verify-ca` does, and as in libpq.
+- `prefer` verifies nothing. libpq verifies the server against a root certificate file that exists, and connects without TLS when the verification fails.
+- `allow` tries without TLS first, as libpq does, and verifies nothing when it tries again with TLS. libpq then verifies the server against a root certificate file that exists, and a failed verification fails the connection.
+- A root certificate file that `PGSSLROOTCERT` names and that does not exist or cannot be read stops kortopi with every `sslmode`, for a host over TCP. So does the default one when it exists and is not PEM or cannot be read, `disable` and `prefer` included. libpq reads the file only to verify the server: it goes on without a named file that does not exist with `require`, `prefer`, and `allow`, and connects with `disable`, or without TLS with `prefer`, when the default file cannot be read.
+
+The second connection of an apply, which reads for the check after the deletions, is made with the same settings, and verifies the server as the first does ([kortopi apply](apply.md#what-an-apply-needs)).
+kortopi gives its driver the `sslmode` and the root certificate file that it decided, and then checks, for each host over TCP, that what the driver built uses TLS, with the verification of Go on, or with a check of the certificate of the driver's own, when kortopi verifies the server; with `verify-full`, the verification of Go with the name of the host; and authorities of its own, which it does not compare with those of the file.
+
+Other differences from libpq:
+
+- After the verification of one host of a list fails, kortopi tries the next host, where libpq stops.
+- A certificate of the server that names it only in its Common Name is refused with `verify-full`, and a host name with a trailing dot accepted, the other way round from `psql`.
+- A root certificate file that holds only an intermediate certificate, or the certificate of the server when an authority signed it, is accepted, where `psql` refuses it; both accept the certificate of a server that signs itself.
+- With `sslsni=0` and `verify-full`, kortopi sends the name of the server in the handshake of TLS.
+- An empty `PGSSLMODE` is unset for kortopi, where `psql` stops on it.
+- An empty `PGSERVICE` is unset for kortopi, which reads no service, where libpq looks for a section with an empty name and stops without one.
+- An empty `PGSERVICEFILE` is unset for kortopi, which reads the default service file, where libpq stops, as on a file that does not exist.
+- An empty `PGSSLNEGOTIATION` is unset for kortopi, where libpq 17 and later stop on it.
+- An empty `PGGSSENCMODE` is unset for kortopi, and an error for libpq.
+- An empty `PGSSLMINPROTOCOLVERSION` is unset for kortopi, which takes `TLSv1.2` as the lowest version, where libpq sets no lowest.
+- `tcp_user_timeout` in a service goes to the server as a setting of the session, which sets the timeout of the socket of the server, where libpq sets that of its own socket.
+- A line before any section, or a line without `=` in another service, which libpq does not read, stops kortopi with the error of the module of its driver, where `psql` connects; so does a line of 64 KiB or more, not counting its end of line, after the section of the service.
+- libpq trims the white space of the locale of its process at the ends of a line, which on some systems holds bytes of characters such as U+00A0; kortopi trims that of the C locale alone, so a value that ends with such a byte can differ.
+- kortopi does not read the service file of the whole system, `pg_service.conf` in `PGSYSCONFDIR`, which libpq reads when the service file of the user lacks the service, or when the user has no default service file: kortopi then stops. A `PGSERVICEFILE` that does not exist stops libpq too.
+- With `HOME` not set, libpq reads the service file in the home directory that the user database gives; kortopi and its driver read none, and stop on a service.
+- On Windows, libpq reads the service file in text mode, and counts the end of a line as one byte: a line of 1021 bytes and CR LF is read by libpq, and refused by kortopi.
+- The default service file and password file are those of the driver, whose paths are a clean of `HOME/.pg_service.conf` and `HOME/.pgpass`; libpq opens the paths as written, which lead elsewhere outside Windows when `HOME` holds a symbolic link followed by `..`.
+- With `PGGSSENCMODE=prefer`, which is also the default of libpq built with GSSAPI, libpq encrypts with GSS when it has a credential cache and the server accepts, where kortopi never encrypts with GSS.
+- The authorities of `PGSSLROOTCERT=system` can differ: libpq loads the default certificate paths that it was built with, and Go, on macOS and Windows, asks the verifier of the platform, unless `SSL_CERT_FILE` or `SSL_CERT_DIR` is set.
 
 ### Wait for a lock
 

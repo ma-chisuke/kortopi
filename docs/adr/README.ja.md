@@ -67,5 +67,6 @@
 | [ADR-0059](ADR-0059-stop-on-names-that-differ-from-the-database-only-in-their-unicode-form.ja.md) | データベースの名前と Unicode の正規化形式だけが違う名前で止まる | accepted | 2026-11-29 |
 | [ADR-0060](ADR-0060-give-each-host-of-a-list-the-password-of-its-own-line-of-the-password-file.ja.md) | 一覧の各ホストに、パスワードファイルの自分の行のパスワードを渡す | accepted | 2026-11-29 |
 | [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-every-day-and-for-new-lockfiles.ja.md) | CI のキャッシュは、`main` の実行ごとと毎日の実行で新しく保存し、プルリクエストでは `main` にキャッシュのないロックファイルのときだけ保存する | accepted | 2026-11-29 |
+| [ADR-0062](ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.ja.md) | sslmode と sslrootcert を libpq と同じに読み、ルート証明書なしにはサーバーを検証しない | accepted | 2026-12-01 |
 
-<!-- i18n-source: README.md sha256:1d8ca76069a092c3fc7098795d30d158888962c32985b07c63cc1e1a5964c8a7 -->
+<!-- i18n-source: README.md sha256:9ef2da1dc1f8a91e6db9b416eb6c89baec960d4252113e54cad5be24be3177a0 -->
