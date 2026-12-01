@@ -2,7 +2,9 @@ package postgres
 
 import (
 	"crypto/tls"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -125,4 +127,67 @@ func TestReadConnection(t *testing.T) {
 			}
 		})
 	}
+}
+
+// kortopi reads the files that the system opens for their paths as given, as
+// libpq and the driver do: a symbolic link before .. leads to the parent of
+// its target, and not to the directory of the link, which a clean of the
+// path alone would name. The test makes a real link, and does not run where
+// it cannot make one.
+func TestReadConnectionThroughALink(t *testing.T) {
+	home := isolateHome(t)
+	authority := filepath.Join(home, "ca.crt")
+	writeFile(t, authority, authorityPEM(t))
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "real", "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "real", "sub"), filepath.Join(dir, "link")); err != nil {
+		t.Skipf("cannot make a symbolic link here: %v", err)
+	}
+	// through returns the path of name through link/.., which the system
+	// opens in dir/real, and a clean of the path in dir.
+	through := func(name string) string {
+		sep := string(filepath.Separator)
+		return filepath.Join(dir, "link") + sep + ".." + sep + name
+	}
+	writeFile(t, filepath.Join(dir, "services"), []byte("[deploy]\nsslmode=disable\n"))
+	writeFile(t, filepath.Join(dir, "real", "services"), []byte("[deploy]\nsslmode=verify-full\n"))
+	writeFile(t, filepath.Join(dir, "passwords"), []byte("*:*:*:*:of-the-clean-path\n"))
+	writeFile(t, filepath.Join(dir, "real", "passwords"), []byte("*:*:*:*:of-the-system\n"))
+	writeFile(t, filepath.Join(dir, "real", ".postgresql", "root.crt"), authorityPEM(t))
+	read := func(t *testing.T) (*pgx.ConnConfig, *hostPasswords) {
+		t.Helper()
+		o := Options{Host: "db.example.test", Database: "app"}
+		cfg, passwords, err := o.readConnection(o.platform())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg, passwords
+	}
+
+	t.Run("the service file", func(t *testing.T) {
+		t.Setenv("PGSERVICEFILE", through("services"))
+		t.Setenv("PGSERVICE", "deploy")
+		t.Setenv("PGSSLROOTCERT", authority)
+		if cfg, _ := read(t); cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != "db.example.test" {
+			t.Error("the connection does not verify the server, as the sslmode of the service file of the system wants")
+		}
+	})
+	t.Run("the default root certificate file", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the default root certificate file of Windows is in APPDATA")
+		}
+		t.Setenv("HOME", through(""))
+		t.Setenv("PGSSLMODE", "verify-full")
+		if cfg, _ := read(t); cfg.TLSConfig == nil || cfg.TLSConfig.RootCAs == nil {
+			t.Error("the connection does not verify the server against the default root certificate file")
+		}
+	})
+	t.Run("the password file", func(t *testing.T) {
+		t.Setenv("PGPASSFILE", through("passwords"))
+		if _, passwords := read(t); passwords == nil || passwords.of("db.example.test", 5432) != "of-the-system" {
+			t.Error("the host does not get the password of the password file of the system")
+		}
+	})
 }
