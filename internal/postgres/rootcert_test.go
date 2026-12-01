@@ -154,6 +154,7 @@ func TestTLSSettings(t *testing.T) {
 		bracket  = "starts with [ and is not [name] alone, which libpq and the driver of kortopi read differently: write the name of the section between [ and ], and nothing after the ]"
 		nonASCII = "starts with a byte that is not ASCII, which libpq in some locales, or the driver of kortopi, may take for white space: start the line with an ASCII character"
 		control  = "holds a control byte other than tab, line feed, and carriage return, such as a NUL byte, at which libpq ends the line, or 0x1A, at which libpq ends the file on Windows: remove the byte"
+		before   = "has white space before the =, which libpq takes for part of the keyword: write it as keyword=value, without white space before the ="
 		unknown  = "sets a keyword that libpq 18 does not know, which libpq refuses: write a keyword of libpq, which libpq compares exactly, in lower case, or remove the line"
 	)
 	empty := func(keyword string) string {
@@ -403,7 +404,8 @@ func TestTLSSettings(t *testing.T) {
 		},
 		{name: "a service in a service", system: linux(nil).withServices("deploy", "[deploy]\nservice=other\n"), wantErr: inService(2, "sets service, which libpq does not allow in a service: remove the line")},
 		{name: "a keyword in capitals", system: linux(nil).withServices("deploy", "[deploy]\nSSLMODE=verify-full\n"), wantErr: inService(2, unknown)},
-		{name: "white space around =", system: linux(nil).withServices("deploy", "[deploy]\nsslmode = verify-full\n"), wantErr: inService(2, unknown)},
+		{name: "white space around =", system: linux(nil).withServices("deploy", "[deploy]\nsslmode = verify-full\n"), wantErr: inService(2, before)},
+		{name: "white space before =, as in an INI file", system: linux(nil).withServices("deploy", "[deploy]\nhost\t= db.example.test\n"), wantErr: inService(2, before)},
 		{name: "a setting of the server", system: linux(nil).withServices("deploy", "[deploy]\nsearch_path=app\n"), wantErr: inService(2, unknown)},
 		{name: "database, which the driver takes for dbname", system: linux(nil).withServices("deploy", "[deploy]\ndatabase=app\n"), wantErr: inService(2, unknown)},
 		{name: "servicefile, which libpq 18 does not know", system: linux(nil).withServices("deploy", "[deploy]\nservicefile=/etc/kortopi/other\n"), wantErr: inService(2, unknown)},

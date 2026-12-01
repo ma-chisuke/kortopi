@@ -313,9 +313,10 @@ func isControl(r rune) bool {
 //     the first;
 //   - in the section of the service: a line that starts with ldap, which
 //     libpq built with LDAP takes for a lookup of the settings; a line without
-//     =; the keyword service; a keyword that libpq 18 does not know
-//     (libpqKeywords), which libpq refuses; and a keyword without a value,
-//     which libpq takes over the environment.
+//     =; white space before the =, which libpq takes for part of the keyword,
+//     and the module drops; the keyword service; a keyword that libpq 18 does
+//     not know (libpqKeywords), which libpq refuses; and a keyword without a
+//     value, which libpq takes over the environment.
 func (s libpqService) libpqSettings(src []byte) (map[string]string, error) {
 	const space = " \t\n\v\f\r"
 	file := quoteFile(s.file)
@@ -360,6 +361,9 @@ func (s libpqService) libpqSettings(src []byte) (map[string]string, error) {
 				"write the settings in the service file instead", n, s.name, file)
 		case !ok:
 			return nil, refuseService(`line %d of service %q in the service file %s has no "=", which libpq does not read: write it as keyword=value`, n, s.name, file)
+		case strings.TrimRight(keyword, " \t") != keyword:
+			return nil, refuseService("line %d of service %q in the service file %s has white space before the =, which libpq takes for part of the keyword: "+
+				"write it as keyword=value, without white space before the =", n, s.name, file)
 		case keyword == "service":
 			return nil, refuseService("line %d of service %q in the service file %s sets service, which libpq does not allow in a service: remove the line", n, s.name, file)
 		case !slices.Contains(libpqKeywords, keyword):
