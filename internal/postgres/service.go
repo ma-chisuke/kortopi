@@ -57,9 +57,11 @@ func hostPlatform() platform {
 			}
 			return u.HomeDir, nil
 		},
-		// stat and readFile take name as libpq and the driver open it: the
-		// system follows a symbolic link before the .. after it, where a
-		// clean of the path alone would drop the link and the .. together.
+		// stat and readFile take name as libpq and the driver open it. Outside
+		// Windows, the system follows a symbolic link before the .. after it,
+		// where a clean of the path alone would drop the link and the ..
+		// together; Windows resolves .. in the text of the path, as a clean
+		// does, before it follows a link.
 		stat: func(name string) (fs.FileMode, error) {
 			if name == "" {
 				return 0, fs.ErrNotExist
@@ -71,9 +73,12 @@ func hostPlatform() platform {
 			return info.Mode(), nil
 		},
 		readFile: func(name string) ([]byte, error) {
-			path, err := filepath.EvalSymlinks(name)
-			if err != nil {
-				return nil, err
+			path := name
+			if runtime.GOOS != "windows" {
+				var err error
+				if path, err = filepath.EvalSymlinks(name); err != nil {
+					return nil, err
+				}
 			}
 			return os.ReadFile(filepath.Clean(path))
 		},

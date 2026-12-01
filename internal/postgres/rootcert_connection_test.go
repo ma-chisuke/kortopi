@@ -159,9 +159,10 @@ func TestReadConnection(t *testing.T) {
 }
 
 // kortopi reads the files that the system opens for their paths as given, as
-// libpq and the driver do: a symbolic link before .. leads to the parent of
-// its target, and not to the directory of the link, which a clean of the
-// path alone would name. The test makes a real link, and does not run where
+// libpq and the driver do. Outside Windows, a symbolic link before .. leads
+// to the parent of its target, and not to the directory of the link, which a
+// clean of the path alone would name; Windows resolves .. in the text of the
+// path, as a clean does. The test makes a real link, and does not run where
 // it cannot make one.
 func TestReadConnectionThroughALink(t *testing.T) {
 	home := isolateHome(t)
@@ -175,15 +176,19 @@ func TestReadConnectionThroughALink(t *testing.T) {
 		t.Skipf("cannot make a symbolic link here: %v", err)
 	}
 	// through returns the path of name through link/.., which the system
-	// opens in dir/real, and a clean of the path in dir.
+	// opens in opened, and not in other.
 	through := func(name string) string {
 		sep := string(filepath.Separator)
 		return filepath.Join(dir, "link") + sep + ".." + sep + name
 	}
-	writeFile(t, filepath.Join(dir, "services"), []byte("[deploy]\nsslmode=disable\n"))
-	writeFile(t, filepath.Join(dir, "real", "services"), []byte("[deploy]\nsslmode=verify-full\n"))
-	writeFile(t, filepath.Join(dir, "passwords"), []byte("*:*:*:*:of-the-clean-path\n"))
-	writeFile(t, filepath.Join(dir, "real", "passwords"), []byte("*:*:*:*:of-the-system\n"))
+	opened, other := filepath.Join(dir, "real"), dir
+	if runtime.GOOS == "windows" {
+		opened, other = dir, filepath.Join(dir, "real")
+	}
+	writeFile(t, filepath.Join(other, "services"), []byte("[deploy]\nsslmode=disable\n"))
+	writeFile(t, filepath.Join(opened, "services"), []byte("[deploy]\nsslmode=verify-full\n"))
+	writeFile(t, filepath.Join(other, "passwords"), []byte("*:*:*:*:of-another-file\n"))
+	writeFile(t, filepath.Join(opened, "passwords"), []byte("*:*:*:*:of-the-system\n"))
 	writeFile(t, filepath.Join(dir, "real", ".postgresql", "root.crt"), authorityPEM(t))
 	read := func(t *testing.T) (*pgx.ConnConfig, *hostPasswords) {
 		t.Helper()
