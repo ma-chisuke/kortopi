@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -274,10 +275,91 @@ func TestCommitRejectedAfterAnInterruptCommand(t *testing.T) {
 	}
 }
 
+// lockWaitLimit is how long a session of kortopi may wait for a lock in
+// TestLockTimeoutCommand, by the clock of the server. A timer of the server
+// ends a wait that --lock-timeout 200ms bounds, and on a busy machine the
+// end of a wait has come up to 2.3s after its timer. A wait that the flag
+// does not bound lasts until the lock_timeout of the session, 20s, ends it,
+// and watchLockWaits, which looks every 100ms, sees it pass the limit in the
+// 5 seconds before that.
+const lockWaitLimit = 15 * time.Second
+
+// longestWaitSQL selects how long the session of kortopi in the database
+// that has waited longest for a lock has waited so far, in milliseconds by
+// the clock of the server, and the type and the mode of the lock, or no row
+// when no session of kortopi waits. pg_locks.waitstart is when the wait
+// began, so the time of the run before it does not count.
+const longestWaitSQL = `SELECT (extract(epoch FROM clock_timestamp() - l.waitstart) * 1000)::bigint, l.locktype || ' ' || l.mode
+	FROM pg_locks AS l JOIN pg_stat_activity AS a ON a.pid = l.pid
+	WHERE NOT l.granted AND l.waitstart IS NOT NULL AND a.datname = current_database() AND a.application_name = 'kortopi'
+	ORDER BY l.waitstart LIMIT 1`
+
+// lockWait is a wait of kortopi for a lock: how long it lasted, and the type
+// and the mode of the lock.
+type lockWait struct {
+	took time.Duration
+	lock string
+}
+
+// watchLockWaits watches the sessions of kortopi in the database while they
+// wait for a lock, on a connection of its own, until the function that it
+// returns is called. That function returns the longest wait that it saw. It
+// times each wait on the server, from its start, and not the run: on a busy
+// machine, the connection and the reads of the catalogs before the wait take
+// many seconds.
+func watchLockWaits(t *testing.T, db *pgtest.DB) func() lockWait {
+	t.Helper()
+	conn, err := pgx.ConnectConfig(t.Context(), db.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	var longest lockWait
+	go func() {
+		// The watch ends with ctx, and the close takes a context that has
+		// not ended.
+		defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+		for {
+			var ms int64
+			var lock string
+			err := conn.QueryRow(ctx, longestWaitSQL).Scan(&ms, &lock)
+			switch {
+			case ctx.Err() != nil:
+				done <- nil
+				return
+			case errors.Is(err, pgx.ErrNoRows):
+			case err != nil:
+				done <- err
+				return
+			case time.Duration(ms)*time.Millisecond > longest.took:
+				longest = lockWait{took: time.Duration(ms) * time.Millisecond, lock: lock}
+			}
+			select {
+			case <-ctx.Done():
+				done <- nil
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}()
+	return func() lockWait {
+		t.Helper()
+		stop()
+		if err := <-done; err != nil {
+			t.Fatalf("watch the waits of kortopi for locks: %v", err)
+		}
+		return longest
+	}
+}
+
 // TestLockTimeoutCommand gives each command --lock-timeout 200ms, and the
-// session a lock_timeout of 20s of its own in PGOPTIONS. The run stops after
-// the time of the flag in each phase where it waits for a lock that another
-// session holds, says so, and names the flag (ADR-0044).
+// session a lock_timeout of 20s of its own in PGOPTIONS. In each phase where
+// the run waits for a lock that another session holds, the wait ends after
+// the time of the flag, and the run says so and names the flag (ADR-0044).
+// The message names the flag for the lock_timeout of the session too, so the
+// test times the wait itself on the server (watchLockWaits), and not the
+// run, whose time a busy machine stretches without any lock.
 func TestLockTimeoutCommand(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -331,14 +413,16 @@ func TestLockTimeoutCommand(t *testing.T) {
 						args = []string{"export", "--dir", t.TempDir(), "--table", "m.status", "--lock-timeout", "200ms"}
 					}
 					holder := lockHolder(t, db, tt.lock)
-					start := time.Now()
+					waits := watchLockWaits(t, db)
 					code, _, stderr := e.command(t, args...)
+					longest := waits()
 					// The rows can be read once the lock is free.
 					if err := holder.Rollback(t.Context()); err != nil {
 						t.Fatal(err)
 					}
-					if took := time.Since(start); took > 10*time.Second {
-						t.Errorf("kortopi %s took %v, want it to stop after --lock-timeout 200ms, not after the lock_timeout of the session", tt.command, took)
+					if longest.took > lockWaitLimit {
+						t.Errorf("kortopi %s waited %v for a lock (%s), want the wait to end after --lock-timeout 200ms, not after the lock_timeout of the session",
+							tt.command, longest.took, longest.lock)
 					}
 					if code != exitError {
 						t.Errorf("kortopi %s exit status %d, want %d; stderr:\n%s", tt.command, code, exitError, stderr)
