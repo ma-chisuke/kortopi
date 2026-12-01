@@ -26,7 +26,7 @@ var unsupportedVariables = []struct {
 	},
 	{
 		"PGGSSENCMODE", func(v string) bool { return v == "" || v == "disable" || v == "prefer" },
-		"PGGSSENCMODE is neither disable nor prefer, the values with which libpq connects without the encryption of GSS, and kortopi never encrypts with GSS: " +
+		"PGGSSENCMODE is neither disable nor prefer, the values with which libpq can connect without the encryption of GSS, and kortopi never encrypts with GSS: " +
 			"set PGGSSENCMODE to disable or prefer, or unset it",
 	},
 }
