@@ -4,6 +4,7 @@ package pgtest
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/testcontainers/testcontainers-go"
 )
 
@@ -130,9 +132,33 @@ printf "ssl = on\nssl_cert_file = 'server.crt'\nssl_key_file = 'server.key'\n" >
 // of its databases connect without it.
 func (s *Server) StartTLS(t *testing.T, cert, key []byte, args ...string) *Server {
 	t.Helper()
-	return s.start(t, []testcontainers.ContainerCustomizer{testcontainers.WithFiles(
-		testcontainers.ContainerFile{Reader: bytes.NewReader(cert), ContainerFilePath: "/tmp/kortopi-server.crt", FileMode: 0o644},
-		testcontainers.ContainerFile{Reader: bytes.NewReader(key), ContainerFilePath: "/tmp/kortopi-server.key", FileMode: 0o644},
-		testcontainers.ContainerFile{Reader: strings.NewReader(tlsInit), ContainerFilePath: "/docker-entrypoint-initdb.d/kortopi-tls.sh", FileMode: 0o755},
-	)}, args...)
+	// Each attempt to start the container reads the files anew.
+	files := func() []testcontainers.ContainerCustomizer {
+		return []testcontainers.ContainerCustomizer{testcontainers.WithFiles(
+			testcontainers.ContainerFile{Reader: bytes.NewReader(cert), ContainerFilePath: "/tmp/kortopi-server.crt", FileMode: 0o644},
+			testcontainers.ContainerFile{Reader: bytes.NewReader(key), ContainerFilePath: "/tmp/kortopi-server.key", FileMode: 0o644},
+			testcontainers.ContainerFile{Reader: strings.NewReader(tlsInit), ContainerFilePath: "/docker-entrypoint-initdb.d/kortopi-tls.sh", FileMode: 0o755},
+		)}
+	}
+	srv := s.start(t, files, args...)
+	srv.requireTLS(t)
+	return srv
+}
+
+// requireTLS fails the test unless the server runs with TLS on, so that a
+// server without it never reaches a test that expects it.
+func (s *Server) requireTLS(t *testing.T) {
+	t.Helper()
+	conn, err := pgx.ConnectConfig(t.Context(), s.config)
+	if err != nil {
+		t.Fatalf("connect to the server of %s with TLS: %v", s.image, err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	var ssl string
+	if err := conn.QueryRow(t.Context(), "SHOW ssl").Scan(&ssl); err != nil {
+		t.Fatalf("read the setting ssl of the server of %s: %v", s.image, err)
+	}
+	if ssl != "on" {
+		t.Fatalf("the server of %s started without TLS: its setting ssl is %s", s.image, ssl)
+	}
 }

@@ -116,9 +116,9 @@ func startServers(ctx context.Context) ([]*Server, error) {
 }
 
 // startServer starts the server of image, with the options of the container
-// that customize give, such as files, and the settings of the server that
-// args give after those of runContainer, and checks its major version.
-func startServer(ctx context.Context, image string, customize []testcontainers.ContainerCustomizer, args ...string) (*Server, error) {
+// that customize returns, such as files, and the settings of the server
+// that args give after those of runContainer, and checks its major version.
+func startServer(ctx context.Context, image string, customize func() []testcontainers.ContainerCustomizer, args ...string) (*Server, error) {
 	tag := image[strings.Index(image, ":")+1 : strings.Index(image, "@")]
 	major, err := strconv.Atoi(strings.Split(tag, ".")[0])
 	if err != nil {
@@ -158,15 +158,18 @@ func startServer(ctx context.Context, image string, customize []testcontainers.C
 const startAttempts = 3
 
 // runContainer starts the container of image, with the options of the
-// container that customize give, and the settings of the server that args
-// give after its own, and tries again when the start fails.
-func runContainer(ctx context.Context, image string, customize []testcontainers.ContainerCustomizer, args ...string) (*tcpostgres.PostgresContainer, error) {
+// container that customize returns, when it is not nil, and the settings of
+// the server that args give after its own, and tries again when the start
+// fails. It calls customize for each attempt: an option can hold what an
+// attempt uses up, such as the reader of a file, which a later attempt
+// would copy empty.
+func runContainer(ctx context.Context, image string, customize func() []testcontainers.ContainerCustomizer, args ...string) (*tcpostgres.PostgresContainer, error) {
 	var errs []error
 	for attempt := range startAttempts {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt) * 2 * time.Second)
 		}
-		ctr, err := tcpostgres.Run(ctx, image, append([]testcontainers.ContainerCustomizer{
+		opts := []testcontainers.ContainerCustomizer{
 			tcpostgres.BasicWaitStrategies(),
 			// The servers hold nothing worth keeping, so they do not wait for
 			// the disk: a fresh database per test is then cheap.
@@ -176,7 +179,11 @@ func runContainer(ctx context.Context, image string, customize []testcontainers.
 				"-c", "synchronous_commit=off",
 				"-c", "full_page_writes=off",
 			}, args...)...),
-		}, customize...)...)
+		}
+		if customize != nil {
+			opts = append(opts, customize()...)
+		}
+		ctr, err := tcpostgres.Run(ctx, image, opts...)
 		if err == nil {
 			return ctr, nil
 		}
@@ -200,8 +207,8 @@ func (s *Server) Start(t *testing.T, args ...string) *Server {
 }
 
 // start starts a server of its own for one test, as Start does, with the
-// options of the container that customize give.
-func (s *Server) start(t *testing.T, customize []testcontainers.ContainerCustomizer, args ...string) *Server {
+// options of the container that customize returns for each attempt.
+func (s *Server) start(t *testing.T, customize func() []testcontainers.ContainerCustomizer, args ...string) *Server {
 	t.Helper()
 	srv, err := startServer(t.Context(), s.image, customize, args...)
 	if srv != nil {
