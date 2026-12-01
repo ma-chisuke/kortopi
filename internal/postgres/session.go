@@ -320,6 +320,9 @@ func (o Options) connConfig() (*pgx.ConnConfig, error) {
 // for none of its own, and checks that the driver verifies the server as
 // kortopi decided (ADR-0062).
 func (o Options) readConnection(p platform) (*pgx.ConnConfig, *hostPasswords, error) {
+	if err := checkUnsupported(p); err != nil {
+		return nil, nil, err
+	}
 	service, err := readService(o.settings, p)
 	if err != nil {
 		return nil, nil, err

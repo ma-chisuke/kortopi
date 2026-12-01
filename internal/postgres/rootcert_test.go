@@ -157,6 +157,9 @@ func TestTLSSettings(t *testing.T) {
 		before   = "has white space before the =, which libpq takes for part of the keyword: write it as keyword=value, without white space before the ="
 		unknown  = "sets a keyword that libpq 18 does not know, which libpq refuses: write a keyword of libpq, which libpq compares exactly, in lower case, or remove the line"
 	)
+	unsupported := func(keyword string) string {
+		return "sets " + keyword + ", a setting of libpq that kortopi does not support in a service: remove the line"
+	}
 	empty := func(keyword string) string {
 		return "gives " + keyword + " no value, and libpq takes the empty value over the environment: give it a value, or remove the line"
 	}
@@ -409,6 +412,12 @@ func TestTLSSettings(t *testing.T) {
 		{name: "a setting of the server", system: linux(nil).withServices("deploy", "[deploy]\nsearch_path=app\n"), wantErr: inService(2, unknown)},
 		{name: "database, which the driver takes for dbname", system: linux(nil).withServices("deploy", "[deploy]\ndatabase=app\n"), wantErr: inService(2, unknown)},
 		{name: "servicefile, which libpq 18 does not know", system: linux(nil).withServices("deploy", "[deploy]\nservicefile=/etc/kortopi/other\n"), wantErr: inService(2, unknown)},
+		// A keyword of libpq that neither kortopi nor its driver uses, and that
+		// the server takes for no setting of its own.
+		{name: "hostaddr in a service", system: linux(nil).withServices("deploy", "[deploy]\nhostaddr=10.0.0.5\n"), wantErr: inService(2, unsupported("hostaddr"))},
+		{name: "requirepeer in a service", system: linux(nil).withServices("deploy", "[deploy]\nrequirepeer=postgres\n"), wantErr: inService(2, unsupported("requirepeer"))},
+		{name: "gssencmode disable in a service", system: linux(nil).withServices("deploy", "[deploy]\ngssencmode=disable\n"), wantErr: inService(2, unsupported("gssencmode"))},
+		{name: "a setting of the server that libpq knows", system: linux(nil).withServices("deploy", "[deploy]\noptions=-c search_path=app\ntcp_user_timeout=1000\n"), wantMode: "prefer"},
 		{name: "a keyword of libpq 18", system: linux(nil).withServices("deploy", "[deploy]\napplication_name=kortopi\nsslnegotiation=postgres\n"), wantMode: "prefer"},
 		{
 			name:    "a line of LDAP",

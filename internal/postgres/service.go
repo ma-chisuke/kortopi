@@ -316,8 +316,9 @@ func isControl(r rune) bool {
 //     libpq built with LDAP takes for a lookup of the settings; a line without
 //     =; white space before the =, which libpq takes for part of the keyword,
 //     and the module drops; the keyword service; a keyword that libpq 18 does
-//     not know (libpqKeywords), which libpq refuses; and a keyword without a
-//     value, which libpq takes over the environment.
+//     not know (libpqKeywords), which libpq refuses; a keyword that kortopi
+//     does not support in a service (unsupportedKeywords); and a keyword
+//     without a value, which libpq takes over the environment.
 func (s libpqService) libpqSettings(src []byte) (map[string]string, error) {
 	const space = " \t\n\v\f\r"
 	file := quoteFile(s.file)
@@ -370,6 +371,9 @@ func (s libpqService) libpqSettings(src []byte) (map[string]string, error) {
 		case !slices.Contains(libpqKeywords, keyword):
 			return nil, refuseService("line %d of service %q in the service file %s sets a keyword that libpq 18 does not know, which libpq refuses: "+
 				"write a keyword of libpq, which libpq compares exactly, in lower case, or remove the line", n, s.name, file)
+		case slices.Contains(unsupportedKeywords, keyword):
+			return nil, refuseService("line %d of service %q in the service file %s sets %s, a setting of libpq that kortopi does not support in a service: remove the line",
+				n, s.name, file, keyword)
 		case value == "":
 			return nil, refuseService("line %d of service %q in the service file %s gives %s no value, and libpq takes the empty value over the environment: "+
 				"give it a value, or remove the line", n, s.name, file, keyword)

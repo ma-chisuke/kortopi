@@ -119,6 +119,12 @@ func TestReadConnection(t *testing.T) {
 		{name: "a lowest version of TLS above the highest", env: map[string]string{"PGSSLMINPROTOCOLVERSION": "TLSv1.3", "PGSSLMAXPROTOCOLVERSION": "TLSv1.2"}, wantErr: "is above the one in"},
 		{name: "a highest version of TLS below the default lowest", env: map[string]string{"PGSSLMAXPROTOCOLVERSION": "TLSv1.1"}, wantErr: "is below TLSv1.2"},
 		{name: "the default revocation list", env: map[string]string{"HOME": crlHome, "PGSSLMODE": "require"}, wantErr: "certificate revocation list"},
+		{name: "PGHOSTADDR", env: map[string]string{"PGHOSTADDR": "10.0.0.5", "PGSSLMODE": "require"}, wantErr: "PGHOSTADDR names the address of the server"},
+		{name: "PGREQUIREPEER", env: map[string]string{"PGREQUIREPEER": "postgres"}, wantErr: "PGREQUIREPEER names the user of the operating system"},
+		{name: "PGGSSENCMODE require", env: map[string]string{"PGGSSENCMODE": "require"}, wantErr: "PGGSSENCMODE is neither disable nor prefer"},
+		{name: "PGGSSENCMODE prefer", env: map[string]string{"PGGSSENCMODE": "prefer"}, check: func(*testing.T, *pgx.ConnConfig) {}},
+		{name: "PGGSSENCMODE disable", env: map[string]string{"PGGSSENCMODE": "disable"}, check: func(*testing.T, *pgx.ConnConfig) {}},
+		{name: "requirepeer in a service", service: "[deploy]\nrequirepeer=postgres\n", wantErr: "sets requirepeer, a setting of libpq that kortopi does not support in a service"},
 		{name: "a service that the file lacks", service: "[other]\nsslmode=require\n", wantErr: "the service that PGSERVICE names is not in the service file"},
 		{
 			name: "a driver that verifies against the authorities of the system", env: map[string]string{"PGSSLMODE": "verify-full", "PGSSLROOTCERT": authority},
