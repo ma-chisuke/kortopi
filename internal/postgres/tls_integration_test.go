@@ -305,6 +305,33 @@ func TestTLS(t *testing.T) {
 				})
 			}
 
+			// sslnegotiation direct starts TLS at once, without the request of
+			// PostgreSQL for it, and kortopi requires, as libpq 17 and later do,
+			// that the server select the protocol postgresql. Servers of 17 and
+			// later take it, with no setting of their own; one of 15 or 16 reads
+			// the hello of TLS for a startup message, and closes the connection,
+			// which fails in the handshake that the driver makes on its first
+			// write, so that nothing goes without TLS.
+			for _, tt := range []struct {
+				name string
+				ssl  map[string]string
+			}{
+				{name: "direct with verify-full", ssl: map[string]string{"sslnegotiation": "direct", "sslmode": "verify-full", "sslrootcert": authority.File}},
+				{name: "direct with require", ssl: map[string]string{"sslnegotiation": "direct", "sslmode": "require"}},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					s, _, err := connect(t, "db.kortopi.test", tt.ssl, Options{})
+					switch {
+					case base.Major >= 17 && err != nil:
+						t.Fatalf("connect: %v", err)
+					case base.Major >= 17:
+						overTLS(t, s)
+					case err == nil || !strings.Contains(err.Error(), "failed to write startup message"):
+						t.Errorf("connect to a server that does not know direct negotiation = %v, want the failure of the handshake", err)
+					}
+				})
+			}
+
 			t.Run("verify-full with the authority in the default file", func(t *testing.T) {
 				defaultFile := filepath.Join(home, ".postgresql", "root.crt")
 				writeFile(t, defaultFile, authority.PEM)

@@ -49,6 +49,12 @@ func TestCommandOverTLS(t *testing.T) {
 					`and libpq allows that only with sslmode verify-full, but PGSSLMODE is "require": `+
 					"set PGSSLMODE to verify-full, or name the certificate of the authority that signed the certificate of the server in PGSSLROOTCERT instead\n")
 
+			// sslnegotiation direct, which servers of 17 and later take.
+			if base.Major >= 17 {
+				code, stdout, stderr = withTLS(map[string]string{"sslnegotiation": "direct", "sslmode": "verify-full", "sslrootcert": authority.File}).plan(t, "--dir", dir)
+				checkRun(t, code, stdout, stderr, exitOK, e2ePlan)
+			}
+
 			e := withTLS(verifyFull)
 			code, stdout, stderr = runTest(t, append([]string{"apply", "--dir", dir, "--allow-delete"}, e.conn...), e.dialects(t))
 			if code != exitOK || !strings.HasSuffix(stdout, "\nApplied: 3 inserted, 2 updated, 1 deleted.\n") {
