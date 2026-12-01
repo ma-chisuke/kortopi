@@ -298,7 +298,8 @@ func isControl(r rune) bool {
 // by line, as libpq does, without the white space of the C locale at both
 // ends of a line; it skips an empty line and one that starts with #, and
 // takes the first value of a keyword, as libpq does. It accepts only a plain
-// file, which libpq and the module of the driver read alike, and refuses:
+// file, for which kortopi knows no difference between libpq and the module
+// of the driver, and refuses:
 //   - anywhere in the file, a control byte other than tab, line feed, and
 //     carriage return, such as a NUL byte, at which libpq ends the line and
 //     the module does not, or 0x1A, at which libpq ends the file on Windows;
@@ -308,7 +309,7 @@ func isControl(r rune) bool {
 //     of different names, or as a section and a setting;
 //   - up to the end of the first section of the service, where libpq stops
 //     reading, a line of 1023 bytes or more, counting its end of line, which
-//     libpq does not read;
+//     libpq refuses;
 //   - a second section of the service, which the module reads in place of
 //     the first;
 //   - in the section of the service: a line that starts with ldap, which
@@ -331,7 +332,7 @@ func (s libpqService) libpqSettings(src []byte) (map[string]string, error) {
 			return nil, refuseService("line %d of the service file %s holds a control byte other than tab, line feed, and carriage return, "+
 				"such as a NUL byte, at which libpq ends the line, or 0x1A, at which libpq ends the file on Windows: remove the byte", n, file)
 		case reading && len(raw) >= 1023:
-			return nil, refuseService("line %d of the service file %s is 1023 bytes or longer, counting its end of line, which libpq does not read: shorten the line", n, file)
+			return nil, refuseService("line %d of the service file %s is 1023 bytes or longer, counting its end of line, which libpq refuses: shorten the line", n, file)
 		case line != "" && line[0] >= 0x80:
 			return nil, refuseService("line %d of the service file %s starts with a byte that is not ASCII, which libpq in some locales, or the driver of kortopi, may take for white space: "+
 				"start the line with an ASCII character", n, file)
@@ -360,7 +361,7 @@ func (s libpqService) libpqSettings(src []byte) (map[string]string, error) {
 			return nil, refuseService("line %d of service %q in the service file %s starts with ldap, which libpq takes for a lookup of the settings in LDAP, and kortopi cannot do one: "+
 				"write the settings in the service file instead", n, s.name, file)
 		case !ok:
-			return nil, refuseService(`line %d of service %q in the service file %s has no "=", which libpq does not read: write it as keyword=value`, n, s.name, file)
+			return nil, refuseService(`line %d of service %q in the service file %s has no "=", which libpq refuses: write it as keyword=value`, n, s.name, file)
 		case strings.TrimRight(keyword, " \t") != keyword:
 			return nil, refuseService("line %d of service %q in the service file %s has white space before the =, which libpq takes for part of the keyword: "+
 				"write it as keyword=value, without white space before the =", n, s.name, file)

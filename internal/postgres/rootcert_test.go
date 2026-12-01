@@ -400,7 +400,7 @@ func TestTLSSettings(t *testing.T) {
 		{
 			name:    "a line without =",
 			system:  linux(nil).withServices("deploy", "[other]\nhost=db\n[deploy]\nsslmode verify-full\n"),
-			wantErr: inService(4, `has no "=", which libpq does not read: write it as keyword=value`),
+			wantErr: inService(4, `has no "=", which libpq refuses: write it as keyword=value`),
 		},
 		{name: "a service in a service", system: linux(nil).withServices("deploy", "[deploy]\nservice=other\n"), wantErr: inService(2, "sets service, which libpq does not allow in a service: remove the line")},
 		{name: "a keyword in capitals", system: linux(nil).withServices("deploy", "[deploy]\nSSLMODE=verify-full\n"), wantErr: inService(2, unknown)},
@@ -429,7 +429,7 @@ func TestTLSSettings(t *testing.T) {
 		{
 			name:    "a line that is too long",
 			system:  linux(nil).withServices("deploy", "[deploy]\n# "+strings.Repeat("x", 1020)+"\nsslmode=verify-full\n"),
-			wantErr: line(2, "is 1023 bytes or longer, counting its end of line, which libpq does not read: shorten the line"),
+			wantErr: line(2, "is 1023 bytes or longer, counting its end of line, which libpq refuses: shorten the line"),
 		},
 		{name: "the longest line that libpq reads", system: linux(nil).withServices("deploy", "[deploy]\n# "+strings.Repeat("x", 1019)+"\n"), wantMode: "prefer"},
 		{name: "a long line after the service", system: linux(nil).withServices("deploy", "[deploy]\nsslmode=require\n[other]\n# "+strings.Repeat("x", 2000)+"\n"), wantMode: "require"},
