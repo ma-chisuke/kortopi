@@ -76,6 +76,11 @@ kortopi が、何かを送る前に拒むもの：
 - Windows では、利用者のアプリケーションデータのディレクトリにサービスファイルがないとき、ドライバーはホームディレクトリの `.pg_service.conf` を読む。libpq はこのファイルを決して読まない。ドライバーがそのファイルを読むことになるとき、kortopi は止まる。そのファイルを挙げ、libpq が探す場所に移すか、`PGSERVICEFILE` で指定するよう告げる。
 - libpq は、TLS を始めるときにルート証明書のファイルを探す。サーバーが TLS の要求を受け入れたあとか、`sslnegotiation=direct` ではすぐである。kortopi は、何も送る前に、つまりどのホストを試すよりも前に止まる。実行は libpq と同じく失敗する。ただし、libpq が一覧の Unix ソケットへ先に届く場合は違う。
 
+kortopi もドライバーも従わない libpq の設定は、何かを送る前に実行を止める。設定が libpq での意味を持つか、実行が止まるかのどちらかにするためである。
+
+- 値を設定した `PGHOSTADDR` と `PGREQUIREPEER`、`disable` と `prefer` 以外の `PGGSSENCMODE` である。ドライバーはどれも読まない。`PGHOSTADDR` では、kortopi はアドレスの代わりに `PGHOST` のホストかローカルのソケットへ接続してしまう。`PGREQUIREPEER` では、Unix ソケットのサーバーを動かすユーザーを確かめない。`PGGSSENCMODE=require` では、libpq が求める GSS の暗号化を使わない。`disable` と `prefer` は通す。kortopi は GSS で暗号化しないが、どちらもそれを許すからである。libpq も、GSS で暗号化できないとき、`prefer` では接続する。
+- サービスの中の、kortopi もドライバーも使わず、サーバーも自分の設定としない libpq のキーワードである。`hostaddr`・`fallback_application_name`・`sslcompression`・`requirepeer`・`gssencmode` がそれにあたる。`gsslib`・`gssdelegation`・`load_balance_hosts`・`scram_client_key`・`scram_server_key` もそうである。`oauth_issuer`・`oauth_client_id`・`oauth_client_secret`・`oauth_scope`・`sslkeylogfile` もそうである。ドライバーは、それをセッションの設定としてサーバーへ送ってしまう。エラーはそのキーワードを挙げる。ドライバーが送ってしまうので、サービスの `gssencmode` は `disable` や `prefer` でも止まる。
+
 kortopi がドライバーに渡すもの、確かめるもの：
 
 - kortopi は、自分の決めたルート証明書のファイルと `sslmode` をドライバーに渡す。そのため、ドライバーはどちらも、自分のサービスファイルの読み方からも自分の既定からも取らない。TLS の最小と最大のバージョンも渡し、それを各ホストの TLS の設定に入れる。`sslnegotiation=direct` では、上のプロトコルの確認を各 TLS の設定に入れる。ドライバーがサーバーに送るはずの `sslcrl`・`sslcrldir`・`ssl_min_protocol_version`・`ssl_max_protocol_version` は、セッションの設定から外す。
@@ -102,7 +107,8 @@ kortopi がドライバーに渡すもの、確かめるもの：
 - 空の `PGSERVICEFILE` は、kortopi では設定されていないのと同じで、kortopi は既定のサービスファイルを読む。libpq は、存在しないファイルと同じく止まる。
 - 空の `PGSSLNEGOTIATION` は、kortopi では設定されていないのと同じで、libpq 17 と 18 ではエラーになる。
 - 空の `PGSSLMINPROTOCOLVERSION` は、kortopi では設定されていないのと同じで、kortopi は最小のバージョンを TLSv1.2 とする。libpq は最小を設けない。
-- kortopi もドライバーも使わない libpq のキーワード（`requirepeer` や `gssencmode` など）は、セッションの設定としてサーバーに届く。それがサーバーの設定でない限り、PostgreSQL はそれを拒むが、拒むのは認証のあとである。
+- サービスの `tcp_user_timeout` は、セッションの設定としてサーバーに届き、サーバーのソケットのタイムアウトを設定する。libpq は自分のソケットのものを設定する。
+- ドライバーは `PGLOADBALANCEHOSTS`・`PGKRBSRVNAME`・`PGGSSLIB`・`PGGSSDELEGATION`・`PGSSLCOMPRESSION` を読まず、kortopi も読まない。これらは何も変えない。
 - どのセクションよりも前の行と、別のサービスの `=` のない行を、libpq は読まない。kortopi はそこでモジュールのエラーで止まり、`psql` は接続する。サービスのセクションのあとの、行末を数えずに 64 KiB 以上の行も同じで、モジュールが読める長さを超える。
 - libpq は、プロセスのロケールの空白を行の両端から取り除く。その空白は、一部のシステムでは U+00A0 などの文字のバイトを含む。kortopi は C ロケールの空白だけを取り除くので、そうしたバイトで終わる値（パスワードなど）は違いうる。
 - kortopi は、システム全体のサービスファイル（`PGSYSCONFDIR` の `pg_service.conf`）を読まない。libpq は、利用者のサービスファイルにサービスがないか、利用者に既定のサービスファイルがないとき、それを読む。そのとき kortopi は、サービスが見つからないときと同じく止まる。存在しない `PGSERVICEFILE` では、libpq も止まる。
@@ -120,6 +126,7 @@ kortopi がドライバーに渡すもの、確かめるもの：
 - 良い点：`verify-full` 以外の `sslmode` と組み合わせた `system` は、`verify-full` として動くのではなく、libpq と同じく拒まれる。
 - 良い点：TLS のバージョンと `PGREQUIRESSL` が効くようになる。kortopi が確かめられない失効リストは、捨てられるのではなく実行を止める。
 - 良い点：libpq とドライバーが違って読むサービスファイルのうち、kortopi は自分の知る違い方のもので止まる。サービスについての自分の読み方とドライバーの読み方のどんな違いでも止まる。残りは、ほかの違いの一覧が挙げる。
+- 良い点：kortopi もドライバーも使わない libpq のキーワードを持つサービスは、何かを送る前に止まる。そうしたサービスは、認証のあとでその設定を拒む PostgreSQL には一度も接続できなかったので、この停止は動いていた構成を壊さない。
 
 - 悪い点：`verify-ca` か `verify-full` で、ルート証明書のファイルなしに、黙ってシステムの認証局に頼っていた構成は、止まるようになる。そうした構成は、`PGSSLMODE=verify-full` とともに `PGSSLROOTCERT=system` を設定するか、自分の認証局の証明書を `PGSSLROOTCERT` で指定する。`verify-ca` の構成が `system` を使うには、`verify-full` に移る必要がある。
 - 悪い点：`PGSSLROOTCERT=system` と `verify-full` 以外の `sslmode` の構成は、ドライバーが `verify-full` として動かしていたが、止まるようになる。そうした構成は、その `sslmode` を設定している場所（`PGSSLMODE` かサービス）で `verify-full` にするか、それを外す。
@@ -134,6 +141,7 @@ kortopi がドライバーに渡すもの、確かめるもの：
 - 悪い点：`disable`・`allow`・`prefer` か、`sslmode` なしと組み合わせた `sslnegotiation=direct` は、止まるようになる。ドライバーは接続していた。`prefer` では検証なしの TLS で、`allow` と `disable` では TLS なしで接続していた。
 - 悪い点：失効リストは、ルート証明書のファイルのある実行を止めるようになる。`sslmode` を一度も設定しなかった実行も止める。既定の `prefer` で、`~/.postgresql/root.crt` と `~/.postgresql/root.crl` の両方があるときである。存在しないファイルを指す `PGSSLCRL` も実行を止める。libpq は、そのファイルを何も言わずに無視する。そうした構成は、設定を外すか既定のファイルを移し、その確認なしで接続する。
 - 悪い点：`HOME` が設定されていないとき、kortopi はユーザーデータベースのホームディレクトリの `root.crt` を読むようになる。`require` はそれに対してサーバーを検証し、そこにある PEM でないか読めないファイルは、どの `sslmode` も止める。
+- 悪い点：kortopi が無視していた、値を設定した `PGHOSTADDR` と `PGREQUIREPEER`、`PGGSSENCMODE=require` は、実行を止めるようになる。以前は、アドレスの代わりに `PGHOST` かローカルのソケットへ、ソケットの所有者を確かめずに、または GSS の暗号化なしに接続していた。そうした構成は、ホストを `PGHOST` で指定するか、変数を外す。
 - 悪い点：Unix ソケットと TCP のホストを含む一覧は、`verify-ca` か `verify-full` でルート証明書のファイルがなければ止まる。`psql` はソケットで接続する。
 - 悪い点：kortopi は、ドライバーとは別に、自分でサービスファイルを読み、既定のルート証明書のファイルを探す。ドライバーと同じサービスファイルを読む必要があり、そのためにドライバーの決まりに従う。
 - 悪い点：libpq 15 は `system` を知らず、ファイルの名前として読む。kortopi は libpq 16 以降に従う。
@@ -142,6 +150,7 @@ kortopi がドライバーに渡すもの、確かめるもの：
 
 - `internal/postgres` の `TestTLSSettings` は、libpq に従う表の行ごとに、テストが与えるシステムの上で決め方を確かめる。行は、Windows と `HOME` のないときの既定・Windows のホームディレクトリのサービスファイル・パイプを含む。サービスファイルと上に挙げたその決まりの場合、`PGREQUIRESSL`・失効リスト・TLS のバージョン・`sslnegotiation` の値も含む。このテストはドライバーを通らない。
 - `TestReadConnection` は、接続がたどる道筋を通して確かめる。kortopi は `PGREQUIRESSL` の `sslmode` をドライバーに渡し、TLS のバージョンを入れる。そして、既定のものを含む失効リスト・`prefer` との `sslnegotiation=direct`・`sslnegotiation=Direct`・libpq の拒む TLS のバージョンを拒む。単純な形のサービスファイルの各決まり・2つが違って読むサービス・システムの認証局に対して検証するドライバーの設定も拒む。これらの手順と決まりは、取り除くとどれも行のどれかが失敗する。ただし、kortopi の読み方でサービスが見つからないときの確認は除く。そのときは、ドライバーが先に知らせるからである。Windows のホームディレクトリのサービスファイルと、モジュールの行の長さの上限は、`TestTLSSettings` だけが確かめる。
+- `TestReadConnection` は、`PGHOSTADDR`・`PGREQUIREPEER`・`PGGSSENCMODE=require` が実行を止め、`disable` と `prefer` が通ることも確かめる。kortopi が対応しないサービスのキーワードが実行を止めることは、`TestTLSSettings` と `TestReadConnection` が確かめる。
 - `TestReadConnectionThroughALink` は、本物のシンボリックリンクで確かめる。kortopi は、サービスファイルとパスワードファイルを読み、既定のルート証明書のファイルを探す。どれも、システムが開く場所でそうする。`TestDirectNegotiationProtocol` は、ローカルの TLS のリスナーに対して確かめる。`sslnegotiation=direct` では、プロトコルを選ばないサーバーに kortopi は何も送らず、`postgresql` を選ぶサーバーには開始メッセージを送る。
 - `TestConnConfigTLS` は、ドライバーが読むファイルと、読めないファイルのエラーを確かめる。`TestCheckDriver` はドライバーが組み立てたものの確認を、別の名前を検証する設定も含めて確かめる。`TestApplyToDriver` は TLS のバージョンを確かめる。`TestRefusedTLSSendsNothing` は、拒んだ設定が何も送らないことを、`TestHostPasswordsOfAPipe` はパイプのサービスファイルを確かめる。
 - `internal/postgres` の結合テスト `TestTLS` は、各バージョンの TLS のサーバーに対して、接続を数えるプロキシを通して決まりを確かめる。サーバーの証明書には、テストの認証局が署名する。確かめるのは、認証局を与えたとき・別の認証局・別の名前の証明書・ルート証明書がないとき・既定のファイルである。キーワードを繰り返すサービス・通常のファイルでないサービスファイル・apply の2つ目の接続（別の認証局が署名したサーバーでの場合も含む）も確かめ、Linux では `system` も確かめる。
@@ -174,7 +183,8 @@ kortopi がドライバーに渡すもの、確かめるもの：
   - サービスファイルの行の決まり、`sslnegotiation=direct`、最小のない TLS の最大のバージョンは、libpq 16.16・17.12・18.7 で確かめた。libpq 16 は `PGSSLNEGOTIATION` を無視した。
   - 単純な形のサービスファイルの決まりと、設定されているが空の変数は、libpq 16.16・17.12・18.7 で確かめた。どれも LDAP とともに組み立てたものである。大文字のキーワード・`database`・`servicefile` は構文エラーになった。問い合わせに失敗した LDAP の行のあと、libpq は読み続け、そのあとの `sslmode=disable` で TLS なしで接続した。空の `sslmode` と `sslnegotiation=Direct` は拒まれ、NUL バイトは行を終えた。`[deploy]]` はサービスのセクションを始めた。`[deploy]` の前のバイト 0xA0 と U+3000 は、イメージのロケールでは空白でなかった。空の `PGSERVICE` と `PGSERVICEFILE` は `psql` を止め、空の `PGSSLNEGOTIATION` も libpq 17 以降では止めた。`HOME` が設定されていないときと `PGSYSCONFDIR` では、`psql` はユーザーデータベースとシステムのサービスファイルをそれぞれ読んだ。libpq 16 は、サービスの `sslnegotiation` を知らないキーワードとした。
   - コメントの中の 0x1A のあとに `sslmode=disable` のあるサービスファイル（`#\x1a` と CR LF）を、libpq 16.16・17.12・18.7 で確かめた。プロトコルを選ばない TLS のリスナーへの `sslnegotiation=direct` も確かめた。Linux では、libpq は 0x1A のあとの `sslmode` を読んだ。libpq 17 と 18 は、プロトコルを選ばないリスナーへの直接の接続を、何も送る前に閉じた。`postgresql` を選ぶリスナーには、開始メッセージを送った。libpq 16 は `sslnegotiation` を知らない。
+  - `PGHOSTADDR`・`PGREQUIREPEER`・`PGGSSENCMODE` は、libpq 16.16・17.12・18.7 で確かめた。`PGHOSTADDR=127.0.0.1` と `PGSSLMODE=require` で `PGHOST` がないとき、`psql` はそのアドレスに TLS で接続し、それらがなければソケットで接続した。`PGREQUIREPEER=nobody` では、`postgres` として動くサーバーのソケットで止まった。GSS の資格情報なしの `PGGSSENCMODE=require` では止まり、`prefer` と `disable` では接続した。
   - 次のものは、libpq のソースとこの変更のレビューによるもので、ここでは動かしていない。失効リスト・Windows の既定・Windows のテキストモード・macOS と Windows のシステムの認証局・ほかのシステムのロケールの空白・libpq とのほかの違いである。
 - 利用者向けの説明：[docs/reference/plan.ja.md](../reference/plan.ja.md#サーバーの検証)
 
-<!-- i18n-source: ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.md sha256:ac48e6ff1c8431374368f976b05977766afa6f871f22e9f15f543d137f5f9edb -->
+<!-- i18n-source: ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.md sha256:06250e1d4a109e40f15a552a973ad9c32790e30d1b691d67842b805f2d961f6f -->

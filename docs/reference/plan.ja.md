@@ -149,6 +149,8 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 | `PGAPPNAME` | セッションの `application_name`。`pg_stat_activity` に表示される。既定は `kortopi` である。 |
 | `PGOPTIONS` | セッションの設定。`-c statement_timeout=5min` のように `-c name=value` の形で書く。後で述べるとおり、トランザクションモードのコネクションプーラーの後ろでは届かない。 |
 
+`PGHOSTADDR` か `PGREQUIREPEER` に値を設定したとき、または `PGGSSENCMODE` が `disable` と `prefer` 以外のとき、kortopi は接続する前に止まる。ドライバーはどれも読まないので、`PGHOSTADDR` では kortopi は libpq とは別のサーバーへ接続してしまう。`PGREQUIREPEER` ではソケットのサーバーを動かすユーザーを確かめず、`PGGSSENCMODE=require` では libpq が求める GSS の暗号化を使わない。ホストは `PGHOST` で指定し、ほかは外す。サービスの中の、kortopi もドライバーも使わない libpq のキーワード（`hostaddr`・`requirepeer`・`gssencmode` など）も、kortopi を止める（[サーバーの検証](#サーバーの検証)）。`PGLOADBALANCEHOSTS`・`PGKRBSRVNAME`・`PGGSSLIB`・`PGGSSDELEGATION`・`PGSSLCOMPRESSION` は何も変えない。
+
 パスワードファイルは、libpq と同じく、サーバーごとに `host:port:database:user:password` の行を持つ（[パスワードファイル](https://www.postgresql.org/docs/current/libpq-pgpass.html)）。kortopi は、次に挙げる違いを除き、libpq と同じようにそれを読む。
 
 - 各ホストは、接続のホスト・ポート・データベース・ユーザーに合う最初の行のパスワードを得る。`*` だけのフィールドは何にでも合う。バックスラッシュは、続く文字（コロンやバックスラッシュなど）をフィールドの一部にし、それ自体は取り除かれる。そのため `pa\ss` は `pass` である。`#` で始まる行はコメントだが、空白で始まる行はコメントではない。
@@ -224,7 +226,7 @@ kortopi は、サーバーの証明書を証明書失効リストに照らして
   - ファイルのどこにあっても、次のもので止まる。タブ・改行・復帰以外の制御バイト・0x80 以上のバイトで始まる行・`[` で始まり `[name]` だけでない行（`[local] # for the laptop` など）である。制御バイトには、NUL バイトや、Windows の libpq がファイルの終わりとする 0x1A がある。
   - サービスのセクションの終わりまでは、行末を数えて 1023 バイト以上の行で止まる。libpq もその行を拒む。
   - サービスの2つ目のセクションで止まる。
-  - サービスのセクションの中では、`ldap` で始まる行・`=` のない行・`=` の前の空白・`service` を設定する行・libpq 18 の知らないキーワード・値のないキーワードで止まる。`host = db.example.test` のような `=` の前の空白を、libpq はキーワードの一部とする。libpq はキーワードを完全一致で比べるので、`SSLMODE` や `database` や、`search_path` などサーバーの設定は知らないキーワードである。値のないキーワードは、libpq では環境変数に優先する。
+  - サービスのセクションの中では、`ldap` で始まる行・`=` のない行・`=` の前の空白・`service` を設定する行・libpq 18 の知らないキーワード・値のないキーワードで止まる。`host = db.example.test` のような `=` の前の空白を、libpq はキーワードの一部とする。libpq はキーワードを完全一致で比べるので、`SSLMODE` や `database` や、`search_path` などサーバーの設定は知らないキーワードである。kortopi もドライバーも使わない libpq のキーワード（`hostaddr`・`requirepeer`・`gssencmode` など）でも止まる。ドライバーはそれを、セッションの設定としてサーバーへ送ってしまう。値のないキーワードは、libpq では環境変数に優先する。
 
   ```text
   kortopi: read the connection settings: line 3 of service "deploy" in the service file "/home/deployer/.pg_service.conf" sets a keyword that libpq 18 does not know, which libpq refuses: write a keyword of libpq, which libpq compares exactly, in lower case, or remove the line
@@ -259,7 +261,7 @@ libpq とのほかの違いは、次のとおりである。
 - 空の `PGSERVICEFILE` は、kortopi では設定されていないのと同じで、kortopi は既定のサービスファイルを読む。libpq は、存在しないファイルと同じく止まる。
 - 空の `PGSSLNEGOTIATION` は、kortopi では設定されていないのと同じで、libpq 17 以降はそれで止まる。
 - 空の `PGSSLMINPROTOCOLVERSION` は、kortopi では設定されていないのと同じで、kortopi は最小のバージョンを `TLSv1.2` とする。libpq は最小を設けない。
-- kortopi もドライバーも使わない libpq のキーワード（`requirepeer` や `gssencmode` など）は、セッションの設定としてサーバーに届く。それがサーバーの設定でない限り、PostgreSQL はそれを拒むが、拒むのは認証のあとである。
+- サービスの `tcp_user_timeout` は、セッションの設定としてサーバーに届き、サーバーのソケットのタイムアウトを設定する。libpq は自分のソケットのものを設定する。
 - どのセクションよりも前の行と、別のサービスの `=` のない行を、libpq は読まない。kortopi はそこでドライバーのモジュールのエラーで止まり、`psql` は接続する。サービスのセクションのあとの、行末を数えずに 64 KiB 以上の行も同じである。
 - libpq は、プロセスのロケールの空白を行の両端から取り除く。その空白は、一部のシステムでは U+00A0 などの文字のバイトを含む。kortopi は C ロケールの空白だけを取り除くので、そうしたバイトで終わる値は違いうる。
 - kortopi は、システム全体のサービスファイル（`PGSYSCONFDIR` の `pg_service.conf`）を読まない。libpq は、利用者のサービスファイルにサービスがないか、利用者に既定のサービスファイルがないとき、それを読む。そのとき kortopi は止まる。存在しない `PGSERVICEFILE` では、libpq も止まる。
@@ -1056,4 +1058,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:21f12f8da2457add71cf7a023936c1ca03a83464e3b38d1061d582ad6c6dd584 -->
+<!-- i18n-source: plan.md sha256:aeb3db155b41cb27543ea3a60bf31cfa195babb294bcf3d6e57399bb50abf9f3 -->

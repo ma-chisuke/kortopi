@@ -149,6 +149,8 @@ Besides the host, the port, the user, the database, and the password, kortopi ta
 | `PGAPPNAME` | The `application_name` of the session, which `pg_stat_activity` shows: `kortopi` by default. |
 | `PGOPTIONS` | Settings of the session, written as `-c name=value`, such as `-c statement_timeout=5min`. Not behind a connection pooler in transaction mode, as below. |
 
+kortopi stops before it connects when `PGHOSTADDR` or `PGREQUIREPEER` is set to a value, or `PGGSSENCMODE` to another value than `disable` and `prefer`: its driver reads none of them, and kortopi would connect to another server than libpq, without the check of the user that the server of a socket runs as, or without the encryption of GSS that libpq requires. Name the host in `PGHOST`, and unset the others. In a service, a keyword of libpq that neither kortopi nor its driver uses, such as `hostaddr`, `requirepeer`, or `gssencmode`, stops kortopi too ([Verify the server](#verify-the-server)). `PGLOADBALANCEHOSTS`, `PGKRBSRVNAME`, `PGGSSLIB`, `PGGSSDELEGATION`, and `PGSSLCOMPRESSION` change nothing.
+
 The password file holds a line `host:port:database:user:password` for each server, as for libpq ([The password file](https://www.postgresql.org/docs/current/libpq-pgpass.html)), and kortopi reads it as libpq does, but where this list says otherwise:
 
 - Each host gets the password of the first line that matches the host, the port, the database, and the user of the connection. `*` alone matches anything. A backslash makes the character after it part of the field, as a colon or a backslash, and is dropped, so `pa\ss` is `pass`. A line that starts with `#` is a comment, but not one that starts with a space.
@@ -222,7 +224,7 @@ The service file:
   - anywhere in the file: a control byte other than tab, line feed, and carriage return, such as a NUL byte, or 0x1A, at which libpq ends the file on Windows; a line that starts with a byte of 0x80 or above; and a line that starts with `[` and is not `[name]` alone, such as `[local] # for the laptop`;
   - a line of 1023 bytes or more, counting its end of line, up to the end of the section of the service, which libpq refuses too;
   - a second section of the service;
-  - in the section of the service: a line that starts with `ldap`; a line without `=`; white space before the `=`, as in `host = db.example.test`, which libpq takes for a part of the keyword; a line that sets `service`; a keyword that libpq 18 does not know, which libpq compares exactly, such as `SSLMODE`, `database`, or a setting of the server such as `search_path`; and a keyword without a value, which libpq takes over the environment.
+  - in the section of the service: a line that starts with `ldap`; a line without `=`; white space before the `=`, as in `host = db.example.test`, which libpq takes for a part of the keyword; a line that sets `service`; a keyword that libpq 18 does not know, which libpq compares exactly, such as `SSLMODE`, `database`, or a setting of the server such as `search_path`; a keyword of libpq that neither kortopi nor its driver uses, such as `hostaddr`, `requirepeer`, or `gssencmode`, which the driver would send to the server as a setting of the session; and a keyword without a value, which libpq takes over the environment.
 
   ```text
   kortopi: read the connection settings: line 3 of service "deploy" in the service file "/home/deployer/.pg_service.conf" sets a keyword that libpq 18 does not know, which libpq refuses: write a keyword of libpq, which libpq compares exactly, in lower case, or remove the line
@@ -257,7 +259,7 @@ Other differences from libpq:
 - An empty `PGSERVICEFILE` is unset for kortopi, which reads the default service file, where libpq stops, as on a file that does not exist.
 - An empty `PGSSLNEGOTIATION` is unset for kortopi, where libpq 17 and later stop on it.
 - An empty `PGSSLMINPROTOCOLVERSION` is unset for kortopi, which takes `TLSv1.2` as the lowest version, where libpq sets no lowest.
-- A keyword of libpq that neither kortopi nor its driver uses, such as `requirepeer` or `gssencmode`, goes to the server as a setting of the session, which PostgreSQL refuses only after the authentication, unless it is a setting of the server.
+- `tcp_user_timeout` in a service goes to the server as a setting of the session, which sets the timeout of the socket of the server, where libpq sets that of its own socket.
 - A line before any section, or a line without `=` in another service, which libpq does not read, stops kortopi with the error of the module of its driver, where `psql` connects; so does a line of 64 KiB or more, not counting its end of line, after the section of the service.
 - libpq trims the white space of the locale of its process at the ends of a line, which on some systems holds bytes of characters such as U+00A0; kortopi trims that of the C locale alone, so a value that ends with such a byte can differ.
 - kortopi does not read the service file of the whole system, `pg_service.conf` in `PGSYSCONFDIR`, which libpq reads when the service file of the user lacks the service, or when the user has no default service file: kortopi then stops. A `PGSERVICEFILE` that does not exist stops libpq too.
