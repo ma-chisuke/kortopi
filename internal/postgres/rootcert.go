@@ -320,18 +320,42 @@ func (s tlsSettings) checkCRL(tls bool) error {
 
 // applyToDriver gives the configuration of the driver, cfg, the versions of
 // TLS of the settings (tlsVersionRange), which the driver does not read, for
-// each host that it tries with TLS, and takes out of the settings of the
-// session those that the driver took for settings of the server
-// (libpqOnly).
+// each host that it tries with TLS, and with sslnegotiation direct the check
+// that the server selected the protocol postgresql
+// (requirePostgresqlProtocol). It takes out of the settings of the session
+// those that the driver took for settings of the server (libpqOnly).
 func (s tlsSettings) applyToDriver(cfg *pgx.ConnConfig) {
 	for _, h := range driverHosts(cfg) {
 		if h.TLSConfig == nil {
 			continue
 		}
 		h.TLSConfig.MinVersion, h.TLSConfig.MaxVersion = s.tlsVersionRange()
+		if s.negotiation.value == "direct" {
+			h.TLSConfig.VerifyConnection = requirePostgresqlProtocol(h.TLSConfig.VerifyConnection)
+		}
 	}
 	for _, keyword := range libpqOnly {
 		delete(cfg.RuntimeParams, keyword)
+	}
+}
+
+// errNoPostgresqlProtocol is the error of a server that did not select the
+// protocol postgresql in a direct handshake of TLS.
+var errNoPostgresqlProtocol = errors.New("the server did not select the protocol postgresql in the handshake of TLS, which libpq 17 and later require with sslnegotiation direct")
+
+// requirePostgresqlProtocol returns the check of a handshake of TLS that, as
+// libpq 17 and later with sslnegotiation direct, refuses a server that did
+// not select the protocol postgresql, which the driver offers and does not
+// check, before verify, the check that the driver set, if any.
+func requirePostgresqlProtocol(verify func(tls.ConnectionState) error) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		if cs.NegotiatedProtocol != "postgresql" {
+			return errNoPostgresqlProtocol
+		}
+		if verify != nil {
+			return verify(cs)
+		}
+		return nil
 	}
 }
 

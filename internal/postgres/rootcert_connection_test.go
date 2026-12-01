@@ -1,15 +1,24 @@
 package postgres
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The settings of TLS through readConnection, the path that Connect takes,
@@ -192,4 +201,84 @@ func TestReadConnectionThroughALink(t *testing.T) {
 			t.Error("the host does not get the password of the password file of the system")
 		}
 	})
+}
+
+// With sslnegotiation direct, kortopi refuses a server that does not select
+// the protocol postgresql in the handshake of TLS, as libpq 17 and later do,
+// before it sends anything, and sends its startup message to one that
+// selects it. The servers are local listeners of TLS.
+func TestDirectNegotiationProtocol(t *testing.T) {
+	isolateHome(t)
+	t.Setenv("PGSSLNEGOTIATION", "direct")
+	t.Setenv("PGSSLMODE", "require")
+	certificate := localCertificate(t)
+	for _, tt := range []struct {
+		name      string
+		protocols []string
+		wantErr   string
+		wantSent  bool
+	}{
+		{name: "a server that selects no protocol", wantErr: "the server did not select the protocol postgresql in the handshake of TLS"},
+		{name: "a server that selects postgresql", protocols: []string{"postgresql"}, wantSent: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}, NextProtos: tt.protocols, MinVersion: tls.VersionTLS12})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			received := make(chan int, 1)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					received <- 0
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				n, _ := conn.Read(make([]byte, 8))
+				received <- n
+			}()
+			_, port, err := net.SplitHostPort(listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := Options{Host: "127.0.0.1", Port: port, Database: "app", User: "app"}
+			cfg, _, err := o.readConnection(o.platform())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, err := pgconn.ConnectConfig(ctx, &cfg.Config)
+			if err == nil {
+				_ = conn.Close(ctx)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Errorf("connect = %v, want an error with %s", err, tt.wantErr)
+			}
+			if n := <-received; (n > 0) != tt.wantSent {
+				t.Errorf("the server received %d bytes, want some: %v", n, tt.wantSent)
+			}
+		})
+	}
+}
+
+// localCertificate returns a certificate of the server 127.0.0.1 that signs
+// itself.
+func localCertificate(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
