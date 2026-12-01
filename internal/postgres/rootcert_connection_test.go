@@ -34,6 +34,11 @@ func TestReadConnection(t *testing.T) {
 	writeFile(t, authority, authorityPEM(t))
 	services := filepath.Join(home, "services")
 	writeFile(t, services, []byte("[deploy]\nssl_min_protocol_version=TLSv1.3\n[twice]\nsslmode=verify-full\nsslmode=disable\n"))
+	// crlHome is a home directory with the default root certificate file and
+	// the default certificate revocation list.
+	crlHome := t.TempDir()
+	writeFile(t, filepath.Join(crlHome, ".postgresql", "root.crt"), authorityPEM(t))
+	writeFile(t, filepath.Join(crlHome, ".postgresql", "root.crl"), []byte("a list\n"))
 	for i, tt := range []struct {
 		name string
 		env  map[string]string
@@ -107,6 +112,13 @@ func TestReadConnection(t *testing.T) {
 		{name: "sslnegotiation Direct, with prefer", service: "[deploy]\nsslnegotiation=Direct\n", wantErr: `sslnegotiation in service "deploy" is neither postgres nor direct`},
 		{name: "0x1A, the end of the file on Windows", service: "[deploy]\nsslmode=verify-full\n#\x1a\r\nsslmode=disable\n", wantErr: "line 3 of the service file"},
 		{name: "white space before =, as in an INI file", service: "[deploy]\nhost = db.example.test\n", wantErr: "has white space before the ="},
+		{name: "a line that is too long", service: "[deploy]\n# " + strings.Repeat("x", 1020) + "\nsslmode=verify-full\n", wantErr: "is 1023 bytes or longer"},
+		{name: "a line without =", service: "[deploy]\nsslmode verify-full\n", wantErr: `has no "="`},
+		{name: "a service in a service", service: "[deploy]\nservice=other\n", wantErr: "sets service"},
+		{name: "a version of TLS that libpq does not know", env: map[string]string{"PGSSLMINPROTOCOLVERSION": "TLSv1.4"}, wantErr: "is not one that libpq knows"},
+		{name: "a lowest version of TLS above the highest", env: map[string]string{"PGSSLMINPROTOCOLVERSION": "TLSv1.3", "PGSSLMAXPROTOCOLVERSION": "TLSv1.2"}, wantErr: "is above the one in"},
+		{name: "a highest version of TLS below the default lowest", env: map[string]string{"PGSSLMAXPROTOCOLVERSION": "TLSv1.1"}, wantErr: "is below TLSv1.2"},
+		{name: "the default revocation list", env: map[string]string{"HOME": crlHome, "PGSSLMODE": "require"}, wantErr: "certificate revocation list"},
 		{name: "a service that the file lacks", service: "[other]\nsslmode=require\n", wantErr: "the service that PGSERVICE names is not in the service file"},
 		{
 			name: "a driver that verifies against the authorities of the system", env: map[string]string{"PGSSLMODE": "verify-full", "PGSSLROOTCERT": authority},
