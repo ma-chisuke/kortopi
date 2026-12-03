@@ -436,7 +436,9 @@ func (s *Session) Delete(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 // of the deletions. It looks at every such table, so that the error comes
 // before the first row is deleted. It then reads the counters of the rows
 // that the transaction deleted and updated so far, which CheckEffect
-// compares with the counters after the deletions.
+// compares with the counters after the deletions, and the relations that
+// the deletions can reach, with their names, which CheckEffect reads again
+// (ADR-0063).
 func (s *Session) checkDeletes(ctx context.Context) error {
 	names := sortedNames(s.loaded)
 	for _, name := range names {
@@ -453,7 +455,8 @@ func (s *Session) checkDeletes(ctx context.Context) error {
 		return err
 	}
 	s.writtenBefore = counts
-	return nil
+	s.reachable, err = s.readReachable(ctx)
+	return err
 }
 
 // sortedNames returns the names of the loaded tables, sorted by schema and

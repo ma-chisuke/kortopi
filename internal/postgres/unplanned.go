@@ -28,7 +28,9 @@ type unplannedRelation struct {
 // refreshes the view changes them, and, for a partition, the partitioned
 // table at the top of its tree, with which CheckEffect counts its rows. It
 // reads pg_class and pg_namespace alone, which every role may read, and no
-// row of a table.
+// row of a table. The session keeps the tables that it found, which an
+// apply holds to be there after its deletions, under the same names
+// (checkReachable).
 func (s *Session) Unplanned(ctx context.Context, names []declaration.TableName) (_ []plan.UnplannedTable, err error) {
 	defer s.explainWait(ctx, &err)
 	relations, err := s.unplannedRelations(ctx, names)
@@ -39,8 +41,12 @@ func (s *Session) Unplanned(ctx context.Context, names []declaration.TableName) 
 		return nil, err
 	}
 	out := make([]plan.UnplannedTable, len(relations))
+	s.unplannedOIDs = nil
 	for i, r := range relations {
 		out[i] = plan.UnplannedTable{Name: r.name, Missing: r.oid == 0, Top: r.top, Near: r.near}
+		if r.oid != 0 {
+			s.unplannedOIDs = append(s.unplannedOIDs, r.oid)
+		}
 	}
 	return out, nil
 }

@@ -214,6 +214,12 @@ type Session struct {
 	// deletions do, as Effects found them last, which CheckEffect compares
 	// with the newest catalogs (ADR-0048).
 	effectRelations []uint32
+	// unplannedOIDs holds the tables of allow_unplanned_changes that
+	// Unplanned found in the snapshot, by their OIDs, and reachable the
+	// relations that the deletions can reach, as the transaction saw them
+	// before the first deletion, which CheckEffect reads again (ADR-0063).
+	unplannedOIDs []uint32
+	reachable     []reachableRelation
 	// deleted holds the order of the tables whose rows Delete deleted.
 	deleted map[declaration.TableName]int
 	// references holds the table that each foreign key of the loaded tables
