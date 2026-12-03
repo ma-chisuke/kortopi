@@ -68,3 +68,4 @@ Each record states one decision and the reason for it. A later record replaces a
 | [ADR-0060](ADR-0060-give-each-host-of-a-list-the-password-of-its-own-line-of-the-password-file.md) | Give each host of a list the password of its own line of the password file | accepted | 2026-11-29 |
 | [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-every-day-and-for-new-lockfiles.md) | Save a new cache of CI on every run of main and every day, and on a pull request for lockfiles that main has no cache of | accepted | 2026-11-29 |
 | [ADR-0062](ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.md) | Read sslmode and sslrootcert as libpq does, and verify no server without a root certificate | accepted | 2026-12-01 |
+| [ADR-0063](ADR-0063-stop-an-apply-whose-deletions-drop-rename-or-move-a-relation-that-they-can-reach.md) | Stop an apply whose deletions drop, rename, or move a relation that they can reach | accepted | 2026-12-04 |

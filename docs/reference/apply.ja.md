@@ -375,7 +375,9 @@ apply はデータベースの中で、次のことをこの順に行い、そ�
 挿入と更新のあと、最初の削除の直前に、apply は外部キーをもう一度たどり、着いたものを計画とステップごとに比べる。
 apply の書いた行に、計画から見えない参照があれば、そこで止まる。列の既定値・`on_insert` の値・トリガー・計画のあとに作られたルールが与えた参照である（[挿入と更新のあとで削除がほかの行に着く](#挿入と更新のあとで削除がほかの行に着く)）。
 削除のあとコミットの前に、apply はまず、書き込みがコミットまで遅らせた制約と制約トリガーを動かす。コミットと同じくセッションの設定で動かすので、外部キーの検査はこれですべて済む。
-次に、削除のすることを決めるスキーマを、スナップショットが見たものと今のものとで比べる。今のものは2つ目の接続が読む。比べるのは、削除する行を持つテーブルと削除が着くテーブルを参照する外部キーとそれらのテーブルが持つ外部キー、それらのテーブルのパーティションとそのデタッチが始まったか、トリガー、ルール、遅らせられる一意キー・主キー・排他制約である。
+次に、削除が着きうるリレーションの名前を、自分のトランザクションでもう一度読む。名前は最初の削除の前にも読んである。対象は、削除する行を持つテーブルと削除が着くテーブル、それらを持つパーティションのツリー全体、`allow_unplanned_changes` が挙げるテーブルとマテリアライズドビューとそのパーティションである。
+トリガー・ルール・コミットまで遅らせた制約トリガーがそのどれかを `DROP` したか、名前を変えたか、別のスキーマへ移していれば、apply は止まる（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
+そのあと、削除のすることを決めるスキーマを、スナップショットが見たものと今のものとで比べる。今のものは2つ目の接続が読む。比べるのは、削除する行を持つテーブルと削除が着くテーブルを参照する外部キーとそれらのテーブルが持つ外部キー、それらのテーブルのパーティションとそのデタッチが始まったか、トリガー、ルール、遅らせられる一意キー・主キー・排他制約である。
 apply が始まったあとにほかのセッションが外部キー・トリガー・ルール・パーティションを足すか削除するか変えていれば、apply は止まり、エラーがそれを挙げる。外部キーのトリガーを有効や無効にした場合も同じである。`DETACH PARTITION ... CONCURRENTLY` がデタッチを始めたパーティションも同じであり、外部キーの検査はそれをすぐに外す（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
 そこから先には、外部キーの検査も apply の書き込みも残らない。そのため、比較のあとにコミットしたスキーマの変更は、削除がしたことに働けない。
 スキーマの変更は kortopi の前にし、apply の間にはしない（[デプロイでの使い方](#デプロイでの使い方)）。
@@ -509,8 +511,8 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
 - 削除の `SET NULL` か `SET DEFAULT` がパーティションキーの列を設定するテーブルは、それでも計画に合わせる。PostgreSQL は、動作がほかのパーティションへ動かした行を削除と挿入として数え、それはトリガーが削除した行と挿入した別の行と、数からは見分けられないからである。エラーはそれを伝える。
 - 挙げたテーブルの数は、`TRUNCATE` が戻すようには戻ってはならない。挙げたマテリアライズドビューの数も、`CONCURRENTLY` のない `REFRESH MATERIALIZED VIEW` が戻すようには戻ってはならない。
   そうなると、apply はその数を伝えられないからである（[削除が着くテーブルにトリガーが挿入する行](#削除が着くテーブルにトリガーが挿入する行)）。
-  最初の削除の前にトランザクションが書いた、挙げたテーブルやそのパーティションを、トリガーが `DROP` してもならない。そのときその数は消え、apply は止まる。
-  トランザクションがその前に書かなかったものは、その `TRUNCATE` と同じく通る。
+  最初の削除の前にトランザクションが書かなかったテーブルの `TRUNCATE` は通る。そのときの数は0だからである。
+  挙げたテーブルやビューと挙げたテーブルのパーティションは、トリガーが `DROP` しても名前を変えても別のスキーマへ移してもならない。それへの書き込みが最初の削除の前にあったかどうかを問わず、apply は止まる（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
   ビューに名前が要るのは、`CONCURRENTLY` のあるリフレッシュのときだけである。データベースはその削除と挿入を数える。
 
 テーブルを挙げることで手放すのは、トリガーが残した数えた行を、トリガーのほかの働きと見分けることである。
@@ -750,9 +752,9 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 ほかのテーブルでは `TRUNCATE` は見えず、そのあとの数を0から数える。
 削除が着くテーブルを継承するが、そのパーティションでないテーブルは、削除が着かない別のテーブルである。kortopi が各テーブルを `ONLY` で読むからである（[宣言のファイル](declaration.ja.md)）。そこに削除した行を入れるトリガーは通り、継承元のテーブルを `ONLY` なしで問い合わせると、その行が返る。
 コミットまで遅らせた制約トリガーは検査の前に動き、それが消す、変える、または挿入する行もほかの行と一緒に数える。宣言したテーブルについては、件数では見えないものをコミット前の比較が見る。更新の書く値と、モード `sync` のテーブルでは、削除する行の数として見る、トリガーが挿入する行である。
-- 削除のあとのスキーマの比較が、apply の `DROP` したテーブルをほかのセッションの変更と見分けるのは、たどったテーブルについてだけである。そのパーティションを `DROP` するかデタッチする apply のトリガーは、ほかのセッションを挙げるスキーマの変更のエラーで apply を止める（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
-  比較の外にあり、最初の削除の前にトランザクションが書かなかったパーティションは、見落とす数を残さない。宣言したパーティションのツリーのほかのパーティションがその例である。それを `DROP` するトリガーは、何も伝えずにその行を消す。
-  そのときトランザクションが書かなかった、`allow_unplanned_changes` のテーブルを `DROP` するトリガーも同じである。
+- 削除のあと、apply は、削除が着きうるリレーションのうち、自分のトランザクションが `DROP` したか、名前を変えたか、別のスキーマへ移したものを見つける。対象は、たどったテーブルと、それを持つパーティションのツリーのすべてのリレーションである。`allow_unplanned_changes` のすべてのテーブルとマテリアライズドビューとそのパーティションも含む（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
+  トリガーがデタッチするパーティションは、名前も行も保つので見えない。宣言したパーティションの隣では apply はコミットし、たどったテーブルの下では、スキーマの比較がデタッチをほかのセッションの変更として挙げる。エラーはたとえば `it attached or created partition app.orders_hi of table app.orders` である。
+  次のものも見えない。削除の記録のような削除が着きえないリレーションであり、トリガーはそれを `DROP` し、名前を変え、移してよい。削除の間にトランザクションが作るかアタッチするリレーションも見えない。コミットまで遅らせていない、apply の挿入か更新のトリガーが最初の削除の前にする `DROP`・名前の変更・移動も見えない。apply は名前を最初の削除の前に読むからである。
 - `allow_unplanned_changes` のテーブルでは、チームが想定したものに限らず、どのトリガー・ルール・遅らせた制約トリガーも、計画を超えて行を削除・更新・挿入してよい（[計画を超えて変わってよいテーブル](#計画を超えて変わってよいテーブル)）。計画が挙げるのはテーブルであって行ではなく、数はコミットのあとに出る。その数はデータベースの数であり、トリガーのブロックがロールバックしたものと、パーティションの間の移動の両方の半分を含む。
   そうしたテーブルでは、トリガーが更新して残した数えた行を、トリガーのほかの働きと apply は見分けられない。そのため、`Through foreign keys, ...` の行と計画が、そこで起きたより多くを伝えうる。計画を超えた更新は、データベースが行ではなく更新の回数を数えるので、どの上限にも数えない。パーティションを含めるには、そのツリーの最上位のパーティションテーブルを挙げるしかなく、それはツリーのすべてのパーティションを含む。名前にドットを含むテーブルは挙げられない。削除の `SET NULL` か `SET DEFAULT` が行をパーティションの間で動かしうるテーブルは、それでも計画に合わせる。
 - コミット前の比較が比べるのは、その実行の宣言が持つものだけである。宣言が挙げない列、`on_insert` の値、宣言しないテーブル、`--schema` を付けた実行のスキーマの外の宣言したテーブルは比べない。モード `insert` のテーブルのキー以外の値と、宣言が持たない保存された行も比べない。ただし、モード `sync` のテーブルの削除する行は数え、`--allow-delete` がなければトランザクションの数でも確かめる。削除のない apply では、コミットまで遅らせた制約トリガーは比較のあとに働くので、それが変えるものも比べない。削除をする apply は、削除のあとの検査の前にそうしたトリガーを動かすので、比較はそれがしたことを見る。
@@ -1193,16 +1195,35 @@ apply はこれらのオブジェクトを名前で比べる。そのため、�
 遅らせられる一意キー・主キー・排他制約は、それを検査するトリガーではなく、制約として自分の名前で挙げる。
 スキーマの変更がコミットしてから、apply をもう一度実行する。次の apply は、新しいスキーマで計画する。
 
-たどったテーブルは、削除する行を持つテーブルか、たどる処理が出会った外部キーの参照する側のテーブルである。apply のトリガーがそれを `DROP` すると、それは apply のトランザクションから消える。
-apply のスナップショットは、ほかのセッションが `DROP` するテーブルを残す。そのため比較は、ほかのどの変更よりも先に、そうしたテーブルを apply 自身が `DROP` したものとして挙げる。
+削除が着きうるリレーションを apply のトリガーが `DROP` するか、名前を変えるか、別のスキーマへ移すと、apply はスキーマの比較より前に止まる。
+対象のリレーションは次のとおりである。たどったテーブル、つまり削除する行を持つテーブルか、たどる処理が出会った外部キーの参照する側のテーブル。それらを持つパーティションのツリーのすべてのリレーションで、最上位のパーティションテーブルから下の、削除が触れないパーティションも含む。`allow_unplanned_changes` のすべてのテーブルとマテリアライズドビューと、そのパーティション。
+apply はそれらの名前を、最初の削除の前に自分のトランザクションで読み、削除のあと、コミットまで遅らせた制約が動いてからもう一度読む。
+apply のスナップショットは、ほかのセッションが `DROP` するか名前を変えるリレーションを残す。そのため、消えたリレーションや名前の違うリレーションは apply のトランザクション自身が変えたものであり、トランザクションがそれに書いていたかどうかは問わない。エラーはそう伝える。
 
 ```text
 kortopi: table app.orders, whose schema decides what the deletions do, is gone from the transaction of the apply: a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so nothing was written: find the trigger, the rule, or the constraint trigger that drops table app.orders, on that table or on another, and change it
 kortopi: nothing was changed
 ```
 
-そのように見分けるのは、たどったテーブルだけである。比較がパーティションテーブルを通して見つける、そのパーティションは見分けない。
-それを `DROP` するかデタッチするトリガーは、ほかのセッションを挙げるエラーで apply を止める（[分かっている制限](#分かっている制限)）。エラーはたとえば `it attached or created partition app.orders_hi of table app.orders` である。
+```text
+kortopi: table app.orders_us, whose counts the apply reads after the deletions, is gone from the transaction of the apply: a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so the apply cannot tell what the transaction did there, and nothing was written: find the trigger, the rule, or the constraint trigger that drops table app.orders_us, on that table or on another, and change it
+kortopi: nothing was changed
+```
+
+```text
+kortopi: table app.plans, whose schema decides what the deletions do, is named archive.plans in the transaction of the apply: a trigger, a rule, or a constraint trigger deferred to the commit moved it to another schema while the apply ran, so nothing was written: find the trigger, the rule, or the constraint trigger that moves table app.plans to another schema, on that table or on another, and change it
+kortopi: nothing was changed
+```
+
+名前のあとの句は、apply がそのリレーションを見る理由を伝える。たどったテーブルとその下のパーティションでは `whose schema decides what the deletions do` であり、スキーマの比較がそのスキーマを読む。
+ほかのリレーションでは `whose counts the apply reads after the deletions` である。`app.orders_us` がその例であり、宣言したパーティション `app.orders_eu` のツリーの別のパーティションで、`app.orders_eu` からの削除のトリガーがそれを `DROP` した。
+マテリアライズドビューは、そのとおりに挙げる。
+名前の変更は `renamed it`、移動は `moved it to another schema`、両方は `renamed it and moved it to another schema` と言う。
+消えたリレーションを名前の違うリレーションより先に挙げ、パーティションと一緒に消えたパーティションテーブルはそれだけを挙げる。いくつもあるときは、スキーマと名前で最初のものを挙げ、どれも最初の削除の前の名前で挙げる。
+`--max-delete` は、このどれも変えない。上限が数えるのは計画の行であり、`DROP` したパーティションの行ではない。上限によらず apply は止まり、計画が1行を削除するときの `--max-delete 1` でも止まる。
+
+トリガーがデタッチするパーティションは、名前も行も保つので、この検査は見ない。たどったテーブルの下では、スキーマの比較がデタッチをほかのセッションの変更として挙げる。エラーはたとえば `it attached or created partition app.orders_hi of table app.orders` である。宣言したパーティションの隣では、apply はコミットする（[分かっている制限](#分かっている制限)）。
+削除の記録のような削除が着きえないリレーションは、トリガーが `DROP` し、名前を変え、移してよい。
 
 `DETACH PARTITION ... CONCURRENTLY` がデタッチを始めたパーティションも、apply を止める。外部キーの検査はそのパーティションをすぐに外すので、その行が失敗させるはずの削除が成功してしまうからである。
 
@@ -1319,9 +1340,8 @@ kortopi: nothing was changed
 
 `CONCURRENTLY` のあるリフレッシュには、`WHERE` のない、列についてのビューの一意インデックスが要る。ビューも、リフレッシュですでに満たしたものでなければならない。
 
-比較が挙げず、最初の削除の前にトランザクションが書いたリレーションをトリガーが `DROP` すると、その数は残らない。そのとき apply は止まる。
-削除が着くツリーのリレーションと、`allow_unplanned_changes` のテーブルやそのパーティションがそれに当たる。
-挙げたテーブルは、トランザクションがもうその名前を解決しないので、最初の削除のときの名前で見つける。
+削除が着くツリーのリレーションか、`allow_unplanned_changes` のテーブルやそのパーティションをトリガーが `DROP` すると、それへの書き込みが最初の削除の前にあったかどうかを問わず、その数は残らない。
+apply は、数を読む前に止まる（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
 
 ```text
 kortopi: table app.log, whose counts the apply reads after the deletions, is gone from the transaction of the apply: a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so the apply cannot tell what the transaction did there, and nothing was written: find the trigger, the rule, or the constraint trigger that drops table app.log, on that table or on another, and change it
@@ -1355,6 +1375,6 @@ kortopi: nothing was changed
 kortopi: an apply needs session_replication_role = origin, but the session has "replica": the triggers of foreign keys do not fire then, and the apply could commit rows that break them: apply in a session that leaves session_replication_role at origin
 ```
 
-この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md) にある。
+この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-deletions-drop-rename-or-move-a-relation-that-they-can-reach.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:382906911326050288495c16a494f7e66a9323ed8470c1dbc6eeedd118da2913 -->
+<!-- i18n-source: apply.md sha256:9ac0e19322705cd70abfa9597f19c8b62399d8469d8004190e6d1c58a62a650a -->
