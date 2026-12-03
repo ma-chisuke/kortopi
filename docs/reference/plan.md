@@ -294,6 +294,10 @@ A limit that the session set says `as long as lock_timeout of the session allows
 `statement_timeout` of the session ends a statement that runs too long, for whatever reason, a wait for a lock among them. The error then says that the statement was cancelled, by `statement_timeout` or by another session, and names no flag: kortopi has no flag for it.
 Give every run at deploy time a lock timeout, where a run that waits holds up the deployment ([Run kortopi from scripts](automation.md#at-deploy-time)).
 
+After a statement of an apply fails, the apply rolls its transaction back, and then reads what tells the cause of the error, such as the table that a foreign key references when the key refused the write ([A schema change during a run](#a-schema-change-during-a-run)).
+The lock timeout of the transaction no longer holds then, so these reads take no lock on a table: a lock that another session holds on a table or a partition of it does not hold them up.
+A lock on a system catalog can, for 2 seconds at most, and an interrupt ends them at once ([kortopi apply](apply.md#a-row-that-refers-to-a-row-that-does-not-exist)).
+
 ### A schema change during a run
 
 A plan, an apply, and an export take their snapshot with the first statement of their transaction, and read every table in it.
@@ -324,6 +328,18 @@ The changes that give the table new storage or a new identity wait for that lock
 The statements that ran before an attach did not read the rows of the partition, and the last check does not see an attach that comes after it.
 An apply reads the table again in its writes and in its check before the commit, which find the rows of such a partition as rows that the plan did not show ([kortopi apply](apply.md#the-check-before-the-commit)).
 
+`DETACH PARTITION ... CONCURRENTLY` marks the partition pending detach and commits, then waits for every transaction whose snapshot predates the mark, the transaction of a run among them, and then removes the partition.
+So a detach that begins during a run leaves the run to read the table as its snapshot shows it, partition included, and finishes once the run has ended.
+A detach that is cancelled or interrupted while it waits leaves the partition pending detach until `ALTER TABLE ... DETACH PARTITION ... FINALIZE`: PostgreSQL leaves the partition out of the table, while the catalogs still hold it as a partition.
+A run whose snapshot shows a partition of a table that it reads pending detach stops, whichever table it reads it through, a declared table or a table that the deletions reach:
+
+```text
+kortopi: partition app.regions_us of table app.regions is pending detach: a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, and PostgreSQL leaves the rows of the partition out of table app.regions, while the catalogs still hold it as a partition: nothing was changed: finish the detach with ALTER TABLE "app"."regions" DETACH PARTITION "app"."regions_us" FINALIZE, unless it still runs, and run the plan again
+```
+
+Finish the detach with the statement that the error gives, unless the detach still runs, and run again; attach the partition again afterwards if the table should keep its rows.
+A partition pending detach that the declaration names itself is a table of its own, which a run reads and writes as any other.
+
 A read that fails is checked too, as a read of a column whose type another session changed, or of a table that it dropped, can fail.
 When the table changed, the error gives the error of the read first, and then the change, as what the failure may come from: it starts as the error of the read, and continues so:
 
@@ -339,6 +355,15 @@ The error then names the change before the error of PostgreSQL, without the advi
 kortopi: another session rewrote or truncated table m.country after the apply began, and foreign key "city_country_fkey" of table m.city references table m.country, so the check of the key may not have seen its rows: run the apply again, and make schema changes before a run of kortopi, not during one: insert into table m.city: insert or update on table "city" violates foreign key constraint "city_country_fkey" (detail: Key (country)=(FR) is not present in table "country".) (constraint: city_country_fkey)
 kortopi: nothing was changed
 ```
+
+The apply reads the referenced table after the failed transaction has ended, so the read takes no lock on a table, and ends within 2 seconds, and at an interrupt ([Wait for a lock](#wait-for-a-lock)).
+When it cannot read the table, the error of the write keeps its advice, which goes on so:
+
+```text
+; or another session rewrote, truncated, or replaced table m.country, which the key references, or changed its partitions, after the apply began, so the check of the key may not have seen its rows, which kortopi could not rule out, as it could not read the table after the failure: if so, run the apply again, and make schema changes before a run of kortopi, not during one
+```
+
+A partition of the referenced table pending detach is no change: PostgreSQL leaves it out of the table, and the apply does too ([kortopi apply](apply.md#a-row-that-refers-to-a-row-that-does-not-exist)).
 
 A table that another session dropped after the snapshot and before the run reads the catalogs stops the run as it reads them, as does a table that the deletions reach through foreign keys:
 

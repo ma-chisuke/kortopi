@@ -55,6 +55,7 @@ exit status:
 
 `--dir`, `--schema`, `--lock-timeout`, and the flags of the connection work as in [kortopi plan](plan.md#connect-to-the-database).
 `--lock-timeout` holds for every wait of an apply for a lock: the wait for another apply, the reads, the writes and the triggers that they fire, and the commit ([Wait for a lock](plan.md#wait-for-a-lock)).
+The reads that tell the cause of a failed statement come after the rollback, where it no longer holds, and take no lock on a table.
 `--max-delete` takes a whole number from 0, and is a mistake without `--allow-delete`.
 An apply asks no question: review its plan with `kortopi plan` before you run it.
 
@@ -629,6 +630,7 @@ kortopi: the commit has started, so the interrupt does not stop it: waiting for 
 ```
 
 When the answer comes, the apply ends as it would have without the interrupt: with what it wrote, or, when the database rejected the commit, as a deferred constraint or a lock timeout in a deferred trigger can make it, with the error of the commit and `kortopi: nothing was changed`.
+After a deferred foreign key that rejected the commit, the interrupt ends the read of the referenced table that follows ([A row that refers to a row that does not exist](#a-row-that-refers-to-a-row-that-does-not-exist)), and the advice names a change of that table as a cause that kortopi could not rule out.
 A second interrupt gives up the wait for the answer, and kortopi exits with status 1 and the message of a commit without an answer:
 
 ```text
@@ -833,6 +835,13 @@ A foreign key `MATCH FULL` also refuses a row that holds NULL in some of its col
 kortopi: insert into table app.city: insert or update on table "city" violates foreign key constraint "city_country_region_code_fkey" (detail: MATCH FULL does not allow mixing of null and nonnull key values.) (constraint: city_country_region_code_fkey): a row refers to a row that does not exist, or holds NULL in some of the columns of foreign key "city_country_region_code_fkey" but not in all of them, which MATCH FULL does not allow: declare the referenced row too, correct the reference, or give the row a value in every column of the key, or NULL in each
 ```
 
+After the failure, the apply reads whether another session changed the referenced table after the apply began, which makes the key miss rows that the table holds, and says so in the place of this advice ([A schema change during a run](plan.md#a-schema-change-during-a-run)).
+That read takes no lock on a table, so a lock that another session holds on the referenced table or a partition of it does not hold it up; a lock on a system catalog can, for 2 seconds at most, and an interrupt ends it at once.
+When it cannot read the table, the advice adds the change as a cause that kortopi could not rule out, and an interrupt that comes after the failure leaves the error of the write as the error of the apply.
+
+A partition of the referenced table pending detach, which a `DETACH PARTITION ... CONCURRENTLY` that did not finish leaves, is out of the table for PostgreSQL ([A schema change during a run](plan.md#a-schema-change-during-a-run)), so the key refuses a reference to one of its rows, with the error above, although the row is in that partition.
+Finish the detach, and attach the partition again if the table should keep its rows.
+
 ### A row to delete that is still referenced
 
 ```text
@@ -973,6 +982,8 @@ The second is a partitioned table that references itself, by a key that does not
 kortopi: commit: insert or update on table "x" violates foreign key constraint "x_y" (detail: ...) (constraint: x_y): a deferred foreign key failed at the commit: a row refers to a row that does not exist, or a deleted row is still referenced
 kortopi: nothing was changed
 ```
+
+The apply then reads the table that the key references, as after a write that a key refused ([A row that refers to a row that does not exist](#a-row-that-refers-to-a-row-that-does-not-exist)): no commit runs any more, so an interrupt ends that read too, and the error of the commit stays.
 
 An apply that moves a sequence runs these constraints right before its first move, so that no sequence moves for an apply that fails, and says so there ([Sequences](#sequences)):
 
