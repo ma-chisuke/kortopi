@@ -886,6 +886,9 @@ PostgreSQL は、外部キーが参照する列（生成された ID など）�
 kortopi: delete from table app.fdp: insert or update on table "fdc" violates foreign key constraint "fdc_p_fkey" (detail: Key (p)=(99) is not present in table "fdp".) (constraint: fdc_p_fkey): the deletion set the columns of foreign key "fdc_p_fkey" in rows of table app.fdc that reference a row that it deletes to their defaults, through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
 ```
 
+外部キー `RESTRICT` は、削除と、その外部キーが参照する値の更新を `NO ACTION` と同じく拒み、そのエラーは同じ助言を得る。
+PostgreSQL 18 からは、PostgreSQL はそのエラーに独自の文言 `violates RESTRICT setting of foreign key constraint` と独自の SQLSTATE を与える。その SQLSTATE から外部キーが既定値を設定しないことが分かるので、apply はそのとき外部キーの動作を読まず、助言は `ON DELETE SET DEFAULT` を挙げない。
+
 ### 別の一意キーの値
 
 ```text
@@ -1357,4 +1360,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:382906911326050288495c16a494f7e66a9323ed8470c1dbc6eeedd118da2913 -->
+<!-- i18n-source: apply.md sha256:bd9e5146fb85c0fc1dc8dfdacdd3404fb9bb3f4227cf78521cfbd080ee66adbd -->

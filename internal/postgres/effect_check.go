@@ -243,6 +243,8 @@ func deferredError(failed string, pgErr *pgconn.PgError) error {
 	case exclusionViolation:
 		advice = "an exclusion constraint " + after + "two rows conflict on it: change the declared values, or the row of the database that conflicts with them"
 	default:
+		// Also the refusal of a key RESTRICT, which is never deferred: a
+		// constraint trigger deleted or changed a row that it refuses.
 		advice = "a constraint trigger deferred to the commit failed when the apply ran it after every write, its deletions among them: " +
 			"check the constraint triggers of the tables that the apply writes, and what their functions read and write"
 	}
@@ -250,12 +252,24 @@ func deferredError(failed string, pgErr *pgconn.PgError) error {
 }
 
 // The SQLSTATE of PostgreSQL for a foreign key, a unique key, and an
-// exclusion constraint that a statement breaks.
+// exclusion constraint that a statement breaks. A foreign key ON DELETE
+// RESTRICT or ON UPDATE RESTRICT refuses the deletion or the update of a row
+// that rows still reference with restrictViolation from PostgreSQL 18, and
+// with foreignKeyViolation before it, as NO ACTION does on every version.
 const (
 	foreignKeyViolation = "23503"
+	restrictViolation   = "23001"
 	uniqueViolation     = "23505"
 	exclusionViolation  = "23P01"
 )
+
+// refusedByKey reports whether err is the error of a foreign key that
+// refused a write: a reference to a row that does not exist, or a row that
+// rows still reference, which a key RESTRICT reports with a SQLSTATE of its
+// own from PostgreSQL 18.
+func refusedByKey(err *pgconn.PgError) bool {
+	return err.Code == foreignKeyViolation || err.Code == restrictViolation
+}
 
 // PrepareDeletes returns an error, before the first write of an apply that
 // deletes, when the session cannot count the rows that its transaction
