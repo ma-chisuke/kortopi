@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -891,20 +890,60 @@ func TestWriteFailureOfAWrittenNull(t *testing.T) {
 	}
 }
 
-// The error of a reference that a foreign key refused, whose referenced
-// table the check after the failure reads, is one whose advice depends on
-// that check: after an interrupt, the apply reports the interrupt, as main
-// does, and not the error (write).
-func TestChecksReference(t *testing.T) {
-	s := &Session{references: map[constraintKey]readTable{{schema: "s", table: "r", name: "r_t_fkey"}: {}}}
-	refused := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: foreignKeyViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey"}}
-	if !s.checksReference(refused) || !s.checksReference(fmt.Errorf("wrapped: %w", refused)) {
-		t.Error("checksReference(a reference that the check reads) = false")
+// When the read of the referenced table after a write that a foreign key
+// refused cannot tell whether another session changed that table, as after
+// an interrupt, the write keeps its error and its advice, and the advice
+// names that change as a cause that kortopi could not rule out, with its way
+// out. A key that the snapshot shows NOT ENFORCED gives its own error, which
+// names the change of the table only when the read found one (ADR-0064).
+func TestReferencedChangeNotKnown(t *testing.T) {
+	t.Parallel()
+	key := constraintKey{schema: "m", table: "city", name: "city_country_fkey"}
+	country := declaration.TableName{Schema: "m", Name: "country"}
+	refused := func() *writeError {
+		pgErr := &pgconn.PgError{
+			Code: foreignKeyViolation, SchemaName: "m", TableName: "city", ConstraintName: "city_country_fkey",
+			Message: `insert or update on table "city" violates foreign key constraint "city_country_fkey"`,
+			Detail:  `Key (country)=(FR) is not present in table "country".`,
+		}
+		return &writeError{statement: "insert into table m.city", err: pgErr, advice: adviceFor(pgErr, "insert into", declaration.TableName{Schema: "m", Name: "city"}), refers: true}
 	}
-	other := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: foreignKeyViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_u_fkey"}}
-	unique := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: uniqueViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey"}}
-	if s.checksReference(other) || s.checksReference(unique) || s.checksReference(errors.New("conn closed")) {
-		t.Error("checksReference(another error) = true")
+	// The read does not run once the context has ended.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	write := `insert into table m.city: insert or update on table "city" violates foreign key constraint "city_country_fkey" ` +
+		`(detail: Key (country)=(FR) is not present in table "country".) (constraint: city_country_fkey)`
+	for _, tt := range []struct {
+		name        string
+		notEnforced bool
+		want        string
+	}{
+		{
+			name: "an enforced key",
+			want: write + ": a row refers to a row that does not exist: declare the referenced row too, or correct the reference; " +
+				"or another session rewrote, truncated, or replaced table m.country, which the key references, or changed its partitions, after the apply began, " +
+				"so the check of the key may not have seen its rows, which kortopi could not rule out, as it could not read the table after the failure: " +
+				"if so, run the apply again, and make schema changes before a run of kortopi, not during one",
+		},
+		{
+			name: "a key NOT ENFORCED in the snapshot", notEnforced: true,
+			want: `another session made foreign key "city_country_fkey" of table m.city, which references table m.country, enforced after the apply began, ` +
+				"or replaced it with a key of the same name that PostgreSQL enforces, and the apply planned its writes without the key, " +
+				"which its snapshot shows NOT ENFORCED: run the apply again, and make schema changes before a run of kortopi, not during one: " + write,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Session{references: map[constraintKey]readTable{key: {oid: 1, name: country, notEnforced: tt.notEnforced}}}
+			we := refused()
+			err := s.referencedChange(ctx, we, true)
+			if err == nil || err.Error() != tt.want {
+				t.Errorf("error:\n%v\nwant:\n%s", err, tt.want)
+			}
+			var got *writeError
+			if !errors.As(err, &got) || got != we {
+				t.Error("the error of the write is lost")
+			}
+		})
 	}
 }
 

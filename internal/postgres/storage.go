@@ -317,16 +317,31 @@ func referencesSQL(major int) string {
 	WHERE c.relkind = 'r'`
 }
 
-// currentStorageSQL reads the relation $1 and its partitions at every depth,
-// each with its file, from the newest catalogs, once the transaction of the
-// apply has ended. The file of a partitioned table is NULL. It finds no row
-// for a relation that is gone, and needs no privilege.
-const currentStorageSQL = `SELECT l.relid, pg_catalog.pg_relation_filenode(l.relid)
-	FROM (
-		SELECT c.oid AS relid FROM pg_catalog.pg_class AS c WHERE c.oid = $1
+// currentStorageSQL reads, from the newest catalogs, once the transaction of
+// the apply has ended, the relation $1 and its partitions at every depth, by
+// pg_inherits, each with the relfilenode of pg_class and whether it has
+// storage, which only an ordinary table has among them. It leaves out a
+// partition whose detach is pending (pg_inherits.inhdetachpending), with the
+// partitions below it: PostgreSQL leaves it out of the table, and so does
+// pg_partition_tree. It finds no row for a relation that is gone, and needs
+// no privilege.
+//
+// It is a read after a failure, so it follows the rules of those reads
+// (failureFacts, ADR-0055, ADR-0064): it reads the catalogs alone, with no
+// function that takes a lock on a table, as pg_partition_tree takes one on
+// each partition, so a lock that another session holds on the table or a
+// partition of it does not hold it up, and it qualifies every operator.
+var currentStorageSQL = `WITH RECURSIVE tree(relid, pending) AS (
+		SELECT c.oid, false FROM pg_catalog.pg_class AS c WHERE c.oid` + op("=") + `$1::pg_catalog.oid
 		UNION
-		SELECT p.relid::pg_catalog.oid FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) AS p
-	) AS l`
+		SELECT h.inhrelid, tree.pending OR h.inhdetachpending FROM tree
+		JOIN pg_catalog.pg_class AS p ON p.oid` + op("=") + `tree.relid AND p.relkind` + op("=") + `'p'
+		JOIN pg_catalog.pg_inherits AS h ON h.inhparent` + op("=") + `tree.relid
+	)
+	SELECT tree.relid, c.relfilenode, c.relkind` + op("=") + `'r'
+	FROM tree
+	JOIN pg_catalog.pg_class AS c ON c.oid` + op("=") + `tree.relid
+	WHERE NOT tree.pending`
 
 // readReferences reads, once, before the first write of an apply, the tables
 // that the foreign keys of the loaded tables reference, and how the snapshot
@@ -398,51 +413,68 @@ func (s *Session) readReferences(ctx context.Context) error {
 // The key checks the relation that it references by its OID, so the change
 // is one of that relation: its storage, or its partitions, or a relation
 // that is gone.
+//
+// The read is a read after a failure (ADR-0055, ADR-0064): it takes no lock
+// on a table, it ends within failureReadWait, and ctx, the context of the
+// run, ends it at an interrupt. When it cannot tell, the advice of err names
+// the change as a cause that kortopi could not rule out (referenceNotKnown),
+// and an interrupt that came after the failure leaves err the error of the
+// apply (FailedBeforeInterruptError, which the callers give it).
 func (s *Session) referencedChange(ctx context.Context, err error, ended bool) error {
 	var we *writeError
-	if !errors.As(err, &we) || we.err.Code != foreignKeyViolation || ctx.Err() != nil {
+	if !errors.As(err, &we) || we.err.Code != foreignKeyViolation {
 		return err
 	}
 	ref, ok := s.references[constraintKey{schema: we.err.SchemaName, table: we.err.TableName, name: we.err.ConstraintName}]
 	if !ok {
 		return err
 	}
-	cause := s.referencedStorageChange(ctx, ref, ended)
+	readCtx, cancel := context.WithTimeout(ctx, failureReadWait)
+	defer cancel()
+	cause, known := s.referencedStorageChange(readCtx, ref, ended)
 	table := declaration.TableName{Schema: we.err.SchemaName, Name: we.err.TableName}
 	switch {
 	case ref.notEnforced:
+		// The key alone makes the apply run again, whatever the read of the
+		// table could not tell.
 		return &enforcedError{cause: cause, key: we.err.ConstraintName, table: table, referenced: ref.name, err: we}
-	case cause == "":
-		if advice := s.refersAdvice(we, ref); advice != "" {
-			we.advice = advice
-		}
-		return err
+	case cause != "":
+		return &referenceError{cause: cause, key: we.err.ConstraintName, table: table, referenced: ref.name, err: we}
 	}
-	return &referenceError{cause: cause, key: we.err.ConstraintName, table: table, referenced: ref.name, err: we}
+	if advice := s.refersAdvice(we, ref); advice != "" {
+		we.advice = advice
+	}
+	if !known {
+		we.advice = referenceNotKnown(we.advice, ref.name)
+	}
+	return err
 }
 
-// checksReference reports whether err is the error of a write that a
-// foreign key refused, whose referenced table referencedChange checks.
-func (s *Session) checksReference(err error) bool {
-	var we *writeError
-	if !errors.As(err, &we) || we.err.Code != foreignKeyViolation {
-		return false
-	}
-	_, ok := s.references[constraintKey{schema: we.err.SchemaName, table: we.err.TableName, name: we.err.ConstraintName}]
-	return ok
+// referenceNotKnown returns advice, the advice of a write that a foreign key
+// refused, with the cause that the read of the referenced table after the
+// failure would have ruled out, when it could not tell (referencedChange):
+// another session changed that table after the snapshot of the apply, so
+// that the check of the key did not see its rows. Its way out is the one of
+// a referenceError.
+func referenceNotKnown(advice string, referenced declaration.TableName) string {
+	return fmt.Sprintf("%s; or another session rewrote, truncated, or replaced table %s, which the key references, or changed its partitions, after the apply began, "+
+		"so the check of the key may not have seen its rows, which kortopi could not rule out, as it could not read the table after the failure: "+
+		"if so, run the apply again, and make schema changes before a run of kortopi, not during one", advice, referenced)
 }
 
 // referencedStorageChange says what another session did to table ref, which
 // a foreign key references, after the snapshot (storageChange), or returns
-// nothing when the table is as the snapshot shows it, or when the session
-// cannot tell. It rolls the transaction back first unless it has ended.
-func (s *Session) referencedStorageChange(ctx context.Context, ref readTable, ended bool) string {
-	if !ended && !s.endFailed(ctx) {
-		return ""
+// nothing when the table is as the snapshot shows it. known is false when
+// the session cannot tell: ctx ended, as at an interrupt or at its deadline,
+// or the rollback or the read failed. It rolls the transaction back first
+// unless it has ended.
+func (s *Session) referencedStorageChange(ctx context.Context, ref readTable, ended bool) (cause string, known bool) {
+	if ctx.Err() != nil || !ended && !s.endFailed(ctx) {
+		return "", false
 	}
 	rows, err := s.conn.Query(ctx, currentStorageSQL, ref.oid)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer rows.Close()
 	st := storage{snapshot: s.referenced[ref.oid], current: make(map[uint32]uint32)}
@@ -450,22 +482,22 @@ func (s *Session) referencedStorageChange(ctx context.Context, ref readTable, en
 		st.snapshot = make(map[uint32]storedRelation)
 	}
 	for rows.Next() {
-		var relid uint32
-		var filenode *uint32
-		if err := rows.Scan(&relid, &filenode); err != nil {
-			return ""
+		var relid, filenode uint32
+		var stored bool
+		if err := rows.Scan(&relid, &filenode, &stored); err != nil {
+			return "", false
 		}
 		if relid == ref.oid {
 			st.now = relid
 		}
-		if filenode != nil {
-			st.current[relid] = *filenode
+		if stored {
+			st.current[relid] = filenode
 		}
 	}
 	if rows.Err() != nil {
-		return ""
+		return "", false
 	}
-	return storageChange(ref, st)
+	return storageChange(ref, st), true
 }
 
 // storageChange says what another session did to table t after the
