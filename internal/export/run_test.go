@@ -730,6 +730,32 @@ func TestRunFileRules(t *testing.T) {
 				"whose names differ only in their Unicode normalization form, and which are one file on a file system that normalizes names: export them into two directories, or rename one of them",
 		},
 		{
+			// The two files differ, and so do their directories, which a file
+			// system that ignores case makes one.
+			name:   "two schemas in two cases with tables of two names",
+			tables: map[declaration.TableName]plan.TableInfo{name("Foo", "a"): table("id"), name("foo", "b"): table("id")},
+			opts:   Options{Schemas: []string{"Foo", "foo"}, Format: csv},
+			want: "tables Foo.a and foo.b would be written to DIR/Foo/a.csv and DIR/foo/b.csv, whose directories DIR/Foo and DIR/foo " +
+				"are one directory on a file system that ignores case or the form of Unicode characters: export them into two data directories, or rename one of them",
+		},
+		{
+			name:   "two tables of two schemas in two cases, in SQL",
+			tables: map[declaration.TableName]plan.TableInfo{name("Foo", "a"): table("id"), name("foo", "b"): table("id")},
+			opts:   Options{Tables: []declaration.TableName{name("Foo", "a"), name("foo", "b")}, Format: sql},
+			want: "tables Foo.a and foo.b would be written to DIR/Foo/a.sql and DIR/foo/b.sql, whose directories DIR/Foo and DIR/foo " +
+				"are one directory on a file system that ignores case or the form of Unicode characters: export them into two data directories, or rename one of them",
+		},
+		{
+			// The check of the directories comes before that of the names that
+			// the file system stores, which would name another cause.
+			name:   "two schemas in two forms",
+			tables: map[declaration.TableName]plan.TableInfo{name("\u30ac\u30b9", "a"): table("id"), name("\u30ab\u3099\u30b9", "b"): table("id")},
+			opts:   Options{Schemas: []string{"\u30ac\u30b9", "\u30ab\u3099\u30b9"}, Format: csv},
+			want: `tables "` + "\u30ab" + `\u3099` + "\u30b9" + `".b and ` + "\u30ac\u30b9" + `.a would be written to "DIR/` + "\u30ab" + `\u3099` + "\u30b9" + `/b.csv" and DIR/` + "\u30ac\u30b9" + "/a.csv, " +
+				`whose directories "DIR/` + "\u30ab" + `\u3099` + "\u30b9" + `" and DIR/` + "\u30ac\u30b9" + " differ only in their Unicode normalization form, " +
+				"and are one directory on a file system that normalizes names: export them into two data directories, or rename one of them",
+		},
+		{
 			name:   "a file of the data directory in another form",
 			tables: map[declaration.TableName]plan.TableInfo{name("s", "\u30ac\u30b9"): table("id")},
 			files:  map[string]string{"s/\u30ab\u3099\u30b9.csv": "id\n"},

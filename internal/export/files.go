@@ -286,11 +286,16 @@ func (s *staging) discard() {
 }
 
 // collisions returns an error for each pair of jobs whose files are one file
-// on a file system that ignores case or the form of Unicode characters, and
-// for each new file whose path is such a file of the directory already.
+// on a file system that ignores case or the form of Unicode characters, for
+// each pair of new files whose directories are one directory there, and for
+// each new file whose path is such a file of the directory already. It
+// compares names alone, so the result is the same on every file system: two
+// directories that a file system that keeps such names apart holds become
+// one once they are copied onto one that does not (ADR-0028).
 func collisions(dir string, jobs []*job) []error {
 	var errs []error
 	seen := make(map[string]*job, len(jobs))
+	dirs := make(map[string]firstInDir, len(jobs))
 	for _, j := range jobs {
 		k := fold(j.rel)
 		if o, ok := seen[k]; ok {
@@ -305,13 +310,61 @@ func collisions(dir string, jobs []*job) []error {
 			continue
 		}
 		seen[k] = j
-		if !j.replace {
-			if err := clash(dir, j); err != nil {
-				errs = append(errs, err)
-			}
+		if j.replace {
+			// The file and its directories exist, and the directories of a new
+			// file are compared with them (clash).
+			continue
+		}
+		if err := sameDirectory(dir, dirs, j); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := clash(dir, j); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errs
+}
+
+// firstInDir is a directory of the path of a new file, by its path relative to
+// the data directory, with the job of the first new file that goes into it.
+type firstInDir struct {
+	rel string
+	j   *job
+}
+
+// sameDirectory returns an error when a directory of the path of the new
+// file of j, at any depth, differs from a directory of an earlier new file
+// only in the case of its letters or in the form of its Unicode characters,
+// which dirs holds by their names as a file system that ignores both compares
+// them (fold). Such a file system makes the two directories one, so that a
+// plan would read the file of one table as a table of the schema of the
+// other. It records the directories of j that dirs lacks. The path of a new
+// file is <schema>/<file>, so no new file stands where another new file has
+// a directory, and the files are compared with each other alone
+// (collisions).
+func sameDirectory(dir string, dirs map[string]firstInDir, j *job) error {
+	parts := strings.Split(j.rel, "/")
+	for i := range len(parts) - 1 {
+		rel := strings.Join(parts[:i+1], "/")
+		k := fold(rel)
+		o, ok := dirs[k]
+		switch {
+		case !ok:
+			dirs[k] = firstInDir{rel: rel, j: j}
+			continue
+		case o.rel == rel:
+			continue
+		}
+		which := "are one directory on a file system that ignores case or the form of Unicode characters"
+		if declaration.SameNFC(o.rel, rel) {
+			which = "differ only in their Unicode normalization form, and are one directory on a file system that normalizes names"
+		}
+		return fmt.Errorf("tables %s and %s would be written to %s and %s, whose directories %s and %s %s: export them into two data directories, or rename one of them",
+			plan.TableText(o.j.req.Table), plan.TableText(j.req.Table), quotePath(o.j.path), quotePath(j.path),
+			quotePath(filepath.Join(dir, filepath.FromSlash(o.rel))), quotePath(filepath.Join(dir, filepath.FromSlash(rel))), which)
+	}
+	return nil
 }
 
 // clash returns an error when the path of a new file names a file of the
