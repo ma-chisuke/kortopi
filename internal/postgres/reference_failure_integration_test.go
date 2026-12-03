@@ -284,3 +284,49 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 		})
 	}
 }
+
+// The table that a foreign key references holds a partition that a DETACH
+// PARTITION ... CONCURRENTLY that was cancelled left pending detach.
+// PostgreSQL leaves the partition out of the table, so the read of the table
+// after a write that the key refused leaves it out, and so does the reading
+// of the snapshot that it compares with: the error of the write does not say
+// that another session detached or dropped a partition after the apply
+// began, which it used to (ADR-0064). The check of the key leaves the rows
+// of the partition out too, so a row that refers to one of them is refused.
+func TestReferencedTableWithAPendingDetach(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, tt := range []struct {
+				name, code string
+			}{
+				{name: "a row that no partition holds", code: "eu"},
+				{name: "a row of the partition pending detach", code: "us"},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, regionSchema("")+`
+						CREATE TABLE app.regions_jp PARTITION OF app.regions FOR VALUES IN ('jp');
+						INSERT INTO app.regions VALUES ('us'), ('jp');
+					`)
+					db.LeaveDetachPending(t, "app.regions", "app.regions_us")
+					dir := writeFiles(t, map[string]string{"app/shops.csv": "id,region_code\n1," + tt.code + "\n"})
+					s, err := ConnectConfig(runContext(t), db.Config, Options{Dir: dir, Apply: true, LockTimeout: 2 * time.Second})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = s.Close(context.Background()) })
+					req := request(t, s, csvTable("app", "shops", "id", "region_code"), nil, config.ModeUpsert)
+					if _, err := s.Diff(t.Context(), req); err != nil {
+						t.Fatal(err)
+					}
+					_, err = s.Insert(t.Context(), req)
+					want := `insert into table app.shops: insert or update on table "shops" violates foreign key constraint "shops_region_code_fkey" ` +
+						`(detail: Key (region_code)=(` + tt.code + `) is not present in table "regions".) (constraint: shops_region_code_fkey): ` + regionMissing
+					if err == nil || err.Error() != want {
+						t.Errorf("apply:\n%v\nwant\n%s", err, want)
+					}
+				})
+			}
+		})
+	}
+}

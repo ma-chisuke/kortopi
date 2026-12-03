@@ -109,6 +109,56 @@ func TestStorageError(t *testing.T) {
 	}
 }
 
+// A partition whose detach the snapshot shows pending stops the run: the
+// error names it, its table, and the table that the run read when that is
+// another, says that a DETACH PARTITION ... CONCURRENTLY did not finish,
+// and gives the statement that finishes it, before the run again; an apply
+// leaves "nothing was changed" to its last line (ADR-0064).
+func TestPendingError(t *testing.T) {
+	regions := declaration.TableName{Schema: "app", Name: "regions"}
+	us := declaration.TableName{Schema: "app", Name: "regions_us"}
+	for _, tt := range []struct {
+		name    string
+		pending []pendingPartition
+		work    string
+		apply   bool
+		want    string
+	}{
+		{
+			name: "plan", pending: []pendingPartition{{partition: us, parent: regions}}, work: "plan",
+			want: "partition app.regions_us of table app.regions is pending detach: a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, " +
+				"and PostgreSQL leaves the rows of the partition out of table app.regions, while the catalogs still hold it as a partition: nothing was changed: " +
+				`finish the detach with ALTER TABLE "app"."regions" DETACH PARTITION "app"."regions_us" FINALIZE, unless it still runs, and run the plan again`,
+		},
+		{
+			name: "apply", pending: []pendingPartition{{partition: us, parent: regions}}, work: "apply", apply: true,
+			want: "partition app.regions_us of table app.regions is pending detach: a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, " +
+				"and PostgreSQL leaves the rows of the partition out of table app.regions, while the catalogs still hold it as a partition: " +
+				`finish the detach with ALTER TABLE "app"."regions" DETACH PARTITION "app"."regions_us" FINALIZE, unless it still runs, and run the apply again`,
+		},
+		{
+			name: "partitions below a partition, the first by name",
+			pending: []pendingPartition{
+				{partition: declaration.TableName{Schema: "app", Name: "us_west"}, parent: us},
+				{partition: declaration.TableName{Schema: "app", Name: "us east"}, parent: us},
+			},
+			work: "export",
+			want: "partition app.us east of table app.regions_us, below table app.regions, is pending detach, and 1 other partition below table app.regions is too: " +
+				"a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, " +
+				"and PostgreSQL leaves the rows of the partition out of table app.regions, while the catalogs still hold it as a partition: nothing was changed: " +
+				`finish the detaches with ALTER TABLE "app"."regions_us" DETACH PARTITION "app"."us east" FINALIZE and the same statement for the others, unless they still run, ` +
+				"and run the export again",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := &pendingError{table: regions, pending: tt.pending, work: tt.work, apply: tt.apply}
+			if got := err.Error(); got != tt.want {
+				t.Errorf("error:\n%s\nwant:\n%s", got, tt.want)
+			}
+		})
+	}
+}
+
 // A step that failed keeps its error first, and the change follows it, as
 // what the failure may come from; a table that the catalogs of the snapshot
 // name and the newest catalogs do not is found as the run reads them

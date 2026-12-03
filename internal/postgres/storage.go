@@ -48,6 +48,10 @@ type readTable struct {
 //     at every depth, by pg_inherits, which a query reads in the snapshot,
 //     with the relfilenode of pg_class in the snapshot, its schema, and its
 //     name;
+//   - kind "pending": a partition whose detach the snapshot shows pending
+//     (pg_inherits.inhdetachpending), with its schema and its name, and the
+//     schema and the name of the partitioned table that it is a partition
+//     of;
 //   - kind "now": the table that the name names now, and its partitions, by
 //     to_regclass and pg_partition_tree, which read the newest catalogs, with
 //     the file that pg_relation_filenode gives, from the newest catalogs too;
@@ -55,33 +59,45 @@ type readTable struct {
 //
 // Only relations with storage count: a partitioned table has none. A table
 // is read with ONLY, unless it is partitioned, so the children of a table
-// that inherits from it are not its rows.
+// that inherits from it are not its rows. A partition whose detach the
+// snapshot shows pending, and the partitions below it, are no relations of
+// kind "snapshot": PostgreSQL leaves them out of the table in a snapshot
+// that sees the detach begun, and so does pg_partition_tree, so they would
+// look detached; the session stops on them instead (pendingError).
 const storageSQL = `WITH RECURSIVE r AS (
 		SELECT g.oid, g.name, g.i
 		FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.oid[]), pg_catalog.unnest($2::pg_catalog.text[])) WITH ORDINALITY AS g(oid, name, i)
-	), snap(i, relid) AS (
-		SELECT r.i, r.oid FROM r
+	), snap(i, relid, parent, pending, below) AS (
+		SELECT r.i, r.oid, 0::pg_catalog.oid, false, false FROM r
 		UNION
-		SELECT s.i, h.inhrelid FROM snap AS s
+		SELECT s.i, h.inhrelid, s.relid, h.inhdetachpending, s.pending OR s.below FROM snap AS s
 		JOIN pg_catalog.pg_class AS p ON p.oid = s.relid AND p.relkind = 'p'
 		JOIN pg_catalog.pg_inherits AS h ON h.inhparent = s.relid
 	), cur AS (
 		SELECT r.i, pg_catalog.to_regclass(r.name) AS rel FROM r
 	)
-	SELECT s.i, 'snapshot', c.oid, c.relfilenode, n.nspname::pg_catalog.text, c.relname::pg_catalog.text
+	SELECT s.i, 'snapshot', c.oid, c.relfilenode, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, NULL::pg_catalog.text, NULL::pg_catalog.text
 	FROM snap AS s
 	JOIN pg_catalog.pg_class AS c ON c.oid = s.relid
 	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-	WHERE c.relkind = 'r'
+	WHERE c.relkind = 'r' AND NOT s.pending AND NOT s.below
 	UNION ALL
-	SELECT cur.i, 'now', l.relid, pg_catalog.pg_relation_filenode(l.relid), NULL, NULL
+	SELECT s.i, 'pending', c.oid, NULL, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, parentns.nspname::pg_catalog.text, parent.relname::pg_catalog.text
+	FROM snap AS s
+	JOIN pg_catalog.pg_class AS c ON c.oid = s.relid
+	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+	JOIN pg_catalog.pg_class AS parent ON parent.oid = s.parent
+	JOIN pg_catalog.pg_namespace AS parentns ON parentns.oid = parent.relnamespace
+	WHERE s.pending AND NOT s.below
+	UNION ALL
+	SELECT cur.i, 'now', l.relid, pg_catalog.pg_relation_filenode(l.relid), NULL, NULL, NULL, NULL
 	FROM cur CROSS JOIN LATERAL (
 		SELECT cur.rel::pg_catalog.oid AS relid
 		UNION SELECT t.relid::pg_catalog.oid FROM pg_catalog.pg_partition_tree(cur.rel) AS t
 	) AS l
 	WHERE pg_catalog.pg_relation_filenode(l.relid) IS NOT NULL
 	UNION ALL
-	SELECT cur.i, 'name', cur.rel::pg_catalog.oid, NULL, NULL, NULL FROM cur
+	SELECT cur.i, 'name', cur.rel::pg_catalog.oid, NULL, NULL, NULL, NULL, NULL FROM cur
 	ORDER BY 1, 2, 3`
 
 // storage is what storageSQL found for one table.
@@ -93,6 +109,15 @@ type storage struct {
 	// with its file.
 	snapshot map[uint32]storedRelation
 	current  map[uint32]uint32
+	// pending holds the partitions of the table whose detach the snapshot
+	// shows pending.
+	pending []pendingPartition
+}
+
+// pendingPartition is a partition whose detach the snapshot shows pending,
+// and the partitioned table that it is a partition of.
+type pendingPartition struct {
+	partition, parent declaration.TableName
 }
 
 // storedRelation is a relation of the table in the snapshot.
@@ -106,8 +131,10 @@ type storedRelation struct {
 // truncated it, or a partition of it, after the snapshot, replaced it with
 // another table of the same name, or attached or detached a partition of it
 // (ADR-0047). What the session read from it then is not what its snapshot
-// holds, and may not be what the table holds. It is one query, which reads
-// the catalogs and changes nothing.
+// holds, and may not be what the table holds. It also returns an error when
+// the snapshot shows the detach of a partition of the table pending, which a
+// DETACH PARTITION ... CONCURRENTLY that did not finish leaves (pendingError,
+// ADR-0064). It is one query, which reads the catalogs and changes nothing.
 func (s *Session) checkStorage(ctx context.Context, tables []readTable) error {
 	if len(tables) == 0 {
 		return nil
@@ -117,7 +144,13 @@ func (s *Session) checkStorage(ctx context.Context, tables []readTable) error {
 		return fmt.Errorf("check that the tables that the %s read are those of its snapshot: %w", s.work(), err)
 	}
 	for i, t := range tables {
-		if cause := storageChange(t, found[i]); cause != "" {
+		st := found[i]
+		// A table that is not the one of the snapshot any more is what the
+		// error says, whatever partitions the snapshot shows of it.
+		if st.now == t.oid && len(st.pending) > 0 {
+			return &pendingError{table: t.name, pending: st.pending, work: s.work(), apply: s.apply}
+		}
+		if cause := storageChange(t, st); cause != "" {
 			return &storageError{cause: cause, work: s.work(), apply: s.apply}
 		}
 	}
@@ -225,8 +258,8 @@ func (s *Session) readStorage(ctx context.Context, tables []readTable) ([]storag
 		var i int
 		var kind string
 		var relid, filenode *uint32
-		var schema, name *string
-		if err := rows.Scan(&i, &kind, &relid, &filenode, &schema, &name); err != nil {
+		var schema, name, parentSchema, parentName *string
+		if err := rows.Scan(&i, &kind, &relid, &filenode, &schema, &name, &parentSchema, &parentName); err != nil {
 			return nil, err
 		}
 		st := &found[i-1]
@@ -235,6 +268,11 @@ func (s *Session) readStorage(ctx context.Context, tables []readTable) ([]storag
 			st.now = *relid
 		case kind == "snapshot" && relid != nil && filenode != nil && schema != nil && name != nil:
 			st.snapshot[*relid] = storedRelation{filenode: *filenode, name: declaration.TableName{Schema: *schema, Name: *name}}
+		case kind == "pending" && schema != nil && name != nil && parentSchema != nil && parentName != nil:
+			st.pending = append(st.pending, pendingPartition{
+				partition: declaration.TableName{Schema: *schema, Name: *name},
+				parent:    declaration.TableName{Schema: *parentSchema, Name: *parentName},
+			})
 		case kind == "now" && relid != nil && filenode != nil:
 			st.current[*relid] = *filenode
 		}
@@ -268,7 +306,11 @@ type constraintKey struct {
 //   - kind "storage": a relation with storage of a referenced table, the
 //     table itself or a partition of it at every depth, by pg_inherits, with
 //     the OID of the referenced table, its own OID, the relfilenode of
-//     pg_class, its schema, and its name, as storageSQL reads them.
+//     pg_class, its schema, and its name, as storageSQL reads them. A
+//     partition whose detach the snapshot shows pending, and the partitions
+//     below it, are none: PostgreSQL leaves them out of the table, and so
+//     does currentStorageSQL, which reads the table after a failure, so they
+//     would look detached since the snapshot.
 //
 // It reads the catalogs alone, with no function that needs a privilege: the
 // role of an apply need not use the schema of a referenced table, whose key
@@ -296,10 +338,10 @@ func referencesSQL(major int) string {
 		JOIN pg_catalog.pg_constraint AS co ON co.conrelid = t.relid AND co.contype = 'f'
 		JOIN pg_catalog.pg_class AS c ON c.oid = co.conrelid
 		JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-	), s(top, relid) AS (
-		SELECT DISTINCT k.confrelid, k.confrelid FROM k
+	), s(top, relid, pending) AS (
+		SELECT DISTINCT k.confrelid, k.confrelid, false FROM k
 		UNION
-		SELECT s.top, h.inhrelid FROM s
+		SELECT s.top, h.inhrelid, s.pending OR h.inhdetachpending FROM s
 		JOIN pg_catalog.pg_class AS p ON p.oid = s.relid AND p.relkind = 'p'
 		JOIN pg_catalog.pg_inherits AS h ON h.inhparent = s.relid
 	)
@@ -314,7 +356,7 @@ func referencesSQL(major int) string {
 	FROM s
 	JOIN pg_catalog.pg_class AS c ON c.oid = s.relid
 	JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-	WHERE c.relkind = 'r'`
+	WHERE c.relkind = 'r' AND NOT s.pending`
 }
 
 // currentStorageSQL reads, from the newest catalogs, once the transaction of
@@ -586,6 +628,56 @@ func (e *storageError) Error() string {
 // Unwrap returns the error of the step that failed, if any.
 func (e *storageError) Unwrap() error {
 	return e.failed
+}
+
+// pendingError is the error of a session that read a partitioned table
+// whose snapshot shows the detach of a partition of it pending, as a DETACH
+// PARTITION ... CONCURRENTLY leaves it when it was cancelled or failed, or
+// before it finishes. PostgreSQL leaves such a partition out of the table,
+// while the catalogs still hold it as a partition, and kortopi does not run
+// on the table until the detach is finished (ADR-0064). The snapshot shows
+// it so only when the detach began before it: a detach that begins later
+// waits for the transaction of the session, which sees the partition in the
+// table.
+type pendingError struct {
+	// table is the table that the session read, and pending the partitions
+	// whose detach is pending, which the error names the first of by name.
+	table   declaration.TableName
+	pending []pendingPartition
+	// work is what the session is for, and apply is true for an apply, whose
+	// last line says that nothing was changed.
+	work  string
+	apply bool
+}
+
+func (e *pendingError) Error() string {
+	pending := slices.Clone(e.pending)
+	slices.SortFunc(pending, func(a, b pendingPartition) int {
+		return cmp.Or(cmp.Compare(a.partition.Schema, b.partition.Schema), cmp.Compare(a.partition.Name, b.partition.Name))
+	})
+	first := pending[0]
+	what := fmt.Sprintf("partition %s of table %s", first.partition, first.parent)
+	if first.parent != e.table {
+		what += fmt.Sprintf(", below table %s,", e.table)
+	}
+	finish := fmt.Sprintf("finish the detach with ALTER TABLE %s DETACH PARTITION %s FINALIZE, unless it still runs", quoteTable(first.parent), quoteTable(first.partition))
+	if len(pending) > 1 {
+		others := fmt.Sprintf("%d other partitions below table %s are", len(pending)-1, e.table)
+		if len(pending) == 2 {
+			others = fmt.Sprintf("1 other partition below table %s is", e.table)
+		}
+		what += fmt.Sprintf(" is pending detach, and %s too", others)
+		finish = fmt.Sprintf("finish the detaches with ALTER TABLE %s DETACH PARTITION %s FINALIZE and the same statement for the others, unless they still run",
+			quoteTable(first.parent), quoteTable(first.partition))
+	} else {
+		what += " is pending detach"
+	}
+	unchanged := ": nothing was changed"
+	if e.apply {
+		unchanged = ""
+	}
+	return fmt.Sprintf("%s: a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, and PostgreSQL leaves the rows of the partition out of table %s, "+
+		"while the catalogs still hold it as a partition%s: %s, and run the %s again", what, e.table, unchanged, finish, e.work)
 }
 
 // referenceError is the error of a write of an apply that a foreign key

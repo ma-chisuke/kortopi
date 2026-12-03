@@ -1,0 +1,244 @@
+//go:build integration
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// regionsSchema is a partitioned table of regions with two partitions, one
+// row in each.
+const regionsSchema = `
+CREATE SCHEMA app;
+CREATE TABLE app.regions (code text PRIMARY KEY, name text NOT NULL) PARTITION BY LIST (code);
+CREATE TABLE app.regions_us PARTITION OF app.regions FOR VALUES IN ('us');
+CREATE TABLE app.regions_eu PARTITION OF app.regions FOR VALUES IN ('eu');
+INSERT INTO app.regions VALUES ('us', 'United States'), ('eu', 'EU');
+`
+
+// pendingRegions is the error of a run of work on app.regions of
+// regionsSchema, with partition app.regions_us pending detach, without its
+// prefix, and unchanged, what it says that the run changed, if anything.
+func pendingRegions(work, unchanged string) string {
+	return "partition app.regions_us of table app.regions is pending detach: a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, " +
+		"and PostgreSQL leaves the rows of the partition out of table app.regions, while the catalogs still hold it as a partition" + unchanged + ": " +
+		`finish the detach with ALTER TABLE "app"."regions" DETACH PARTITION "app"."regions_us" FINALIZE, unless it still runs, and run the ` + work + " again"
+}
+
+// TestPendingDetachCommand runs a plan, an apply, and an export of a
+// partitioned table whose partition a DETACH PARTITION ... CONCURRENTLY
+// that was cancelled left pending detach. PostgreSQL leaves the partition
+// out of the table, while the catalogs still hold it, and the run used to
+// stop on an error that said that another session detached or dropped a
+// partition after the run began. The run stops on an error that names the
+// partition and the statement that finishes the detach, and changes
+// nothing; once the detach is finished, the run passes (ADR-0064).
+func TestPendingDetachCommand(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, command := range []string{"plan", "apply", "export"} {
+				t.Run(command, func(t *testing.T) {
+					t.Parallel()
+					db := srv.Database(t)
+					db.Exec(t, regionsSchema)
+					db.LeaveDetachPending(t, "app.regions", "app.regions_us")
+					e := connect(t, db)
+					dir := writeFiles(t, map[string]string{"app/regions.csv": "code,name\neu,Europe\n"})
+					args := []string{command, "--dir", dir}
+					var want, file string
+					switch command {
+					case "plan":
+						want = "kortopi: " + pendingRegions("plan", ": nothing was changed") + "\n"
+					case "apply":
+						want = "kortopi: " + pendingRegions("apply", "") + "\nkortopi: nothing was changed\n"
+					case "export":
+						out := t.TempDir()
+						file = filepath.Join(out, "app", "regions.csv")
+						args = []string{"export", "--dir", out, "--table", "app.regions"}
+						want = fmt.Sprintf("kortopi: export table app.regions into %s: %s\nkortopi: no file was written\n", file, pendingRegions("export", ": nothing was changed"))
+					}
+					code, stdout, stderr := e.command(t, args...)
+					if code != exitError || stdout != "" || stderr != want {
+						t.Errorf("kortopi %s = %d, stdout\n%s\nstderr\n%s\nwant %d, no stdout, stderr\n%s", command, code, stdout, stderr, exitError, want)
+					}
+					if got := db.Query(t, "SELECT name FROM app.regions_eu"); got[0][0] != "EU" {
+						t.Errorf("rows after the run: %v, want EU", got)
+					}
+					if file != "" {
+						if _, err := os.Stat(file); !os.IsNotExist(err) {
+							t.Errorf("the export wrote its file: %v", err)
+						}
+					}
+
+					db.Exec(t, "ALTER TABLE app.regions DETACH PARTITION app.regions_us FINALIZE")
+					code, _, stderr = e.command(t, args...)
+					if code != exitOK || stderr != "" {
+						t.Errorf("kortopi %s after the detach finished = %d, stderr\n%s", command, code, stderr)
+					}
+					switch command {
+					case "apply":
+						if got := db.Query(t, "SELECT code, name FROM app.regions"); len(got) != 1 || got[0][1] != "Europe" {
+							t.Errorf("rows after the apply: %v, want eu, Europe", got)
+						}
+					case "export":
+						if got := readFile(t, args[2], "app/regions.csv"); got != "code,name\neu,EU\n" {
+							t.Errorf("the export wrote %q, want the row eu", got)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestPendingDetachOfADeclaredPartitionCommand runs a plan, an apply, and
+// an export of a partition that a DETACH PARTITION ... CONCURRENTLY that was
+// cancelled left pending detach, declared as a table of its own. The run
+// reads and writes the partition itself, whose rows it holds, so it runs as
+// on any table.
+func TestPendingDetachOfADeclaredPartitionCommand(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, regionsSchema)
+			db.LeaveDetachPending(t, "app.regions", "app.regions_us")
+			e := connect(t, db)
+			dir := writeFiles(t, map[string]string{"app/regions_us.csv": "code,name\nus,USA\n"})
+			for _, command := range []string{"plan", "apply"} {
+				code, stdout, stderr := e.command(t, command, "--dir", dir)
+				if code != exitOK || stderr != "" || !strings.Contains(stdout, `~ code=us  name: "United States" -> USA`) {
+					t.Errorf("kortopi %s = %d, stdout\n%s\nstderr\n%s\nwant %d, the update of the row us, no stderr", command, code, stdout, stderr, exitOK)
+				}
+			}
+			if got := db.Query(t, "SELECT code, name FROM app.regions_us"); len(got) != 1 || got[0][1] != "USA" {
+				t.Errorf("rows after the apply: %v, want us, USA", got)
+			}
+			out := t.TempDir()
+			code, _, stderr := e.command(t, "export", "--dir", out, "--table", "app.regions_us")
+			if code != exitOK || stderr != "" {
+				t.Fatalf("kortopi export = %d, stderr\n%s", code, stderr)
+			}
+			if got := readFile(t, out, "app/regions_us.csv"); got != "code,name\nus,USA\n" {
+				t.Errorf("the export wrote %q, want the row us", got)
+			}
+		})
+	}
+}
+
+// TestPendingDetachOfAReferencingTableCommand runs a plan and an apply that
+// delete a row that a partitioned table references, whose partition that
+// holds the referencing row a DETACH PARTITION ... CONCURRENTLY that was
+// cancelled left pending detach. The walk of the deletions reads the
+// referencing table, which the declaration does not hold, and stops on the
+// error of the pending detach, where it used to say that another session
+// detached or dropped a partition after the run began (ADR-0064).
+func TestPendingDetachOfAReferencingTableCommand(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, command := range []string{"plan", "apply"} {
+				t.Run(command, func(t *testing.T) {
+					t.Parallel()
+					db := srv.Database(t)
+					db.Exec(t, `
+						CREATE SCHEMA m;
+						CREATE TABLE m.country (code text PRIMARY KEY);
+						INSERT INTO m.country VALUES ('JP'), ('FR');
+						CREATE TABLE m.city (id int, country text NOT NULL REFERENCES m.country ON DELETE CASCADE, PRIMARY KEY (id, country)) PARTITION BY LIST (country);
+						CREATE TABLE m.city_jp PARTITION OF m.city FOR VALUES IN ('JP');
+						CREATE TABLE m.city_fr PARTITION OF m.city FOR VALUES IN ('FR');
+						INSERT INTO m.city VALUES (1, 'JP'), (2, 'FR');
+					`)
+					db.LeaveDetachPending(t, "m.city", "m.city_fr")
+					e := connect(t, db)
+					dir := writeFiles(t, map[string]string{
+						"m/country.csv": "code\nJP\n",
+						"kortopi.toml":  "[tables.\"m.country\"]\nmode = \"sync\"\n",
+					})
+					args := []string{command, "--dir", dir}
+					unchanged, last := ": nothing was changed", ""
+					if command == "apply" {
+						args = append(args, "--allow-delete")
+						unchanged, last = "", "kortopi: nothing was changed\n"
+					}
+					want := "kortopi: follow the foreign keys that reference the rows to delete: partition m.city_fr of table m.city is pending detach: " +
+						"a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, " +
+						"and PostgreSQL leaves the rows of the partition out of table m.city, while the catalogs still hold it as a partition" + unchanged + ": " +
+						`finish the detach with ALTER TABLE "m"."city" DETACH PARTITION "m"."city_fr" FINALIZE, unless it still runs, and run the ` + command + " again\n" + last
+					code, stdout, stderr := e.command(t, args...)
+					if code != exitError || stdout != "" || stderr != want {
+						t.Errorf("kortopi %s = %d, stdout\n%s\nstderr\n%s\nwant %d, no stdout, stderr\n%s", command, code, stdout, stderr, exitError, want)
+					}
+					if got := db.Query(t, "SELECT count(*) FROM m.country"); got[0][0] != "2" {
+						t.Errorf("rows after the run: %v, want 2", got)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestDetachBegunDuringARunCommand runs a plan whose snapshot comes before
+// a DETACH PARTITION ... CONCURRENTLY of a partition of the declared table
+// begins: the plan takes its snapshot and waits for a lock on the other
+// partition, the detach marks the partition pending and waits for the
+// snapshot of the plan, and the plan then reads the table. The snapshot of
+// the plan does not show the partition pending, and PostgreSQL leaves it in
+// the table for that snapshot, so the plan reads all the rows of the table,
+// as its snapshot holds them, and finds no difference; the detach finishes
+// once the plan has ended (ADR-0064).
+func TestDetachBegunDuringARunCommand(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, regionsSchema)
+			e := connect(t, db)
+			dir := writeFiles(t, map[string]string{"app/regions.csv": "code,name\neu,EU\nus,United States\n"})
+			holder := lockHolder(t, db, "LOCK TABLE app.regions_eu IN ACCESS EXCLUSIVE MODE")
+			r, _ := e.start(t, nil, "plan", "--dir", dir, "--exit-code", "--lock-timeout", "1m")
+			waitForKortopi(t, db, "wait_event_type = 'Lock'")
+			detacher, err := pgx.ConnectConfig(t.Context(), db.Config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = detacher.Close(context.Background()) })
+			detached := make(chan error, 1)
+			go func() {
+				_, err := detacher.Exec(context.Background(), "ALTER TABLE app.regions DETACH PARTITION app.regions_us CONCURRENTLY")
+				detached <- err
+			}()
+			for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+				if len(db.Query(t, "SELECT 1 FROM pg_inherits WHERE inhrelid = 'app.regions_us'::regclass AND inhdetachpending")) == 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the detach did not mark the partition pending")
+				}
+			}
+			if err := holder.Rollback(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			code := r.wait(t)
+			checkRun(t, code, r.stdout.String(), r.stderr.String(), exitOK, "No changes. The database matches the declaration.\n")
+			select {
+			case err := <-detached:
+				if err != nil {
+					t.Errorf("the detach: %v", err)
+				}
+			case <-time.After(time.Minute):
+				t.Error("the detach did not finish after the plan")
+			}
+		})
+	}
+}
