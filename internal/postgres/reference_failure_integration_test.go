@@ -5,6 +5,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -154,17 +155,41 @@ func lockCatalog(t *testing.T, db testDB) func() error {
 	}
 }
 
+// checkNoLockWait fails the test unless the server process pid, the session
+// of kortopi, has stopped waiting for a lock within 10 seconds, once its read
+// after a failure ended on the client. A cancel request ends the wait on the
+// server at once; a connection that kortopi broke without one leaves it
+// waiting until the lock_timeout of the session, 20 seconds (regionSession),
+// ends it, since the server does not see the broken connection while it
+// waits.
+func checkNoLockWait(t *testing.T, db testDB, pid uint32) {
+	t.Helper()
+	query := fmt.Sprintf("SELECT wait_event FROM pg_stat_activity WHERE pid = %d AND wait_event_type = 'Lock'", pid)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if len(db.Query(t, query)) == 0 {
+			return
+		}
+	}
+	t.Errorf("the read of kortopi ended, and its process %d still waits for a lock on the server: %v", pid, db.Query(t, query))
+}
+
 // The read of the table that a foreign key references, after the key refused
 // a write of an apply, is a read after a failure (ADR-0055, ADR-0064): it runs
 // after the rollback, without the lock_timeout of --lock-timeout, so it reads
 // the partitions of the table by pg_inherits, with no function that takes a
 // lock on a table, and a lock that another session holds on a partition does
 // not hold it up; a lock on a system catalog holds it up until
-// failureReadWait at most, and an interrupt ends it at once. When it cannot
-// tell, the error of the write stays, with an advice that names the change of
-// the table as a cause that kortopi could not rule out, also after an
-// interrupt. The same holds for a key deferred to the commit, whose read
-// comes after the commit that PostgreSQL refused.
+// failureReadWait at most, and an interrupt ends it at once. Either ends the
+// read on the server too, with a cancel request. When it cannot tell, the
+// error of the write stays, with an advice that names the change of the table
+// as a cause that kortopi could not rule out, also after an interrupt. The
+// same holds for a key deferred to the commit, whose read comes after the
+// commit that PostgreSQL refused.
+//
+// The waits are timed on the server (pgtest.WatchLockWaits), and the bounds
+// are far from the outcome that they rule out: the session has a
+// lock_timeout of 20 seconds of its own (regionSession), so a read that
+// nothing else ends waits for the lock on the catalog for 20 seconds.
 func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -209,6 +234,13 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 						ctx, interrupt := context.WithCancel(runContext(t))
 						defer interrupt()
 						s, req := regionSession(t, db, connectIn(ctx))
+						if interrupted {
+							// The bound of the read is longer than the
+							// lock_timeout of the session, so that only the
+							// interrupt ends the read in time.
+							s.failureWait = time.Minute
+						}
+						pid := s.conn.PgConn().PID()
 						// Another session locks pg_inherits once the write
 						// failed, or waits for it behind the transaction of
 						// the apply until the commit that PostgreSQL refuses.
@@ -226,8 +258,8 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 						} else {
 							s.afterFailedWrite = func() { lockErr = lock() }
 						}
+						waits := db.WatchLockWaits(t)
 						ended := make(chan error, 1)
-						began := time.Now()
 						go func() { ended <- run() }()
 						var interruptedAt time.Time
 						if interrupted {
@@ -241,6 +273,14 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 						case <-time.After(time.Minute):
 							t.Fatal("the apply did not end")
 						}
+						// The interrupt ends the read with a cancel request,
+						// which takes a new connection, so the apply ends
+						// within a second or two of it, also on a busy
+						// machine; a read that the interrupt did not end would
+						// wait 20 seconds.
+						if after := time.Since(interruptedAt); interrupted && after > 10*time.Second {
+							t.Errorf("the apply ended %s after the interrupt, want it to end the read at once", after)
+						}
 						if lockErr != nil {
 							t.Fatal(lockErr)
 						}
@@ -248,11 +288,13 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 						if err == nil || err.Error() != want+regionNotKnown || !deferred && errors.As(err, &first) != interrupted {
 							t.Errorf("apply:\n%v\nwant the error of the write, with the advice of facts not known\n%s", err, want+regionNotKnown)
 						}
-						switch elapsed := time.Since(began); {
-						case interrupted && time.Since(interruptedAt) > time.Second:
-							t.Errorf("the apply ended %s after the interrupt", time.Since(interruptedAt))
-						case !interrupted && (elapsed < failureReadWait-time.Second || elapsed > failureReadWait+5*time.Second):
-							t.Errorf("the apply ended %s after its write began, want about the bound of the read, %s", elapsed, failureReadWait)
+						checkNoLockWait(t, db, pid)
+						// The bound of the read ends its wait after 2 seconds,
+						// and the interrupt at once, where a wait that nothing
+						// ends lasts 20 seconds.
+						if longest := waits(); longest.Took > pgtest.LockWaitLimit {
+							t.Errorf("the read after the failure waited %v for a lock (%s), want the bound of the read, %s, or the interrupt, to end it",
+								longest.Took, longest.Lock, failureReadWait)
 						}
 					})
 				}
@@ -265,19 +307,15 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 					ctx, interrupt := context.WithCancel(runContext(t))
 					defer interrupt()
 					s, req := regionSession(t, db, connectIn(ctx))
-					var interruptedAt time.Time
-					s.afterFailedWrite = func() {
-						interruptedAt = time.Now()
-						interrupt()
-					}
+					s.afterFailedWrite = interrupt
+					// Nothing holds the reads up here, so a read that ran
+					// would find the table of regions as the snapshot shows
+					// it, and the advice would not name its change: the
+					// advice of facts not known shows that none ran.
 					err := write(ctx, s, req)
-					elapsed := time.Since(interruptedAt)
 					var first *dialect.FailedBeforeInterruptError
 					if err == nil || err.Error() != want+regionNotKnown || !errors.As(err, &first) {
 						t.Errorf("apply:\n%v\nwant the error of the write, with the advice of facts not known\n%s", err, want+regionNotKnown)
-					}
-					if elapsed > failureReadWait {
-						t.Errorf("the apply ended %s after the interrupt, more than the bound of the read, %s", elapsed, failureReadWait)
 					}
 				})
 			}

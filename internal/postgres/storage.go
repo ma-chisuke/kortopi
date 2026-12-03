@@ -471,7 +471,7 @@ func (s *Session) referencedChange(ctx context.Context, err error, ended bool) e
 	if !ok {
 		return err
 	}
-	readCtx, cancel := context.WithTimeout(ctx, failureReadWait)
+	readCtx, cancel := context.WithTimeout(ctx, s.readWait())
 	defer cancel()
 	cause, known := s.referencedStorageChange(readCtx, ref, ended)
 	table := declaration.TableName{Schema: we.err.SchemaName, Name: we.err.TableName}

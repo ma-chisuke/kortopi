@@ -671,7 +671,7 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 		if s.afterFailedWrite != nil {
 			s.afterFailedWrite()
 		}
-		readCtx, cancel := context.WithTimeout(ctx, failureReadWait)
+		readCtx, cancel := context.WithTimeout(ctx, s.readWait())
 		defer cancel()
 		facts := s.failureFacts(readCtx, lt, verb, isWrite, err)
 		err = s.referencedChange(ctx, lt.writeFailure(failed, isWrite, verb, err, facts), false)
@@ -791,10 +791,20 @@ func (s *Session) endFailed(ctx context.Context) bool {
 }
 
 // failureReadWait is the longest time that the reads of the cause of a
-// failed write take (failureFacts), well under the wait of a close after an
-// interrupt (ADR-0043): what they cannot read in it, the advice names as not
-// known.
+// failed write take (failureFacts), and so does the read of the table that a
+// foreign key that refused a write references (referencedChange), each with
+// the rollback before it, well under the wait of a close after an interrupt
+// (ADR-0043): what they cannot read in it, the advice names as not known.
 const failureReadWait = 2 * time.Second
+
+// readWait returns how long a read after a failure may take:
+// failureReadWait, unless a test set Session.failureWait.
+func (s *Session) readWait() time.Duration {
+	if s.failureWait > 0 {
+		return s.failureWait
+	}
+	return failureReadWait
+}
 
 // The bits of pg_trigger.tgtype for a trigger of each statement of a write.
 var triggerTypes = map[string]int{"insert into": 4, "delete from": 8, "update": 16}
