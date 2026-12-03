@@ -68,5 +68,6 @@
 | [ADR-0060](ADR-0060-give-each-host-of-a-list-the-password-of-its-own-line-of-the-password-file.ja.md) | 一覧の各ホストに、パスワードファイルの自分の行のパスワードを渡す | accepted | 2026-11-29 |
 | [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-every-day-and-for-new-lockfiles.ja.md) | CI のキャッシュは、`main` の実行ごとと毎日の実行で新しく保存し、プルリクエストでは `main` にキャッシュのないロックファイルのときだけ保存する | accepted | 2026-11-29 |
 | [ADR-0062](ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.ja.md) | sslmode と sslrootcert を libpq と同じに読み、ルート証明書なしにはサーバーを検証しない | accepted | 2026-12-01 |
+| [ADR-0064](ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.ja.md) | 失敗のあとに参照されるテーブルをロックなしで読み、デタッチ待ちのパーティションでは止める | accepted | 2026-12-04 |
 
-<!-- i18n-source: README.md sha256:9ef2da1dc1f8a91e6db9b416eb6c89baec960d4252113e54cad5be24be3177a0 -->
+<!-- i18n-source: README.md sha256:d2bab957e3fa6ef434f45d2778e0afb5502ec212b8132b8de6c5ec555e0aba23 -->
