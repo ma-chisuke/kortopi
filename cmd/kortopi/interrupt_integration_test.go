@@ -275,9 +275,12 @@ func TestCommitRejectedAfterAnInterruptCommand(t *testing.T) {
 }
 
 // TestLockTimeoutCommand gives each command --lock-timeout 200ms, and the
-// session a lock_timeout of 20s of its own in PGOPTIONS. The run stops after
-// the time of the flag in each phase where it waits for a lock that another
-// session holds, says so, and names the flag (ADR-0044).
+// session a lock_timeout of 20s of its own in PGOPTIONS. In each phase where
+// the run waits for a lock that another session holds, the wait ends after
+// the time of the flag, and the run says so and names the flag (ADR-0044).
+// The message names the flag for the lock_timeout of the session too, so the
+// test times the wait itself on the server (pgtest.DB.WatchLockWaits), and
+// not the run, whose time a busy machine stretches without any lock.
 func TestLockTimeoutCommand(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -331,14 +334,16 @@ func TestLockTimeoutCommand(t *testing.T) {
 						args = []string{"export", "--dir", t.TempDir(), "--table", "m.status", "--lock-timeout", "200ms"}
 					}
 					holder := lockHolder(t, db, tt.lock)
-					start := time.Now()
+					waits := db.WatchLockWaits(t)
 					code, _, stderr := e.command(t, args...)
+					longest := waits()
 					// The rows can be read once the lock is free.
 					if err := holder.Rollback(t.Context()); err != nil {
 						t.Fatal(err)
 					}
-					if took := time.Since(start); took > 10*time.Second {
-						t.Errorf("kortopi %s took %v, want it to stop after --lock-timeout 200ms, not after the lock_timeout of the session", tt.command, took)
+					if longest.Took > pgtest.LockWaitLimit {
+						t.Errorf("kortopi %s waited %v for a lock (%s), want the wait to end after --lock-timeout 200ms, not after the lock_timeout of the session",
+							tt.command, longest.Took, longest.Lock)
 					}
 					if code != exitError {
 						t.Errorf("kortopi %s exit status %d, want %d; stderr:\n%s", tt.command, code, exitError, stderr)

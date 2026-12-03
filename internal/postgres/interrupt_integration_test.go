@@ -15,6 +15,7 @@ import (
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/dialect"
+	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
 
 // statusSchema is a table of two rows, which the declaration statusFiles
@@ -505,19 +506,28 @@ func TestInterruptDuringTheCommit(t *testing.T) {
 // the wait for another apply, the reads of a plan and of an apply, the
 // writes, which run with the settings of the session (ADR-0037), and the
 // commit. The triggers of the writes and of the commit see the value of the
-// flag (ADR-0044).
+// flag (ADR-0044). The error names the flag for the lock_timeout of the
+// session too, so the test times the wait itself on the server
+// (pgtest.DB.WatchLockWaits), and not the call, whose connection and reads
+// of the catalogs a busy machine stretches without any lock.
 func TestLockTimeoutInEachPhase(t *testing.T) {
 	const flag = 200 * time.Millisecond
 	// lockError checks that err is the end of a wait by the lock timeout of
-	// the flag, which came long before the 20s of the session.
-	lockError := func(t *testing.T, err error, start time.Time, parts ...string) {
+	// the flag: the call that began at start took at least the time of the
+	// flag, and wait, the longest wait for a lock in it, which the server
+	// timed, ended long before the 20s of the session. The time of the call
+	// bounds the wait only from below, since it holds more than the wait.
+	lockError := func(t *testing.T, err error, start time.Time, wait pgtest.LockWait, parts ...string) {
 		t.Helper()
 		if err == nil {
 			t.Fatal("no error, want the end of the wait for a lock")
 		}
 		wantError(t, err, append(parts, "--lock-timeout 200ms allows")...)
-		if took := time.Since(start); took < flag || took > 10*time.Second {
-			t.Errorf("the wait took %v, want --lock-timeout 200ms, not the lock_timeout of the session", took)
+		if took := time.Since(start); took < flag {
+			t.Errorf("the call took %v, less than the wait of --lock-timeout 200ms", took)
+		}
+		if wait.Took > pgtest.LockWaitLimit {
+			t.Errorf("the wait for a lock (%s) took %v, want --lock-timeout 200ms, not the lock_timeout of the session", wait.Lock, wait.Took)
 		}
 	}
 	for _, srv := range eachServer(t) {
@@ -537,9 +547,10 @@ func TestLockTimeoutInEachPhase(t *testing.T) {
 			t.Run("the wait for another apply", func(t *testing.T) {
 				db, cfg, dir := setup(t, statusSchema)
 				holder(t, db, fmt.Sprintf("SELECT pg_advisory_xact_lock(%d)", int64(lockKey)))
+				waits := db.WatchLockWaits(t)
 				start := time.Now()
 				_, err := ConnectConfig(t.Context(), cfg, Options{Dir: dir, Apply: true, LockTimeout: flag})
-				lockError(t, err, start, "(SQLSTATE 55P03): the other apply held the lock of kortopi longer than")
+				lockError(t, err, start, waits(), "(SQLSTATE 55P03): the other apply held the lock of kortopi longer than")
 			})
 
 			// statement_timeout of the session ends the wait before the flag
@@ -568,9 +579,10 @@ func TestLockTimeoutInEachPhase(t *testing.T) {
 					}
 					t.Cleanup(func() { _ = s.Close(context.Background()) })
 					req := request(t, s, status, nil, config.ModeUpsert)
+					waits := db.WatchLockWaits(t)
 					start := time.Now()
 					_, err = s.Diff(t.Context(), req)
-					lockError(t, err, start, "(SQLSTATE 55P03): another session holds a lock on a table or on rows that the "+s.work()+" needs")
+					lockError(t, err, start, waits(), "(SQLSTATE 55P03): another session holds a lock on a table or on rows that the "+s.work()+" needs")
 				})
 			}
 
@@ -586,9 +598,10 @@ func TestLockTimeoutInEachPhase(t *testing.T) {
 				if _, err := s.Diff(t.Context(), req); err != nil {
 					t.Fatal(err)
 				}
+				waits := db.WatchLockWaits(t)
 				start := time.Now()
 				_, err = s.Update(t.Context(), req)
-				lockError(t, err, start, "update table m.status: canceling statement due to lock timeout: another session holds a lock")
+				lockError(t, err, start, waits(), "update table m.status: canceling statement due to lock timeout: another session holds a lock")
 			})
 
 			t.Run("the commit", func(t *testing.T) {
@@ -606,9 +619,10 @@ func TestLockTimeoutInEachPhase(t *testing.T) {
 				if _, err := s.Update(t.Context(), req); err != nil {
 					t.Fatal(err)
 				}
+				waits := db.WatchLockWaits(t)
 				start := time.Now()
 				err = s.Commit(t.Context())
-				lockError(t, err, start, "commit: canceling statement due to lock timeout")
+				lockError(t, err, start, waits(), "commit: canceling statement due to lock timeout")
 				if errors.Is(err, apply.ErrUnknownOutcome) {
 					t.Errorf("Commit = %v, want a commit that PostgreSQL rejected", err)
 				}
