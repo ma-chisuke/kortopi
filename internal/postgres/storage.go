@@ -636,9 +636,12 @@ func (e *storageError) Unwrap() error {
 // before it finishes. PostgreSQL leaves such a partition out of the table,
 // while the catalogs still hold it as a partition, and kortopi does not run
 // on the table until the detach is finished (ADR-0064). The snapshot shows
-// it so only when the detach began before it: a detach that begins later
-// waits for the transaction of the session, which sees the partition in the
-// table.
+// it so only when the detach began before it. A detach that begins later
+// waits for the transactions that hold a lock on the partitioned table, and
+// then for those that hold one on the partition: once the session holds such
+// a lock, the detach waits for it, and the session sees the partition in the
+// table; before, the detach removes the partition, and the check of the table
+// finds it detached (storageError).
 type pendingError struct {
 	// table is the table that the session read, and pending the partitions
 	// whose detach is pending, which the error names the first of by name.

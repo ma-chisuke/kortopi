@@ -47,7 +47,8 @@ const detachRows = `SELECT (SELECT string_agg(code, ' ' ORDER BY code) FROM app.
 // detachConcurrently starts DETACH PARTITION ... CONCURRENTLY of app.orders_1
 // in a session of its own, waits until its first phase has committed, and
 // returns a channel that gets its end: its second phase waits for the
-// transactions that began before it, the apply among them.
+// transactions that hold a lock on app.orders or on the partition, the apply
+// among them, which read the table in the walk of the deletions.
 func detachConcurrently(t *testing.T, db testDB) <-chan error {
 	t.Helper()
 	conn, err := pgx.ConnectConfig(t.Context(), db.Config)

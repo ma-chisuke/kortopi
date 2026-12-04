@@ -20,7 +20,8 @@ ADR-0055 は、ADR-0047 の読み取りをこの決まりから外していた�
 コミットまで遅らせたキーでは、読み取りはコミットの文脈の下で動いていた。その文脈はどの割り込みも取り消さないので（ADR-0043）、割り込みでも読み取りは終わらなかった。
 
 2つ目の報告はパーティションについてである。
-`DETACH PARTITION ... CONCURRENTLY` は、まずパーティションを `pg_inherits` でデタッチ待ち（`inhdetachpending`）とし、コミットする。次に、その印より前のスナップショットを持つトランザクションがすべて終わるのを待ち、最後にパーティションを外す。
+`DETACH PARTITION ... CONCURRENTLY` は、まずパーティションを `pg_inherits` でデタッチ待ち（`inhdetachpending`）とし、コミットする。次に、パーティションテーブルにロックを持つトランザクションを待ち、続いてそのパーティションにロックを持つトランザクションを待ち、最後にパーティションを外す。
+どちらのロックも持たないトランザクションは、スナップショットがいつのものでも待たない。
 待つ間に取り消されるか中断されると、パーティションは `ALTER TABLE ... DETACH PARTITION ... FINALIZE` までデタッチ待ちのまま残る。
 PostgreSQL は、その印が見えるスナップショットでは、そうしたパーティションをテーブルから外し、`pg_partition_tree` も外す。一方で `pg_inherits` はそれをまだ持ち、`pg_class` もそれをパーティションとする。
 ADR-0047 の確認は、スナップショットでのパーティションを `pg_inherits` から読み、サーバーが今使うパーティションを `pg_partition_tree` から読んでいた。そのため、そのテーブルの plan・apply・export はどれも、次のエラーで止まった。`another session detached or dropped a partition of table ... after the plan began` である。
@@ -70,7 +71,9 @@ ADR-0047 の確認は、スナップショットでのパーティションを `
 
   エラーは、そうしたパーティションのうち名前で最初のものと、そのパーティションテーブルを挙げる。実行の読んだテーブルがパーティションテーブルと違うときは、読んだテーブルも、パーティションの上にあるものとして挙げる。ほかにデタッチ待ちのパーティションがいくつあるかも挙げる。ADR-0047 と同じく、apply は `nothing was changed` を最後の行に回し、export は `no file was written` を加える。削除をたどる処理のエラーは `follow the foreign keys that reference the rows to delete:` で始まる。
 - この確認は、ADR-0047 の確認が動くところで動く。plan と apply の宣言したテーブル、export が読むテーブル、削除をたどる処理が読むテーブルである。最後のものは、宣言が持たなくてもよい。スナップショットのあとにほかのセッションが置き換えたテーブルは、代わりに ADR-0047 のエラーになる。
-- パーティションをデタッチ待ちと示すのは、デタッチの最初のトランザクションがコミットしたあとに取ったスナップショットだけである。スナップショットのあとに始まるデタッチは、パーティションを外す前に実行のトランザクションを待つ。そして PostgreSQL は、そのスナップショットに対してはパーティションをテーブルに残す。トランザクションの中の `pg_partition_tree` も残す。そのため、実行はスナップショットが持つとおりにテーブルを読み、確認は通り、実行が終わってからデタッチが終わる。plan のテストがこれを示す。スナップショットのあとのふつうの `DETACH PARTITION` は、これまでどおり `detached or dropped a partition of table ...` になる（ADR-0047）。
+- パーティションをデタッチ待ちと示すのは、デタッチの最初のトランザクションがコミットしたあとに取ったスナップショットだけである。スナップショットのあとに始まるデタッチが実行を待つのは、実行がパーティションテーブルかそのパーティションにロックを持つときだけである。実行は、テーブルを初めて読んでから終わるまで、そのテーブルのロックを持つ。宣言したテーブルのパーティションについては、カタログを読むときからロックを持つ。カタログの読み取りが `pg_partition_tree` でパーティションを読むからである。
+  - 実行がそうしたロックを持ってからデタッチが始まると、デタッチは実行を待つ。そして PostgreSQL は、実行のスナップショットに対してはパーティションをテーブルに残す。トランザクションの中の `pg_partition_tree` も残す。そのため、実行はスナップショットが持つとおりにテーブルを読み、確認は通り、実行が終わってからデタッチが終わる。plan のテストがこれを示す。
+  - それより前に始まると、デタッチは待たない。デタッチはパーティションを外し、実行はそれなしでテーブルを読み、確認は ADR-0047 の `detached or dropped a partition of table ...` で実行を止める。セッションのテストがこれを示す。スナップショットのあとのふつうの `DETACH PARTITION` も、同じエラーになる。
 - 宣言がデタッチ待ちのパーティションそのものを挙げるなら、それは独立したテーブルである。実行はそれを名前で読み書きし、その行はそれ自身の行であり、実行は止まらない。
 - 外部キーが参照するテーブルは、実行が読むテーブルではない。そのデタッチ待ちのパーティションでは、実行は止まらない。apply の最初の書き込みの前のスナップショットの読み取りは、失敗のあとの読み取りと同じく、そうしたパーティションを外す。そのため、書き込みを拒んだキーは、スナップショットより前にあったデタッチを変更として挙げない。PostgreSQL がそのパーティションをテーブルから外すので、キーの検査もその行を外す。そのため、キーはその行への参照を拒み、エラーは存在しない行の助言を付ける。
 
@@ -82,6 +85,7 @@ ADR-0047 の確認は、スナップショットでのパーティションを `
 - plan・apply・export のステップが失敗したあとも、ADR-0047 の確認は読み取りをする。その読み取りは、ステップのセーブポイントにロールバックしたあと、トランザクションの中で `--lock-timeout` の `lock_timeout` とともに動く。これは ADR-0055 の意味での失敗のあとの読み取りではなく、この記録はそれを変えない。
 
 これは次の記録を精密にする。ADR-0047 では、確認がデタッチ待ちのパーティションで独自のエラーとともに止まり、失敗のあとの参照されるテーブルの読み取りがカタログだけを読む。ADR-0055 では、割り込みのあとの拒まれた参照の例外が成り立たなくなる。ADR-0043 については上で述べた。
+ADR-0048 は、デタッチの2つ目のトランザクションが、印より前のトランザクションをすべて待つと述べる。実際に待つのは、パーティションテーブルかそのパーティションにロックを持つトランザクションである。ADR-0048 の apply は、削除をたどる処理がテーブルを読んだあとはそうしたロックを持つので、ADR-0048 が決めたことは成り立つ。
 
 ### 結果
 
@@ -95,13 +99,14 @@ ADR-0047 の確認は、スナップショットでのパーティションを `
 
 - `internal/postgres` の単体テスト `TestReferencedChangeNotKnown` と `TestPendingError` は、読み取りで分からないときの助言と、デタッチ待ちのパーティションのエラーを固定する。後者は、plan・apply・export と、パーティションの下のパーティションについてである。
 - `internal/postgres` の結合テスト `TestReadOfAReferencedTableAfterAFailure` は、挿入とコミットまで遅らせたキーのそれぞれについて、各バージョンで次のことを固定する。参照されるテーブルのパーティションにほかのセッションが持つロックを、読み取りは待たない。これは `pgtest.WatchLockWaits` がサーバーで測る。`pg_catalog.pg_inherits` のロックは、`failureReadWait` まで読み取りを止め、そのあと助言は変更を分からないものとして加える。同じロックに割り込みを加えると、読み取りはすぐに終わり、挿入のエラーは `dialect.FailedBeforeInterruptError` として残る。失敗の直後の割り込みも固定する。`TestReferencedTableWithAPendingDetach` は、デタッチ待ちのパーティションを持つ参照されるテーブルで、エラーがデタッチを挙げないことを固定する。
+- `internal/postgres` の結合テスト `TestDetachConcurrentlyBeforeTheFirstLock` は、各バージョンで次のことを固定する。セッションのスナップショットのあと、セッションがテーブルのロックを持つ前に始まったデタッチは、セッションを待たずに終わる。そのあと plan は ADR-0047 のエラーで止まる。
 - `cmd/kortopi` の `TestReferencedPartitionLockedDuringAFailedApplyCommand` は、1つ目の報告を固定する。apply は、パーティションのロックを待たずに挿入のエラーで終わる。
 - `cmd/kortopi` の単体テスト `TestInterruptAfterTheAnswerOfTheCommit` は、次のことを固定する。拒まれたコミットの応答のあとに割り込みが来ても、コミットが応答を待っているという行は出ない。応答が来たことをセッションが伝えるのは、拒まれたコミットのあとでは読み取りの前であり、`TestReadOfAReferencedTableAfterAFailure` がこれを固定する。成功したコミットのあとに伝えることは `TestDeferredTriggersOfAnApplyThatDeletes` が固定する。応答のないコミットでは伝えないことは `TestCommitWithoutAnAnswer` が固定する。
 - `cmd/kortopi` の次のテストは、2つ目の報告を各バージョンで固定する。`pgtest.LeaveDetachPending` は、取り消したデタッチと同じくパーティションをデタッチ待ちに残す。それには3つのセッションと `pg_cancel_backend` を使う。
   - `TestPendingDetachCommand`：取り消したデタッチがパーティションをデタッチ待ちに残したテーブルで、plan・apply・export はエラーで止まり、何も変えない。デタッチを終えると通る。
   - `TestPendingDetachOfAReferencingTableCommand`：削除をたどる処理は、そうしたパーティションを持つ参照するテーブルで止まる。
   - `TestPendingDetachOfADeclaredPartitionCommand`：宣言したデタッチ待ちのパーティションは、テーブルとして動く。
-  - `TestDetachBegunDuringARunCommand`：plan のスナップショットのあとに始まるデタッチでは、plan はスナップショットが示すとおりにテーブルを扱う。
+  - `TestDetachBegunDuringARunCommand`：plan のスナップショットのあと、plan がパーティションのロックを持つ間に始まったデタッチは、plan を待つ。plan はスナップショットが示すとおりにテーブルを読む。
 - ADR-0055 が挙げる `TestChecksReference` は、それが固定していた例外とともになくなった。
 - テストは、コミットまで遅らせた制約の検査のあとの読み取りには割り込まない。その読み取りは、ほかの読み取りとコードを共有する。そこはレビューで確かめる。
 
@@ -129,4 +134,4 @@ ADR-0047 の確認は、スナップショットでのパーティションを `
 
 - PostgreSQL の文書の [`ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`](https://www.postgresql.org/docs/current/sql-altertable.html#SQL-ALTERTABLE-DETACH-PARTITION) と [`pg_inherits`](https://www.postgresql.org/docs/current/catalog-pg-inherits.html)
 
-<!-- i18n-source: ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.md sha256:26b96897da697ba2459adad61a9c10f8eb6c3a5dc9e07026b1e6017a1f7fd7d0 -->
+<!-- i18n-source: ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.md sha256:394f14435dcef20d23799860bf0065590bdc50b55da17565c8a5b79fcdf979dc -->

@@ -326,12 +326,15 @@ kortopi が確かめるのは、実行の宣言したテーブルと、外部キ
 
 実行はテーブルを一度読むと、終わるまでそのロックを持つ。
 テーブルに新しいストレージや別の実体を与える変更は、このロックを待つ。テーブルを書き換える `ALTER TABLE` の形・`TRUNCATE`・`VACUUM FULL`・`CLUSTER` がそうである。`DROP TABLE`・`ALTER TABLE ... RENAME`・`CONCURRENTLY` のない `DETACH PARTITION` も同じである。そのため、確認はそうした変更をすべて見る。
-`ATTACH PARTITION` と `DETACH PARTITION ... CONCURRENTLY` は、このロックを待たない。
+`ATTACH PARTITION` は、このロックを待たない。`DETACH PARTITION ... CONCURRENTLY` も、このロックを待たずにパーティションを印付けする（下を参照）。
 アタッチより前に動いた文は、そのパーティションの行を読んでいない。最後の確認のあとのアタッチは、その確認には見えない。
 apply は、書き込みとコミット前の比較でテーブルをもう一度読み、そうしたパーティションの行を、計画が示さなかった行として見つける（[kortopi apply](apply.ja.md#コミット前の比較)）。
 
-`DETACH PARTITION ... CONCURRENTLY` は、まずパーティションをデタッチ待ちとしてコミットする。次に、その印より前のスナップショットを持つトランザクションがすべて終わるのを待ち、それからパーティションを外す。待つトランザクションには、実行のトランザクションも含まれる。
-そのため、実行の間に始まったデタッチのもとでも、実行はスナップショットが示すとおりに、そのパーティションも含めてテーブルを読む。デタッチは実行が終わってから終わる。
+`DETACH PARTITION ... CONCURRENTLY` は、まずパーティションをデタッチ待ちとしてコミットする。次に、パーティションテーブルにロックを持つトランザクションを待ち、続いてそのパーティションにロックを持つトランザクションを待ち、それからパーティションを外す。
+どちらのロックも持たないトランザクションは、スナップショットがいつのものでも待たない。
+実行は、宣言したテーブルのパーティションのロックをカタログを読むときから持ち、読むテーブルのロックをそれを初めて読んだときから持つ。
+そのため、実行の間に始まったデタッチは、実行がそうしたロックを持ったあとなら実行を待つ。そのときは、実行はスナップショットが示すとおりに、そのパーティションも含めてテーブルを読み、デタッチは実行が終わってから終わる。
+実行のスナップショットのあと、実行がそうしたロックを持つ前に始まったデタッチは、実行を待たない。デタッチはパーティションを外し、上の確認が `another session detached or dropped a partition of table ...` で実行を止める。`CONCURRENTLY` のないデタッチと同じである。
 待つ間に取り消されるか中断されたデタッチは、`ALTER TABLE ... DETACH PARTITION ... FINALIZE` までパーティションをデタッチ待ちに残す。PostgreSQL はそのパーティションをテーブルから外すが、カタログはそれをまだパーティションとして持つ。
 実行が読むテーブルのパーティションをスナップショットがデタッチ待ちと示すとき、実行は止まる。宣言したテーブルを通して読むときも、削除が着くテーブルを通して読むときも同じである。
 
@@ -1085,4 +1088,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:0ce711485e0fe6eed764166142d06a96daa02d6ab9716d1bacdc428df7f28b06 -->
+<!-- i18n-source: plan.md sha256:1e1ea53c3fe2c82979516d6dd982b362af6b2685c4cd9f4188e88b20551a1ae7 -->

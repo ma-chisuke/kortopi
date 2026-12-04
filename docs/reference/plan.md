@@ -324,12 +324,15 @@ The check of the values of `on_insert`, which comes before, names a declared tab
 
 Once a run has read a table, it holds a lock on it until it ends.
 The changes that give the table new storage or a new identity wait for that lock: the forms of `ALTER TABLE` that rewrite a table, `TRUNCATE`, `VACUUM FULL`, `CLUSTER`, `DROP TABLE`, `ALTER TABLE ... RENAME`, and `DETACH PARTITION` without `CONCURRENTLY`. So the check sees every such change.
-`ATTACH PARTITION` and `DETACH PARTITION ... CONCURRENTLY` do not wait for it.
+`ATTACH PARTITION` does not wait for it, and `DETACH PARTITION ... CONCURRENTLY` marks the partition without waiting for it (below).
 The statements that ran before an attach did not read the rows of the partition, and the last check does not see an attach that comes after it.
 An apply reads the table again in its writes and in its check before the commit, which find the rows of such a partition as rows that the plan did not show ([kortopi apply](apply.md#the-check-before-the-commit)).
 
-`DETACH PARTITION ... CONCURRENTLY` marks the partition pending detach and commits, then waits for every transaction whose snapshot predates the mark, the transaction of a run among them, and then removes the partition.
-So a detach that begins during a run leaves the run to read the table as its snapshot shows it, partition included, and finishes once the run has ended.
+`DETACH PARTITION ... CONCURRENTLY` marks the partition pending detach and commits, then waits for the transactions that hold a lock on the partitioned table, then for those that hold one on the partition, and then removes the partition.
+It does not wait for a transaction that holds neither lock, whatever its snapshot.
+A run holds a lock on the partitions of a declared table from its read of the catalogs on, and on any table that it reads from its first read of it.
+So a detach that begins during a run, once the run holds such a lock, waits for the run: the run reads the table as its snapshot shows it, partition included, and the detach finishes once the run has ended.
+A detach that begins after the snapshot of a run, before the run holds such a lock, does not wait: it removes the partition, and the check above stops the run with `another session detached or dropped a partition of table ...`, as for a detach without `CONCURRENTLY`.
 A detach that is cancelled or interrupted while it waits leaves the partition pending detach until `ALTER TABLE ... DETACH PARTITION ... FINALIZE`: PostgreSQL leaves the partition out of the table, while the catalogs still hold it as a partition.
 A run whose snapshot shows a partition of a table that it reads pending detach stops, whichever table it reads it through, a declared table or a table that the deletions reach:
 

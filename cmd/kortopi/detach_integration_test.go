@@ -188,15 +188,21 @@ func TestPendingDetachOfAReferencingTableCommand(t *testing.T) {
 	}
 }
 
-// TestDetachBegunDuringARunCommand runs a plan whose snapshot comes before
-// a DETACH PARTITION ... CONCURRENTLY of a partition of the declared table
-// begins: the plan takes its snapshot and waits for a lock on the other
-// partition, the detach marks the partition pending and waits for the
-// snapshot of the plan, and the plan then reads the table. The snapshot of
-// the plan does not show the partition pending, and PostgreSQL leaves it in
-// the table for that snapshot, so the plan reads all the rows of the table,
-// as its snapshot holds them, and finds no difference; the detach finishes
-// once the plan has ended (ADR-0064).
+// TestDetachBegunDuringARunCommand runs a plan that holds a lock on a
+// partition of the declared table when a DETACH PARTITION ... CONCURRENTLY of
+// that partition begins: the plan has taken its snapshot and, in its read of
+// the catalogs, which reads the partitions of the table with
+// pg_partition_tree, a lock on that partition, and waits for a lock on the
+// other partition, which another session holds. The detach marks the
+// partition pending, and waits for the transactions that hold a lock on the
+// table, and then for those that hold one on the partition, the plan among
+// them; the plan then reads the table. The snapshot of the plan does not show
+// the partition pending, and PostgreSQL leaves it in the table for that
+// snapshot, so the plan reads all the rows of the table, as its snapshot holds
+// them, and finds no difference; the detach finishes once the plan has ended
+// (ADR-0064). A detach that begins before the plan holds such a lock does not
+// wait for it, and the plan stops (TestDetachConcurrentlyBeforeTheFirstLock in
+// internal/postgres).
 func TestDetachBegunDuringARunCommand(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -212,19 +218,36 @@ func TestDetachBegunDuringARunCommand(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = detacher.Close(context.Background()) })
+			// A test that fails before the detach ends cancels it, and closes
+			// the connection once it has ended.
+			ctx, stop := context.WithCancel(context.Background())
+			ended := make(chan struct{})
 			detached := make(chan error, 1)
+			t.Cleanup(func() {
+				stop()
+				<-ended
+				_ = detacher.Close(context.Background())
+			})
 			go func() {
-				_, err := detacher.Exec(context.Background(), "ALTER TABLE app.regions DETACH PARTITION app.regions_us CONCURRENTLY")
+				defer close(ended)
+				_, err := detacher.Exec(ctx, "ALTER TABLE app.regions DETACH PARTITION app.regions_us CONCURRENTLY")
 				detached <- err
 			}()
+			// The detach has marked the partition, and waits for a lock: for
+			// the plan, which holds one on the partition.
 			for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
-				if len(db.Query(t, "SELECT 1 FROM pg_inherits WHERE inhrelid = 'app.regions_us'::regclass AND inhdetachpending")) == 1 {
+				if len(db.Query(t, `SELECT 1 FROM pg_inherits WHERE inhrelid = 'app.regions_us'::regclass AND inhdetachpending
+					AND EXISTS (SELECT FROM pg_stat_activity
+						WHERE datname = current_database() AND query LIKE 'ALTER TABLE app.regions DETACH%' AND wait_event_type = 'Lock')`)) == 1 {
 					break
 				}
 				if time.Now().After(deadline) {
-					t.Fatal("the detach did not mark the partition pending")
+					t.Fatal("the detach did not mark the partition pending and wait")
 				}
+			}
+			if got := db.Query(t, `SELECT l.mode FROM pg_locks AS l JOIN pg_stat_activity AS a ON a.pid = l.pid
+				WHERE a.datname = current_database() AND a.application_name = 'kortopi' AND l.relation = 'app.regions_us'::regclass AND l.granted`); len(got) == 0 {
+				t.Fatal("the plan holds no lock on app.regions_us while the detach waits")
 			}
 			if err := holder.Rollback(t.Context()); err != nil {
 				t.Fatal(err)
