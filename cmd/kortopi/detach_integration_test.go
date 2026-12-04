@@ -28,9 +28,14 @@ INSERT INTO app.regions VALUES ('us', 'United States'), ('eu', 'EU');
 // regionsSchema, with partition app.regions_us pending detach, without its
 // prefix, and unchanged, what it says that the run changed, if anything.
 func pendingRegions(work, unchanged string) string {
-	return "partition app.regions_us of table app.regions is pending detach: a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, " +
+	return pendingRegion("regions_us", work, unchanged)
+}
+
+// pendingRegion is pendingRegions for the partition app.<partition>.
+func pendingRegion(partition, work, unchanged string) string {
+	return "partition app." + partition + " of table app.regions is pending detach: a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, " +
 		"and PostgreSQL leaves the rows of the partition out of table app.regions, while the catalogs still hold it as a partition" + unchanged + ": " +
-		`finish the detach with ALTER TABLE "app"."regions" DETACH PARTITION "app"."regions_us" FINALIZE, unless it still runs, and run the ` + work + " again"
+		`finish the detach with ALTER TABLE "app"."regions" DETACH PARTITION "app"."` + partition + `" FINALIZE, unless it still runs, and run the ` + work + " again"
 }
 
 // TestPendingDetachCommand runs a plan, an apply, and an export of a
@@ -100,6 +105,68 @@ func TestPendingDetachCommand(t *testing.T) {
 	}
 }
 
+// TestPendingDetachOfAPartitionWithoutStorageCommand runs a plan of a
+// partitioned table whose partition pending detach has no storage of its
+// own: a partitioned partition without partitions, or a foreign table, whose
+// wrapper has no handler, so that no session can read it. Such a run passed
+// before ADR-0064, whose check compared the relations with storage alone, and
+// PostgreSQL left the partition out of the table then as now; it stops now,
+// as a run on a table with any partition pending detach does, and changes
+// nothing.
+func TestPendingDetachOfAPartitionWithoutStorageCommand(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, tt := range []struct {
+				name, schema string
+				// export is true for a run of an export, which needs no key:
+				// a table with a foreign partition can have no unique index.
+				export bool
+			}{
+				{
+					name:   "a partitioned partition without partitions",
+					schema: regionsSchema + "CREATE TABLE app.regions_as PARTITION OF app.regions FOR VALUES IN ('as', 'jp') PARTITION BY LIST (code);",
+				},
+				{
+					name: "a foreign table",
+					schema: `CREATE SCHEMA app;
+						CREATE TABLE app.regions (code text NOT NULL, name text NOT NULL) PARTITION BY LIST (code);
+						CREATE TABLE app.regions_us PARTITION OF app.regions FOR VALUES IN ('us');
+						CREATE TABLE app.regions_eu PARTITION OF app.regions FOR VALUES IN ('eu');
+						INSERT INTO app.regions VALUES ('us', 'United States'), ('eu', 'EU');
+						CREATE FOREIGN DATA WRAPPER unreadable;
+						CREATE SERVER nowhere FOREIGN DATA WRAPPER unreadable;
+						CREATE FOREIGN TABLE app.regions_as PARTITION OF app.regions FOR VALUES IN ('as', 'jp') SERVER nowhere;`,
+					export: true,
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					t.Parallel()
+					db := srv.Database(t)
+					db.Exec(t, tt.schema)
+					db.LeaveDetachPending(t, "app.regions", "app.regions_as")
+					e := connect(t, db)
+					dir := writeFiles(t, map[string]string{"app/regions.csv": "code,name\neu,EU\nus,United States\n"})
+					args := []string{"plan", "--dir", dir, "--exit-code"}
+					want := "kortopi: " + pendingRegion("regions_as", "plan", ": nothing was changed") + "\n"
+					if tt.export {
+						out := t.TempDir()
+						file := filepath.Join(out, "app", "regions.csv")
+						args = []string{"export", "--dir", out, "--table", "app.regions"}
+						want = "note: table app.regions has neither a primary key nor a unique key, so its rows are sorted by all their columns, and a plan of it fails: " +
+							"a match key must be a primary key or a unique key of the table, so give the table one in the schema\n" +
+							fmt.Sprintf("kortopi: export table app.regions into %s: %s\nkortopi: no file was written\n", file, pendingRegion("regions_as", "export", ": nothing was changed"))
+					}
+					code, stdout, stderr := e.command(t, args...)
+					if code != exitError || stdout != "" || stderr != want {
+						t.Errorf("kortopi %s = %d, stdout\n%s\nstderr\n%s\nwant %d, no stdout, stderr\n%s", args[0], code, stdout, stderr, exitError, want)
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestPendingDetachOfADeclaredPartitionCommand runs a plan, an apply, and
 // an export of a partition that a DETACH PARTITION ... CONCURRENTLY that was
 // cancelled left pending detach, declared as a table of its own. The run
@@ -141,20 +208,28 @@ func TestPendingDetachOfADeclaredPartitionCommand(t *testing.T) {
 // cancelled left pending detach. The walk of the deletions reads the
 // referencing table, which the declaration does not hold, and stops on the
 // error of the pending detach, where it used to say that another session
-// detached or dropped a partition after the run began (ADR-0064).
+// detached or dropped a partition after the run began (ADR-0064). It does so
+// whatever the action ON DELETE of the key: a key that cascades, whose
+// deletions the walk counts, and a key that refuses the deletion, whose
+// references it counts.
 func TestPendingDetachOfAReferencingTableCommand(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			t.Parallel()
-			for _, command := range []string{"plan", "apply"} {
-				t.Run(command, func(t *testing.T) {
+			for _, tt := range []struct{ command, action string }{
+				{"plan", "CASCADE"}, {"apply", "CASCADE"},
+				{"plan", "NO ACTION"}, {"apply", "NO ACTION"},
+				{"plan", "RESTRICT"}, {"apply", "RESTRICT"},
+			} {
+				command := tt.command
+				t.Run(command+", ON DELETE "+tt.action, func(t *testing.T) {
 					t.Parallel()
 					db := srv.Database(t)
 					db.Exec(t, `
 						CREATE SCHEMA m;
 						CREATE TABLE m.country (code text PRIMARY KEY);
 						INSERT INTO m.country VALUES ('JP'), ('FR');
-						CREATE TABLE m.city (id int, country text NOT NULL REFERENCES m.country ON DELETE CASCADE, PRIMARY KEY (id, country)) PARTITION BY LIST (country);
+						CREATE TABLE m.city (id int, country text NOT NULL REFERENCES m.country ON DELETE `+tt.action+`, PRIMARY KEY (id, country)) PARTITION BY LIST (country);
 						CREATE TABLE m.city_jp PARTITION OF m.city FOR VALUES IN ('JP');
 						CREATE TABLE m.city_fr PARTITION OF m.city FOR VALUES IN ('FR');
 						INSERT INTO m.city VALUES (1, 'JP'), (2, 'FR');

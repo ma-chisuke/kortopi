@@ -19,15 +19,19 @@ import (
 // CONCURRENTLY does when it is cancelled while it waits: a first session
 // reads parent and keeps its transaction open, a second one runs the detach,
 // whose first transaction marks the partition pending in pg_inherits and
-// commits, and whose second transaction waits for the first session, and a
-// third session cancels the detach with pg_cancel_backend. The first session
-// then commits. pg_inherits.inhdetachpending stays true until ALTER TABLE
-// ... DETACH PARTITION ... FINALIZE.
+// commits, and whose second transaction waits for the transactions that hold
+// a lock on parent, the first session's, and a third session cancels the
+// detach with pg_cancel_backend. The first session then commits.
+// pg_inherits.inhdetachpending stays true until ALTER TABLE ... DETACH
+// PARTITION ... FINALIZE. The first session reads parent with ONLY, which
+// locks none of its partitions, so that a partition that no session can
+// read, as a foreign table whose wrapper has no handler, can be left pending
+// too.
 func (db *DB) LeaveDetachPending(t *testing.T, parent, partition string) {
 	t.Helper()
 	reader := db.connect(t)
 	defer func() { _ = reader.Close(context.Background()) }()
-	if _, err := reader.Exec(t.Context(), "BEGIN; SELECT count(*) FROM "+parent); err != nil {
+	if _, err := reader.Exec(t.Context(), "BEGIN; SELECT count(*) FROM ONLY "+parent); err != nil {
 		t.Fatal(err)
 	}
 	detacher := db.connect(t)

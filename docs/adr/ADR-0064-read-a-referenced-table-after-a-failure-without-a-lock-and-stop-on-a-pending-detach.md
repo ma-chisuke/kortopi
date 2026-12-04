@@ -94,6 +94,7 @@ ADR-0048 says that the second transaction of the detach waits for every transact
 - Good, because a `DETACH PARTITION ... CONCURRENTLY` that did not finish gets an error that names it and the statement that finishes it, where every run said that another session changed the table.
 - Bad, because when the read after a refused reference cannot tell, the advice is longer, and names a cause that is not the one in most runs.
 - Bad, because a run stops on a table with a partition pending detach, which PostgreSQL could read without the partition: the detach must be finished before kortopi runs on the table, and while it still runs, the run stops rather than wait for it.
+- Bad, because runs that passed before stop now: a table whose partition pending detach has no storage of its own, as a partitioned partition without partitions or a foreign table, passed the check of ADR-0047, which compared the relations with storage alone, while PostgreSQL left the partition out of the table then as now. Such a run stops with the error above, as on any partition pending detach, which is the side that this record takes: the catalogs still hold the partition, with its constraints, and a foreign table can hold rows that PostgreSQL leaves out of the table.
 
 ### Confirmation
 
@@ -104,7 +105,8 @@ ADR-0048 says that the second transaction of the detach waits for every transact
 - The unit test `TestInterruptAfterTheAnswerOfTheCommit` in `cmd/kortopi` pins that an interrupt after the answer of a refused commit gets no line that the commit waits for its answer. `TestReadOfAReferencedTableAfterAFailure` pins that the session says so before it reads after a refused commit, `TestDeferredTriggersOfAnApplyThatDeletes` after a commit that it made, and `TestCommitWithoutAnAnswer` that it does not say so without an answer.
 - These tests in `cmd/kortopi` pin the second report against each version. `pgtest.LeaveDetachPending` leaves a partition pending as a cancelled detach does, with three sessions and `pg_cancel_backend`.
   - `TestPendingDetachCommand`: a plan, an apply, and an export of a table with a partition that a cancelled detach left pending stop with the error, change nothing, and pass once the detach is finished.
-  - `TestPendingDetachOfAReferencingTableCommand`: the walk of the deletions stops on a referencing table with such a partition.
+  - `TestPendingDetachOfAPartitionWithoutStorageCommand`: a plan of a table whose partition pending detach is a partitioned partition without partitions, and an export of one whose partition pending detach is a foreign table, stop with the error.
+  - `TestPendingDetachOfAReferencingTableCommand`: the walk of the deletions stops on a referencing table with such a partition, whether the key is `CASCADE`, `NO ACTION`, or `RESTRICT`.
   - `TestPendingDetachOfADeclaredPartitionCommand`: a declared partition pending detach runs as a table.
   - `TestDetachBegunDuringARunCommand`: a detach that begins after the snapshot of a plan, while the plan holds a lock on the partition, waits for the plan, which reads the table as its snapshot shows it.
 - `TestChecksReference`, which ADR-0055 names, is gone with the exception that it pinned.

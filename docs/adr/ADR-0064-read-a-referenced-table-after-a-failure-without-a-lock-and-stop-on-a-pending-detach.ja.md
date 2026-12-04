@@ -94,6 +94,7 @@ ADR-0048 は、デタッチの2つ目のトランザクションが、印より�
 - 良い点：終わらなかった `DETACH PARTITION ... CONCURRENTLY` には、それとそれを終わらせる文を挙げるエラーが出る。以前は、どの実行もほかのセッションがテーブルを変えたと伝えていた。
 - 悪い点：拒まれた参照のあとの読み取りで分からないときは、助言が長くなり、たいていの実行では当たらない原因を挙げる。
 - 悪い点：PostgreSQL ならそのパーティションなしで読めるテーブルでも、デタッチ待ちのパーティションがあれば実行は止まる。kortopi をそのテーブルで動かす前に、デタッチを終える必要がある。デタッチがまだ動いているときも、実行はそれを待たずに止まる。
+- 悪い点：これまで通っていた実行が、今は止まる。デタッチ待ちのパーティションが自分のストレージを持たないテーブルがそうである。パーティションを持たないパーティションテーブルや、外部テーブルがその例である。そうしたテーブルは ADR-0047 の確認を通っていた。その確認は、ストレージを持つリレーションだけを比べていたからである。PostgreSQL がそのパーティションをテーブルから外すのは、当時も今も同じである。今は、どのデタッチ待ちのパーティションでもそうであるように、そうした実行も上のエラーで止まる。この記録が取るのは、この側である。カタログはそのパーティションを制約とともにまだ持ち、外部テーブルは、PostgreSQL がテーブルから外す行を持ちうるからである。
 
 ### 確認の方法
 
@@ -104,7 +105,8 @@ ADR-0048 は、デタッチの2つ目のトランザクションが、印より�
 - `cmd/kortopi` の単体テスト `TestInterruptAfterTheAnswerOfTheCommit` は、次のことを固定する。拒まれたコミットの応答のあとに割り込みが来ても、コミットが応答を待っているという行は出ない。応答が来たことをセッションが伝えるのは、拒まれたコミットのあとでは読み取りの前であり、`TestReadOfAReferencedTableAfterAFailure` がこれを固定する。成功したコミットのあとに伝えることは `TestDeferredTriggersOfAnApplyThatDeletes` が固定する。応答のないコミットでは伝えないことは `TestCommitWithoutAnAnswer` が固定する。
 - `cmd/kortopi` の次のテストは、2つ目の報告を各バージョンで固定する。`pgtest.LeaveDetachPending` は、取り消したデタッチと同じくパーティションをデタッチ待ちに残す。それには3つのセッションと `pg_cancel_backend` を使う。
   - `TestPendingDetachCommand`：取り消したデタッチがパーティションをデタッチ待ちに残したテーブルで、plan・apply・export はエラーで止まり、何も変えない。デタッチを終えると通る。
-  - `TestPendingDetachOfAReferencingTableCommand`：削除をたどる処理は、そうしたパーティションを持つ参照するテーブルで止まる。
+  - `TestPendingDetachOfAPartitionWithoutStorageCommand`：次の2つはエラーで止まる。デタッチ待ちのパーティションが、パーティションを持たないパーティションテーブルであるテーブルの plan。デタッチ待ちのパーティションが外部テーブルであるテーブルの export。
+  - `TestPendingDetachOfAReferencingTableCommand`：削除をたどる処理は、そうしたパーティションを持つ参照するテーブルで止まる。キーが `CASCADE`・`NO ACTION`・`RESTRICT` のどれでも同じである。
   - `TestPendingDetachOfADeclaredPartitionCommand`：宣言したデタッチ待ちのパーティションは、テーブルとして動く。
   - `TestDetachBegunDuringARunCommand`：plan のスナップショットのあと、plan がパーティションのロックを持つ間に始まったデタッチは、plan を待つ。plan はスナップショットが示すとおりにテーブルを読む。
 - ADR-0055 が挙げる `TestChecksReference` は、それが固定していた例外とともになくなった。
@@ -134,4 +136,4 @@ ADR-0048 は、デタッチの2つ目のトランザクションが、印より�
 
 - PostgreSQL の文書の [`ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`](https://www.postgresql.org/docs/current/sql-altertable.html#SQL-ALTERTABLE-DETACH-PARTITION) と [`pg_inherits`](https://www.postgresql.org/docs/current/catalog-pg-inherits.html)
 
-<!-- i18n-source: ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.md sha256:394f14435dcef20d23799860bf0065590bdc50b55da17565c8a5b79fcdf979dc -->
+<!-- i18n-source: ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.md sha256:53c1c098ceb09c4737d0939983b8d0a88b0140e2950d096c69d3b194bf5258be -->
