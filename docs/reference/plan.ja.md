@@ -298,7 +298,8 @@ kortopi: create the temporary table of table facility.room_types: ERROR: canceli
 
 apply の文が失敗すると、apply はトランザクションをロールバックし、それからエラーの原因を示すものを読む。たとえば、書き込みを外部キーが拒んだときは、そのキーが参照するテーブルを読む（[実行中のスキーマの変更](#実行中のスキーマの変更)）。
 このときトランザクションのロック待ちの上限はもう効かないので、これらの読み取りはテーブルをロックしない。ほかのセッションがテーブルやそのパーティションに持つロックが、読み取りを止めることはない。
-システムカタログのロックは読み取りを止めうるが、それも最大2秒であり、割り込みは読み取りをすぐに終わらせる（[kortopi apply](apply.ja.md#存在しない行を参照する行)）。
+システムカタログのロックは読み取りを止めうるが、それも1つの読み取りにつき、その前のロールバックも含めて最大2秒であり、割り込みは読み取りをすぐに終わらせる（[kortopi apply](apply.ja.md#存在しない行を参照する行)）。
+たいていの失敗では、そうした読み取りは1つである。宣言したテーブルの外部キーが削除を拒んだときは、キーの動作と参照されるテーブルの2つを読むので、そうしたロックは apply を4秒止めうる。
 
 ### 実行中のスキーマの変更
 
@@ -1088,4 +1089,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:1e1ea53c3fe2c82979516d6dd982b362af6b2685c4cd9f4188e88b20551a1ae7 -->
+<!-- i18n-source: plan.md sha256:f49dbc581c63f13df137bc27d143b898e13758f96fadf3825e9866829841657a -->

@@ -837,7 +837,7 @@ kortopi: insert into table app.city: insert or update on table "city" violates f
 ```
 
 After the failure, the apply reads whether another session changed the referenced table after the apply began, which makes the key miss rows that the table holds, and says so in the place of this advice ([A schema change during a run](plan.md#a-schema-change-during-a-run)).
-That read takes no lock on a table, so a lock that another session holds on the referenced table or a partition of it does not hold it up; a lock on a system catalog can, for 2 seconds at most, and an interrupt ends it at once.
+That read takes no lock on a table, so a lock that another session holds on the referenced table or a partition of it does not hold it up; a lock on a system catalog can, for 2 seconds at most, the rollback before it included, and an interrupt ends it at once.
 When it cannot read the table, the advice adds the change as a cause that kortopi could not rule out, and an interrupt that comes after the failure leaves the error of the write as the error of the apply.
 
 A partition of the referenced table pending detach, which a `DETACH PARTITION ... CONCURRENTLY` that did not finish leaves, is out of the table for PostgreSQL ([A schema change during a run](plan.md#a-schema-change-during-a-run)), so the key refuses a reference to one of its rows, with the error above, although the row is in that partition.
@@ -858,6 +858,9 @@ A foreign key `ON DELETE SET DEFAULT` sets the columns of the rows that referenc
 ```text
 kortopi: delete from table app.fdp: insert or update on table "fdc" violates foreign key constraint "fdc_p_fkey" (detail: Key (p)=(99) is not present in table "fdp".) (constraint: fdc_p_fkey): the deletion set the columns of foreign key "fdc_p_fkey" in rows of table app.fdc that reference a row that it deletes to their defaults, through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
 ```
+
+The read of the action is a read after a failure, as the read of the referenced table is ([A row that refers to a row that does not exist](#a-row-that-refers-to-a-row-that-does-not-exist)), which follows it when the referencing table is declared.
+A lock on a system catalog can hold up each read for 2 seconds at most, so it can hold up the apply for 4 seconds then.
 
 ### A value of another unique key
 

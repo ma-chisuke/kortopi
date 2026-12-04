@@ -296,7 +296,8 @@ Give every run at deploy time a lock timeout, where a run that waits holds up th
 
 After a statement of an apply fails, the apply rolls its transaction back, and then reads what tells the cause of the error, such as the table that a foreign key references when the key refused the write ([A schema change during a run](#a-schema-change-during-a-run)).
 The lock timeout of the transaction no longer holds then, so these reads take no lock on a table: a lock that another session holds on a table or a partition of it does not hold them up.
-A lock on a system catalog can, for 2 seconds at most, and an interrupt ends them at once ([kortopi apply](apply.md#a-row-that-refers-to-a-row-that-does-not-exist)).
+A lock on a system catalog can, for 2 seconds at most for each read, the rollback before it included, and an interrupt ends them at once ([kortopi apply](apply.md#a-row-that-refers-to-a-row-that-does-not-exist)).
+Most failures get one such read. A deletion that a foreign key of a declared table refuses gets two, of the action of the key and of the referenced table, so such a lock can hold up the apply for 4 seconds then.
 
 ### A schema change during a run
 

@@ -89,7 +89,7 @@ ADR-0048 は、デタッチの2つ目のトランザクションが、印より�
 
 ### 結果
 
-- 良い点：拒まれた書き込みのあとに apply を止めるものは、もうない。参照されるテーブルのパーティションにほかのセッションがロックを持っていても同じである。apply は書き込みのエラーで終わる。システムカタログのロックで読み取りが止まっても、2秒のうちに終わる。
+- 良い点：参照されるテーブルのパーティションにほかのセッションが持つロックは、拒まれた書き込みのあとの apply を、もう止めない。apply は書き込みのエラーで終わる。システムカタログのロックは、失敗のあとの読み取りをそれぞれ、その前のロールバックも含めて最大2秒止める。拒まれた挿入や更新では2秒である。宣言したテーブルの外部キーが拒んだ削除では、キーの動作と参照されるテーブルを順に読むので4秒になる。
 - 良い点：割り込みのあとも、拒まれた参照でも、書き込みのエラーが残る。そのため利用者は、apply がなぜ失敗したかが分かる。
 - 良い点：終わらなかった `DETACH PARTITION ... CONCURRENTLY` には、それとそれを終わらせる文を挙げるエラーが出る。以前は、どの実行もほかのセッションがテーブルを変えたと伝えていた。
 - 悪い点：拒まれた参照のあとの読み取りで分からないときは、助言が長くなり、たいていの実行では当たらない原因を挙げる。
@@ -99,7 +99,7 @@ ADR-0048 は、デタッチの2つ目のトランザクションが、印より�
 ### 確認の方法
 
 - `internal/postgres` の単体テスト `TestReferencedChangeNotKnown` と `TestPendingError` は、読み取りで分からないときの助言と、デタッチ待ちのパーティションのエラーを固定する。後者は、plan・apply・export と、パーティションの下のパーティションについてである。
-- `internal/postgres` の結合テスト `TestReadOfAReferencedTableAfterAFailure` は、挿入とコミットまで遅らせたキーのそれぞれについて、各バージョンで次のことを固定する。参照されるテーブルのパーティションにほかのセッションが持つロックを、読み取りは待たない。これは `pgtest.WatchLockWaits` がサーバーで測る。`pg_catalog.pg_inherits` のロックは、`failureReadWait` まで読み取りを止め、そのあと助言は変更を分からないものとして加える。同じロックに割り込みを加えると、読み取りはすぐに終わり、挿入のエラーは `dialect.FailedBeforeInterruptError` として残る。失敗の直後の割り込みも固定する。`TestReferencedTableWithAPendingDetach` は、デタッチ待ちのパーティションを持つ参照されるテーブルで、エラーがデタッチを挙げないことを固定する。
+- `internal/postgres` の結合テスト `TestReadOfAReferencedTableAfterAFailure` は、挿入とコミットまで遅らせたキーのそれぞれについて、各バージョンで次のことを固定する。参照されるテーブルのパーティションにほかのセッションが持つロックを、読み取りは待たない。これは `pgtest.WatchLockWaits` がサーバーで測る。`pg_catalog.pg_inherits` のロックは、`failureReadWait` まで読み取りを止め、そのあと助言は変更を分からないものとして加える。同じロックに割り込みを加えると、読み取りはすぐに終わり、挿入のエラーは `dialect.FailedBeforeInterruptError` として残る。失敗の直後の割り込みも固定する。待ちはサーバーで測り、上限は除く結果から大きく離す。読み取りが終わったあと、サーバーのセッションのプロセスが待つのをやめることも確かめる。そうさせるのはキャンセル要求だけである。拒まれたコミットのあとのキャンセル要求を取り除くと、コミットの各場合でこの確認が失敗する。`TestReferencedTableWithAPendingDetach` は、デタッチ待ちのパーティションを持つ参照されるテーブルで、エラーがデタッチを挙げないことを固定する。
 - `internal/postgres` の結合テスト `TestDetachConcurrentlyBeforeTheFirstLock` は、各バージョンで次のことを固定する。セッションのスナップショットのあと、セッションがテーブルのロックを持つ前に始まったデタッチは、セッションを待たずに終わる。そのあと plan は ADR-0047 のエラーで止まる。
 - `cmd/kortopi` の `TestReferencedPartitionLockedDuringAFailedApplyCommand` は、1つ目の報告を固定する。apply は、パーティションのロックを待たずに挿入のエラーで終わる。
 - `cmd/kortopi` の単体テスト `TestInterruptAfterTheAnswerOfTheCommit` は、次のことを固定する。拒まれたコミットの応答のあとに割り込みが来ても、コミットが応答を待っているという行は出ない。応答が来たことをセッションが伝えるのは、拒まれたコミットのあとでは読み取りの前であり、`TestReadOfAReferencedTableAfterAFailure` がこれを固定する。成功したコミットのあとに伝えることは `TestDeferredTriggersOfAnApplyThatDeletes` が固定する。応答のないコミットでは伝えないことは `TestCommitWithoutAnAnswer` が固定する。
@@ -136,4 +136,4 @@ ADR-0048 は、デタッチの2つ目のトランザクションが、印より�
 
 - PostgreSQL の文書の [`ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`](https://www.postgresql.org/docs/current/sql-altertable.html#SQL-ALTERTABLE-DETACH-PARTITION) と [`pg_inherits`](https://www.postgresql.org/docs/current/catalog-pg-inherits.html)
 
-<!-- i18n-source: ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.md sha256:53c1c098ceb09c4737d0939983b8d0a88b0140e2950d096c69d3b194bf5258be -->
+<!-- i18n-source: ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.md sha256:9f0e2588caf6ebee6f0fe8a08802d515d66657524436d10d35b15d228ebfc966 -->
