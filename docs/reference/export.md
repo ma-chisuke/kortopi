@@ -319,7 +319,7 @@ A table that no file declares gets a new file in the directory of its schema: `<
 Each file declares one table, in either format.
 
 - A new file is never created over an existing one. A file in its place that does not declare the table is an error, and so is a file or a directory whose name differs from it only in the case of its letters or in the Unicode form of its characters: a file system that ignores case, or that normalizes names, would take the two for one.
-- Two exported tables whose files would differ only in that way are an error too. Of two names that differ only in their Unicode normalization form, which print the same, the error shows the one that is not in NFC in double quotes, with each character that NFC would replace as an escape, and says that they differ only in their form. Where the file system stores every name in one form, no rename helps. When the other name is that of an existing file, the error says to export the table with `--format sql`, since the name of a SQL file means nothing, and that a table without rows cannot be declared in a file there. When it is that of an existing directory, which the new file of the table goes into in either format, the error says that no format helps, and to export into a directory on a file system that keeps names as they are written.
+- Two exported tables whose files would differ only in that way are an error too, and so are two new files whose directories would, as those of schemas `Foo` and `foo`: a file system that ignores case puts both files into one directory, and a plan then reads the file of one table as a table of the other schema. The export stops on them on every file system, also on one that keeps the two apart, since the directory can later be copied onto one that does not. Of two names that differ only in their Unicode normalization form, which print the same, the error shows the one that is not in NFC in double quotes, with each character that NFC would replace as an escape, and says that they differ only in their form. Where the file system stores every name in one form, no rename helps. When the other name is that of an existing file, the error says to export the table with `--format sql`, since the name of a SQL file means nothing, and that a table without rows cannot be declared in a file there. When it is that of an existing directory, which the new file of the table goes into in either format, the error says that no format helps, and to export into a directory on a file system that keeps names as they are written.
 - The path of a new file holds the names of the schema and of the table byte for byte, also a name in the decomposed form, NFD, which a plan reads back as the table on a file system that keeps names as they are written. A file system that stores names in another form than the database holds, such as one that stores every name decomposed, would make a CSV file that a plan reads as another table. An export creates the temporary file of every table first, and then, before it writes the rows of any table, reads once the names that each directory lists, for the path of each new CSV file that holds a character beyond ASCII. It stops on such a name, with nothing written. The name of a SQL file does not name its table, so the error says to export the table with `--format sql`; a table without rows cannot be declared in a file on such a file system:
 
   ```text
@@ -554,6 +554,12 @@ Two tables whose files would be one on some file systems:
 
 ```text
 kortopi: tables App.t and app.t would be written to data/App/t.csv and data/app/t.csv, which are one file on a file system that ignores case or the form of Unicode characters: export them into two directories, or rename one of them
+```
+
+Two tables whose files would go into one directory on some file systems:
+
+```text
+kortopi: tables Foo.a and foo.b would be written to data/Foo/a.csv and data/foo/b.csv, whose directories data/Foo and data/foo are one directory on a file system that ignores case or the form of Unicode characters: export them into two data directories, or rename one of them
 ```
 
 A name that cannot be a file:
