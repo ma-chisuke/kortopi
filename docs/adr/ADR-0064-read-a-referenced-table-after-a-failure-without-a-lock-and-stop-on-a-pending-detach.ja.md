@@ -50,7 +50,7 @@ ADR-0047 の確認は、スナップショットでのパーティションを `
 失敗のあとの、参照されるテーブルの読み取り：
 
 - キーが apply の書き込み・コミットまで遅らせた制約の検査・コミットを拒んだあと、そのキーが参照するテーブルを読むことは、例外なく失敗のあとの読み取りである。テーブルとそのすべての段のパーティションを `pg_inherits` と `pg_class` で読み、`pg_class` の `relfilenode` を取る。そのうちストレージを持つのはふつうのテーブルだけである。テーブルをロックする関数は呼ばず、演算子はすべて修飾する。ADR-0055 の上限の2秒のうちに、その前のロールバックも含めて終わり、割り込みはそれをすぐに終わらせる。
-- PostgreSQL が拒んだコミットのあとでは、どのコミットも動いていない。そのため、そのあとの読み取りも、失敗した書き込みのあとの読み取りと同じく、割り込みでキャンセル要求とともに終わる。コミットが動いている間は、ADR-0043 が決めたとおり、kortopi からキャンセル要求は出ない。PostgreSQL がコミットを拒んだと答えてからは、読み取りを取り消してよい。答えがなければ、コミットのあとには何も読まない。これは、コミットにキャンセル要求を送らないという ADR-0043 を精密にする。拒まれたコミットのあとの読み取りは、コミットの一部ではないからである。
+- PostgreSQL が拒んだコミットのあとでは、どのコミットも動いていない。そのため、そのあとの読み取りも、失敗した書き込みのあとの読み取りと同じく、割り込みでキャンセル要求とともに終わる。コミットが動いている間は、ADR-0043 が決めたとおり、kortopi からキャンセル要求は出ない。PostgreSQL がコミットを拒んだと答えてからは、読み取りを取り消してよい。答えがなければ、コミットのあとには何も読まない。これは、コミットにキャンセル要求を送らないという ADR-0043 を精密にする。拒まれたコミットのあとの読み取りは、コミットの一部ではないからである。PostgreSQL が答えたことは、セッションがコマンドに伝える（`dialect.CommitAnswered`）。答えのあとに来た割り込みには、コミットが応答を待っているという行は出ない。
 - 割り込みや上限で終わったとき、あるいは失敗したときのように読み取りで分からないときは、書き込みのエラーをその助言とともに保つ。そして助言に、参照されるテーブルの変更を、kortopi が除けなかった原因として加える。
 
   ```text
@@ -96,6 +96,7 @@ ADR-0047 の確認は、スナップショットでのパーティションを `
 - `internal/postgres` の単体テスト `TestReferencedChangeNotKnown` と `TestPendingError` は、読み取りで分からないときの助言と、デタッチ待ちのパーティションのエラーを固定する。後者は、plan・apply・export と、パーティションの下のパーティションについてである。
 - `internal/postgres` の結合テスト `TestReadOfAReferencedTableAfterAFailure` は、挿入とコミットまで遅らせたキーのそれぞれについて、各バージョンで次のことを固定する。参照されるテーブルのパーティションにほかのセッションが持つロックを、読み取りは待たない。これは `pgtest.WatchLockWaits` がサーバーで測る。`pg_catalog.pg_inherits` のロックは、`failureReadWait` まで読み取りを止め、そのあと助言は変更を分からないものとして加える。同じロックに割り込みを加えると、読み取りはすぐに終わり、挿入のエラーは `dialect.FailedBeforeInterruptError` として残る。失敗の直後の割り込みも固定する。`TestReferencedTableWithAPendingDetach` は、デタッチ待ちのパーティションを持つ参照されるテーブルで、エラーがデタッチを挙げないことを固定する。
 - `cmd/kortopi` の `TestReferencedPartitionLockedDuringAFailedApplyCommand` は、1つ目の報告を固定する。apply は、パーティションのロックを待たずに挿入のエラーで終わる。
+- `cmd/kortopi` の単体テスト `TestInterruptAfterTheAnswerOfTheCommit` は、次のことを固定する。拒まれたコミットの応答のあとに割り込みが来ても、コミットが応答を待っているという行は出ない。応答が来たことをセッションが伝えるのは、拒まれたコミットのあとでは読み取りの前であり、`TestReadOfAReferencedTableAfterAFailure` がこれを固定する。成功したコミットのあとに伝えることは `TestDeferredTriggersOfAnApplyThatDeletes` が固定する。応答のないコミットでは伝えないことは `TestCommitWithoutAnAnswer` が固定する。
 - `cmd/kortopi` の次のテストは、2つ目の報告を各バージョンで固定する。`pgtest.LeaveDetachPending` は、取り消したデタッチと同じくパーティションをデタッチ待ちに残す。それには3つのセッションと `pg_cancel_backend` を使う。
   - `TestPendingDetachCommand`：取り消したデタッチがパーティションをデタッチ待ちに残したテーブルで、plan・apply・export はエラーで止まり、何も変えない。デタッチを終えると通る。
   - `TestPendingDetachOfAReferencingTableCommand`：削除をたどる処理は、そうしたパーティションを持つ参照するテーブルで止まる。
@@ -128,4 +129,4 @@ ADR-0047 の確認は、スナップショットでのパーティションを `
 
 - PostgreSQL の文書の [`ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`](https://www.postgresql.org/docs/current/sql-altertable.html#SQL-ALTERTABLE-DETACH-PARTITION) と [`pg_inherits`](https://www.postgresql.org/docs/current/catalog-pg-inherits.html)
 
-<!-- i18n-source: ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.md sha256:b9ab6cad3fb45159c736b003442f72ee78b254d81f0558f8e2badc8e324e8d56 -->
+<!-- i18n-source: ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.md sha256:26b96897da697ba2459adad61a9c10f8eb6c3a5dc9e07026b1e6017a1f7fd7d0 -->

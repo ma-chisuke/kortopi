@@ -133,6 +133,27 @@ func (e *FailedBeforeInterruptError) Unwrap() error {
 	return e.Err
 }
 
+// commitAnsweredKey is the key of the function of WithCommitAnswered.
+type commitAnsweredKey struct{}
+
+// WithCommitAnswered returns ctx with answered, for the Commit of a session:
+// the session calls it (CommitAnswered) once the database has answered the
+// commit, whether it committed or refused, before it reads anything after a
+// refused commit. A command learns so that an interrupt after that comes
+// while no answer is outstanding (ADR-0043, ADR-0064).
+func WithCommitAnswered(ctx context.Context, answered func()) context.Context {
+	return context.WithValue(ctx, commitAnsweredKey{}, answered)
+}
+
+// CommitAnswered calls the function that WithCommitAnswered gave ctx, if
+// any. A dialect calls it in the Commit of a session once the database has
+// answered the commit.
+func CommitAnswered(ctx context.Context) {
+	if answered, ok := ctx.Value(commitAnsweredKey{}).(func()); ok {
+		answered()
+	}
+}
+
 // ErrNoDialect is the error of Choose when the build holds no dialect: its
 // build tags left every database out (ADR-0036).
 var ErrNoDialect = errors.New("this build of kortopi supports no database: " +

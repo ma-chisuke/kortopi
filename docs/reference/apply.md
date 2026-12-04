@@ -631,6 +631,7 @@ kortopi: the commit has started, so the interrupt does not stop it: waiting for 
 
 When the answer comes, the apply ends as it would have without the interrupt: with what it wrote, or, when the database rejected the commit, as a deferred constraint or a lock timeout in a deferred trigger can make it, with the error of the commit and `kortopi: nothing was changed`.
 After a deferred foreign key that rejected the commit, the interrupt ends the read of the referenced table that follows ([A row that refers to a row that does not exist](#a-row-that-refers-to-a-row-that-does-not-exist)), and the advice names a change of that table as a cause that kortopi could not rule out.
+An interrupt that comes during that read, once the answer has come, gets no line of its own.
 A second interrupt gives up the wait for the answer, and kortopi exits with status 1 and the message of a commit without an answer:
 
 ```text

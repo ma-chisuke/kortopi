@@ -475,7 +475,9 @@ func sortedNames(loaded map[declaration.TableName]*loadedTable) []declaration.Ta
 // ctx is done: the commit runs on the server to its end. The second
 // interrupt (Options.GiveUp) ends the wait for its answer, and so does a
 // connection whose keepalive finds the server gone; the outcome is then not
-// known (ADR-0043).
+// known (ADR-0043). Once PostgreSQL has answered, whether it committed or
+// refused, Commit says so through dialect.CommitAnswered, before it reads
+// anything after a refused commit.
 func (s *Session) Commit(ctx context.Context) (err error) {
 	switch {
 	case !s.apply:
@@ -502,12 +504,17 @@ func (s *Session) Commit(ctx context.Context) (err error) {
 			err = errGaveUp
 		}
 		err = commitError(err, standby)
+		if !errors.Is(err, apply.ErrUnknownOutcome) {
+			// PostgreSQL answered: it refused the commit.
+			dialect.CommitAnswered(ctx)
+		}
 		// A deferred foreign key that the commit refused ended the
 		// transaction.
 		readCtx, cancel := s.refusedCommitContext(ctx, err)
 		defer cancel()
 		return s.referencedChange(readCtx, err, true)
 	}
+	dialect.CommitAnswered(ctx)
 	s.committed = true
 	return nil
 }

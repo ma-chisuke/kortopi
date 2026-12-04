@@ -247,6 +247,7 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 						lock := lockCatalog(t, db)
 						run := func() error { return write(ctx, s, req) }
 						var lockErr error
+						var answered atomic.Bool
 						if deferred {
 							if _, err := s.Insert(ctx, req); err != nil {
 								t.Fatal(err)
@@ -254,7 +255,17 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 							if err := lock(); err != nil {
 								t.Fatal(err)
 							}
-							run = func() error { return s.Commit(context.WithoutCancel(ctx)) }
+							// The session says that PostgreSQL answered the
+							// commit before it reads after the refusal, so
+							// that the command does not say that the commit
+							// waits for its answer at the interrupt.
+							run = func() error {
+								return s.Commit(dialect.WithCommitAnswered(context.WithoutCancel(ctx), func() {
+									if !answered.CompareAndSwap(false, true) {
+										t.Error("the session said twice that PostgreSQL answered the commit")
+									}
+								}))
+							}
 						} else {
 							s.afterFailedWrite = func() { lockErr = lock() }
 						}
@@ -264,6 +275,9 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 						var interruptedAt time.Time
 						if interrupted {
 							waitForBackend(t, db, "wait_event = 'relation'")
+							if deferred && !answered.Load() {
+								t.Error("the session reads after the refused commit, and has not said that PostgreSQL answered it")
+							}
 							interruptedAt = time.Now()
 							interrupt()
 						}
@@ -272,6 +286,9 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 						case err = <-ended:
 						case <-time.After(time.Minute):
 							t.Fatal("the apply did not end")
+						}
+						if deferred && !answered.Load() {
+							t.Error("the session did not say that PostgreSQL answered the commit")
 						}
 						// The interrupt ends the read with a cancel request,
 						// which takes a new connection, so the apply ends

@@ -763,8 +763,12 @@ func TestDeferredTriggersOfAnApplyThatDeletes(t *testing.T) {
 			if seen := read(); !slices.Equal(seen, []string{"Asia/Tokyo | t,public"}) {
 				t.Errorf("after the check, the deferred trigger saw %v, want the settings of the session", seen)
 			}
-			if err := s.Commit(t.Context()); err != nil {
+			answered := false
+			if err := s.Commit(dialect.WithCommitAnswered(t.Context(), func() { answered = true })); err != nil {
 				t.Fatal(err)
+			}
+			if !answered {
+				t.Error("the session did not say that PostgreSQL answered the commit")
 			}
 			if got := db.Query(t, "SELECT count(*) FROM public.at_commit"); got[0][0] != "1" {
 				t.Errorf("after the commit, the trigger ran %s times, want once", got[0][0])
