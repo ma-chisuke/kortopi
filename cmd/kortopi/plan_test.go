@@ -631,6 +631,12 @@ func TestRunPlanSettingOfTheValuesInASQLFile(t *testing.T) {
 				`write an element that is the text NULL in double quotes, as in '{a,"NULL"}', and remove the statement` + "\n",
 		},
 		{
+			name: "DateStyle",
+			file: "SET DateStyle = 'ISO, DMY';\nINSERT INTO hr.holidays (code, day) VALUES ('founding', '01/02/2026');\n",
+			want: "kortopi: FILE:1: DateStyle must set no other output format than ISO and no other date order than MDY, " +
+				"but this statement sets it to 'ISO, DMY', which sets the date order DMY: write dates as YYYY-MM-DD and remove the statement\n",
+		},
+		{
 			name: "timezone_abbreviations",
 			file: "SET timezone_abbreviations = 'Australia';\nINSERT INTO app.events (id, at) VALUES (1, '2026-01-01 00:00:00 EST');\n",
 			want: "kortopi: FILE:1: timezone_abbreviations must stay Default, but this statement sets it to 'Australia': " +

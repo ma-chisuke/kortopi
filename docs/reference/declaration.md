@@ -232,6 +232,7 @@ kortopi skips, and never runs, what a dump writes around the rows:
 - comments.
 
 kortopi reads every value of a file in the settings that a plan pins ([How values are compared](comparison.md#the-settings-of-the-session)), whatever the file sets.
+`psql` reads the same file in the settings of its session, which a `SET` of the file changes for the statements after it ([A file that psql runs too](#a-file-that-psql-runs-too)).
 So a `SET` of a setting that changes what a value of the file means is an error when it sets another value than kortopi reads in, because the values of the file would then mean something other than what kortopi loads.
 The error names the file, the line of the statement, the setting and the value that the statement gives it, and what to do instead:
 
@@ -240,7 +241,7 @@ The error names the file, the line of the statement, the setting and the value t
 | `standard_conforming_strings` | `on`, and the other spellings of true |
 | `client_encoding`, also through `SET NAMES` | `UTF8`, `UTF-8`, `utf_8`, `unicode`, in any case |
 | `TimeZone`, also through `SET TIME ZONE` | `UTC` or `Etc/UTC` in any case, or an offset of `0` |
-| `DateStyle` | `ISO`, alone or with `MDY`, in any order and case |
+| `DateStyle` | no other output format than `ISO` and no other date order than `MDY`, as `ISO`, `MDY`, `US`, or `ISO, MDY`, in any order and case |
 | `IntervalStyle` | `postgres`, in any case |
 | `array_nulls` | `on`, and the other spellings of true |
 | `timezone_abbreviations` | `Default`, as written |
@@ -252,6 +253,20 @@ This holds also for `SET LOCAL`, `SET SESSION`, and `pg_catalog.set_config`.
 Where PostgreSQL itself reads the statement otherwise than it looks, the error says so: a name of `timezone_abbreviations` or `lc_monetary` without quotes, which PostgreSQL folds to lower case, or in another case, which it refuses; `Default` without quotes, which is the keyword `DEFAULT`; NULL; and a string of `set_config` that is not a list of schemas that PostgreSQL reads.
 Write the values so that they need no setting instead: a timestamp with its offset, as `'2026-04-01 09:00:00+09'`, not an abbreviation of a time zone, a date as `YYYY-MM-DD`, an interval as `'1 day 02:00:00'`, an element of an array that is the text NULL as `"NULL"`, and `money` in the form of the C locale, as `'1234.56'`.
 
+`DateStyle` has two parts, which a statement sets together or one at a time: the output format, `ISO`, `SQL`, `Postgres`, or `German`, and the date order, `MDY`, `DMY`, or `YMD`.
+The date order decides how a date such as `01/02/2026` reads, and the output format decides the text of a date that the file casts to text, as `'2026-01-02'::date::text`, which is `01/02/2026` under `SQL, MDY`.
+A statement may set either part to the value that kortopi reads in, and leave the other as the session has it, so `SET DateStyle = 'ISO'` and `SET DateStyle = 'MDY'` are accepted.
+kortopi reads the parts as PostgreSQL does: in any case, `US` and a word that starts with `NonEuro` for `MDY`, and `European` for `DMY`.
+`German` sets the date order `DMY` too, unless another part sets one, and `DEFAULT` as a part takes the value that the session started with, so both are errors:
+
+```text
+kortopi: data/hr/holidays.sql:1: DateStyle must set no other output format than ISO and no other date order than MDY, but this statement sets it to 'German', which sets the output format German and the date order DMY: write dates as YYYY-MM-DD and remove the statement
+```
+
+A value that PostgreSQL refuses is an error that says so: one with a part that PostgreSQL does not know, with two output formats or two date orders, as `'ISO, SQL'`, or that is not a list, as `'ISO,'`.
+Some values that PostgreSQL refuses are accepted, because earlier versions of kortopi accepted them: `ISO` with white space beyond ASCII around it, such as a no-break space, and `İSO`.
+`psql` stops on such a statement with `ON_ERROR_STOP`, and without it goes on with `DateStyle` as its session has it.
+
 PostgreSQL looks for a type and an operator in `pg_catalog` before the schemas of the search path, unless the path names `pg_catalog` after another schema.
 kortopi reads a file with the search path set to `pg_catalog` alone ([Values](#values)), so a path that names no schema before `pg_catalog` finds a cast of the file where kortopi finds it, or finds a type that kortopi does not find, which is an error of the plan.
 A path that names a schema before `pg_catalog`, as `public, pg_catalog`, would find a type of that schema before the type of `pg_catalog` of the same name, so it is an error.
@@ -259,7 +274,7 @@ A path that names a schema before `pg_catalog`, as `public, pg_catalog`, would f
 kortopi decides on the statement alone and does not look into the values of the file, so it also refuses some statements under which the file would mean the same: `TO DEFAULT` when the value of the session is the one that kortopi reads in, `lc_monetary` set to a locale that reads `money` as C does, such as `en_US.utf8`, and a path with a schema before `pg_catalog` in a file that holds no cast without a schema and no sign before a number.
 Remove such a statement: the file means the same without it.
 
-A setting that can only make PostgreSQL refuse a value that kortopi reads, or warn about it, is skipped, because the file means to `psql` what the plan shows, or fails there:
+A setting that can only make PostgreSQL refuse a value that kortopi reads, or warn about it, is skipped, because under such a statement `psql` reads each value of the file as without it, or fails:
 
 - `xmloption`, also through `SET XML OPTION`: under `document`, PostgreSQL refuses an `xml` value that is a fragment, and under `content`, which kortopi reads in, it accepts a whole document as well, with a `DOCTYPE` too; both store the text as written;
 - `backslash_quote`, which refuses `\'` in a string when it is off, and `escape_string_warning`, which only warns.
@@ -267,12 +282,44 @@ A setting that can only make PostgreSQL refuse a value that kortopi reads, or wa
 Every other setting is skipped, because it does not change what a value of the file means:
 
 - the settings that `pg_dump` writes at the head of a dump: `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, `transaction_timeout`, `check_function_bodies`, `client_min_messages`, and `row_security`, which decides which rows a query sees, and, in a dump of the schema too, `default_tablespace` and `default_table_access_method`;
-- the settings that decide how a value prints, not how it reads: `bytea_output`, `extra_float_digits`, and `quote_all_identifiers`;
+- the settings that decide how a value prints, not how it reads: `bytea_output`, `extra_float_digits`, and `quote_all_identifiers`; they do change the text of a value that the file casts to text, as `'0.30000000000000004'::float8::text`, which kortopi reads in its own settings, so write such a value as the text itself;
 - the settings that only functions read, which a value of a declaration cannot call: `lc_numeric` and `lc_time`, for `to_char` and `to_number`, `default_text_search_config`, for `to_tsvector` and the other functions of text search, and `xmlbinary`, for the functions of `xml`;
 - `transform_null_equals`, which changes only a comparison with `= NULL`, which a value cannot hold;
 - the settings of the session and of the transaction, such as `session_replication_role`, `SET ROLE`, `SET SESSION AUTHORIZATION`, and `SET TRANSACTION`.
 
 `RESET` is an error ([Statements that are errors](#statements-that-are-errors)).
+
+### A file that psql runs too
+
+kortopi reads every value of a file in the settings that a plan pins, in a plan and in an apply alike, whatever the session, the role, or the database sets ([How values are compared](comparison.md#the-settings-of-the-session)).
+`psql` reads the same file in the settings of its session, and a `SET` of the file changes them for the statements after it.
+So a SQL declaration means to `psql` what the plan shows when the session of `psql` has the settings that a plan reads in, or when the file sets them itself, and not otherwise.
+A file without a `SET` leaves the meaning of a date such as `01/02/2026`, of a `timestamptz` without an offset, and of the other values that a setting changes, to the session that runs it, and kortopi does not refuse such values.
+In a session whose `DateStyle` is `ISO, DMY`, as a database or a role in a country that writes the day first may set it, `psql` stores `'01/02/2026'` as February 1, where a plan shows January 2; so it does after `SET DateStyle = 'ISO'`, which sets the output format alone.
+
+A file that `psql` runs too can mean the same to both in two ways:
+
+- Write values that need no setting: a date as `YYYY-MM-DD`, a timestamp with its offset, as `'2026-04-01 09:00:00+09'`, not an abbreviation of a time zone, an interval as `'1 day 02:00:00'`, an element of an array that is the text NULL as `"NULL"`, `money` in the form of the C locale, as `'1234.56'`, a cast to a type outside `pg_catalog` with its schema, and no cast of a date, a time, a number, or bytes to text.
+- Put these statements at the top of the file. They set the values that kortopi reads in, and kortopi accepts each of them:
+
+  ```sql
+  SET client_encoding = 'UTF8';
+  SET standard_conforming_strings = on;
+  SET search_path = pg_catalog;
+  SET TimeZone = 'UTC';
+  SET DateStyle = 'ISO, MDY';
+  SET IntervalStyle = 'postgres';
+  SET array_nulls = on;
+  SET timezone_abbreviations = 'Default';
+  SET lc_monetary = 'C';
+  SET xmloption = content;
+  SET extra_float_digits = 1;
+  SET bytea_output = 'hex';
+  ```
+
+  They hold for the rest of the session of `psql`.
+  Write them with `SET`, not `SET LOCAL`, which acts only inside a transaction block.
+  `extra_float_digits` and `bytea_output` change only how a value prints, and so the text of a value that the file casts to text.
 
 ### Statements that are errors
 
