@@ -26,7 +26,7 @@ An interval is the exception: it is equal only when its months, its days, and it
 ## The settings of the session
 
 A plan pins these settings inside its transaction, whatever the role, the database, or the environment sets.
-They decide how PostgreSQL reads the values of your files and how a plan prints them, so one declaration means the same everywhere.
+They decide how PostgreSQL reads the values of your files and how a plan prints them, so one declaration means the same to every plan and every apply, in every environment.
 
 | Setting | Value | What it means for your files |
 |---|---|---|
@@ -47,6 +47,10 @@ They decide how PostgreSQL reads the values of your files and how a plan prints 
 An apply reads and compares in these settings too, but it writes the rows with the settings that the session had before kortopi pinned them, so the defaults and the triggers of your tables see the settings of your application ([kortopi apply](apply.md#the-settings-of-the-writes)).
 [kortopi export](export.md) writes values in these settings too, so a plan reads its files back as the same values.
 A plan printed as SQL writes each value so that it reads the same in a session with other settings ([Values in the script](plan.md#values-in-the-script)).
+
+These are the settings of kortopi, not of a session that runs your files otherwise.
+`psql` reads a SQL file in the settings of its session, unless the file sets them: in a session whose `DateStyle` is `ISO, DMY`, `01/02/2026` is February 1, and in one whose `TimeZone` is `Asia/Tokyo`, a `timestamptz` without an offset is nine hours earlier than a plan reads it.
+[Declaration files](declaration.md#a-file-that-psql-runs-too) says how to write a file that means the same to both.
 
 ## By type
 

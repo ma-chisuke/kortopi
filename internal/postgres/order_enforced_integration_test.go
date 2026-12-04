@@ -383,6 +383,59 @@ func TestApplyAfterAnotherSessionEnforcesAKeyAndRewritesItsTable(t *testing.T) {
 	}
 }
 
+// Another session that makes a key NO ACTION or RESTRICT enforced after the
+// snapshot of an apply leaves the walk of the deletions without the key, and
+// PostgreSQL refuses the deletion of a row that it references, RESTRICT with
+// an error of its own. The error names the change for either action, and
+// nothing is written (ADR-0049).
+func TestApplyDeletionAfterAnotherSessionEnforcesAKey(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			if srv.Major < enforcedSince {
+				t.Skip("NOT ENFORCED came in PostgreSQL 18")
+			}
+			for _, action := range []string{"NO ACTION", "RESTRICT"} {
+				t.Run(action, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, `
+						CREATE SCHEMA app;
+						CREATE TABLE app.regions (id integer PRIMARY KEY);
+						INSERT INTO app.regions VALUES (5), (6);
+						CREATE TABLE app.offices (id integer PRIMARY KEY, region_id integer);
+						ALTER TABLE app.offices ADD CONSTRAINT offices_region_id_fkey FOREIGN KEY (region_id) REFERENCES app.regions
+							ON DELETE `+action+` NOT ENFORCED;
+						INSERT INTO app.offices VALUES (1, 6);
+					`)
+					dir := writeFiles(t, map[string]string{"app/regions.csv": "id\n5\n", "app/offices.csv": "id,region_id\n1,6\n"})
+					regions, offices := csvTable("app", "regions", "id"), csvTable("app", "offices", "id", "region_id")
+					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{offices, regions}}
+					settings := config.New(map[declaration.TableName]config.Table{regions.Name: {Mode: config.ModeSync}, offices.Name: {Mode: config.ModeSync}})
+					before := dump(t, db, "app.offices", "app.regions")
+					s, err := ConnectConfig(t.Context(), db.Config, Options{Dir: dir, Apply: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					db.Exec(t, "ALTER TABLE app.offices ALTER CONSTRAINT offices_region_id_fkey ENFORCED")
+					_, err = apply.Run(t.Context(), decl, settings, s, apply.Options{AllowDelete: true, MaxDelete: apply.DefaultMaxDelete})
+					if closeErr := s.Close(context.Background()); closeErr != nil {
+						t.Fatal(closeErr)
+					}
+					want := `another session made foreign key "offices_region_id_fkey" of table app.offices, which references table app.regions, enforced ` +
+						`after the apply began, or replaced it with a key of the same name that PostgreSQL enforces, and the apply planned its writes without the key, ` +
+						`which its snapshot shows NOT ENFORCED: run the apply again, and make schema changes before a run of kortopi, not during one: ` +
+						`delete from table app.regions: update or delete on table "regions" violates `
+					if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), "(constraint: offices_region_id_fkey)") {
+						t.Errorf("apply: %v\nwant %s...(constraint: offices_region_id_fkey)", err, want)
+					}
+					if got := dump(t, db, "app.offices", "app.regions"); !slices.Equal(got, before) {
+						t.Errorf("rows after the failed apply = %v, want %v", got, before)
+					}
+				})
+			}
+		})
+	}
+}
+
 // SET CONSTRAINTS refuses a name that a constraint NOT ENFORCED and not
 // deferrable shares in the schema, as it refuses any constraint that is not
 // deferrable, so Defer still stops on it.

@@ -307,5 +307,6 @@
 | verify（サーバーや証明書を）, trust（認証局を） | 検証する、信頼する |
 | home directory, user database（オペレーティングシステムの） | ホームディレクトリ、ユーザーデータベース |
 | certificate revocation list, intermediate certificate（TLS の） | 証明書失効リスト、中間証明書 |
+| output format, date order（`DateStyle` の二つの部分） | 出力形式、日付の順序 |
 
-<!-- i18n-source: translation.md sha256:adb2670abec1f441442c0b91d6358441feaeae639174ab6fd8a48203eeb6f567 -->
+<!-- i18n-source: translation.md sha256:3d4475d813c1259664a8708cd880bc1b6e5396f3e52b0681ad7adfdad415ce06 -->

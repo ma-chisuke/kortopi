@@ -307,3 +307,4 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | verify (a server, its certificate), trust (an authority) | 検証する、信頼する |
 | home directory, user database (of the operating system) | ホームディレクトリ、ユーザーデータベース |
 | certificate revocation list, intermediate certificate (of TLS) | 証明書失効リスト、中間証明書 |
+| output format, date order (the two parts of `DateStyle`) | 出力形式、日付の順序 |

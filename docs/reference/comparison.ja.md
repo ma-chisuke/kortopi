@@ -26,7 +26,7 @@ kortopi は、ファイルのテキストをデータベースと比べること
 ## セッションの設定
 
 計画は、トランザクションの中で次の設定を固定する。ロール・データベース・環境が何を設定していても変わらない。
-これらの設定は、ファイルの値を PostgreSQL がどう読み、計画がどう表示するかを決める。そのため、1つの宣言がどこでも同じ意味になる。
+これらの設定は、ファイルの値を PostgreSQL がどう読み、計画がどう表示するかを決める。そのため、1つの宣言は、どの環境でも、どの計画とどの適用にとっても同じ意味になる。
 
 | 設定 | 値 | ファイルにとっての意味 |
 |---|---|---|
@@ -47,6 +47,10 @@ kortopi は、ファイルのテキストをデータベースと比べること
 apply も、これらの設定で読み、比べる。ただし、行は kortopi が固定する前にセッションが持っていた設定で書く。そのため、テーブルの既定値とトリガーは、アプリケーションの設定を見る（[kortopi apply](apply.ja.md#書き込みの設定)）。
 [kortopi export](export.ja.md) も、これらの設定で値を書く。そのため、計画はそのファイルを同じ値として読み戻す。
 SQL として出力した計画は、設定の違うセッションでも同じに読めるように各値を書く（[スクリプトの値](plan.ja.md#スクリプトの値)）。
+
+これらは kortopi の設定であり、ファイルをほかの方法で実行するセッションの設定ではない。
+`psql` は、ファイルが設定しない限り、SQL ファイルを自分のセッションの設定で読む。`DateStyle` が `ISO, DMY` のセッションでは、`01/02/2026` は2月1日である。`TimeZone` が `Asia/Tokyo` のセッションでは、オフセットのない `timestamptz` は、計画が読む時点より9時間早い。
+両方にとって同じ意味になるファイルの書き方は、[宣言のファイル](declaration.ja.md#psql-でも実行するファイル)にある。
 
 ## 型ごとの比べ方
 
@@ -203,4 +207,4 @@ PostgreSQL が行を読み込むとき、どの値も列に合う必要がある
 
 これらの決まりの理由は、[ADR-0009](../adr/ADR-0009-let-postgresql-interpret-declared-values.ja.md)・[ADR-0023](../adr/ADR-0023-compare-values-with-the-equality-of-their-type-in-pinned-settings.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0040](../adr/ADR-0040-compare-an-interval-by-its-months-days-and-time.ja.md) にある。
 
-<!-- i18n-source: comparison.md sha256:12f3fd7b41fd7c5fc5f6d3119d4d89e89f8b5c6e293265b6db07eded724eea54 -->
+<!-- i18n-source: comparison.md sha256:870fa956a3b424587214e92f04a62af37e146a481fffb53b5f1b0f0a294087c1 -->

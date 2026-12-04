@@ -862,6 +862,9 @@ kortopi: delete from table app.fdp: insert or update on table "fdc" violates for
 The read of the action is a read after a failure, as the read of the referenced table is ([A row that refers to a row that does not exist](#a-row-that-refers-to-a-row-that-does-not-exist)), which follows it when the referencing table is declared.
 A lock on a system catalog can hold up each read for 2 seconds at most, so it can hold up the apply for 4 seconds then.
 
+A foreign key `RESTRICT` refuses a deletion, and an update of the values that it references, as `NO ACTION` does, and its error gets the same advice.
+From PostgreSQL 18, PostgreSQL gives that error words of its own, `violates RESTRICT setting of foreign key constraint`, and a SQLSTATE of its own, which tells that the key sets no default: the apply then reads no action of the key, and the advice does not name `ON DELETE SET DEFAULT`.
+
 ### A value of another unique key
 
 ```text

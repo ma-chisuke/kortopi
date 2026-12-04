@@ -127,6 +127,112 @@ func TestKeptAsWritten(t *testing.T) {
 	}
 }
 
+// Two new files whose directories differ only in the case of their letters,
+// or only in the form of their Unicode characters, at any depth, are an error
+// for the later of the two, which names both tables and both directories, on
+// every file system: the check compares the names, and creates nothing.
+// Directories that differ otherwise, and two files of one directory, pass. A
+// declared file, which the export replaces, exists with its directories,
+// which the check of the directory on disk compares (clash). ガス is U+30AC
+// U+30B9 in NFC.
+func TestCollisionsOfDirectories(t *testing.T) {
+	t.Parallel()
+
+	newJob := func(dir, rel string) *job {
+		parts := strings.Split(rel, "/")
+		name := declaration.TableName{Schema: parts[len(parts)-2], Name: strings.TrimSuffix(parts[len(parts)-1], ".csv")}
+		return &job{req: Request{Table: name, Format: declaration.CSV}, rel: rel, path: filepath.Join(dir, filepath.FromSlash(rel))}
+	}
+	const byCase = "are one directory on a file system that ignores case or the form of Unicode characters: export them into two data directories, or rename one of them"
+	tests := []struct {
+		name string
+		rels []string
+		// want is the errors, with DIR for the data directory.
+		want []string
+	}{
+		{
+			name: "two schemas in two cases",
+			rels: []string{"Foo/a.csv", "foo/b.csv"},
+			want: []string{"tables Foo.a and foo.b would be written to DIR/Foo/a.csv and DIR/foo/b.csv, whose directories DIR/Foo and DIR/foo " + byCase},
+		},
+		{
+			// Each later file names the first file of the directory.
+			name: "three files in two cases",
+			rels: []string{"Foo/a.csv", "foo/b.csv", "foo/c.csv"},
+			want: []string{
+				"tables Foo.a and foo.b would be written to DIR/Foo/a.csv and DIR/foo/b.csv, whose directories DIR/Foo and DIR/foo " + byCase,
+				"tables Foo.a and foo.c would be written to DIR/Foo/a.csv and DIR/foo/c.csv, whose directories DIR/Foo and DIR/foo " + byCase,
+			},
+		},
+		{
+			// The name in NFD shows its escape (ADR-0059).
+			name: "two forms of one name",
+			rels: []string{"\u30ab\u3099\u30b9/b.csv", "\u30ac\u30b9/a.csv"},
+			want: []string{`tables "` + "\u30ab" + `\u3099` + "\u30b9" + `".b and ` + "\u30ac\u30b9" + `.a would be written to "DIR/` + "\u30ab" + `\u3099` + "\u30b9" + `/b.csv" and DIR/` + "\u30ac\u30b9" + "/a.csv, " +
+				`whose directories "DIR/` + "\u30ab" + `\u3099` + "\u30b9" + `" and DIR/` + "\u30ac\u30b9" + " differ only in their Unicode normalization form, " +
+				"and are one directory on a file system that normalizes names: export them into two data directories, or rename one of them"},
+		},
+		{
+			// Case and form at once are named as case.
+			name: "two cases and two forms of one name",
+			rels: []string{"Cafe\u0301/a.csv", "café/b.csv"},
+			want: []string{`tables "Cafe\u0301".a and ` + "café.b" + ` would be written to "DIR/Cafe\u0301/a.csv" and ` + "DIR/café/b.csv" + `, ` +
+				`whose directories "DIR/Cafe\u0301" and ` + "DIR/café " + byCase},
+		},
+		{
+			// A directory below another, which no new file has today.
+			name: "two directories in two cases below one",
+			rels: []string{"s/Sub/a.csv", "s/sub/b.csv"},
+			want: []string{"tables Sub.a and sub.b would be written to DIR/s/Sub/a.csv and DIR/s/sub/b.csv, whose directories DIR/s/Sub and DIR/s/sub " + byCase},
+		},
+		{name: "two files of one directory", rels: []string{"Foo/a.csv", "Foo/b.csv"}},
+		{name: "two directories that differ otherwise", rels: []string{"foo/a.csv", "fob/b.csv", "foo\u0301/c.csv", "f\u00f6o/d.csv"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			jobs := make([]*job, len(tt.rels))
+			for i, rel := range tt.rels {
+				jobs[i] = newJob(dir, rel)
+			}
+			var got []string
+			for _, err := range collisions(dir, jobs) {
+				got = append(got, err.Error())
+			}
+			var want []string
+			for _, w := range tt.want {
+				want = append(want, strings.ReplaceAll(filepath.FromSlash(w), "DIR", dir))
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("collisions() =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Errorf("collisions() left %v, %v in the data directory, want nothing", entries, err)
+			}
+		})
+	}
+
+	// A declared file in one case and a new file whose directory is in
+	// another: the directory exists, and the error is that of the directory.
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "Foo"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Foo", "a.csv"), []byte("id\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	declared := newJob(dir, "Foo/a.csv")
+	declared.replace = true
+	errs := collisions(dir, []*job{declared, newJob(dir, "foo/b.csv")})
+	want := "table foo.b would be written to " + filepath.Join(dir, "foo", "b.csv") + ", but " + filepath.Join(dir, "Foo") +
+		" exists, which is the same name on a file system that ignores case or the form of Unicode characters: rename one of them, or export into another directory"
+	if len(errs) != 1 || errs[0].Error() != want {
+		t.Errorf("collisions() with a declared file = %v, want\n%s", errs, want)
+	}
+}
+
 // An export onto a file system that stores names decomposed stops before it
 // reads or writes a row of any table, also of a table whose name is ASCII
 // alone, and leaves nothing behind: the check of the stored names comes

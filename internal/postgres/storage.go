@@ -462,9 +462,14 @@ func (s *Session) readReferences(ctx context.Context) error {
 // the change as a cause that kortopi could not rule out (referenceNotKnown),
 // and an interrupt that came after the failure leaves err the error of the
 // apply (FailedBeforeInterruptError, which the callers give it).
+//
+// From PostgreSQL 18, a key RESTRICT refuses a deletion or an update with an
+// error of its own (refusedByKey), which is held to the same changes as its
+// error before PostgreSQL 18, that of NO ACTION: a key that the snapshot
+// shows NOT ENFORCED refuses no deletion and no update either.
 func (s *Session) referencedChange(ctx context.Context, err error, ended bool) error {
 	var we *writeError
-	if !errors.As(err, &we) || we.err.Code != foreignKeyViolation {
+	if !errors.As(err, &we) || !refusedByKey(we.err) {
 		return err
 	}
 	ref, ok := s.references[constraintKey{schema: we.err.SchemaName, table: we.err.TableName, name: we.err.ConstraintName}]

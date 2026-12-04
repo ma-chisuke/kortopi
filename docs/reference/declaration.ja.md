@@ -232,6 +232,7 @@ kortopi は、2か所でこれらを見つける。
 - コメント
 
 kortopi は、ファイルが何を設定していても、ファイルのどの値も計画が固定する設定で読む（[値の比べ方](comparison.ja.md#セッションの設定)）。
+`psql` は、同じファイルを自分のセッションの設定で読む。ファイルの `SET` は、それより後の文に対してその設定を変える（[psql でも実行するファイル](#psql-でも実行するファイル)）。
 そのため、ファイルの値の意味を変える設定を、kortopi が読むときの値以外にする `SET` はエラーである。ファイルの値の意味が、kortopi の読み込むものと変わってしまうからである。
 エラーは、ファイル、文の行、文が設定する設定と値、代わりにすることを示す。
 
@@ -240,7 +241,7 @@ kortopi は、ファイルが何を設定していても、ファイルのどの
 | `standard_conforming_strings` | `on` と、真を表すほかの書き方 |
 | `client_encoding`（`SET NAMES` も） | `UTF8`・`UTF-8`・`utf_8`・`unicode`（大文字と小文字は問わない） |
 | `TimeZone`（`SET TIME ZONE` も） | `UTC` か `Etc/UTC`（大文字と小文字は問わない）、またはオフセット `0` |
-| `DateStyle` | `ISO` だけか、`ISO` と `MDY`（順番と大文字・小文字は問わない） |
+| `DateStyle` | `ISO` 以外の出力形式も `MDY` 以外の日付の順序も設定しない値。`ISO`・`MDY`・`US`・`ISO, MDY` などである（順番と大文字・小文字は問わない） |
 | `IntervalStyle` | `postgres`（大文字と小文字は問わない） |
 | `array_nulls` | `on` と、真を表すほかの書き方 |
 | `timezone_abbreviations` | 書いたとおりの `Default` |
@@ -252,6 +253,20 @@ kortopi は、ファイルが何を設定していても、ファイルのどの
 文の見た目とは違うように PostgreSQL 自身がその文を読むときは、エラーはそのことを示す。引用符のない `timezone_abbreviations` や `lc_monetary` の名前は、PostgreSQL が小文字にし、大文字と小文字の違う名前は PostgreSQL が拒む。引用符のない `Default` はキーワード `DEFAULT` である。NULL と、PostgreSQL の読めるスキーマのリストでない `set_config` の文字列についても示す。
 代わりに、設定に頼らない形で値を書く。タイムスタンプはタイムゾーンの略称でなく `'2026-04-01 09:00:00+09'` のようにオフセット付きで、日付は `YYYY-MM-DD` で、期間は `'1 day 02:00:00'` のように書く。テキスト `NULL` である配列の要素は `"NULL"` と書き、`money` は `'1234.56'` のように C ロケールの形で書く。
 
+`DateStyle` は2つの部分を持つ。出力形式（`ISO`・`SQL`・`Postgres`・`German`）と日付の順序（`MDY`・`DMY`・`YMD`）である。文は、両方を一緒に設定するか、1つずつ設定する。
+日付の順序は、`01/02/2026` のような日付をどう読むかを決める。出力形式は、ファイルがテキストにキャストする日付のテキストを決める。たとえば `'2026-01-02'::date::text` は、`SQL, MDY` のもとでは `01/02/2026` である。
+文は、一方の部分を kortopi が読むときの値に設定し、もう一方をセッションのままにしてよい。そのため、`SET DateStyle = 'ISO'` も `SET DateStyle = 'MDY'` も受け付ける。
+kortopi は、PostgreSQL と同じように部分を読む。大文字と小文字は問わず、`US` と `NonEuro` で始まる語は `MDY` であり、`European` は `DMY` である。
+`German` は、ほかの部分が日付の順序を設定しない限り、日付の順序 `DMY` も設定する。部分としての `DEFAULT` は、セッションが始まったときの値をとる。そのため、どちらもエラーである。
+
+```text
+kortopi: data/hr/holidays.sql:1: DateStyle must set no other output format than ISO and no other date order than MDY, but this statement sets it to 'German', which sets the output format German and the date order DMY: write dates as YYYY-MM-DD and remove the statement
+```
+
+PostgreSQL が拒む値はエラーであり、エラーはそのことを示す。PostgreSQL の知らない部分を持つ値、`'ISO, SQL'` のように出力形式か日付の順序を2つ持つ値、`'ISO,'` のようにリストでない値である。
+PostgreSQL が拒む値のうちいくつかは、以前の kortopi が受け付けていたので、受け付ける。ノーブレークスペースのような ASCII の外の空白で囲んだ `ISO` と、`İSO` である。
+`psql` は、`ON_ERROR_STOP` のもとではそうした文で止まり、それがなければセッションの `DateStyle` のまま続ける。
+
 PostgreSQL は、型と演算子を、検索パスのスキーマより先に `pg_catalog` で探す。ただし、パスが `pg_catalog` をほかのスキーマのあとに挙げるときは別である。
 kortopi は、検索パスを `pg_catalog` だけにしてファイルを読む（[値](#値)）。そのため、`pg_catalog` より前にスキーマを挙げないパスは、ファイルのキャストの型を kortopi と同じところに見つけるか、kortopi の見つけない型を見つける。後者は計画のエラーになる。
 `public, pg_catalog` のように `pg_catalog` より前にスキーマを挙げるパスは、`pg_catalog` の型より先に、そのスキーマの同じ名前の型を見つけてしまうので、エラーである。
@@ -259,7 +274,7 @@ kortopi は、検索パスを `pg_catalog` だけにしてファイルを読む�
 kortopi は文だけで決め、ファイルの値の中は見ない。そのため、それがなくてもファイルの意味が同じである文も拒む。セッションの値が kortopi の読むときの値であるときの `TO DEFAULT` がそうである。`en_US.utf8` のように、`money` を C と同じく読むロケールを設定する `lc_monetary` も同じである。スキーマのないキャストも数の前の符号も持たないファイルで、`pg_catalog` より前にスキーマを挙げるパスも同じである。
 こうした文は取り除く。それがなくても、ファイルの意味は同じである。
 
-PostgreSQL に、kortopi の読む値を拒ませるか、それについて警告させることしかできない設定は、読み飛ばす。そうした文を持つファイルは、`psql` でも計画の示すものを意味するか、`psql` で失敗するからである。
+PostgreSQL に、kortopi の読む値を拒ませるか、それについて警告させることしかできない設定は、読み飛ばす。そうした文のもとでも、`psql` はファイルの各値をその文がないときと同じに読むか、失敗するからである。
 
 - `xmloption`（`SET XML OPTION` も）。`document` のもとでは、PostgreSQL は断片である `xml` の値を拒む。kortopi が読むときの `content` のもとでは、`DOCTYPE` を持つものも含めて文書全体も受け付ける。どちらでも、書いたとおりのテキストを入れる。
 - off のとき文字列の中の `\'` を拒む `backslash_quote` と、警告するだけの `escape_string_warning`。
@@ -267,12 +282,44 @@ PostgreSQL に、kortopi の読む値を拒ませるか、それについて警�
 ほかの設定はすべて読み飛ばす。ファイルの値の意味を変えないからである。
 
 - `pg_dump` がダンプの冒頭に書く設定。`statement_timeout`・`lock_timeout`・`idle_in_transaction_session_timeout`・`transaction_timeout` がそうである。`check_function_bodies`・`client_min_messages` と、問い合わせが見る行を決める `row_security` も同じである。スキーマも含むダンプでは `default_tablespace` と `default_table_access_method` も書く。
-- 値の読み方ではなく、出力のしかたを決める設定。`bytea_output`・`extra_float_digits`・`quote_all_identifiers` である。
+- 値の読み方ではなく、出力のしかたを決める設定。`bytea_output`・`extra_float_digits`・`quote_all_identifiers` である。ただし、`'0.30000000000000004'::float8::text` のようにファイルがテキストにキャストする値については、そのテキストを変える。kortopi はそうした値を自分の設定で読むので、テキストそのものとして書く。
 - 関数だけが読む設定。宣言の値は関数を呼べない。`lc_numeric` と `lc_time` は `to_char` と `to_number` のための設定である。`default_text_search_config` は `to_tsvector` などの全文検索の関数のため、`xmlbinary` は `xml` の関数のための設定である。
 - `= NULL` との比較だけを変える `transform_null_equals`。値はその比較を持てない。
 - セッションとトランザクションの設定。`session_replication_role`・`SET ROLE`・`SET SESSION AUTHORIZATION`・`SET TRANSACTION` などである。
 
 `RESET` はエラーである（[エラーになる文](#エラーになる文)）。
+
+### psql でも実行するファイル
+
+kortopi は、ファイルのどの値も計画が固定する設定で読む。計画と適用のどちらでも、セッション・ロール・データベースが何を設定していても同じである（[値の比べ方](comparison.ja.md#セッションの設定)）。
+`psql` は、同じファイルを自分のセッションの設定で読み、ファイルの `SET` は、それより後の文に対してその設定を変える。
+そのため、SQL の宣言が `psql` にとって計画の示すものを意味するのは、`psql` のセッションが計画の読むときの設定を持つときか、ファイル自身がそれらを設定するときであり、それ以外のときではない。
+`SET` のないファイルは、`01/02/2026` のような日付、オフセットのない `timestamptz`、そのほか設定が意味を変える値の意味を、ファイルを実行するセッションに任せる。kortopi はそうした値を拒まない。
+日を先に書く国のデータベースやロールが設定しうるように、`DateStyle` が `ISO, DMY` のセッションでは、計画が1月2日と示す `'01/02/2026'` を、`psql` は2月1日として保存する。出力形式だけを設定する `SET DateStyle = 'ISO'` のあとでも同じである。
+
+`psql` でも実行するファイルは、次の2つの方法で、両方にとって同じ意味にできる。
+
+- 設定に頼らない値を書く。日付は `YYYY-MM-DD` で、タイムスタンプはタイムゾーンの略称でなく `'2026-04-01 09:00:00+09'` のようにオフセット付きで、期間は `'1 day 02:00:00'` のように書く。テキスト `NULL` である配列の要素は `"NULL"` と書き、`money` は `'1234.56'` のように C ロケールの形で書く。`pg_catalog` の外の型へのキャストにはスキーマを書き、日付・時刻・数・バイト列をテキストにキャストしない。
+- 次の文をファイルの先頭に置く。これらは kortopi が読むときの値を設定し、kortopi はそのどれも受け付ける。
+
+  ```sql
+  SET client_encoding = 'UTF8';
+  SET standard_conforming_strings = on;
+  SET search_path = pg_catalog;
+  SET TimeZone = 'UTC';
+  SET DateStyle = 'ISO, MDY';
+  SET IntervalStyle = 'postgres';
+  SET array_nulls = on;
+  SET timezone_abbreviations = 'Default';
+  SET lc_monetary = 'C';
+  SET xmloption = content;
+  SET extra_float_digits = 1;
+  SET bytea_output = 'hex';
+  ```
+
+  これらは、`psql` のセッションの終わりまで効く。
+  トランザクションブロックの中でしか効かない `SET LOCAL` ではなく、`SET` で書く。
+  `extra_float_digits` と `bytea_output` は値の出力のしかただけを変え、そのため、ファイルがテキストにキャストする値のテキストを変える。
 
 ### エラーになる文
 
@@ -713,4 +760,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:23dce8036974dc0a65ada4e4e05945500b663728f9533ce882d5e9c0f9199038 -->
+<!-- i18n-source: declaration.md sha256:698e234d8f77bfe961e11da0879f8c6edf5ae454ca9848688039f94a6952821c -->

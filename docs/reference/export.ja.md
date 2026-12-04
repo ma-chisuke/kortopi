@@ -319,7 +319,7 @@ kortopi: name the tables to export with --table <schema>.<table>, or every table
 どちらの形式でも、各ファイルは1つのテーブルを宣言する。
 
 - 既存のファイルの上に新しいファイルを作ることはない。その場所に、そのテーブルを宣言していないファイルがあればエラーである。文字の大小か Unicode の形だけが違う名前のファイルやディレクトリがあっても、エラーである。大小を区別しないファイルシステムや名前を正規化するファイルシステムは、その2つを1つとみなすからである。
-- 書き出す2つのテーブルのファイルが、その点だけで違う場合もエラーである。Unicode の正規化形式だけが違う2つの名前は同じに表示されるので、エラーは NFC でない名前を二重引用符で囲み、NFC が置き換える文字をエスケープで示し、名前が形だけ違うと告げる。すべての名前を1つの形で保存するファイルシステムでは、改名は役に立たない。もう一方の名前が既存のファイルの名前なら、エラーは `--format sql` でそのテーブルを書き出すよう告げる。SQL ファイルの名前には意味がないからである。そこでは行のないテーブルをファイルで宣言できないことも告げる。既存のディレクトリの名前なら、テーブルの新しいファイルはどちらの形式でもそのディレクトリに入る。そのため、エラーはどの形式も役に立たないと告げ、名前を書いたとおりに保つファイルシステムのディレクトリに書き出すよう告げる。
+- 書き出す2つのテーブルのファイルが、その点だけで違う場合もエラーである。スキーマ `Foo` と `foo` のディレクトリのように、2つの新しいファイルのディレクトリがその点だけで違う場合もエラーである。大小を区別しないファイルシステムは2つのファイルを1つのディレクトリに入れ、計画は一方のテーブルのファイルを、もう一方のスキーマのテーブルとして読むからである。書き出しは、2つを区別するファイルシステムも含めて、どのファイルシステムでもこの場合に止まる。そのディレクトリを、あとで区別しないファイルシステムにコピーしうるからである。Unicode の正規化形式だけが違う2つの名前は同じに表示されるので、エラーは NFC でない名前を二重引用符で囲み、NFC が置き換える文字をエスケープで示し、名前が形だけ違うと告げる。すべての名前を1つの形で保存するファイルシステムでは、改名は役に立たない。もう一方の名前が既存のファイルの名前なら、エラーは `--format sql` でそのテーブルを書き出すよう告げる。SQL ファイルの名前には意味がないからである。そこでは行のないテーブルをファイルで宣言できないことも告げる。既存のディレクトリの名前なら、テーブルの新しいファイルはどちらの形式でもそのディレクトリに入る。そのため、エラーはどの形式も役に立たないと告げ、名前を書いたとおりに保つファイルシステムのディレクトリに書き出すよう告げる。
 - 新しいファイルのパスは、スキーマとテーブルの名前をバイトごとにそのまま持つ。分解した形（NFD）の名前も同じであり、名前を書いたとおりに保つファイルシステムでは、計画はそのファイルをそのテーブルとして読み戻す。データベースとは別の形で名前を保存するファイルシステム（すべての名前を分解して保存するものなど）では、計画が別のテーブルとして読む CSV ファイルになってしまう。そこで書き出しは、まずすべてのテーブルの一時ファイルを作り、どのテーブルの行も書く前に、各ディレクトリが一覧に示す名前を1回ずつ読む。対象は、ASCII にない文字を含む新しい CSV ファイルのパスである。そうした名前があれば、止まって何も書かない。SQL ファイルの名前はテーブルを名指さないので、エラーは `--format sql` でそのテーブルを書き出すよう告げる。行のないテーブルは、そうしたファイルシステムではファイルで宣言できない。
 
   ```text
@@ -563,6 +563,12 @@ kortopi: table misc.tags has no rows, and a SQL file without INSERT statements d
 kortopi: tables App.t and app.t would be written to data/App/t.csv and data/app/t.csv, which are one file on a file system that ignores case or the form of Unicode characters: export them into two directories, or rename one of them
 ```
 
+ファイルシステムによってはファイルが1つのディレクトリに入る、2つのテーブル。
+
+```text
+kortopi: tables Foo.a and foo.b would be written to data/Foo/a.csv and data/foo/b.csv, whose directories data/Foo and data/foo are one directory on a file system that ignores case or the form of Unicode characters: export them into two data directories, or rename one of them
+```
+
 ファイルの名前になれない名前。
 
 ```text
@@ -578,4 +584,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:f55ff644b2afdab63d8b0d4fd99bdb79a277c874b2a8f73fc831c02f5c06a05a -->
+<!-- i18n-source: export.md sha256:afb9873616e7ef4a539b2081dfcd41697d89492598ba9bd4536a6f66cdfaf22d -->
