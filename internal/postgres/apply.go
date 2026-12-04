@@ -812,7 +812,7 @@ func (lt *loadedTable) advice(err *pgconn.PgError, verb string, facts writeFacts
 		return setDefaultAdvice(err)
 	case err.Code == foreignKeyViolation && verb == "delete from" && !facts.known:
 		// The read of the action of the key failed: it may be SET DEFAULT.
-		still := "the row is still referenced by other rows: change or remove those rows first, or keep the row in the declaration"
+		still := stillReferencedRow
 		if len(lt.deleteKeys) > 0 {
 			still = lt.stillReferencedAdvice()
 		}
@@ -826,6 +826,10 @@ func (lt *loadedTable) advice(err *pgconn.PgError, verb string, facts writeFacts
 			return "a row refers to a row that does not exist: declare the referenced row too, or correct the reference"
 		}
 		return referencedUpdateAdvice(err)
+	case err.Code == restrictViolation && verb == "delete from" && len(lt.deleteKeys) > 0:
+		// RESTRICT refuses a row that is still referenced, and sets no
+		// default, so the action of the key needs no read.
+		return lt.stillReferencedAdvice()
 	case err.Code == uniqueViolation && (verb == "insert into" || verb == "update" || verb == "delete from"):
 		return lt.uniqueAdvice(verb, err.ConstraintName, facts)
 	case err.Code == exclusionViolation && (verb == "insert into" || verb == "update" || verb == "delete from"):
@@ -1091,6 +1095,10 @@ func (s *Session) refersAdvice(we *writeError, ref readTable) string {
 		ref.name, key, columns, strings.TrimPrefix(columns, "its "), ref.name, ref.name)
 }
 
+// stillReferencedRow says what to do about a deletion that a foreign key
+// refuses, when the rows to delete are not known.
+const stillReferencedRow = "the row is still referenced by other rows: change or remove those rows first, or keep the row in the declaration"
+
 // deferredForeignKey says what a foreign key that fails when its deferred
 // check runs found.
 const deferredForeignKey = "a row refers to a row that does not exist, or a deleted row is still referenced"
@@ -1118,11 +1126,26 @@ func adviceFor(err *pgconn.PgError, verb string, table declaration.TableName) st
 		}
 		switch {
 		case verb == "delete from":
-			return "the row is still referenced by other rows: change or remove those rows first, or keep the row in the declaration"
+			return stillReferencedRow
 		case verb == "update" && err.TableName != table.Name:
 			return referencedUpdateAdvice(err)
 		}
 		return "a row refers to a row that does not exist: declare the referenced row too, or correct the reference"
+	case restrictViolation:
+		// A foreign key RESTRICT refuses only a row that rows still
+		// reference, which the statement deletes or whose referenced values
+		// it changes, and the table of the error is the referencing table,
+		// also when it is the table itself. It never waits for the commit:
+		// at the commit, or before the moves of the sequences, a constraint
+		// trigger deferred to the commit made the change, and the advice of
+		// a deferred key would not hold.
+		switch verb {
+		case "delete from":
+			return stillReferencedRow
+		case "update":
+			return referencedUpdateAdvice(err)
+		}
+		return ""
 	case uniqueViolation:
 		return deferredUniqueAdvice()
 	case exclusionViolation:

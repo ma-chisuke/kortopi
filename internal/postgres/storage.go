@@ -398,9 +398,14 @@ func (s *Session) readReferences(ctx context.Context) error {
 // The key checks the relation that it references by its OID, so the change
 // is one of that relation: its storage, or its partitions, or a relation
 // that is gone.
+//
+// From PostgreSQL 18, a key RESTRICT refuses a deletion or an update with an
+// error of its own (refusedByKey), which is held to the same changes as its
+// error before PostgreSQL 18, that of NO ACTION: a key that the snapshot
+// shows NOT ENFORCED refuses no deletion and no update either.
 func (s *Session) referencedChange(ctx context.Context, err error, ended bool) error {
 	var we *writeError
-	if !errors.As(err, &we) || we.err.Code != foreignKeyViolation || ctx.Err() != nil {
+	if !errors.As(err, &we) || !refusedByKey(we.err) || ctx.Err() != nil {
 		return err
 	}
 	ref, ok := s.references[constraintKey{schema: we.err.SchemaName, table: we.err.TableName, name: we.err.ConstraintName}]
@@ -425,7 +430,7 @@ func (s *Session) referencedChange(ctx context.Context, err error, ended bool) e
 // foreign key refused, whose referenced table referencedChange checks.
 func (s *Session) checksReference(err error) bool {
 	var we *writeError
-	if !errors.As(err, &we) || we.err.Code != foreignKeyViolation {
+	if !errors.As(err, &we) || !refusedByKey(we.err) {
 		return false
 	}
 	_, ok := s.references[constraintKey{schema: we.err.SchemaName, table: we.err.TableName, name: we.err.ConstraintName}]

@@ -849,6 +849,9 @@ A foreign key `ON DELETE SET DEFAULT` sets the columns of the rows that referenc
 kortopi: delete from table app.fdp: insert or update on table "fdc" violates foreign key constraint "fdc_p_fkey" (detail: Key (p)=(99) is not present in table "fdp".) (constraint: fdc_p_fkey): the deletion set the columns of foreign key "fdc_p_fkey" in rows of table app.fdc that reference a row that it deletes to their defaults, through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
 ```
 
+A foreign key `RESTRICT` refuses a deletion, and an update of the values that it references, as `NO ACTION` does, and its error gets the same advice.
+From PostgreSQL 18, PostgreSQL gives that error words of its own, `violates RESTRICT setting of foreign key constraint`, and a SQLSTATE of its own, which tells that the key sets no default: the apply then reads no action of the key, and the advice does not name `ON DELETE SET DEFAULT`.
+
 ### A value of another unique key
 
 ```text

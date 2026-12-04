@@ -147,6 +147,22 @@ func TestWriteError(t *testing.T) {
 				"change or remove those rows first, or declare the row with the values that they reference",
 		},
 		{"row to delete", &pgconn.PgError{Code: "23503", TableName: "other"}, "delete from", "the row is still referenced"},
+		// A key RESTRICT refuses a row that rows still reference, with an
+		// error of its own from PostgreSQL 18, also when the key is one of
+		// the table itself, and never waits for the commit.
+		{"row to delete under RESTRICT", &pgconn.PgError{Code: "23001", TableName: "other"}, "delete from", stillReferencedRow},
+		{
+			"update of a referenced row under RESTRICT", &pgconn.PgError{Code: "23001", SchemaName: "s", TableName: "other", ConstraintName: "other_t_fkey"}, "update",
+			`the update changes the values of a row that rows of table s.other still reference through foreign key "other_t_fkey": ` +
+				"change or remove those rows first, or declare the row with the values that they reference",
+		},
+		{
+			"update of a row that its own table references under RESTRICT", &pgconn.PgError{Code: "23001", SchemaName: "s", TableName: "t", ConstraintName: "t_parent_fkey"}, "update",
+			`the update changes the values of a row that rows of table s.t still reference through foreign key "t_parent_fkey"`,
+		},
+		{"RESTRICT at the commit", &pgconn.PgError{Code: "23001"}, "commit", ""},
+		{"RESTRICT before the moves", &pgconn.PgError{Code: "23001"}, checkDeferredVerb, ""},
+		{"RESTRICT in an insert", &pgconn.PgError{Code: "23001"}, "insert into", ""},
 		{"deferred at the commit", &pgconn.PgError{Code: "23503"}, "commit", "a deferred foreign key failed at the commit"},
 		{"deferred before the moves", &pgconn.PgError{Code: "23503"}, checkDeferredVerb, "a deferred foreign key failed before the moves of the sequences, as it would at the commit"},
 		{"check", &pgconn.PgError{Code: "23514"}, "commit", "a row that the apply writes breaks a CHECK constraint of the table: change the value that breaks it"},
@@ -701,6 +717,15 @@ func TestWriteFailureOfADeletion(t *testing.T) {
 	start := `delete from table s.t: update or delete on table "t" violates foreign key constraint "r_t_fkey" on table "r" ` +
 		`(detail: Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is still referenced from table "r".) (constraint: r_t_fkey): ` +
 		"the row is still referenced by other rows: "
+	// PostgreSQL 18 refuses the deletion of a key RESTRICT with an error of
+	// its own.
+	restricted := &pgconn.PgError{
+		Code: "23001", Message: `update or delete on table "t" violates RESTRICT setting of foreign key constraint "r_t_fkey" on table "r"`,
+		Detail: `Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is referenced from table "r".`, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey",
+	}
+	restrictStart := `delete from table s.t: update or delete on table "t" violates RESTRICT setting of foreign key constraint "r_t_fkey" on table "r" ` +
+		`(detail: Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is referenced from table "r".) (constraint: r_t_fkey): ` +
+		"the row is still referenced by other rows: "
 	for _, tt := range []struct {
 		name    string
 		deletes int
@@ -738,7 +763,28 @@ func TestWriteFailureOfADeletion(t *testing.T) {
 			if err == nil || err.Error() != want {
 				t.Errorf("writeFailure without the facts =\n%v\nwant\n%s", err, want)
 			}
+			// RESTRICT sets no default, so its advice names the row alone,
+			// without the facts, which the apply does not read for it.
+			err = lt.writeFailure("delete from table s.t", true, "delete from", restricted, writeFacts{})
+			if want := restrictStart + tt.want; err == nil || err.Error() != want {
+				t.Errorf("writeFailure of RESTRICT =\n%v\nwant\n%s", err, want)
+			}
 		})
+	}
+	// No rows to delete are known: the advice names the row.
+	lt := &loadedTable{meta: testMeta(), c: &comparison{key: []column{{name: "code", eq: op}}}}
+	if err := lt.writeFailure("delete from table s.t", true, "delete from", restricted, writeFacts{}); err == nil || err.Error() != restrictStart+
+		"change or remove those rows first, or keep the row in the declaration" {
+		t.Errorf("writeFailure of RESTRICT without the rows to delete = %v", err)
+	}
+	// A key RESTRICT never refuses a reference to a row that does not exist,
+	// and the apply reads nothing after it: a read would roll back the
+	// transaction of the session, which has none here.
+	if lt.refersToMissing(restricted, "update") || lt.refersToMissing(restricted, "insert into") {
+		t.Error("refersToMissing(RESTRICT) = true")
+	}
+	if facts := (&Session{}).failureFacts(t.Context(), lt, "delete from", true, restricted); facts.known {
+		t.Errorf("failureFacts(RESTRICT) = %+v, want no facts", facts)
 	}
 }
 
@@ -900,6 +946,13 @@ func TestChecksReference(t *testing.T) {
 	refused := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: foreignKeyViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey"}}
 	if !s.checksReference(refused) || !s.checksReference(fmt.Errorf("wrapped: %w", refused)) {
 		t.Error("checksReference(a reference that the check reads) = false")
+	}
+	// A key RESTRICT refuses with an error of its own from PostgreSQL 18,
+	// which the check reads as it reads that of NO ACTION: such a key that
+	// the snapshot shows NOT ENFORCED refuses nothing.
+	restricted := &writeError{statement: "delete from table s.t", err: &pgconn.PgError{Code: restrictViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey"}}
+	if !s.checksReference(restricted) {
+		t.Error("checksReference(a deletion that a key RESTRICT refused) = false")
 	}
 	other := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: foreignKeyViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_u_fkey"}}
 	unique := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: uniqueViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey"}}

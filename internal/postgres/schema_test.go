@@ -463,6 +463,13 @@ func TestDeferredError(t *testing.T) {
 			want: "a constraint trigger deferred to the commit failed when the apply ran it after every write, its deletions among them: " +
 				"check the constraint triggers of the tables that the apply writes, and what their functions read and write",
 		},
+		{
+			// A key RESTRICT is never deferred: a constraint trigger deferred
+			// to the commit deleted or changed a row that it refuses.
+			code: "23001",
+			want: "a constraint trigger deferred to the commit failed when the apply ran it after every write, its deletions among them: " +
+				"check the constraint triggers of the tables that the apply writes, and what their functions read and write",
+		},
 		{code: "40001", want: "another transaction changed the rows while the apply ran, so nothing was written: run the apply again"},
 		{
 			code: "40P01",
