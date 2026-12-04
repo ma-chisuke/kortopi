@@ -102,11 +102,15 @@ func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
 // constraint trigger has run when it compares the schema, and none is left
 // for the commit (ADR-0048). Then it checks:
 //
-//   - every relation that the deletions can reach is still there in the
-//     transaction, under the name and in the schema that it had before the
-//     first deletion: the tables of the walk, every relation of their
-//     partition trees, and the tables of allow_unplanned_changes with their
-//     partitions (checkReachable, ADR-0063);
+//   - every relation that the deletions can reach, and every declared table,
+//     is still there in the transaction, under the name, in the schema, and
+//     below the partitioned table that it had before the first deletion,
+//     with no partition that it did not have, and without a lock in ACCESS
+//     EXCLUSIVE mode that the transaction did not hold then: the tables of
+//     the walk, every relation of their partition trees, the tables of
+//     allow_unplanned_changes with their partitions, which the lock alone
+//     does not stop, and the declared tables with their partitions
+//     (checkReachable, ADR-0063);
 //   - the foreign keys, the partitions, the triggers, and the rules of the
 //     tables that the deletions reach are those that the catalogs of the
 //     snapshot show, by the newest catalogs, which a second session reads
@@ -131,9 +135,12 @@ func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
 //     leaves it, or a REFRESH MATERIALIZED VIEW without CONCURRENTLY (ADR-0053).
 //
 // The first finds a relation that a trigger, a rule, or a constraint trigger
-// deferred to the commit dropped, renamed, or moved while the apply ran, and
-// comes first, so that what such a change takes away from the comparison
-// of the schema is not named as a change of another session. The second
+// deferred to the commit dropped, renamed, moved, detached, attached, or
+// changed in another way that takes such a lock, such as TRUNCATE, while the
+// apply ran, and comes first, so that what such a change takes away from the
+// comparison of the schema is not named as a change of another session, and
+// a detach, which moves the counts of a partition to another partitioned
+// table, is not named as counts that differ from the plan. The second
 // finds a foreign key, a partition, a trigger, or a rule that another
 // session added, removed, or changed after the snapshot, which a query of
 // the catalogs in the snapshot cannot see, and comes before the rest, since
@@ -604,9 +611,12 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 // allow_unplanned_changes, the check after the deletions cannot then tell
 // what the deletions did, nor the apply count what they did beyond the plan,
 // so a count below that of the first deletion is an error (ADR-0053), and so
-// is such a relation that the transaction dropped, whose counts are gone,
-// which checkReachable finds first for the relations that it reads. Any
-// other relation is out of sight of the counts there, as ADR-0039 has it for
+// is such a relation that the transaction dropped, whose counts are gone.
+// checkReachable finds first a relation that the transaction dropped, and
+// one that it locked in ACCESS EXCLUSIVE mode while the deletions ran, as a
+// TRUNCATE and a refresh do, but for a relation of allow_unplanned_changes,
+// and one that it held that lock on before the first deletion, which this
+// still holds. Any other relation is out of sight of the counts there, as ADR-0039 has it for
 // a TRUNCATE: its counts are taken from zero, the counts since it went back,
 // and a relation that the transaction dropped is left out.
 func (s *Session) checkCountsGoOn(ctx context.Context, now relationCounts, guarded func(relationCount) bool) (relationCounts, error) {
@@ -623,9 +633,10 @@ func (s *Session) checkCountsGoOn(ctx context.Context, now relationCounts, guard
 		}
 		if !counted {
 			// A relation of no counts may be gone. checkReachable, which runs
-			// first, names every relation of the trees that the snapshot
-			// showed at the first deletion; this holds the relations that the
-			// transaction wrote, by their counts, whatever the snapshot showed.
+			// first, names every relation of the trees and of the setting that
+			// the transaction saw at the first deletion; this holds the
+			// relations that the transaction wrote, by their counts, whatever
+			// it saw.
 			if _, err := s.relationName(ctx, rel); errors.Is(err, pgx.ErrNoRows) {
 				noun := "table"
 				if b.view {
