@@ -38,6 +38,13 @@ import (
 // session: the check says so, and names the transaction alone where it cannot
 // be another session.
 //
+// A row that the transaction writes can also point to a row that the
+// snapshot does not show at all: a relation that it moves into a schema, or
+// attaches to a partitioned table, that another session created after the
+// snapshot. The reads join such a row as missing, and keep the relation: the
+// system cache names the schema or the partitioned table, and a schema whose
+// row the first read did not see has no version to compare.
+//
 // A lock in ACCESS EXCLUSIVE mode on a relation of the set that the
 // transaction did not hold before the first deletion is one that a trigger, a
 // rule, or a constraint trigger deferred to the commit took while the
@@ -60,7 +67,9 @@ type reachableRelation struct {
 	// namespace is the OID of the schema of the relation.
 	namespace uint32
 	// row and namespaceRow are the versions of the rows of the relation in
-	// pg_class and of its schema in pg_namespace that the first read saw.
+	// pg_class and of its schema in pg_namespace that the first read saw;
+	// namespaceRow is empty where it saw no version of the row of the schema,
+	// which another session created after the snapshot.
 	row, namespaceRow rowVersion
 	// parent is the partitioned table above the relation, or 0, and
 	// parentName its name.
@@ -111,7 +120,8 @@ type reachableNow struct {
 	name                  declaration.TableName
 	namespace             uint32
 	// namespaceKept is true when the transaction still sees the version of
-	// the row of the schema of the first read.
+	// the row of the schema of the first read, or when the first read saw
+	// none.
 	namespaceKept bool
 	// parentKept is true when the relation had no parent, or is still a
 	// partition of the parent of the first read; parent is the newest, or 0,
@@ -146,35 +156,59 @@ func newest(alias string) string {
 	return " ORDER BY " + alias + ".xmax::pg_catalog.text = '0' DESC, pg_catalog.age(" + alias + ".xmin) LIMIT 1"
 }
 
+// cachedNamesSQL selects the names of the object oid of the catalog, a
+// relation of pg_class or a schema of pg_namespace, from the system cache, as
+// an array: the schema and the name of a relation, or the name of a schema,
+// or NULL where the cache does not find the object. The snapshot of the apply
+// does not show a row that another session committed after it, such as the
+// row of a schema or of a partitioned table that the other session created,
+// but the transaction can write a row that points to it, as a move of a
+// relation into that schema, or an attach of a table to that partitioned
+// table, does. The system cache holds the newest catalogs and what the
+// transaction wrote, and names it.
+func cachedNamesSQL(catalog, oid string) string {
+	return `(pg_catalog.pg_identify_object_as_address('pg_catalog.` + catalog + `'::pg_catalog.regclass, ` + oid + `, 0)).object_names`
+}
+
 // relationSQL selects the newest version of the row of the relation oid in
 // pg_class, with the newest of its schema in pg_namespace, as the columns
-// relkind, relnamespace, nspname, relname, row_ctid, row_xmin, nsp_ctid, and
-// nsp_xmin. The queries look each relation up by the indexes of the catalogs,
+// relkind, relispartition, relnamespace, nspname, relname, row_ctid,
+// row_xmin, nsp_ctid, and nsp_xmin. It selects no row where the transaction
+// sees no version of the row of the relation. Where it sees one, but no
+// version of the row of its schema, which another session created after the
+// snapshot, the system cache names the schema, and the version of its row is
+// empty. The queries look each relation up by the indexes of the catalogs,
 // so that a plan of the server cannot compare thousands of relations with
 // thousands of rows.
 func relationSQL(oid string) string {
-	return `SELECT c.relkind, c.relnamespace, n.nspname, c.relname, c.row_ctid, c.row_xmin, n.nsp_ctid, n.nsp_xmin
-		FROM (SELECT c.relkind, c.relnamespace, c.relname::pg_catalog.text AS relname,
+	return `SELECT c.relkind, c.relispartition, c.relnamespace,
+			COALESCE(n.nspname, ` + cachedNamesSQL("pg_namespace", "c.relnamespace") + `[1], c.relnamespace::pg_catalog.text) AS nspname,
+			c.relname, c.row_ctid, c.row_xmin, COALESCE(n.nsp_ctid, '') AS nsp_ctid, COALESCE(n.nsp_xmin, '') AS nsp_xmin
+		FROM (SELECT c.relkind, c.relispartition, c.relnamespace, c.relname::pg_catalog.text AS relname,
 				c.ctid::pg_catalog.text AS row_ctid, c.xmin::pg_catalog.text AS row_xmin
 			FROM pg_catalog.pg_class AS c WHERE c.oid = ` + oid + newest("c") + `) AS c
-		CROSS JOIN LATERAL (SELECT n.nspname::pg_catalog.text AS nspname, n.ctid::pg_catalog.text AS nsp_ctid, n.xmin::pg_catalog.text AS nsp_xmin
-			FROM pg_catalog.pg_namespace AS n WHERE n.oid = c.relnamespace` + newest("n") + `) AS n`
+		LEFT JOIN LATERAL (SELECT n.nspname::pg_catalog.text AS nspname, n.ctid::pg_catalog.text AS nsp_ctid, n.xmin::pg_catalog.text AS nsp_xmin
+			FROM pg_catalog.pg_namespace AS n WHERE n.oid = c.relnamespace` + newest("n") + `) AS n ON true`
 }
 
-// parentSQL selects the partitioned table above the relation oid, by the
-// newest row of pg_inherits of the relation, as the columns parent, nspname,
-// and relname. A relation has one row there as a partition, of a partitioned
-// table, and one or more as a child of inheritance, of tables of other kinds,
-// which the condition on the kind of the parent leaves out; the transaction
-// sees two rows where another session detached the partition after the
-// snapshot, and the transaction attached it since. The kind of the parent
-// comes from its row, and not from a subquery for each row of pg_inherits,
-// which made a plan many times slower for thousands of partitions.
+// parentSQL selects the table above the relation oid, by the newest row of
+// pg_inherits of the relation, as the columns parent, nspname, and relname.
+// A partition has one row there, of its partitioned table, and a child of
+// inheritance one or more, of tables of other kinds: the caller joins it
+// only for a relation whose own row says that it is a partition,
+// relispartition, and not by the kind of the parent, whose row the snapshot
+// may not show. The transaction sees two rows where another session detached
+// the partition after the snapshot, and the transaction attached it since.
+// The parent is named by its row, or by the system cache where the
+// transaction sees no version of it, as for a partitioned table that another
+// session created after the snapshot, and that the transaction attached the
+// relation to.
 func parentSQL(oid string) string {
-	return `SELECT h.inhparent AS parent, r.nspname, r.relname
+	return `SELECT h.inhparent AS parent,
+			COALESCE(r.nspname, ` + cachedNamesSQL("pg_class", "h.inhparent") + `[1], '') AS nspname,
+			COALESCE(r.relname, ` + cachedNamesSQL("pg_class", "h.inhparent") + `[2], '') AS relname
 		FROM (SELECT h.inhparent FROM pg_catalog.pg_inherits AS h WHERE h.inhrelid = ` + oid + newest("h") + `) AS h
-		CROSS JOIN LATERAL (` + relationSQL("h.inhparent") + `) AS r
-		WHERE r.relkind = 'p'`
+		LEFT JOIN LATERAL (` + relationSQL("h.inhparent") + `) AS r ON true`
 }
 
 // reachableSQL returns the query that reads the set from the tables of the walk, $1, the tables of
@@ -182,7 +216,8 @@ func parentSQL(oid string) string {
 // table of the walk to the partitioned table at the top of its tree, then
 // down from every relation found so far, and from each table of the setting
 // and each declared table, to the partitions at every depth, by pg_inherits,
-// which the snapshot shows, and no function that reads the system cache. A
+// which the snapshot shows with what the transaction wrote, and no function
+// that reads the system cache, which names a schema or a parent alone. A
 // relation below a table of the walk is compared, below a declared table
 // declared, and below a table of the setting of the setting.
 func reachableSQL() string {
@@ -213,7 +248,7 @@ func reachableSQL() string {
 		reached.compared, reached.declared, reached.setting
 	FROM reached
 	CROSS JOIN LATERAL (` + relationSQL("reached.relid") + `) AS r
-	LEFT JOIN LATERAL (` + parentSQL("reached.relid") + `) AS p ON true`
+	LEFT JOIN LATERAL (` + parentSQL("reached.relid") + `) AS p ON r.relispartition`
 }
 
 // readReachable reads, before the first deletion, the relations of the set,
@@ -307,20 +342,25 @@ func (s *Session) checkReachable(ctx context.Context) error {
 // reachableAgainSQL returns the query of readReachableAgain, from the OIDs of
 // the relations, $1, the versions of their rows, $2 and $3, the OIDs of their
 // schemas, $4, the versions of the rows of these, $5 and $6, and the OIDs of
-// their partitioned tables, $7.
+// their partitioned tables, $7. The schema of a relation whose row the first
+// read did not see, and named by the system cache, has an empty version,
+// which counts as kept: the transaction cannot have replaced a version that
+// it did not see then, and a name of the schema that differs is told by the
+// lock on the schema alone.
 func reachableAgainSQL() string {
 	return `SELECT g.oid, r.relname IS NOT NULL,
 			EXISTS (SELECT FROM pg_catalog.pg_class AS k WHERE k.oid = g.oid AND k.ctid::pg_catalog.text = g.row_ctid AND k.xmin::pg_catalog.text = g.row_xmin),
 			pg_catalog.pg_table_is_visible(g.oid) IS NOT NULL,
 			COALESCE(r.relnamespace, 0::pg_catalog.oid), COALESCE(r.nspname, ''), COALESCE(r.relname, ''),
-			EXISTS (SELECT FROM pg_catalog.pg_namespace AS k WHERE k.oid = g.nsp AND k.ctid::pg_catalog.text = g.nsp_ctid AND k.xmin::pg_catalog.text = g.nsp_xmin),
+			g.nsp_ctid = '' OR EXISTS (SELECT FROM pg_catalog.pg_namespace AS k
+				WHERE k.oid = g.nsp AND k.ctid::pg_catalog.text = g.nsp_ctid AND k.xmin::pg_catalog.text = g.nsp_xmin),
 			g.parent = 0 OR EXISTS (SELECT FROM pg_catalog.pg_inherits AS h WHERE h.inhrelid = g.oid AND h.inhparent = g.parent),
 			COALESCE(p.parent, 0::pg_catalog.oid), COALESCE(p.nspname, ''), COALESCE(p.relname, '')
 		FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.oid[]), pg_catalog.unnest($2::pg_catalog.text[]), pg_catalog.unnest($3::pg_catalog.text[]),
 			pg_catalog.unnest($4::pg_catalog.oid[]), pg_catalog.unnest($5::pg_catalog.text[]), pg_catalog.unnest($6::pg_catalog.text[]),
 			pg_catalog.unnest($7::pg_catalog.oid[])) AS g(oid, row_ctid, row_xmin, nsp, nsp_ctid, nsp_xmin, parent)
 		LEFT JOIN LATERAL (` + relationSQL("g.oid") + `) AS r ON true
-		LEFT JOIN LATERAL (` + parentSQL("g.oid") + `) AS p ON true`
+		LEFT JOIN LATERAL (` + parentSQL("g.oid") + `) AS p ON r.relispartition`
 }
 
 // readReachableAgain reads the relations of the set by their OIDs after the
@@ -361,10 +401,11 @@ func (s *Session) readReachableAgain(ctx context.Context) (map[uint32]reachableN
 // addedPartitions returns the partitions of the relations of the set that
 // are not in it. The first read walked down from every relation of the set,
 // so every partition of one that it saw is in the set: such a partition is
-// one that the transaction attached or created since. A relation that comes
-// into a tree of the set above it, as the transaction attaches a table at the
-// top of a tree to another, comes with a relation of the set that has
-// another partitioned table above it, which reachableChange names.
+// one that the transaction attached or created since, also in a schema that
+// another session created after the snapshot. A relation that comes into a
+// tree of the set above it, as the transaction attaches a table at the top
+// of a tree to another, comes with a relation of the set that has another
+// partitioned table above it, which reachableChange names.
 func (s *Session) addedPartitions(ctx context.Context) ([]addedPartition, error) {
 	oids := make([]uint32, len(s.reachable))
 	for i, r := range s.reachable {

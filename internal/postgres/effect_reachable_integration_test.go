@@ -357,6 +357,11 @@ func TestApplyStopsOnRelationsThatTheDeletionsDropOrRename(t *testing.T) {
 					wantErr: detached(compared, "app.orders_hi", "app.orders"),
 				},
 				{
+					// The comparison of the schema, which comes after this check,
+					// gives the same error for a table of the walk that the
+					// transaction dropped, so this case holds the error alone; the
+					// partition above, which the comparison would name as one that
+					// another session attached, holds the check.
 					name:   "a table of the walk, which a trigger drops",
 					schema: plansSchema, setUp: onTable("app.plans", "DROP TABLE app.orders;"),
 					files: plans, modes: planModes, tables: []string{"app.plans", "app.orders"},
@@ -566,6 +571,18 @@ func TestApplyStopsOnRelationsThatTheDeletionsDropOrRename(t *testing.T) {
 // or of a schema that the other session renamed, by a GRANT, or by a
 // TRUNCATE. The transaction cannot rename without a lock in ACCESS EXCLUSIVE
 // mode, and a name that differs without it is one of the other session.
+//
+// Another session can also create a schema, or a partitioned table, whose
+// row the snapshot of the apply does not show, and the transaction then
+// writes a row that points to it: a trigger moves a relation of the set into
+// the schema, attaches a table of the schema to a tree of the set, or
+// attaches a table of the setting to the partitioned table. The reads keep
+// such a relation, named as the system cache names it, and the error says
+// what the trigger did. So does a trigger of the insert of the apply that
+// moves a partition into such a schema before the first deletion: the first
+// read keeps it there, and a trigger of the deletion that drops it stops the
+// apply.
+//
 // Nothing was written: the rows are those of before, through the partitioned
 // table.
 func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletionsReach(t *testing.T) {
@@ -584,12 +601,18 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 				"find the trigger, the rule, or the constraint trigger that renames table app.orders_us, on that table or on another, and change it"
 			for _, tt := range []struct {
 				name string
-				// trigger runs after the deletion of the declared partition, once
-				// the test let it go; concurrent runs in another session while the
-				// trigger waits.
-				trigger, concurrent string
-				// orders is the partitioned table after the apply.
+				// setUp follows regionsSchema. trigger runs after the deletion of
+				// the declared partition, once the test let it go, but where
+				// onInsert is set: the apply then inserts a row into the declared
+				// partition, and a trigger of the insert waits for the test, then
+				// runs onInsert, before the first deletion. concurrent runs in
+				// another session while the trigger waits.
+				setUp, onInsert, trigger, concurrent string
+				unplanned                            []declaration.TableName
+				// orders is the partitioned table after the apply, and tables
+				// are other tables to dump before the apply and after it.
 				orders  string
+				tables  []string
 				wantErr string
 			}{
 				{
@@ -633,18 +656,72 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 						"or a constraint trigger deferred to the commit or the other session renamed schema app to app2, and nothing was written: " + again +
 						"find the trigger, the rule, or the constraint trigger that renames schema app, on a table of that schema or of another, and change it",
 				},
+				{
+					// The attach locks the table that it attaches, which is not in
+					// the set, and writes its row in pg_class, which points to the
+					// schema of the other session.
+					name:       "a table with a row in a schema that another session created, which a trigger attaches to the tree of the declared partition",
+					trigger:    "ALTER TABLE app.orders ATTACH PARTITION staging.orders_asia FOR VALUES IN ('asia');",
+					concurrent: "CREATE SCHEMA staging; CREATE TABLE staging.orders_asia (id integer, region text, PRIMARY KEY (id, region)); INSERT INTO staging.orders_asia VALUES (9, 'asia')",
+					orders:     "app.orders", tables: []string{"staging.orders_asia"},
+					wantErr: "table staging.orders_asia is a partition of table app.orders in the transaction of the apply, which it was not before the first deletion: " +
+						"a trigger, a rule, or a constraint trigger deferred to the commit attached it, or created it as a partition, while the apply ran, " +
+						"so the commit would keep a partition of table app.orders that no plan showed, and nothing was written: " +
+						"find the trigger, the rule, or the constraint trigger that attaches table staging.orders_asia to table app.orders, or creates it, on that table or on another, and change it",
+				},
+				{
+					name:       "a partition that a trigger moves to a schema that another session created",
+					trigger:    "ALTER TABLE app.orders_us SET SCHEMA newsch;",
+					concurrent: "CREATE SCHEMA newsch", orders: "app.orders",
+					wantErr: "table app.orders_us, " + counted + ", is named newsch.orders_us in the transaction of the apply: " +
+						"a trigger, a rule, or a constraint trigger deferred to the commit moved it to another schema while the apply ran, so nothing was written: " +
+						"find the trigger, the rule, or the constraint trigger that moves table app.orders_us to another schema, on that table or on another, and change it",
+				},
+				{
+					// The move before the first deletion is a known limit, but the
+					// first read sees the partition where the move left it.
+					name:       "a partition that a trigger of the insert moves to a schema that another session created, and that a trigger of the deletion drops",
+					onInsert:   "ALTER TABLE app.orders_us SET SCHEMA newsch;",
+					trigger:    "DROP TABLE newsch.orders_us;",
+					concurrent: "CREATE SCHEMA newsch", orders: "app.orders",
+					wantErr: "table newsch.orders_us, " + counted + ", is gone from the transaction of the apply: " +
+						"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, " +
+						"so the apply cannot tell what the transaction did there, and nothing was written: " +
+						"find the trigger, the rule, or the constraint trigger that drops table newsch.orders_us, on that table or on another, and change it",
+				},
+				{
+					// The partitioned table of the other session has a partition, so
+					// the attach does not write its row, and the lock of the attach
+					// does not stop the apply on a table of the setting.
+					name:       "a table of allow_unplanned_changes, which a trigger attaches to a partitioned table that another session created",
+					setUp:      "CREATE TABLE app.log (what text); INSERT INTO app.log VALUES ('old');",
+					trigger:    "ALTER TABLE app.logs ATTACH PARTITION app.log FOR VALUES IN ('old');",
+					concurrent: "CREATE TABLE app.logs (what text) PARTITION BY LIST (what); CREATE TABLE app.logs_new PARTITION OF app.logs FOR VALUES IN ('new')",
+					unplanned:  []declaration.TableName{tn("app", "log")}, orders: "app.orders", tables: []string{"app.log"},
+					wantErr: "table app.log, " + counted + ", is a partition of table app.logs in the transaction of the apply, which it was not before the first deletion: " +
+						"a trigger, a rule, or a constraint trigger deferred to the commit attached it while the apply ran, so nothing was written: " +
+						"find the trigger, the rule, or the constraint trigger that attaches table app.log to table app.logs, on that table or on another, and change it",
+				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					db := database(t, srv)
-					db.Exec(t, regionsSchema+`CREATE FUNCTION app.after_delete() RETURNS trigger LANGUAGE plpgsql AS $$
-						BEGIN PERFORM pg_advisory_xact_lock(4242); `+tt.trigger+` RETURN NULL; END $$;
-						CREATE TRIGGER after_delete AFTER DELETE ON app.orders_eu FOR EACH STATEMENT EXECUTE FUNCTION app.after_delete();`)
-					dir := writeFiles(t, map[string]string{"app/orders_eu.csv": "id,region\n"})
+					const wait = "PERFORM pg_advisory_xact_lock(4242); "
+					onDelete, onInsert, rows := wait+tt.trigger, "", "id,region\n"
+					if tt.onInsert != "" {
+						onDelete, rows = tt.trigger, "id,region\n5,eu\n"
+						onInsert = `CREATE FUNCTION app.after_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+							BEGIN ` + wait + tt.onInsert + ` RETURN NULL; END $$;
+							CREATE TRIGGER after_insert AFTER INSERT ON app.orders_eu FOR EACH STATEMENT EXECUTE FUNCTION app.after_insert();`
+					}
+					db.Exec(t, regionsSchema+tt.setUp+`CREATE FUNCTION app.after_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN `+onDelete+` RETURN NULL; END $$;
+						CREATE TRIGGER after_delete AFTER DELETE ON app.orders_eu FOR EACH STATEMENT EXECUTE FUNCTION app.after_delete();`+onInsert)
+					dir := writeFiles(t, map[string]string{"app/orders_eu.csv": rows})
 					decl, err := declaration.Load(dir, Parser{})
 					if err != nil {
 						t.Fatal(err)
 					}
-					settings := config.New(map[declaration.TableName]config.Table{tn("app", "orders_eu"): {Mode: config.ModeSync}})
+					settings := config.New(map[declaration.TableName]config.Table{tn("app", "orders_eu"): {Mode: config.ModeSync}}, tt.unplanned...)
 					lock := holder(t, db, "SELECT pg_advisory_xact_lock(4242)")
 					applied := make(chan error, 1)
 					go func() {
@@ -661,6 +738,7 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 					}()
 					waitForBackend(t, db, "wait_event = 'advisory'")
 					db.Exec(t, "SET lock_timeout = '30s'; "+tt.concurrent)
+					before := dump(t, db, tt.tables...)
 					if err := lock.Rollback(t.Context()); err != nil {
 						t.Fatal(err)
 					}
@@ -675,6 +753,9 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 					want := [][]string{{"1", "eu"}, {"2", "us"}, {"3", "us"}}
 					if got := db.Query(t, "SELECT id, region FROM "+tt.orders+" ORDER BY id"); !slices.EqualFunc(got, want, slices.Equal) {
 						t.Errorf("rows after the failed apply: %v, want %v", got, want)
+					}
+					if got := dump(t, db, tt.tables...); !slices.Equal(got, before) {
+						t.Errorf("rows after the failed apply: %v, want %v", got, before)
 					}
 				})
 			}
