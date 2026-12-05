@@ -185,6 +185,7 @@ What kortopi sets itself is local to each of its transactions, so it holds there
 A setting of the role, `ALTER ROLE ... SET`, reaches the server connections that the pooler opens after it, for every session of the role.
 
 kortopi probes an idle connection after 10 seconds, every 5 seconds, and drops it after 4 probes without an answer, so it notices a host that no longer answers, or a network that is cut, after about 30 seconds of silence, also while it waits for the answer of a commit.
+The error of the step then says that the connection to the server was lost ([A wait for the database, and an error that did not come from PostgreSQL](#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 The operating system of the host answers the probes, not the server: a server or a connection pooler whose process hangs while its host runs keeps the connection answering, and only a time limit of the job ends such a run.
 The probes go only on a connection with no data that waits for the server to acknowledge it: when the cut comes just after kortopi sent a statement or `COMMIT`, before the server acknowledged it, the wait is left to the retransmissions of TCP, which can take many minutes. The second interrupt ends that wait too.
 A service file can change this with the settings of libpq for it, which have no environment variables: `keepalives=0` turns the probes off, and `keepalives_idle`, `keepalives_interval`, and `keepalives_count` set the idle time in seconds, the interval in seconds, and the number of probes, where 0, or a negative value, keeps the value of the system, as in libpq.
@@ -210,7 +211,24 @@ kortopi tells it apart so, and gives it this advice in place of the advice of it
 kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
 ```
 
-A message whose severity is `ERROR`, after which the pooler closes the connection, can reach kortopi as `unexpected EOF` instead, without the advice. The driver of kortopi keeps such a message only in the answer to a statement that it runs alone in the extended protocol of PostgreSQL, as a query or a statement with parameters, once the statement runs. It loses the message while the server parses such a statement, and in the answer to every statement without parameters, which it sends in the simple protocol, as the start, the savepoints, the commit, and the rollback of a transaction, `SET CONSTRAINTS`, `ANALYZE`, and the statements that create, fill, and drop the temporary tables of a run. It loses it too in the answer to a batch of statements, as the writes of an apply, and to `COPY`. A message whose severity is `FATAL` reaches kortopi in each case.
+A pooler can also send a message whose severity is `ERROR`, and then close the connection.
+The driver of kortopi then loses the message in the answer to most statements: it reads on for the end of the answer, and returns the error of that read in its place, such as `unexpected EOF`.
+kortopi keeps the error message that came last before the connection was lost, and says that the connection was lost after it, with the advice when the message did not come from PostgreSQL ([ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md)):
+
+```text
+kortopi: update table m.status: ERROR: query timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool: the connection to the server was lost after this error message, before the end of the answer: unexpected EOF
+```
+
+A connection that was lost without an error message, as when a pooler closes it without one, or the network is cut, says so, and where to look for the cause:
+
+```text
+kortopi: update table m.status: the connection to the server was lost before the answer came, and no error message said why: look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler: conn closed
+```
+
+- kortopi takes an error message for the one before the loss only when no other message began after it, so that it is part of the answer that was in progress. A message that came with the end of its answer was the error of its statement already, and a message longer than 64 KiB is not kept; those of PostgreSQL hold a few hundred bytes.
+- A statement that kortopi did not send, as on a connection that had closed before, gets the error of the driver alone, and so do an interrupt and a bound of kortopi, which keep their own errors. A message whose severity is `FATAL` reaches kortopi as before.
+- An error of a write that is no error message of PostgreSQL names the write as a whole, such as `update table m.status`, and not a statement of its batch, since the answers that came do not tell which statement failed.
+- An apply before its commit still ends with `kortopi: nothing was changed`. An error message so kept in answer to the commit is the answer of the commit, and a commit whose connection was lost without one has an outcome that is not known ([kortopi apply](apply.md#read-the-output)).
 
 ### Verify the server
 
