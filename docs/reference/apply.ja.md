@@ -1395,8 +1395,8 @@ kortopi: nothing was changed
 上限がなければ、apply は終わるまでロックを持つので、apply の背後でシステムカタログのロックを待つセッションと、互いを際限なく待つことになる。この循環は kortopi を通るので、PostgreSQL には見えない。
 上限が接続を終わらせたときは、`could not open its second connection within 10s, the most that the check waits` と伝える。
 サーバーか、プールのふさがったコネクションプーラーが、新しい接続を間に合うように受け付けなかったことも伝える。
-接続が上限をすべて使ったときも、そう伝え、トランザクションの開始を送らなかったことを添える。
-接続はできたが、トランザクションの開始を上限が終わらせたときは、apply がプールに何を要するかを伝える。空いたサーバー接続のないプールを持つコネクションプーラーの後ろが、その例である。トランザクションの開始に PostgreSQL から来なかったエラーメッセージが答えたときは、そのエラーがサーバー接続の待ちを終わらせた場合に限るという条件を付けて、同じことを伝える。プーラーはほかのエラーも送るからである。サーバー接続の待ちに対するプーラーの制限は、そうしたエラーの例である。
+接続が上限をすべて使ったときは、そのことと、トランザクションの開始を送らなかったことを伝える。
+接続はできたが、トランザクションの開始を上限が終わらせたときは、apply がプールに何を要するかを伝える。空いたサーバー接続のないプールを持つコネクションプーラーの後ろが、その例である。トランザクションの開始に PostgreSQL から来なかったエラーメッセージが答えたときは、そのエラーがサーバー接続の待ちを終わらせた場合に限るという条件を付けて、同じことを伝える。サーバー接続の待ちに対するプーラーの制限が、そうしたエラーメッセージの例である。条件を付けるのは、プーラーがほかのエラーも送るからである。
 
 ```text
 kortopi: the check after the deletions could not open its second connection within 10s, the most that the check waits, so the apply stops before its commit, and nothing was changed: the connection was made, but the start of its transaction got no answer: behind a connection pooler, the start of a transaction waits for a server connection of the pool, and an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: give the pool enough server connections, or apply without deleting rows: begin the transaction of the check: timeout: context deadline exceeded
