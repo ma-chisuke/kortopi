@@ -82,10 +82,10 @@ An apply checks it before the first write, and stops without it.
 
 An apply with `--allow-delete` that has rows to delete opens a second connection to the database after its deletions, to the address that its own connection reached and with the same settings, to compare the schema of the tables that the deletions reach with what it is now ([The guards on deletions](#the-guards-on-deletions)).
 It needs a free connection slot for it, within `max_connections`, the connection limit of the role, and the pool of a connection pooler, and the connection must reach the same server and database.
-The second connection waits 10 seconds at most to connect, or `connect_timeout` when that is shorter, and 5 seconds at most for a lock on a system catalog, or `--lock-timeout` when that is shorter, whatever the settings of the session say.
-Behind a connection pooler in transaction mode, the second connection reaches the pooler at once, and waits for a server connection of the pool as it begins its transaction, a wait that neither bound covers: it lasts until a server connection is free, or until a limit of the pooler or of the server ends it, such as `idle_in_transaction_session_timeout` for the session of the apply, which waits meanwhile.
-In the pool, an apply holds a server connection while it runs, and so does each apply that waits for it, and the second connection needs one more: with a pool of one server connection, every apply that deletes waits until such a limit ends the wait.
-A connection that cannot be made, a wait that reaches its bound or that such a limit ends, and another server stop the apply before its commit, and nothing is changed.
+The second connection waits 10 seconds at most to connect and to begin its transaction, together, or `connect_timeout` when that is shorter, and 5 seconds at most for a lock on a system catalog, or `--lock-timeout` when that is shorter, whatever the settings of the session say.
+Behind a connection pooler in transaction mode, the second connection reaches the pooler at once, and waits for a server connection of the pool as it begins its transaction, a wait that the first bound covers, unless a limit of the pooler on the wait ends it first.
+In the pool, an apply holds a server connection while it runs, and so does each apply that waits for it, and the second connection needs one more: with a pool of one server connection, every apply that deletes stops at that bound, or at the limit of the pooler.
+A connection that cannot be made, a wait that reaches its bound or that such a limit ends, and another server stop the apply before its commit, and nothing is changed ([The schema changed while the apply ran](#the-schema-changed-while-the-apply-ran)).
 
 ```sql
 GRANT CONNECT, TEMPORARY ON DATABASE app TO deployer;
@@ -111,7 +111,7 @@ So does an apply without `--allow-delete` that leaves rows to delete in place in
 
 ## What an apply does
 
-1. It reads the files and the settings, and connects, as a plan does. A mistake in a file is reported before it connects.
+1. It reads the files and the settings, and connects, as a plan does. A mistake in a file is reported before it connects. A step of the connection that has had no answer for 5 seconds says so in a line, and the apply goes on ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 2. It takes the lock of kortopi for its transaction, so that two applies on one database run one after the other. If another apply holds it, the apply prints `kortopi: waiting for another apply on database "app" to finish` on standard error, waits, and starts again.
 3. In one transaction at the isolation level `REPEATABLE READ`, it computes the plan with the code of `kortopi plan`: it checks every table, loads the declared rows into temporary tables, and compares them.
 4. A table or a column that the database does not have yet is an error: apply the schema change first. So is a `NOT NULL` column without a default that neither the declaration nor `on_insert` names, in a table with rows to insert: those rows would get no value for it. So is a declared row that the deletions would delete, or whose declared column they would set, also without `--allow-delete` ([Declared rows in the way](#declared-rows-in-the-way)).
@@ -577,7 +577,7 @@ It changes no exit status.
   Each sequence that the apply left behind then gets a note that gives its move, for the case that the commit was made: `note: if the commit was made, sequence ...`.
 
 - An error message that answers the commit does not say by itself that PostgreSQL sent it: a connection pooler between kortopi and the server can send one, as when its own limit on the time of a query passes, while the server goes on with the commit. So after an error message that is neither `FATAL` nor `PANIC`, the apply asks the server, on the same connection, what became of its transaction, and believes the answer only from the run of the server that ran the transaction, not from another server, the same one after a restart, or a standby. While the server says that the transaction is in progress, the apply asks again, for up to 2 seconds.
-  - The server says that the transaction aborted: PostgreSQL refused the commit, as a deferred foreign key or a serialization failure makes it do. The error is that of the commit, and the last line is `kortopi: nothing was changed`.
+  - The server says that the transaction aborted: PostgreSQL refused the commit, as a deferred foreign key or a serialization failure makes it do, or the pooler ended it. The error is that of the commit, and the last line is `kortopi: nothing was changed`. An error message that did not come from PostgreSQL says so, and names the limits of a pooler to look at ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
   - The server says that the transaction committed: the commit was made. The apply prints what it wrote and exits with 0, and a note says what answered the commit:
 
     ```text
@@ -587,9 +587,11 @@ It changes no exit status.
   - Anything else gives the message of a commit without an answer, above, whose cause says what the question found: a transaction still in progress after 2 seconds, as a commit that waits for a synchronous standby, a server that no longer knows the transaction, another run of the server, a standby, a server that did not answer within 2 seconds, a second interrupt, or a question that failed:
 
     ```text
-    (cause: ERROR: query timeout (SQLSTATE 08P01), and then the server said that the transaction was still in progress)
-    (cause: ERROR: query timeout (SQLSTATE 08P01), and then the server did not answer the question of what became of the transaction within 2s)
+    (cause: ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler, and then the server said that the transaction was still in progress)
+    (cause: ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler, and then the server did not answer the question of what became of the transaction within 2s)
     ```
+
+    An error message that names no source in PostgreSQL, as one that a pooler makes up, gets the words after its SQLSTATE in the cause ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 
   - A pooler whose `ReadyForQuery` after its error message does not say that no transaction is open, which PostgreSQL never sends after `COMMIT`, makes the driver close the connection. The apply cannot ask then, and the cause says `and then the connection had closed, so the session could not ask the server what became of the transaction`.
 
@@ -642,6 +644,13 @@ kortopi: nothing was changed
 Nothing was changed all the same: the transaction never committed, and the server rolls it back when the session ends.
 A second interrupt ends the wait at once, and the line then starts with `kortopi stopped waiting for the server to end the session of the apply`.
 
+kortopi reads the process ID of its session once its transaction has begun.
+Before that, as while an apply waits in a connection pooler for a server connection, the line says that the apply may never have reached the server, and that a session with its `application_name` may be of another run, such as another apply of the same deployment that has a server connection of the pool:
+
+```text
+kortopi: the server did not confirm within 5s that the session of the apply ended: kortopi does not know the process ID of the session, and the apply may never have reached the server, as when it waits in a connection pooler for a server connection: if it did, its statement may still run on the server and hold its locks until the server notices that kortopi has gone, although its transaction can no longer commit: a session in pg_stat_activity where application_name is "kortopi" may also be of another run: check first that it is of the apply, by its query and by when the query started, and only then end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end
+```
+
 An interrupt that comes while the second connection of the check after the deletions reads the catalogs ([The guards on deletions](#the-guards-on-deletions)) asks the server to cancel that read, and ends the session of the apply first, which holds the locks and the deleted rows.
 The second session ends after it, once its read has ended, each with a wait of its own of up to 5 seconds, so kortopi exits within 10 seconds when the server answers neither.
 The session of the apply is named first when the server did not confirm its end, and the second session in a line of its own after it, also when the interrupt comes as the second session closes after its read:
@@ -652,7 +661,7 @@ kortopi: the server did not confirm within 5s that the read-only session of the 
 kortopi: nothing was changed
 ```
 
-An interrupt while the second connection connects, or begins its transaction, ends that connection first, with a wait of its own when the server started a session for it, and the session of the apply after it; the lines still name the session of the apply first.
+An interrupt while the second connection connects, or begins its transaction, ends that connection first, with a wait of its own when the server started a session for it, and the session of the apply after it; the lines still name the session of the apply first, and the line of the second connection, which has no process ID yet, is the line above for the check after the deletions.
 
 It does not keep the cancel request from going out: kortopi waits up to 1 second for the driver to send it before it exits.
 The same holds while an apply waits for another apply.
@@ -677,7 +686,7 @@ kortopi: commit the apply: the commit got no answer from the database, so it is 
 When the second interrupt comes during the question, the cause says so, after the error message of the commit:
 
 ```text
-(cause: ERROR: query timeout (SQLSTATE 08P01), and then, as the session asked the server what became of the transaction, a second interrupt gave up the wait for the answer)
+(cause: ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler, and then, as the session asked the server what became of the transaction, a second interrupt gave up the wait for the answer)
 ```
 
 kortopi does not cancel a commit, so the server finishes it, or rolls it back when a deferred constraint fails: run `kortopi plan` to see which, once the session of the apply has ended its commit ([Read the output](#read-the-output)).
@@ -703,21 +712,23 @@ Two applies on one database run one after the other: the second one prints the l
 It then compares the declaration with the rows that the first one wrote.
 
 The lock belongs to the transaction, not to the connection, so it also works through a connection pooler in transaction mode, and it ends with the transaction.
+Behind such a pooler, an apply that finds every server connection of the pool in use waits for one before it reaches the lock, and prints the line of a wait for the database after 5 seconds instead ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 An interrupted apply ends its transaction before it exits ([Interrupt an apply](#interrupt-an-apply)).
 When kortopi is killed, or its connection is cut, the transaction ends once the server notices that kortopi is gone, which can take long: a statement that runs, such as a wait for a row, runs to its end first unless the server checks the connection while it runs, and a session behind a cut network then waits for its client until a setting of the server ends it ([Run kortopi from scripts](automation.md#a-run-that-breaks-off)).
 It is a lock of the server, not an object in the database.
 
-When the wait for another apply reaches the limit of `--lock-timeout`, or of `lock_timeout` of the session, the apply stops:
+When the wait for another apply reaches the limit of `--lock-timeout`, or of `lock_timeout` of the session, the apply stops.
+Behind a connection pooler, the other apply may have waited all that time for a server connection of the pool that the waiting apply held, as the second connection of an apply that deletes does ([What an apply needs](#what-an-apply-needs)), and the error says so:
 
 ```text
-kortopi: wait for another apply on database "app": ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): the other apply held the lock of kortopi longer than --lock-timeout 10s allows: run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, as an apply that was stopped may leave it, and end it with pg_terminate_backend; ending a session in its commit does not undo a commit that the server has made, as for a session that waits for a synchronous standby: the commit stays on that server, and a synchronous standby may lack it, so run kortopi plan after you end the session, before you apply again
+kortopi: wait for another apply on database "app": ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): the other apply held the lock of kortopi longer than --lock-timeout 10s allows, and behind a connection pooler, the other apply may have waited all that time for a server connection of the pool that this apply held: run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, as an apply that was stopped may leave it, and end it with pg_terminate_backend; ending a session in its commit does not undo a commit that the server has made, as for a session that waits for a synchronous standby: the commit stays on that server, and a synchronous standby may lack it, so run kortopi plan after you end the session, before you apply again
 kortopi: nothing was changed
 ```
 
 When `statement_timeout` of the session, or another session, cancels the wait instead, the error says so, and names no flag:
 
 ```text
-the wait for the lock of kortopi, which the other apply held, was cancelled, by statement_timeout of the session or by another session
+the wait for the lock of kortopi, which the other apply held, was cancelled, by statement_timeout of the session or by another session, and behind a connection pooler, the other apply may have waited all that time for a server connection of the pool that this apply held
 ```
 
 ## In a deployment
@@ -781,7 +792,7 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 - After a commit, PostgreSQL's own temporary schemas, `pg_temp_N` and `pg_toast_temp_N`, stay in the catalogs, empty. They are not objects of kortopi.
 - An error message that answers the commit is a refused commit only when the server says that the transaction aborted. When the apply cannot get an answer, the outcome is not known, also of a commit that PostgreSQL refused. So it is after a second interrupt, on a connection that closes after the message, after a `ReadyForQuery` that does not say idle, after the late answer of the commit that a pooler relays after its own message, and without the ID of the transaction or what tells the run of the server. A reset of the statistics of the archiver of the server, by `pg_stat_reset_shared`, between the commit and the question makes the server look like another run of it, with the same outcome.
 - The process ID and the transaction ID that the message of an outcome not known names hold only on the run of the server that ran the transaction: after a restart or a failover, they can name another session and another transaction. Behind a connection pooler in transaction mode, the process ID names the session of the apply only while its `query` is the `COMMIT` of the apply ([Read the output](#read-the-output)).
-- Not tested: a standby, Aurora PostgreSQL, and a real connection pooler, through which `--lock-timeout` holds and a cancel request is forwarded by design. A proxy in the tests that speaks the protocol of PostgreSQL answers a commit with an error message, as a pooler can, and stands in for one there. No test cuts the network either.
+- Not tested: a standby, Aurora PostgreSQL, and a real connection pooler, through which `--lock-timeout` holds and a cancel request is forwarded by design. A proxy in the tests that speaks the protocol of PostgreSQL answers a commit with an error message, as a pooler can, and stands in for one there. Another stand-in in the tests gives a pool of server connections in transaction mode, with a limit on the time of a query and one on the wait for a server connection ([ADR-0070](../adr/ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.md)). A real pooler can differ in what they do not model: its error messages and their severity, TLS, authentication, the statements that the driver prepares outside a transaction, and the parameters of a session. No test cuts the network either.
 - By hand, against PostgreSQL 18.7 and its streaming standby, a plan and an apply on the standby stopped with the error that the server is a standby, and an export read it ([kortopi export](export.md#export-from-a-standby)).
 
 ## Common errors
@@ -1325,8 +1336,20 @@ kortopi: the check after the deletions reads the schema of the tables that they 
 kortopi: nothing was changed
 ```
 
-The read of the second connection waits 5 seconds at most, or as long as `--lock-timeout` allows when that is shorter, and its connection 10 seconds at most, or as long as `connect_timeout` allows when that is shorter: a session that waits for a lock on a system catalog behind the apply itself, which holds its locks until it ends, would otherwise make both wait for each other without end, which PostgreSQL cannot see, since the cycle goes through kortopi.
+The read of the second connection waits 5 seconds at most, or as long as `--lock-timeout` allows when that is shorter, and its connection and the start of its transaction 10 seconds at most together, or as long as `connect_timeout` allows when that is shorter: a session that waits for a lock on a system catalog behind the apply itself, which holds its locks until it ends, would otherwise make both wait for each other without end, which PostgreSQL cannot see, since the cycle goes through kortopi.
 A connection that the bound ends says `could not open its second connection within 10s, the most that the check waits`, and that the server, or a connection pooler whose pool is full, did not accept a new connection in time.
+A start of the transaction that the bound ends, after a connection that was made, as behind a connection pooler whose pool has no free server connection, says what the apply needs of the pool, and so does an error message that did not come from PostgreSQL in answer to the start, as at the limit of a pooler on the wait for a server connection:
+
+```text
+kortopi: the check after the deletions could not open its second connection within 10s, the most that the check waits, so the apply stops before its commit, and nothing was changed: the connection was made, but the start of its transaction got no answer: behind a connection pooler, the start of a transaction waits for a server connection of the pool, and an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: give the pool enough server connections, or apply without deleting rows: begin the transaction of the check: timeout: context deadline exceeded
+kortopi: nothing was changed
+```
+
+```text
+kortopi: the check after the deletions could not start the transaction of its second connection, so the apply stops before its commit, and nothing was changed: behind a connection pooler, the start of a transaction waits for a server connection of the pool, and an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: give the pool enough server connections, or apply without deleting rows: begin the transaction of the check: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: look there for a limit on the time of a query, or on the wait for a server connection of a pool
+kortopi: nothing was changed
+```
+
 Another server or database says to connect kortopi to the server itself, with one host rather than a list of hosts, and not through a proxy or a connection pooler that may send a new connection to another server, or to apply without deleting rows.
 These errors are those of the second connection, so they do not advise `--lock-timeout`, as an error of a wait of the apply itself does: the flag can only make the bound of the second connection shorter.
 

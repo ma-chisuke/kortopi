@@ -190,6 +190,28 @@ The probes go only on a connection with no data that waits for the server to ack
 A service file can change this with the settings of libpq for it, which have no environment variables: `keepalives=0` turns the probes off, and `keepalives_idle`, `keepalives_interval`, and `keepalives_count` set the idle time in seconds, the interval in seconds, and the number of probes, where 0, or a negative value, keeps the value of the system, as in libpq.
 These probes tell kortopi that the server is gone. What the server keeps of a session whose client is gone is in [Run kortopi from scripts](automation.md#a-run-that-breaks-off).
 
+### A wait for the database, and an error that did not come from PostgreSQL
+
+A step of the opening of a run that has had no answer from the database for 5 seconds prints one line on standard error, once, and the run goes on waiting:
+
+```text
+kortopi: still waiting for database "app" to answer the start of the transaction of the plan, after 5s: behind a connection pooler, this is the wait for a server connection of its pool
+```
+
+- The steps are the start of the session, from the first connection that reaches the host, and the start of the transaction of a plan, an export, or an apply. An apply has two more: the read of the settings of its session, its first statement, which runs before its transaction, and the start of the transaction in which it waits for another apply ([kortopi apply](apply.md#two-applies-at-once)). The second connection of an apply that deletes has its own ([kortopi apply](apply.md#what-an-apply-needs)).
+- Behind a connection pooler in transaction mode, these steps wait for a server connection of the pool while every one is in use, and the pooler does not tell kortopi so: the line says what the wait is there. The line of the start of a session says `this can be the wait`, as that step also waits for the authentication. A server that is slow to answer gets the line too.
+- The line is no error: the run goes on, and the line changes neither the exit status nor the last line of standard error. It never comes after the step has its answer or has failed, nor after an interrupt ([Run kortopi from scripts](automation.md#what-a-script-can-rely-on)).
+
+A connection pooler, or anything else between kortopi and the server, can end a run with an error message of its own, as at a limit on the time of a query or on the wait for a server connection.
+PostgreSQL names the file, the line, and the routine of its source in each error message that it sends, and such a message names none of them ([ADR-0070](../adr/ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.md)).
+kortopi tells it apart so, and gives it this advice in place of the advice of its SQLSTATE, also on the line of an attempt to connect:
+
+```text
+kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: look there for a limit on the time of a query, or on the wait for a server connection of a pool
+```
+
+A message whose severity is `ERROR`, after which the pooler closes the connection, can reach kortopi as `unexpected EOF` instead, without the advice: the driver of kortopi loses such a message for the start of a transaction, the writes of an apply, and its commit.
+
 ### Verify the server
 
 kortopi reads the settings of TLS as libpq 16 and later does, so that they mean the same as for `psql` ([ADR-0062](../adr/ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.md)): `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCRL`, `PGSSLCRLDIR`, `PGSSLMINPROTOCOLVERSION`, `PGSSLMAXPROTOCOLVERSION`, and `PGSSLNEGOTIATION`, and their keywords in the service, which win over them.

@@ -83,10 +83,10 @@ apply は最初の書き込みの前にそれを確かめ、なければ止ま�
 
 削除する行を持つ `--allow-delete` 付きの apply は、削除のあとに、データベースへの2つ目の接続を開く。接続先は自分の接続が届いたアドレスであり、設定も同じである。削除が着くテーブルのスキーマを、今のものと比べるためである（[削除の安全策](#削除の安全策)）。
 そのため、`max_connections`・ロールの接続数の上限・コネクションプーラーのプールの範囲で、空いた接続枠が要る。しかも、その接続は同じサーバーとデータベースに届かなければならない。
-2つ目の接続は、セッションの設定によらず、接続を最大 10 秒待ち、システムカタログのロックを最大 5 秒待つ。`connect_timeout` や `--lock-timeout` のほうが短ければ、そちらに従う。
-トランザクションモードのコネクションプーラーの後ろでは、2つ目の接続はすぐにプーラーへ届き、トランザクションを始めるときにプールのサーバー接続を待つ。この待ちには、どちらの上限も及ばない。待ちは、サーバー接続が空くか、プーラーやサーバーの制限が終わらせるまで続く。その間待っている apply のセッションへの `idle_in_transaction_session_timeout` が、そうした制限の例である。
-プールでは、apply は動いている間サーバー接続を1つ持ち、それを待つ apply もそれぞれ1つ持つ。2つ目の接続には、さらに1つが要る。サーバー接続が1つのプールでは、削除をする apply はどれも、そうした制限が待ちを終わらせるまで待つ。
-接続できないとき、待ちが上限に達したかそうした制限で終わったとき、別のサーバーに届いたときは、apply はコミットの前に止まり、何も変わらない。
+2つ目の接続は、セッションの設定によらず、接続とトランザクションの開始を合わせて最大 10 秒待ち、システムカタログのロックを最大 5 秒待つ。`connect_timeout` や `--lock-timeout` のほうが短ければ、そちらに従う。
+トランザクションモードのコネクションプーラーの後ろでは、2つ目の接続はすぐにプーラーへ届き、トランザクションを始めるときにプールのサーバー接続を待つ。この待ちには最初の上限が及ぶ。ただし、待ちに対するプーラーの制限が先に待ちを終わらせることもある。
+プールでは、apply は動いている間サーバー接続を1つ持ち、それを待つ apply もそれぞれ1つ持つ。2つ目の接続には、さらに1つが要る。サーバー接続が1つのプールでは、削除をする apply はどれも、その上限かプーラーの制限で止まる。
+接続できないとき、待ちが上限に達したかそうした制限で終わったとき、別のサーバーに届いたときは、apply はコミットの前に止まり、何も変わらない（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
 
 ```sql
 GRANT CONNECT, TEMPORARY ON DATABASE app TO deployer;
@@ -112,7 +112,7 @@ GRANT SELECT, UPDATE ON SEQUENCE catalog.plans_id_seq TO deployer;
 
 ## apply がすること
 
-1. 計画と同じように、ファイルと設定を読み、接続する。ファイルの誤りは、接続する前に報告する。
+1. 計画と同じように、ファイルと設定を読み、接続する。ファイルの誤りは、接続する前に報告する。接続の手順が 5 秒の間答えを得ないと、そのことを1行で伝え、apply は続く（[kortopi plan](plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。
 2. トランザクションに kortopi のロックを取る。そのため、1つのデータベースの2つの apply は順に動く。別の apply がロックを持っていれば、`kortopi: waiting for another apply on database "app" to finish` を標準エラー出力に出して待ち、やり直す。
 3. 分離レベル `REPEATABLE READ` の1つのトランザクションで、`kortopi plan` のコードを使って計画を求める。すべてのテーブルを検査し、宣言の行を一時テーブルに読み込み、比べる。
 4. データベースにまだないテーブルや列はエラーである。先にスキーマの変更を適用する。挿入する行のあるテーブルで、`NOT NULL` で既定値がなく、宣言も `on_insert` も挙げない列もエラーである。その行は、その列の値を得られないからである。削除が消す宣言した行と、削除が宣言した列を設定する宣言した行も、`--allow-delete` がなくてもエラーである（[削除とぶつかる宣言した行](#削除とぶつかる宣言した行)）。
@@ -606,7 +606,7 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
   続けて、apply が手前に残した各シーケンスについて、コミットされた場合に要る進め方を注記で伝える。`note: if the commit was made, sequence ...` の形である。
 
 - コミットに答えるエラーメッセージは、それだけでは PostgreSQL が送ったとは言えない。kortopi とサーバーの間のコネクションプーラーも、そうしたメッセージを送ることがある。プーラー自身の問い合わせの時間の上限が過ぎたときなどであり、その間もサーバーはコミットを進める。そこで、`FATAL` でも `PANIC` でもないエラーメッセージのあと、apply は同じ接続で、トランザクションがどうなったかをサーバーに尋ねる。答えを信じるのは、トランザクションを実行したサーバーの稼働から来たときに限る。別のサーバー、再起動したあとの同じサーバー、スタンバイの答えは信じない。トランザクションが進行中だとサーバーが言う間は、2 秒まで尋ね直す。
-  - トランザクションが中止されたとサーバーが言えば、PostgreSQL がコミットを拒んだ。遅らせた外部キーや直列化の失敗がそうさせる。エラーはコミットのエラーであり、最後の行は `kortopi: nothing was changed` である。
+  - トランザクションが中止されたとサーバーが言えば、PostgreSQL がコミットを拒んだか、プーラーがトランザクションを終わらせた。PostgreSQL にそうさせるのは、遅らせた外部キーや直列化の失敗である。エラーはコミットのエラーであり、最後の行は `kortopi: nothing was changed` である。PostgreSQL から来なかったエラーメッセージは、そのことを伝え、見るべきプーラーの制限を挙げる（[kortopi plan](plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。
   - トランザクションがコミットされたとサーバーが言えば、コミットはなされた。apply は書いたものを出力して 0 で終わり、何がコミットに答えたかを注記が伝える。
 
     ```text
@@ -616,9 +616,11 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
   - それ以外では、上の応答のないコミットのメッセージになり、その原因が問い合わせで分かったことを伝える。2 秒たっても進行中のトランザクション（同期スタンバイを待つコミットなど）、トランザクションをもう知らないサーバー、サーバーの別の稼働、スタンバイ、2 秒のうちに答えなかったサーバー、2度目の割り込み、失敗した問い合わせである。
 
     ```text
-    (cause: ERROR: query timeout (SQLSTATE 08P01), and then the server said that the transaction was still in progress)
-    (cause: ERROR: query timeout (SQLSTATE 08P01), and then the server did not answer the question of what became of the transaction within 2s)
+    (cause: ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler, and then the server said that the transaction was still in progress)
+    (cause: ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler, and then the server did not answer the question of what became of the transaction within 2s)
     ```
+
+    プーラーが作ったメッセージのように、PostgreSQL の発生箇所を書かないエラーメッセージには、原因の中で SQLSTATE のあとにこの言葉が付く（[kortopi plan](plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。
 
   - エラーメッセージのあとの `ReadyForQuery` が、トランザクションが開いていないことを示さないプーラーでは、ドライバーが接続を閉じる。PostgreSQL は、`COMMIT` のあとにそうした `ReadyForQuery` を送らない。そのとき apply は尋ねられない。原因は `and then the connection had closed, so the session could not ask the server what became of the transaction` となる。
 
@@ -672,6 +674,13 @@ kortopi: nothing was changed
 それでも何も変わっていない。トランザクションはコミットしておらず、セッションが終わるときにサーバーがロールバックする。
 2度目の割り込みは待つのをその場で終え、そのとき行は `kortopi stopped waiting for the server to end the session of the apply` で始まる。
 
+kortopi は、セッションのプロセス ID をトランザクションが始まってから読む。
+それより前、たとえば apply がコネクションプーラーでサーバー接続を待つ間は、行は次のことを伝える。apply はサーバーに届いていないかもしれないこと、そして、その `application_name` を持つセッションは別の実行のものかもしれないことである。同じデプロイの別の apply がプールのサーバー接続を持っている場合がそうである。
+
+```text
+kortopi: the server did not confirm within 5s that the session of the apply ended: kortopi does not know the process ID of the session, and the apply may never have reached the server, as when it waits in a connection pooler for a server connection: if it did, its statement may still run on the server and hold its locks until the server notices that kortopi has gone, although its transaction can no longer commit: a session in pg_stat_activity where application_name is "kortopi" may also be of another run: check first that it is of the apply, by its query and by when the query started, and only then end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end
+```
+
 削除のあとの検査の2つ目の接続がカタログを読んでいる間に割り込みが来ると（[削除の安全策](#削除の安全策)）、その読み取りのキャンセルをサーバーに求め、まず apply のセッションを終える。ロックと削除した行を持つのはこのセッションである。
 2つ目のセッションは、読み取りが終わってからそのあとに終える。それぞれが最大 5 秒の自分の待ちを持つので、サーバーがどちらにも答えなければ、kortopi は 10 秒以内に終わる。
 サーバーがその終わりを確かめなかったとき、apply のセッションは最初に挙げる。2つ目のセッションは、そのあとの自分の行で挙げる。読み取りのあと、2つ目のセッションが閉じるところに割り込みが来たときも同じである。
@@ -682,7 +691,7 @@ kortopi: the server did not confirm within 5s that the read-only session of the 
 kortopi: nothing was changed
 ```
 
-2つ目の接続がつなぐ最中や、そのトランザクションを始める最中の割り込みは、まずその接続を終わらせる。サーバーがそのためのセッションを始めていれば、それは自分の待ちを持つ。apply のセッションはそのあとに終える。それでも、行は apply のセッションを先に挙げる。
+2つ目の接続がつなぐ最中や、そのトランザクションを始める最中の割り込みは、まずその接続を終わらせる。サーバーがそのためのセッションを始めていれば、それは自分の待ちを持つ。apply のセッションはそのあとに終える。それでも、行は apply のセッションを先に挙げる。2つ目の接続はまだプロセス ID を持たないので、その行は、削除のあとの検査についての上の行である。
 
 この割り込みがあっても、キャンセル要求は送られる。kortopi は終了する前に、ドライバーがそれを送るのを最長1秒待つ。
 apply が別の apply を待っている間も同じである。
@@ -707,7 +716,7 @@ kortopi: commit the apply: the commit got no answer from the database, so it is 
 問い合わせの間に2度目の割り込みが来たときは、コミットのエラーメッセージのあとで、原因がそう伝える。
 
 ```text
-(cause: ERROR: query timeout (SQLSTATE 08P01), and then, as the session asked the server what became of the transaction, a second interrupt gave up the wait for the answer)
+(cause: ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler, and then, as the session asked the server what became of the transaction, a second interrupt gave up the wait for the answer)
 ```
 
 kortopi はコミットをキャンセルしないので、サーバーはコミットを済ませるか、遅らせた制約が失敗すればロールバックする。どちらだったかは、apply のセッションがコミットを終えてから、`kortopi plan` を実行して確かめる（[出力の読み方](#出力の読み方)）。
@@ -733,21 +742,23 @@ kortopi 自身が apply を 2 で終えることはない。2 で終わるのは
 そして、1つ目が書いた行と宣言を比べる。
 
 ロックは接続ではなくトランザクションに属する。そのため、トランザクションモードのコネクションプーラーを通しても働き、トランザクションとともに終わる。
+そうしたプーラーの後ろでは、プールのサーバー接続がすべて使われていると、apply はロックより先にサーバー接続を待つ。そのとき apply は、5 秒後にデータベースの待ちの行を代わりに出す（[kortopi plan](plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。
 割り込まれた apply は、終了する前にトランザクションを終える（[apply に割り込む](#apply-に割り込む)）。
 kortopi が強制終了されたときや接続が切れたときは、kortopi がいなくなったことにサーバーが気付いたときにトランザクションが終わる。それには長くかかることがある。行を待つ文のように実行中の文は、実行中に接続をサーバーが確かめない限り、まず最後まで動く。ネットワークが切れた先のセッションは、そのあと、サーバーの設定が終わらせるまでクライアントを待つ（[スクリプトから kortopi を実行する](automation.ja.md#途中で途切れた実行)）。
 これはサーバーのロックであり、データベースのオブジェクトではない。
 
 別の apply を待つのが `--lock-timeout` かセッションの `lock_timeout` の上限に達すると、apply は止まる。
+コネクションプーラーの後ろでは、ほかの apply はその間ずっと、待っている apply が持つプールのサーバー接続を待っていたかもしれない。削除をする apply の2つ目の接続がそうである（[apply に要るもの](#apply-に要るもの)）。エラーはそのことを伝える。
 
 ```text
-kortopi: wait for another apply on database "app": ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): the other apply held the lock of kortopi longer than --lock-timeout 10s allows: run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, as an apply that was stopped may leave it, and end it with pg_terminate_backend; ending a session in its commit does not undo a commit that the server has made, as for a session that waits for a synchronous standby: the commit stays on that server, and a synchronous standby may lack it, so run kortopi plan after you end the session, before you apply again
+kortopi: wait for another apply on database "app": ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): the other apply held the lock of kortopi longer than --lock-timeout 10s allows, and behind a connection pooler, the other apply may have waited all that time for a server connection of the pool that this apply held: run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, as an apply that was stopped may leave it, and end it with pg_terminate_backend; ending a session in its commit does not undo a commit that the server has made, as for a session that waits for a synchronous standby: the commit stays on that server, and a synchronous standby may lack it, so run kortopi plan after you end the session, before you apply again
 kortopi: nothing was changed
 ```
 
 セッションの `statement_timeout` かほかのセッションが待ちをキャンセルしたときは、エラーはそのことを次のように伝え、フラグを挙げない。
 
 ```text
-the wait for the lock of kortopi, which the other apply held, was cancelled, by statement_timeout of the session or by another session
+the wait for the lock of kortopi, which the other apply held, was cancelled, by statement_timeout of the session or by another session, and behind a connection pooler, the other apply may have waited all that time for a server connection of the pool that this apply held
 ```
 
 ## デプロイでの使い方
@@ -825,7 +836,7 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 - コミットのあと、PostgreSQL 自身の一時スキーマ `pg_temp_N` と `pg_toast_temp_N` が、空のままカタログに残る。これらは kortopi のオブジェクトではない。
 - コミットに答えるエラーメッセージを拒まれたコミットとみなすのは、トランザクションが中止されたとサーバーが言うときに限る。apply が答えを得られないときは、PostgreSQL が拒んだコミットでも、結果は分からない。2度目の割り込みのあと、メッセージのあとに接続が閉じたとき、アイドルを示さない `ReadyForQuery` のあとがそうである。プーラーが自身のメッセージのあとにコミットの遅れた答えを流したときと、トランザクション ID やサーバーの稼働を見分けるものを持たないときも同じである。コミットと問い合わせの間に `pg_stat_reset_shared` でサーバーのアーカイバの統計情報をリセットすると、サーバーはその別の稼働に見え、同じく結果は分からない。
 - 結果が分からないときのメッセージが挙げるプロセス ID とトランザクション ID が正しいのは、トランザクションを実行したサーバーの稼働の間に限る。再起動やフェイルオーバーのあとは、別のセッションと別のトランザクションを指しうる。トランザクションモードのコネクションプーラーの向こうでは、プロセス ID が apply のセッションを指すのは、その `query` が apply の `COMMIT` である間に限る（[出力の読み方](#出力の読み方)）。
-- テストしていないもの：スタンバイ、Aurora PostgreSQL、本物のコネクションプーラー。プーラーを通しても、`--lock-timeout` は効き、キャンセル要求は転送される設計である。テストでは、PostgreSQL のプロトコルを話すプロキシが、プーラーと同じくコミットにエラーメッセージで答え、そこでプーラーの代わりになる。ネットワークを切るテストもない。
+- テストしていないもの：スタンバイ、Aurora PostgreSQL、本物のコネクションプーラー。プーラーを通しても、`--lock-timeout` は効き、キャンセル要求は転送される設計である。テストでは、PostgreSQL のプロトコルを話すプロキシが、プーラーと同じくコミットにエラーメッセージで答え、そこでプーラーの代わりになる。テストにはもう1つの代役もある。トランザクションモードのサーバー接続のプールを持ち、問い合わせの時間に対する制限と、サーバー接続の待ちに対する制限を持つ（[ADR-0070](../adr/ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.ja.md)）。本物のプーラーは、これらが模していないところで違いうる。エラーメッセージとその重大度、TLS、認証、ドライバーがトランザクションの外で準備する文、セッションのパラメータである。ネットワークを切るテストもない。
 - PostgreSQL 18.7 とそのストリーミングのスタンバイに対して手で試すと、スタンバイでの計画と apply は、サーバーがスタンバイであるというエラーで止まり、書き出しはスタンバイを読んだ（[kortopi export](export.ja.md#スタンバイからの書き出し)）。
 
 ## よくあるエラー
@@ -1377,10 +1388,22 @@ kortopi: the check after the deletions reads the schema of the tables that they 
 kortopi: nothing was changed
 ```
 
-2つ目の接続の読み取りは最大 5 秒待ち、その接続は最大 10 秒待つ。`--lock-timeout` や `connect_timeout` のほうが短ければ、それが許すだけ待つ。
+2つ目の接続の読み取りは最大 5 秒待ち、その接続とトランザクションの開始は合わせて最大 10 秒待つ。`--lock-timeout` や `connect_timeout` のほうが短ければ、それが許すだけ待つ。
 上限がなければ、apply は終わるまでロックを持つので、apply の背後でシステムカタログのロックを待つセッションと、互いを際限なく待つことになる。この循環は kortopi を通るので、PostgreSQL には見えない。
 上限が接続を終わらせたときは、`could not open its second connection within 10s, the most that the check waits` と伝える。
 サーバーか、プールのふさがったコネクションプーラーが、新しい接続を間に合うように受け付けなかったことも伝える。
+接続はできたが、トランザクションの開始を上限が終わらせたときは、apply がプールに何を要するかを伝える。空いたサーバー接続のないプールを持つコネクションプーラーの後ろが、その例である。トランザクションの開始に PostgreSQL から来なかったエラーメッセージが答えたときも同じである。サーバー接続の待ちに対するプーラーの制限が、その例である。
+
+```text
+kortopi: the check after the deletions could not open its second connection within 10s, the most that the check waits, so the apply stops before its commit, and nothing was changed: the connection was made, but the start of its transaction got no answer: behind a connection pooler, the start of a transaction waits for a server connection of the pool, and an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: give the pool enough server connections, or apply without deleting rows: begin the transaction of the check: timeout: context deadline exceeded
+kortopi: nothing was changed
+```
+
+```text
+kortopi: the check after the deletions could not start the transaction of its second connection, so the apply stops before its commit, and nothing was changed: behind a connection pooler, the start of a transaction waits for a server connection of the pool, and an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: give the pool enough server connections, or apply without deleting rows: begin the transaction of the check: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: look there for a limit on the time of a query, or on the wait for a server connection of a pool
+kortopi: nothing was changed
+```
+
 別のサーバーやデータベースに届いたときは、kortopi をサーバーそのものにつなぐよう伝える。ホストの一覧ではなく1つのホストを与え、新しい接続を別のサーバーに送りうるプロキシやコネクションプーラーを通さない。さもなければ、行を削除せずに apply する。
 これらは2つ目の接続のエラーなので、apply 自身の待ちのエラーと違い、`--lock-timeout` を勧めない。このフラグは、2つ目の接続の上限を短くするだけである。
 
@@ -1502,4 +1525,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:53e39e7084c50249fbc324cc561bd6d6a857751b86f550cd25912373ae9fca49 -->
+<!-- i18n-source: apply.md sha256:9c9ce35d501e5d516cce5f1b29214e4165ab836fc8cc74bfc87880ccc84ff584 -->
