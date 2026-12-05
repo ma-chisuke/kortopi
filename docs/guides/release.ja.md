@@ -2,8 +2,9 @@
 
 kortopi のリリースは、`main` 上のタグ `vX.Y.Z` と、GitHub のリリースからなる。GitHub のリリースには、プラットフォームごとのアーカイブ、チェックサムのファイル、各ファイルの出どころを示す構成証明が付く。
 メンテナーがタグをプッシュすると、ワークフロー `.github/workflows/release.yml` がリリースをビルドして公開する。ワークフローが実行するステップは、どれも手元のマシンでも動く `make` のターゲットである。
-このガイドはメンテナーに向けて、リポジトリの準備、リリースの手順、公開せずに試す方法、途中で失敗したときの立て直し方を説明する。
-理由は ADR-0030 にある。
+そのあと、メンテナーが手作業で、リリースを Homebrew のタップ `ma-chisuke/homebrew-kortopi` に加える。
+このガイドはメンテナーに向けて、リポジトリの準備、リリースの手順、タップの更新、公開せずにリリースを試す方法、途中で失敗したときの立て直し方を説明する。
+理由は ADR-0030 と ADR-0067 にある。
 
 ## リポジトリを一度だけ準備する
 
@@ -12,6 +13,9 @@ kortopi のリリースは、`main` 上のタグ `vX.Y.Z` と、GitHub のリリ
 最初のリリースの前に適用しておく。変更不可リリースが無効なあいだに公開したリリースは変更できるままで、リリースの構成証明も持たない。
 
 リリースにシークレットは要らない。ワークフローは、GitHub が各ジョブに渡すトークンを使う。
+
+タップは、メンテナーのアカウントの下にある公開のリポジトリ `ma-chisuke/homebrew-kortopi` である。`Formula/kortopi.rb`、`README.md`、このリポジトリの `LICENSE` を置く。
+タップにワークフローはなく、このリポジトリのどのシークレットもタップに書き込めない。
 
 ## リリースの手順
 
@@ -40,7 +44,39 @@ kortopi のリリースは、`main` 上のタグ `vX.Y.Z` と、GitHub のリリ
    make release-verify VERSION=v0.1.0
    ```
 
-`make release-verify` は、リリースのアセットをダウンロードし、チェックサム、各ファイルの来歴、リリースの構成証明を確かめる。
+   `make release-verify` は、リリースのアセットをダウンロードし、チェックサム、各ファイルの来歴、リリースの構成証明を確かめる。
+
+6. 次の節のとおりに、Homebrew のタップを更新する。プレリリースの部分を持つバージョンは、タップに入れない。
+
+## Homebrew のタップを更新する
+
+タップのフォーミュラは、macOS と Linux 向けにリリースのアーカイブを入れる。各アーカイブのチェックサムは、リリースのチェックサムのファイルから取ったものを持つ。
+このフォーミュラを書くのは `make release-formula` である。公開したリリースを `make release-verify` と同じように検証してから、検証したチェックサムのファイルをもとに、フォーミュラを `dist/kortopi.rb` に書く。
+プレリリースの部分を持つバージョンは拒む。
+タップのフォーミュラは手で編集しない。次のリリースのフォーミュラが、丸ごと置き換えるからである。
+
+このリポジトリで始め、タップのクローンはこのリポジトリの隣に置く。
+
+```sh
+make release-formula VERSION=v0.1.0
+cp dist/kortopi.rb ../homebrew-kortopi/Formula/kortopi.rb
+cd ../homebrew-kortopi
+git diff        # 変わるのは、コメントと URL の中のバージョン、チェックサムだけ
+git commit --all --message "kortopi v0.1.0"
+git push origin main
+```
+
+そのあと、利用者と同じようにタップから kortopi を入れ、フォーミュラのテストを実行する。
+
+```sh
+brew update
+brew upgrade ma-chisuke/kortopi/kortopi    # kortopi のないマシンでは brew install
+brew test ma-chisuke/kortopi/kortopi
+kortopi version                            # kortopi v0.1.0
+```
+
+`brew test` は `kortopi version` を実行し、出力のバージョンをフォーミュラのバージョンと比べる。
+フォーミュラが誤っていたら、このリポジトリの生成器をプルリクエストで直し、タップをもう一度更新する。リリースのアーカイブとチェックサムは変わらない。
 
 ## ワークフローがすること
 
@@ -106,4 +142,4 @@ gh release download v0.1.0 --pattern 'kortopi_v0.1.0_checksums.txt' --output - |
 
 作業ツリーに変更があったり、タグのないチェックアウトだったりすると、違うバイトになる。バイナリがチェックアウトの状態を記録するからである。
 
-<!-- i18n-source: release.md sha256:3327a070bcfe3d1336628a6fcb6d993c32222eabc090af198a934c36596d3d1d -->
+<!-- i18n-source: release.md sha256:7c5f02b74ca59a0d06d346776b8df177711e35827fb531698a3f0dee77f71dea -->
