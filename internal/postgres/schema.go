@@ -314,7 +314,7 @@ func (s *Session) openNewest(ctx context.Context) (*Session, error) {
 	if s.adjustNewest != nil {
 		pinned = s.adjustNewest(cfg, pinned)
 	}
-	return ConnectConfig(ctx, cfg, Options{LockTimeout: lock, GiveUp: s.giveUp, cancelWait: s.guard.wait, newest: true, pinned: pinned, notes: s.notes})
+	return ConnectConfig(ctx, cfg, Options{LockTimeout: lock, GiveUp: s.giveUp, Crash: s.crash, cancelWait: s.guard.wait, newest: true, pinned: pinned, notes: s.notes})
 }
 
 // newestConfig returns the configuration of the second session of an apply
@@ -429,6 +429,7 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 	}
 	reading := make(chan newestRead, 1)
 	go func() {
+		defer dialect.Recover(s.crash)
 		var r newestRead
 		if s.beforeNewestRead != "" {
 			_, r.err = peek.tx.Exec(ctx, s.beforeNewestRead)

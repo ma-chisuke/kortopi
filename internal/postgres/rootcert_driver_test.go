@@ -102,7 +102,7 @@ func TestApplyToDriver(t *testing.T) {
 	cfg.Fallbacks = []*pgconn.FallbackConfig{{Host: "db.example.test", Port: 5432}}
 	cfg.RuntimeParams = map[string]string{"ssl_min_protocol_version": "TLSv1.3", "sslcrl": "/x", "application_name": "kortopi"}
 	s := tlsSettings{minVersion: sslSetting{value: "tlsv1.3", set: true}, maxVersion: sslSetting{value: "TLSv1.3", set: true}}
-	s.applyToDriver(cfg)
+	s.applyToDriver(cfg, nil)
 	if cfg.TLSConfig.MinVersion != tls.VersionTLS13 || cfg.TLSConfig.MaxVersion != tls.VersionTLS13 || cfg.Fallbacks[0].TLSConfig != nil {
 		t.Errorf("versions %x to %x, fallback %v", cfg.TLSConfig.MinVersion, cfg.TLSConfig.MaxVersion, cfg.Fallbacks[0].TLSConfig)
 	}

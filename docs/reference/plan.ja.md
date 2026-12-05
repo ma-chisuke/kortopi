@@ -1057,19 +1057,24 @@ kortopi は、次の順に検査する。
 
 よくある誤りとそのメッセージは、[宣言のファイル](declaration.ja.md#よくある誤り)にある。
 
+kortopi が自身の不具合でクラッシュすると、計画は終了コード 1 で終わる。エラーは `kortopi: internal error:` で始まり、不具合の報告のために、クラッシュのスタックがそのあとに続く。最後の行は `kortopi: the plan was stopped, and the database is as it was` である。
+kortopi が報告できないクラッシュは、Go のランタイムの報告だけを出し、計画を Linux と macOS では 134 で終える。Windows、kortopi が始まる前、そしてそうしたクラッシュのために kortopi がする準備をシステムが拒む場合は 2 で終える（[スクリプトから kortopi を実行する](automation.ja.md#kortopi-のクラッシュ)）。
+
 ## 終了コードとずれ
 
 | 終了コード | 意味 |
 |---|---|
 | 0 | 計画を立てた。`--exit-code` があるときは、適用するものもない。つまり、データベースは宣言と一致している。ただし、計画が比べないモード `insert` のテーブルの値は除く。モード `upsert` と `insert` のテーブルが宣言を超えて持つ保存された行も除く。計画はそれを数え、そのモードはそれを削除しない。 |
-| 1 | 計画が失敗した。フラグの誤り、宣言の誤り、`--no-pending` があるときのデータベースにないテーブルや列、計画の間にほかのセッションが変えたテーブル、データベースのエラー、割り込みを含む。 |
+| 1 | 計画が失敗した。フラグの誤り、宣言の誤り、`--no-pending` があるときのデータベースにないテーブルや列、計画の間にほかのセッションが変えたテーブル、データベースのエラー、割り込み、kortopi が報告するクラッシュを含む。 |
 | 2 | `--exit-code` のときだけ使う。計画が空でない。 |
+
+kortopi が報告できないクラッシュは、代わりに Go のランタイムの終了コードを与える。Linux と macOS では 134 である。Windows と、そうしたクラッシュのために kortopi がする準備をシステムが拒む場合は 2 である。ランタイムの開始のときのクラッシュも、どのプラットフォームでも 2 を与える（[スクリプトから kortopi を実行する](automation.ja.md#kortopi-のクラッシュ)）。
 
 `--exit-code` がなければ、変更を示した計画も 0 で終わる。そのため、マスタデータを変えるプルリクエストが、自分の計画で失敗することはない。
 
 `--exit-code` があれば、計画でずれを検出できる。挿入・更新・削除する行が1つでもあるか、スキーマの変更を待つテーブルや列があれば、終了コードは 2 になる。
 `--no-pending` もあれば、そうしたテーブルや列での終了コードは、代わりに 1 である。
-`--format sql` でも同じである。
+`--format sql` でも、終了コードは同じである。
 モード `upsert` か `insert` のテーブルが持ち、宣言にない保存された行は、終了コードの上ではずれではない。そのモードはその行をどれも削除しないので、それは計画の変更ではない。代わりに、計画がそれを行で数える（[宣言にない保存された行](#宣言にない保存された行)）。
 計画がその行を数えられなかったときも、終了コードは同じである。
 データベースを main ブランチの宣言と比べる定期実行は、次のように計画をログに出して3つの結果を見分ける。その行をまとめる行も探せる。
@@ -1080,7 +1085,13 @@ kortopi plan --dir data --exit-code > plan.txt || status=$?
 cat plan.txt
 case "$status" in
   0) echo "there is nothing to apply" ;;
-  2) echo "the database has drifted from the declaration" ;;
+  2)
+    if grep -q '^Plan: ' plan.txt; then
+      echo "the database has drifted from the declaration"
+    else
+      echo "the check failed"
+    fi
+    ;;
   *) echo "the check failed" ;;
 esac
 if grep -q '^Not declared:' plan.txt; then
@@ -1088,9 +1099,29 @@ if grep -q '^Not declared:' plan.txt; then
 fi
 ```
 
+定期実行は、`Plan:` で始まる計画の要約の行があるときだけ、終了コード 2 をずれとして読む。空でないテキストの計画はこの行を必ず出し、計画を 2 で終えるクラッシュ（Windows でのもの、ランタイムの開始のときのもの、またはクラッシュのために kortopi がする準備をシステムが拒むときのもの）はこの行を決して出さない。
 `|| status=$?` は、`set -e` のシェルが終了コード 2 で止まらないようにする。`grep` が行を見つけないときも、シェルは止まらない。その `grep` は `if` の条件だからである。
 失敗した計画はエラーを標準エラー出力へ出す。定期実行のログは、そのエラーもそのまま含む。
 
-この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
+SQL としての計画は、`Plan:` の行を出さない。そのスクリプトは、計画が空でなければ行 `-- Written by kortopi` で始まり、空なら `-- No changes` で始まる（[計画を SQL として出力する](#計画を-sql-として出力する)）。そのため、定期実行は代わりにこの最初の行を探す。
 
-<!-- i18n-source: plan.md sha256:e80c8773310c791b7a3745aff236d2ee6384ca319f8a0ad82dfff9e804da2a88 -->
+```sh
+status=0
+kortopi plan --dir data --exit-code --format sql > plan.sql || status=$?
+cat plan.sql
+case "$status" in
+  0) echo "there is nothing to apply" ;;
+  2)
+    if grep -q '^-- Written by kortopi' plan.sql; then
+      echo "the database has drifted from the declaration"
+    else
+      echo "the check failed"
+    fi
+    ;;
+  *) echo "the check failed" ;;
+esac
+```
+
+この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
+
+<!-- i18n-source: plan.md sha256:2a44b2b956f374bcdd0afd60d7c1a046d5a2338155570e4ef26b302d3b524105 -->

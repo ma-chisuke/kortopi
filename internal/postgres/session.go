@@ -57,6 +57,9 @@ type Options struct {
 	// context of Connect: the session stops waiting for the server at once
 	// (dialect.Options.GiveUp). It may be nil.
 	GiveUp <-chan struct{}
+	// Crash reports a panic of a goroutine of the session, and ends the
+	// process (dialect.Options.Crash). It may be nil.
+	Crash dialect.Crash
 
 	// settings are the settings of the connection of Dialect.settings, which
 	// connString writes before the fields of the connection above.
@@ -159,6 +162,9 @@ type Session struct {
 	// giveUp Options.GiveUp: an apply opens its second session with them.
 	config *pgx.ConnConfig
 	giveUp <-chan struct{}
+	// crash is Options.Crash, which every goroutine of the session defers
+	// (dialect.Recover), and which the second session of an apply takes too.
+	crash dialect.Crash
 	// peek is the second session of an apply, when an interrupt came while
 	// it read the catalogs: Close closes it after the session itself.
 	// newestNotEnded is the error of a second session that the interrupt
@@ -384,7 +390,7 @@ func (o Options) readConnection(p platform) (*pgx.ConnConfig, *hostPasswords, er
 	if err := ssl.checkCRL(usesTLS(cfg)); err != nil {
 		return nil, nil, err
 	}
-	ssl.applyToDriver(cfg)
+	ssl.applyToDriver(cfg, o.Crash)
 	if o.adjustDriver != nil {
 		o.adjustDriver(cfg)
 	}
@@ -722,7 +728,7 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 	if _, ok := cfg.RuntimeParams["application_name"]; !ok {
 		cfg.RuntimeParams["application_name"] = applicationName
 	}
-	g := &guard{wait: cmp.Or(opts.cancelWait, cancelWait), pinned: opts.pinned}
+	g := &guard{wait: cmp.Or(opts.cancelWait, cancelWait), pinned: opts.pinned, crash: opts.Crash}
 	var err error
 	if g.keepAlive, err = keepAliveConfig(cfg.RuntimeParams); err != nil {
 		return nil, err
@@ -762,7 +768,7 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 		conn: conn, dir: opts.Dir, notes: notes, ownNotes: ownNotes, tables: make(map[declaration.TableName]*tableMeta), major: serverMajor(conn),
 		apply: opts.Apply, export: opts.Export, newest: opts.newest, loaded: make(map[declaration.TableName]*loadedTable),
 		lockTimeout: opts.LockTimeout, guard: g, application: cfg.RuntimeParams["application_name"],
-		config: config, giveUp: opts.GiveUp,
+		config: config, giveUp: opts.GiveUp, crash: opts.Crash,
 	}
 	s.watchInterrupt(ctx, opts.GiveUp)
 	if s.apply {

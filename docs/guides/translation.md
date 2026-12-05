@@ -314,3 +314,8 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | alert, notification (that tells the operator of a failed run) | アラート、通知 |
 | tap, formula (of Homebrew), prefix (the directory where Homebrew installs a formula) | タップ、フォーミュラ、プレフィックス |
 | upgrade (a program that a package manager installed) | アップグレードする |
+| crash (of a program), crash report (that macOS writes) | クラッシュ、クラッシュレポート |
+| runtime (of Go), fatal error (of the runtime) | ランタイム、致命的エラー |
+| panic, recover (a panic, in Go) | パニック、回復する |
+| goroutine, stack (of a goroutine) | ゴルーチン、スタック |
+| core file, dumpable (a process, on Linux) | コアファイル、ダンプ可能 |

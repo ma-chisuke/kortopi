@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -221,6 +222,37 @@ func TestRunMovesSequences(t *testing.T) {
 				t.Errorf("Run().Sequences = %+v, want %+v", r.Sequences, tt.wantSequences)
 			}
 		})
+	}
+}
+
+// Options.Committing gets, last before the commit, the sequences that the
+// error of a commit whose outcome is not known holds, for the report of a
+// crash of the commit (ADR-0068).
+func TestRunCommitting(t *testing.T) {
+	t.Parallel()
+
+	childSeq, parentSeq := seqOf("a.child", "3", "4"), seqOf("z.parent", "10", "12")
+	db := &fakeDB{
+		diffs:     map[declaration.TableName]plan.TableDiff{child: {Inserts: rowsOf(1)}, parent: {Inserts: rowsOf(2)}},
+		sequences: map[declaration.TableName][]plan.Sequence{child: {childSeq}, parent: {parentSeq}},
+		moved: map[declaration.TableName][]plan.Sequence{
+			parent: {advised(staying(movedTo(parentSeq, "10"), "lock timeout"), "take 2 values from it")},
+		},
+		fail: map[string]error{"Commit": ErrUnknownOutcome},
+	}
+	var before []string
+	var moved, left []SequenceMove
+	decl := &declaration.Declaration{Tables: []declaration.Table{csv("a.child"), csv("z.parent")}}
+	_, err := Run(t.Context(), decl, config.New(nil), db, Options{Committing: func(m, l []SequenceMove) {
+		before, moved, left = slices.Clone(db.calls), m, l
+	}})
+	var unknown *SequencesMovedError
+	if !errors.As(err, &unknown) || len(unknown.Moved) == 0 || len(unknown.Left) == 0 {
+		t.Fatalf("Run() error = %#v, want a SequencesMovedError with moved and left sequences", err)
+	}
+	if !reflect.DeepEqual(moved, unknown.Moved) || !reflect.DeepEqual(left, unknown.Left) || !slices.Equal(before, db.calls[:len(db.calls)-1]) || !strings.HasPrefix(db.calls[len(db.calls)-1], "Commit") {
+		t.Errorf("Committing got %+v and %+v after the calls\n%s\nwant %+v and %+v right before the commit, after\n%s",
+			moved, left, strings.Join(before, "\n"), unknown.Moved, unknown.Left, strings.Join(db.calls, "\n"))
 	}
 }
 

@@ -210,7 +210,7 @@ func TestRunExport(t *testing.T) {
 			if got := fd.calls > 0; got != tt.wantConnect {
 				t.Errorf("kortopi export connected = %v, want %v", got, tt.wantConnect)
 			}
-			if fd.calls > 0 && (!fd.opts.Export || fd.opts.Apply || fd.opts.Dir != dir || fd.opts.Notes != &stderr) {
+			if fd.calls > 0 && (!fd.opts.Export || fd.opts.Apply || fd.opts.Dir != dir || gated(fd.opts.Notes) != &stderr) {
 				t.Errorf("kortopi export connected to %+v, want a session for an export in %s that gives the warnings of the server on stderr", fd.opts, dir)
 			}
 			if tt.session != nil && fd.calls > 0 && !tt.session.closed && tt.session.closeErr == nil {

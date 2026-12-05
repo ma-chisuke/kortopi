@@ -488,10 +488,20 @@ kortopi は、計画と同じく、動いている文のキャンセルをサー
 そのとき、エラーは `kortopi: interrupted: the export was stopped` で始まり、それでも書いたファイルを示す。
 セッションが終わったという応答が5秒以内にサーバーからないときは、最後の行が、その文がまだ動いているかもしれないことと、それを `pg_stat_activity` で見つけて終わらせる方法を伝える（[kortopi apply](apply.ja.md#apply-に割り込む)）。
 
+kortopi が自身の不具合でクラッシュすると、書き出しは後片付けをせずに止まる。エラーは `kortopi: internal error:` で始まり、不具合の報告のために、クラッシュのスタックがそのあとに続く。最後の行は、書き出しが残したかもしれないものを伝える。
+
+```text
+kortopi: the export was stopped: it may have written files of the tables, and left temporary files, whose names start with a dot and end with .tmp, in the data directory: remove the temporary files, and export again
+```
+
+標準出力は、クラッシュの前に所定の場所にあったファイルを示す。書き出しのゴルーチンではないゴルーチンのクラッシュでは、プロセスが終わるまでの間に、書き出しがもう1つのファイルを所定の場所へ移し、その名前を出さないことがある。そのため、宣言のファイルが、標準出力の示さないテーブルの新しい書き出しを含むことがある。
+
+kortopi が報告できないクラッシュは、Go のランタイムの報告だけを出し、書き出しを Linux と macOS では 134 で終える。Windows、kortopi が始まる前、そしてそうしたクラッシュのために kortopi がする準備をシステムが拒む場合は 2 で終える（[スクリプトから kortopi を実行する](automation.ja.md#kortopi-のクラッシュ)）。
+
 | 終了コード | 意味 |
 |---|---|
 | 0 | すべてのファイルを書いた。 |
-| 1 | 書き出しが失敗した。フラグの誤り、ファイルや設定の誤り、データベースのエラー、割り込みを含む。エラーは、それより前に書いたファイルを示す。 |
+| 1 | 書き出しが失敗した。フラグの誤り、ファイルや設定の誤り、データベースのエラー、割り込み、kortopi が報告するクラッシュを含む。エラーは、それより前に書いたファイルを示す。ただし、クラッシュのときは、それを標準出力に任せ、1つのファイルの名前が出ないことがある。 |
 
 ### よくあるエラー
 
@@ -582,6 +592,6 @@ kortopi: invalid value for flag --table: write the table as <schema>.<table>, wi
 kortopi: invalid value for flag --format: give csv or sql
 ```
 
-この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md) にある。
+この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:afb9873616e7ef4a539b2081dfcd41697d89492598ba9bd4536a6f66cdfaf22d -->
+<!-- i18n-source: export.md sha256:b90564929fb6a615f06c34f1692c09b5369acc31ee31bcbe1d24f690fe7f51c0 -->

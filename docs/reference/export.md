@@ -488,10 +488,20 @@ kortopi asks the server to cancel the statement that runs, as for a plan ([korto
 The error then starts with `kortopi: interrupted: the export was stopped`, and still says which files were written.
 When the server does not confirm within 5 seconds that the session ended, a last line says that its statement may still run, and how to find it in `pg_stat_activity` and end it ([kortopi apply](apply.md#interrupt-an-apply)).
 
+A crash of kortopi, on a bug of its own, stops the export without its cleanup: the error starts with `kortopi: internal error:`, the stack of the crash follows it, for the report of the bug, and the last line says what the export may have left:
+
+```text
+kortopi: the export was stopped: it may have written files of the tables, and left temporary files, whose names start with a dot and end with .tmp, in the data directory: remove the temporary files, and export again
+```
+
+Standard output names the files that were in place before the crash. A crash in another goroutine than the one of the export lets the export move one more file into place before the process ends, without naming it, so the files of the declaration may hold the new export of a table that standard output does not name.
+
+A crash that kortopi cannot report prints the report of the runtime of Go alone, and ends the export with 134 on Linux and macOS, and with 2 on Windows, before kortopi starts, and on a system that refuses what kortopi sets up for such a crash ([Run kortopi from scripts](automation.md#a-crash-of-kortopi)).
+
 | Status | Meaning |
 |---|---|
 | 0 | Every file was written. |
-| 1 | The export failed: a wrong flag, a mistake in the files or the settings, a database error, or an interrupt. The error names the files that were written before it. |
+| 1 | The export failed: a wrong flag, a mistake in the files or the settings, a database error, an interrupt, or a crash that kortopi reports. The error names the files that were written before it, but after a crash, which leaves that to standard output, and may leave one file unnamed. |
 
 ### Common errors
 
@@ -582,4 +592,4 @@ kortopi: invalid value for flag --table: write the table as <schema>.<table>, wi
 kortopi: invalid value for flag --format: give csv or sql
 ```
 
-The reasons for this behavior are in [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), and [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md).
+The reasons for this behavior are in [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md), and [ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.md).

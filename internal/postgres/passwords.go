@@ -12,6 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 )
 
 // libpq takes the password of each host of a list from the line of the
@@ -128,6 +130,9 @@ type hostPasswords struct {
 	// database and user are those of the connection, which the lines of the
 	// password file match.
 	database, user string
+	// crash is Options.Crash, with which the functions that attempts gives
+	// the driver report a panic (ADR-0068).
+	crash dialect.Crash
 }
 
 // of returns the password of host and port.
@@ -168,7 +173,7 @@ func (o Options) hostPasswords(cfg *pgx.ConnConfig, service libpqService, p plat
 		}
 		return cmp.Or(p.getenv(env), fallback)
 	}
-	h := &hostPasswords{database: cfg.Database, user: cfg.User}
+	h := &hostPasswords{database: cfg.Database, user: cfg.User, crash: o.Crash}
 	if h.given = setting("password", "PGPASSWORD", ""); h.given != "" {
 		return h
 	}
@@ -285,13 +290,17 @@ func (p *hostPasswords) attempts(cfg *pgx.ConnConfig) *hostAttempts {
 		a.mu.Unlock()
 		return addrs, err
 	}
+	// The driver also dials in a goroutine of its own, to send a cancel
+	// request, so the dialer reports a panic itself (ADR-0068).
 	cfg.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		defer dialect.Recover(p.crash)
 		if ctx.Value(attemptsKey{}) == a {
 			a.dialing(network, address)
 		}
 		return dial(ctx, network, address)
 	}
 	cfg.AfterNetConnect = func(ctx context.Context, config *pgconn.Config, conn net.Conn) (net.Conn, error) {
+		defer dialect.Recover(p.crash)
 		config.Password = a.password()
 		if after != nil {
 			return after(ctx, config, conn)

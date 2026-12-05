@@ -548,7 +548,10 @@ func (s *Session) refusedCommitContext(ctx context.Context, err error) (context.
 		s.guard.noCancel.Store(false)
 		s.guard.committing.Store(false)
 	}
-	stop := context.AfterFunc(s.run, cancel)
+	stop := context.AfterFunc(s.run, func() {
+		defer dialect.Recover(s.crash)
+		cancel()
+	})
 	return readCtx, func() {
 		stop()
 		cancel()

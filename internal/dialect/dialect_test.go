@@ -3,6 +3,7 @@ package dialect
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ma-chisuke/kortopi/internal/declaration"
@@ -85,5 +86,33 @@ func TestNewRegistryTwice(t *testing.T) {
 	want := "this build of kortopi holds the database first twice: build kortopi again with each database once"
 	if r != nil || err == nil || err.Error() != want {
 		t.Errorf("NewRegistry() of a name twice = %v, %v, want the error %q", r, err, want)
+	}
+}
+
+// Recover hands a panic to the reporter with the stack of the goroutine
+// that panicked, and without a reporter leaves the panic alone.
+func TestRecover(t *testing.T) {
+	t.Parallel()
+
+	var value any
+	var stack string
+	func() {
+		defer Recover(func(v any, s []byte) { value, stack = v, string(s) })
+		panic("boom")
+	}()
+	if value != "boom" || !strings.Contains(stack, "TestRecover.func") {
+		t.Errorf("Recover reported %v with the stack\n%s\nwant boom with the stack of the panic", value, stack)
+	}
+
+	value = nil
+	func() {
+		defer func() { value = recover() }()
+		func() {
+			defer Recover(nil)
+			panic("boom")
+		}()
+	}()
+	if value != "boom" {
+		t.Errorf("without a reporter, the panic became %v, want it to go on", value)
 	}
 }

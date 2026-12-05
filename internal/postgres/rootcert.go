@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 )
 
 // This file reads the settings that decide how the TLS of a connection
@@ -322,16 +324,17 @@ func (s tlsSettings) checkCRL(tls bool) error {
 // TLS of the settings (tlsVersionRange), which the driver does not read, for
 // each host that it tries with TLS, and with sslnegotiation direct the check
 // that the server selected the protocol postgresql
-// (requirePostgresqlProtocol). It takes out of the settings of the session
-// those that the driver took for settings of the server (libpqOnly).
-func (s tlsSettings) applyToDriver(cfg *pgx.ConnConfig) {
+// (requirePostgresqlProtocol), which reports a panic with crash. It takes out
+// of the settings of the session those that the driver took for settings of
+// the server (libpqOnly).
+func (s tlsSettings) applyToDriver(cfg *pgx.ConnConfig, crash dialect.Crash) {
 	for _, h := range driverHosts(cfg) {
 		if h.TLSConfig == nil {
 			continue
 		}
 		h.TLSConfig.MinVersion, h.TLSConfig.MaxVersion = s.tlsVersionRange()
 		if s.negotiation.value == "direct" {
-			h.TLSConfig.VerifyConnection = requirePostgresqlProtocol(h.TLSConfig.VerifyConnection)
+			h.TLSConfig.VerifyConnection = requirePostgresqlProtocol(h.TLSConfig.VerifyConnection, crash)
 		}
 	}
 	for _, keyword := range libpqOnly {
@@ -346,9 +349,12 @@ var errNoPostgresqlProtocol = errors.New("the server did not select the protocol
 // requirePostgresqlProtocol returns the check of a handshake of TLS that, as
 // libpq 17 and later with sslnegotiation direct, refuses a server that did
 // not select the protocol postgresql, which the driver offers and does not
-// check, before verify, the check that the driver set, if any.
-func requirePostgresqlProtocol(verify func(tls.ConnectionState) error) func(tls.ConnectionState) error {
+// check, before verify, the check that the driver set, if any. The driver
+// also runs the check in a goroutine of its own, for the connection of a
+// cancel request, so it reports a panic with crash (ADR-0068).
+func requirePostgresqlProtocol(verify func(tls.ConnectionState) error, crash dialect.Crash) func(tls.ConnectionState) error {
 	return func(cs tls.ConnectionState) error {
+		defer dialect.Recover(crash)
 		if cs.NegotiatedProtocol != "postgresql" {
 			return errNoPostgresqlProtocol
 		}

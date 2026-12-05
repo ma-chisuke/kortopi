@@ -88,10 +88,10 @@ type connection struct {
 
 // open opens a session of d on the database that the flags of c name, for
 // what opts say, with the lock timeout of the flags, and the second
-// interrupt of e.
+// interrupt and the reporter of a panic of e.
 func (c common) open(ctx context.Context, d dialect.Dialect, opts dialect.Options, e env) (dialect.Session, error) {
 	opts.Host, opts.Port, opts.User, opts.Database = c.conn.host, c.conn.port, c.conn.user, c.conn.dbname
-	opts.LockTimeout, opts.GiveUp = c.lockTimeout, e.again
+	opts.LockTimeout, opts.GiveUp, opts.Crash = c.lockTimeout, e.again, e.crash.goroutine
 	return d.Open(ctx, opts)
 }
 

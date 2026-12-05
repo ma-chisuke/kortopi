@@ -84,6 +84,10 @@ type guard struct {
 	// of the connection reaches, whatever host it names: that of the
 	// connection of the apply, for its second session (ADR-0048).
 	pinned string
+	// crash is Options.Crash. The driver runs the dialer and the watcher in
+	// goroutines of its own, as for a cancel request, so each recovers its
+	// panics with it (ADR-0068).
+	crash dialect.Crash
 }
 
 // giveUp ends every wait of the connection conn for the server, at once and
@@ -121,6 +125,7 @@ func (g *guard) handler(conn *pgconn.PgConn) ctxwatch.Handler {
 func (g *guard) dial(timeout time.Duration) pgconn.DialFunc {
 	d := &net.Dialer{Timeout: timeout, KeepAlive: -1}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		defer dialect.Recover(g.crash)
 		if g.committing.Load() {
 			return nil, errNoCancel
 		}
@@ -187,8 +192,10 @@ type watcher struct {
 
 // HandleCancel ends the wait of a statement whose context is done: with a
 // cancel request and a deadline guard.wait away, or, when the guard says so,
-// with a deadline that has passed.
+// with a deadline that has passed. The driver calls it in a goroutine of
+// context.AfterFunc.
 func (w *watcher) HandleCancel(ctx context.Context) {
+	defer dialect.Recover(w.guard.crash)
 	w.guard.mu.Lock()
 	defer w.guard.mu.Unlock()
 	w.active = w.cancel
@@ -199,8 +206,10 @@ func (w *watcher) HandleCancel(ctx context.Context) {
 }
 
 // HandleUnwatchAfterCancel clears the deadline of HandleCancel once the
-// statement has returned, but the deadline of the second interrupt.
+// statement has returned, but the deadline of the second interrupt. The
+// driver calls it in the goroutine of the statement.
 func (w *watcher) HandleUnwatchAfterCancel() {
+	defer dialect.Recover(w.guard.crash)
 	// This clears the deadline, and may wait for the cancel request to go
 	// out, so the guard is not locked meanwhile.
 	w.active.HandleUnwatchAfterCancel()
@@ -282,6 +291,7 @@ func (s *Session) watchInterrupt(run context.Context, giveUp <-chan struct{}) {
 	s.run = run
 	s.interrupt.closed = make(chan struct{})
 	s.stopWatch = context.AfterFunc(run, func() {
+		defer dialect.Recover(s.crash)
 		s.interrupt.mu.Lock()
 		s.interrupt.endBy = time.Now().Add(s.guard.wait)
 		s.interrupt.mu.Unlock()

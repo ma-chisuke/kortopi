@@ -1043,19 +1043,24 @@ kortopi checks in this order:
 
 [Declaration files](declaration.md#common-mistakes) lists the common mistakes and their messages.
 
+A crash of kortopi, on a bug of its own, ends the plan with status 1: its error starts with `kortopi: internal error:`, the stack of the crash follows it, for the report of the bug, and the last line is `kortopi: the plan was stopped, and the database is as it was`.
+A crash that kortopi cannot report prints the report of the runtime of Go alone, and ends the plan with 134 on Linux and macOS, and with 2 on Windows, before kortopi starts, and on a system that refuses what kortopi sets up for such a crash ([Run kortopi from scripts](automation.md#a-crash-of-kortopi)).
+
 ## Exit status and drift
 
 | Status | Meaning |
 |---|---|
 | 0 | The plan was made. With `--exit-code`, there is also nothing to apply: the database matches the declaration, but for the values of the tables of mode `insert`, which a plan does not compare, and for the stored rows that tables of mode `upsert` and `insert` hold beyond the declaration, which a plan counts and their modes do not delete. |
-| 1 | The plan failed: a wrong flag, a mistake in the declaration, a table or a column that the database lacks with `--no-pending`, a table that another session changed during the plan, a database error, or an interrupt. |
+| 1 | The plan failed: a wrong flag, a mistake in the declaration, a table or a column that the database lacks with `--no-pending`, a table that another session changed during the plan, a database error, an interrupt, or a crash that kortopi reports. |
 | 2 | Only with `--exit-code`: the plan is not empty. |
+
+A crash that kortopi cannot report gives a status of the runtime of Go instead: 134 on Linux and macOS, and 2 on Windows and on a system that refuses what kortopi sets up for such a crash, as the start of the runtime gives on every platform ([Run kortopi from scripts](automation.md#a-crash-of-kortopi)).
 
 Without `--exit-code`, a plan that shows changes exits with 0, so a pull request that changes master data does not fail on its own plan.
 
 With `--exit-code`, a plan detects drift: any row to insert, update, or delete, and any table or column that waits for a schema change, gives status 2.
 With `--no-pending` too, such a table or column gives status 1 instead.
-It works the same with `--format sql`.
+The status is the same with `--format sql`.
 The stored rows that a table of mode `upsert` or `insert` holds and the declaration lacks are no drift for the status: their mode deletes none of them, so they are no change of the plan, and the plan counts them on its lines instead ([Stored rows that the declaration lacks](#stored-rows-that-the-declaration-lacks)).
 The status is the same when the plan could not count them.
 A scheduled job that compares the database with the declaration of its main branch prints the plan to its log, tells the three outcomes apart, and can look for the line that sums up those rows too:
@@ -1066,7 +1071,13 @@ kortopi plan --dir data --exit-code > plan.txt || status=$?
 cat plan.txt
 case "$status" in
   0) echo "there is nothing to apply" ;;
-  2) echo "the database has drifted from the declaration" ;;
+  2)
+    if grep -q '^Plan: ' plan.txt; then
+      echo "the database has drifted from the declaration"
+    else
+      echo "the check failed"
+    fi
+    ;;
   *) echo "the check failed" ;;
 esac
 if grep -q '^Not declared:' plan.txt; then
@@ -1074,7 +1085,27 @@ if grep -q '^Not declared:' plan.txt; then
 fi
 ```
 
-The `|| status=$?` keeps a shell with `set -e` from stopping on status 2, and a `grep` that finds no line does not stop it either, because it is the condition of the `if`.
+The job reads status 2 as a drift only with the summary line of the plan, which starts with `Plan:`: a plan as text that is not empty always prints it, and a crash that ends a plan with 2, on Windows, in the start of the runtime, or on a system that refuses what kortopi sets up for a crash, never does.
+The `|| status=$?` keeps a shell with `set -e` from stopping on status 2, and a `grep` that finds no line does not stop it either, because it is the condition of an `if`.
 A plan that fails prints its error on standard error, which the job prints to its log as it comes.
 
-The reasons for this behavior are in [ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.md), [ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.md), [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.md), [ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.md), [ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.md), [ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.md), [ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.md), and [ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.md). The later decisions about it are in [ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.md), [ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.md), [ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.md), and [ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.md).
+A plan as SQL prints no line `Plan:`. Its script starts with the line `-- Written by kortopi` when the plan is not empty, and with `-- No changes` when it is empty ([Print the plan as SQL](#print-the-plan-as-sql)), so the job looks for that first line instead:
+
+```sh
+status=0
+kortopi plan --dir data --exit-code --format sql > plan.sql || status=$?
+cat plan.sql
+case "$status" in
+  0) echo "there is nothing to apply" ;;
+  2)
+    if grep -q '^-- Written by kortopi' plan.sql; then
+      echo "the database has drifted from the declaration"
+    else
+      echo "the check failed"
+    fi
+    ;;
+  *) echo "the check failed" ;;
+esac
+```
+
+The reasons for this behavior are in [ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.md), [ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.md), [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.md), [ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.md), [ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.md), [ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.md), [ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.md), and [ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.md). The later decisions about it are in [ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.md), [ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.md), [ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.md), [ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.md), and [ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.md).
