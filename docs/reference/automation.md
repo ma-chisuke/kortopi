@@ -6,7 +6,7 @@ The commands are those of [kortopi plan](plan.md), [kortopi apply](apply.md), an
 
 ## What a script can rely on
 
-- Standard output gets the plan, of `kortopi plan` and of `kortopi apply`, and the lines of what an apply wrote. Standard error gets the errors, one line each as `kortopi: <message>`, except a failed connection, which adds a line for each attempt to connect ([kortopi plan](plan.md#connect-to-the-database)). It also gets the notes as `note: <message>`, among them each warning that the server sends during the run, the line of an apply that waits for another apply, and the line of an interrupt that comes after the commit has started.
+- Standard output gets the plan, of `kortopi plan` and of `kortopi apply`, and the lines of what an apply wrote. Standard error gets the errors, one line each as `kortopi: <message>`, except a failed connection, which adds a line for each attempt to connect ([kortopi plan](plan.md#connect-to-the-database)). It also gets the notes as `note: <message>`, among them each warning that the server sends during the run, and two lines that start with `kortopi:` and are no errors: the line of an apply that waits for another apply, and the line of an interrupt that comes after the commit has started.
 - A plan never changes the database, so it can run as often as needed.
 - An apply of a declaration that is applied already changes nothing, and prints the empty plan. A failed apply changed nothing, unless its error says that the outcome of the commit is not known: run `kortopi plan` to see the state then. After an error in the database or in the files, the last line of standard error is `kortopi: nothing was changed`, which goes on with `but the sequences that the apply had moved before its commit, ...` when a commit failed after the apply moved sequences, which a rollback does not move back ([kortopi apply](apply.md#sequences)); after a mistake in the flags, the usage of the command ends the output instead. An apply can therefore run again after any failure.
 - The settings of the connection come from the environment variables of libpq ([kortopi plan](plan.md#connect-to-the-database)). There is no flag for the password: give it in `PGPASSWORD` from the secrets of the pipeline, or in a password file.
@@ -26,6 +26,24 @@ A pipeline tells the outcomes apart by the status and the last line of standard 
 - 1, with the usage of the command last: correct the flags.
 - 1, from `kortopi export`: the error names the files that the export wrote, or says that it wrote none, or is a mistake that the export found before it wrote anything. An error of the rollback alone, `roll back the transaction of the export: ...`, comes after every file was written ([kortopi export](export.md#output-and-errors)).
 - A status above 128, as 137 for SIGKILL: a signal ended kortopi before it could end its session, which can stay on the server and hold its locks ([A run that breaks off](#a-run-that-breaks-off)). kortopi catches SIGINT and SIGTERM, and exits with 1 after them.
+
+### The cause of a failure
+
+The last line of standard error says the outcome of a run, not its cause.
+The cause is the error, which kortopi prints when the run has stopped, after every warning of the server and the lines of a wait and of an interrupt during the commit: right before `kortopi: nothing was changed` in a failed apply, and last in a failed plan or export.
+It can take several lines: a failed connection takes a line for each attempt, and an apply that lacks several privileges a line for each.
+Every line of an error starts with `kortopi:`, also after a mistake in the flags, where the usage follows the error, and after a commit whose outcome is not known, where lines on the sequences can follow it ([kortopi apply](apply.md#read-the-output)).
+
+An alert or a notification of a failed run that shows the last line alone shows `kortopi: nothing was changed`, and no cause.
+Give it every line of standard error that starts with `kortopi:`, or all of standard error, which also holds the notes, such as the warnings of the server.
+An apply with `PGHOST=127.0.0.1,127.0.0.1` and `PGPORT=5432,5433`, where no server listened, printed nothing on standard output, and this on standard error:
+
+```text
+kortopi: cannot connect to database "app" as user "app_owner":
+kortopi:   127.0.0.1:5432 (127.0.0.1): dial error: dial tcp 127.0.0.1:5432: connect: connection refused
+kortopi:   127.0.0.1:5433 (127.0.0.1): dial error: dial tcp 127.0.0.1:5433: connect: connection refused
+kortopi: nothing was changed
+```
 
 ## At deploy time
 

@@ -6,7 +6,7 @@ kortopi が人の手を離れて動く場所は3つある。デプロイのと�
 
 ## スクリプトが頼れること
 
-- 標準出力には、`kortopi plan` と `kortopi apply` の計画と、apply が書いたものの行が出る。標準エラー出力には、`kortopi: <message>` の形のエラーが1行ずつ出る。例外は接続の失敗で、接続の試みごとにも1行を出す（[kortopi plan](plan.ja.md#データベースへの接続)）。`note: <message>` の形の注記（実行中にサーバーが送る警告を含む）、別の apply を待つ apply の行、コミットが始まったあとに来た割り込みの行もここに出る。
+- 標準出力には、`kortopi plan` と `kortopi apply` の計画と、apply が書いたものの行が出る。標準エラー出力には、`kortopi: <message>` の形のエラーが1行ずつ出る。例外は接続の失敗で、接続の試みごとにも1行を出す（[kortopi plan](plan.ja.md#データベースへの接続)）。`note: <message>` の形の注記（実行中にサーバーが送る警告を含む）もここに出る。`kortopi:` で始まるがエラーではない2つの行も出る。別の apply を待つ apply の行と、コミットが始まったあとに来た割り込みの行である。
 - 計画はデータベースを変えない。そのため、何度でも実行できる。
 - 適用済みの宣言の apply は何も変えず、空の計画を出す。失敗した apply は何も変えていない。例外は、コミットの結果が分からないとエラーが告げる場合で、そのときは `kortopi plan` で状態を確かめる。データベースやファイルでのエラーのあとは、標準エラー出力の最後の行が `kortopi: nothing was changed` になる。apply がシーケンスを進めたあとでコミットが失敗したときは、その行に `but the sequences that the apply had moved before its commit, ...` が続く。ロールバックはシーケンスを戻さないからである（[kortopi apply](apply.ja.md#シーケンス)）。フラグの誤りのあとは、代わりにコマンドの使い方が出力の最後に来る。そのため、apply はどんな失敗のあとでも、もう一度実行できる。
 - 接続の設定は、libpq の環境変数から読む（[kortopi plan](plan.ja.md#データベースへの接続)）。パスワードのフラグはない。パイプラインのシークレットから `PGPASSWORD` に渡すか、パスワードファイルに書く。
@@ -26,6 +26,24 @@ kortopi が人の手を離れて動く場所は3つある。デプロイのと�
 - 1 で、最後がコマンドの使い方：フラグを直す。
 - `kortopi export` の 1：エラーは、書き出しが書いたファイルを挙げるか、何も書かなかったと告げるか、何かを書く前に書き出しが見つけた誤りである。ロールバックのエラー（`roll back the transaction of the export: ...`）だけが出たときは、すべてのファイルを書いたあとである（[kortopi export](export.ja.md#出力とエラー)）。
 - 128 より大きい値（SIGKILL なら 137）：kortopi が自分のセッションを終える前に、シグナルが kortopi を終わらせた。そのセッションはサーバーに残り、ロックを持ち続けることがある（[途中で途切れた実行](#途中で途切れた実行)）。kortopi は SIGINT と SIGTERM を受け止め、そのあとは 1 で終わる。
+
+### 失敗の原因
+
+標準エラー出力の最後の行が伝えるのは実行の結果であり、原因ではない。
+原因はエラーである。kortopi は実行が止まったときにエラーを出し、エラーはサーバーのすべての警告と、別の apply を待つ行と、コミットの間の割り込みの行よりあとに来る。失敗した apply では `kortopi: nothing was changed` の直前に来て、失敗した計画や書き出しでは最後に来る。
+エラーは何行にもなることがある。接続の失敗は試みごとに1行を、いくつもの権限を欠く apply は権限ごとに1行を使う。
+エラーのどの行も `kortopi:` で始まる。フラグの誤りのあと（使い方がエラーのあとに続く）も、コミットの結果が分からないとき（シーケンスについての行がエラーのあとに続くことがある）も同じである（[kortopi apply](apply.ja.md#出力の読み方)）。
+
+失敗した実行のアラートや通知が最後の行だけを示すなら、示されるのは `kortopi: nothing was changed` であり、原因は示されない。
+アラートや通知には、標準エラー出力のうち `kortopi:` で始まるすべての行か、標準エラー出力の全体を渡す。全体には、サーバーの警告などの注記も含まれる。
+`PGHOST=127.0.0.1,127.0.0.1` と `PGPORT=5432,5433` を与え、どちらのポートでもサーバーが待ち受けていなかった apply は、標準出力に何も出さず、標準エラー出力に次を出した。
+
+```text
+kortopi: cannot connect to database "app" as user "app_owner":
+kortopi:   127.0.0.1:5432 (127.0.0.1): dial error: dial tcp 127.0.0.1:5432: connect: connection refused
+kortopi:   127.0.0.1:5433 (127.0.0.1): dial error: dial tcp 127.0.0.1:5433: connect: connection refused
+kortopi: nothing was changed
+```
 
 ## デプロイのとき
 
@@ -224,4 +242,4 @@ Linux の PostgreSQL 18.7 に対する試験で、サーバーの設定を既定
 - そうしたセッションは、手で終わらせることもできる。`pg_stat_activity` で `application_name` が `kortopi` のセッションを見つけ、`pg_terminate_backend` で終わらせる。`PGAPPNAME` がほかの名前を挙げていれば、その名前で探す。
 - 応答しなくなったサーバーには、kortopi 自身が自分のプローブで気付く（[接続の設定](plan.ja.md#接続の設定)）。
 
-<!-- i18n-source: automation.md sha256:2d52390797ca79a0336279056aaa131e9278ac077be105a6c48a008e97e6576d -->
+<!-- i18n-source: automation.md sha256:62311e22854f48716ec120b9cdf55f814be30adc1ab001291e7c88cb5296d8f7 -->

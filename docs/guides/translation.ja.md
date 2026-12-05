@@ -308,5 +308,6 @@
 | home directory, user database（オペレーティングシステムの） | ホームディレクトリ、ユーザーデータベース |
 | certificate revocation list, intermediate certificate（TLS の） | 証明書失効リスト、中間証明書 |
 | output format, date order（`DateStyle` の二つの部分） | 出力形式、日付の順序 |
+| alert, notification（失敗した実行を運用者に知らせる） | アラート、通知 |
 
-<!-- i18n-source: translation.md sha256:3d4475d813c1259664a8708cd880bc1b6e5396f3e52b0681ad7adfdad415ce06 -->
+<!-- i18n-source: translation.md sha256:9b384a4690d97c05e91c1ae8dcc95753f943c82ba91e55c4046a481ac6296f2a -->

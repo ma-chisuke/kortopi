@@ -308,3 +308,4 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | home directory, user database (of the operating system) | ホームディレクトリ、ユーザーデータベース |
 | certificate revocation list, intermediate certificate (of TLS) | 証明書失効リスト、中間証明書 |
 | output format, date order (the two parts of `DateStyle`) | 出力形式、日付の順序 |
+| alert, notification (that tells the operator of a failed run) | アラート、通知 |
