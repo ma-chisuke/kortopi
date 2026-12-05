@@ -26,7 +26,7 @@ lint-prose-en:
 	@$(TASK) $@ '$(FILES) $(MD_EN) | xargs -r vale --output=line --no-wrap'
 
 lint-prose-ja:
-	@$(TASK) $@ '$(FILES) $(MD_JA) | xargs -r textlint --format unix | sed "s|$(CURDIR)/||"'
+	@$(TASK) $@ '$(FILES) $(MD_JA) | tools/scripts/prose-ja.sh | sed "s|$(CURDIR)/||"'
 
 # Links between files in the repository, including heading anchors. No network.
 lint-links:
