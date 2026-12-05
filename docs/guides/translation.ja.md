@@ -205,6 +205,7 @@
 | advisory lock | アドバイザリロック |
 | serialization failure, deadlock | 直列化の失敗、デッドロック |
 | connection pooler, transaction mode（プーラーの） | コネクションプーラー、トランザクションモード |
+| pool, server connection（コネクションプーラーの） | プール、サーバー接続 |
 | defer（制約を） | 遅らせる |
 | cascade（外部キーの） | カスケード |
 | level（カスケードの） | 段 |
@@ -289,6 +290,7 @@
 | line break, end of a line | 改行、行の終わり |
 | string constant（SQL の） | 文字列定数 |
 | checkout（Git の）, check out | チェックアウト、チェックアウトする |
+| working tree（Git の） | 作業ツリー |
 | revert（Git のコミットを） | revert する |
 | base（プルリクエストの）, merge | ベース、マージ |
 | event trigger（PostgreSQL の） | イベントトリガー |
@@ -311,4 +313,4 @@
 | output format, date order（`DateStyle` の二つの部分） | 出力形式、日付の順序 |
 | alert, notification（失敗した実行を運用者に知らせる） | アラート、通知 |
 
-<!-- i18n-source: translation.md sha256:743c4e568f98b9e6c5fc3eb067f529543fe420bd0edb8badaf456fd2456ee840 -->
+<!-- i18n-source: translation.md sha256:48adc1afb633f7f6701ac4b83e1cb894b1096bc4b24a26ff6071216640af0a78 -->

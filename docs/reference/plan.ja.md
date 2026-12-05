@@ -184,7 +184,8 @@ kortopi apply --dir data
 kortopi が自分で設定するものは、どれも自分のトランザクションの中に限られるので、そこでも保たれる。固定する設定と、`--lock-timeout` のロック待ちの上限である。
 ロールの設定（`ALTER ROLE ... SET`）は、その後にプーラーが開くサーバーとの接続に、ロールのすべてのセッションについて届く。
 
-kortopi は、通信のない接続に 10 秒後からプローブを送り、5 秒おきに送り、応答のないプローブが4回で接続を落とす。そのため、応答しなくなったサーバーには約 30 秒の沈黙のあとに気付く。コミットの応答を待つ間も同じである。
+kortopi は、通信のない接続に 10 秒後からプローブを送り、5 秒おきに送り、応答のないプローブが4回で接続を落とす。そのため、応答しなくなったホストや切れたネットワークには約 30 秒の沈黙のあとに気付く。コミットの応答を待つ間も同じである。
+プローブに応答するのは、サーバーではなくホストのオペレーティングシステムである。ホストが動いたままサーバーやコネクションプーラーのプロセスが固まると、接続は応答し続ける。そうした実行を終わらせるのは、ジョブの時間の制限だけである。
 プローブを送るのは、サーバーの確認応答を待つデータのない接続だけである。kortopi が文や `COMMIT` を送った直後、サーバーが確認応答する前に切れたときは、待つのは TCP の再送に委ねられ、何分もかかることがある。その待ちも、2度目の割り込みで終わらせられる。
 サービスファイルでは、そのための libpq の設定でこれを変えられる。これらの設定に環境変数はない。`keepalives=0` はプローブを止める。`keepalives_idle`・`keepalives_interval`・`keepalives_count` は、待つ秒数・間隔の秒数・プローブの回数を設定する。libpq と同じく、0 と負の値はシステムの値を保つ。
 これらのプローブは、サーバーがいなくなったことを kortopi に知らせる。クライアントのいなくなったセッションをサーバーがどう保つかは、[スクリプトから kortopi を実行する](automation.ja.md#途中で途切れた実行)にある。
@@ -694,7 +695,7 @@ billing.fees (upsert, key: id)
 - `next value 3 -> 4` は、シーケンスが次に返す値と、進めたあとに次に返す値である。後者は、増分ずつ進めたシーケンスの値のうち、列の最大の値の先にある最初の値である。減るシーケンスなら最小の値の下である。
 - 計画は、保存された行と、apply が書くはずの宣言した値を数える。apply が更新や削除をする保存された行は、保存された値で数える。apply は書き込みのあとで進め方をもう一度求めるので、計画が示すより手前までしか進めないことがある。
 - すでに列の先の値を返すシーケンスには、行を出さない。
-- apply がそのままにするシーケンスには、その理由とすることを伝える行を出す。
+- 計画のロールによる apply がそのままにするシーケンスには、その理由とすることを伝える行を出す。
 
   ```text
   sequence billing.fees_id_seq of column id: next value 3, not moved to 4: the role may not take values from the sequence: grant the role USAGE on sequence billing.fees_id_seq, or take 1 value from it as a role that may, with SELECT pg_catalog.nextval('"billing"."fees_id_seq"'::pg_catalog.regclass) FROM pg_catalog.generate_series(1, 1)
@@ -705,6 +706,7 @@ billing.fees (upsert, key: id)
   ```
 
 - 計画は、各シーケンスをその `SELECT` とスキーマの `USAGE` で読み、どれも進めない。ロールがその進め方を許されるかは、シーケンスの位置が求める進め方で判断する。`nextval` で値を順に取るにはシーケンスの `USAGE` か `UPDATE` が要る。100,000 個を超えて進めるときは `setval` で設定し、それには `UPDATE` が要る。ロールの読めないシーケンスや進められないシーケンスがあっても計画は止まらず、終了コードも変わらない。助言は、シーケンスとそのスキーマを SQL の識別子で挙げ、必要なところは引用符で囲む。
+- これらの行は、apply するロールではなく、計画のロールについて伝える。計画だけをするロールには、行が勧める付与はどれも要らない。apply のロールでの計画は、その apply がする進め方を示す。
 - シーケンスを読むとき、ほかのセッションが持つロックを待つのは最大 5 秒であり、`--lock-timeout` がそれより短ければその時間である。読み取りは自分のセーブポイントの中で動き、そのあと `lock_timeout` はもとの値に戻る。その上限などで PostgreSQL が読み取りを終えたときは、計画はそう伝えて先へ進み、apply はそれでも進めようとする。
 
   ```text
@@ -903,7 +905,7 @@ INSERT INTO "facility"."rooms" ("id", "room_type", "note") VALUES
 - テーブルは、適用の順に、参照されるテーブルから参照するテーブルへと続く。各テーブルの上には、件数のコメント1行を置く。テーブルの挿入する行には `INSERT` を1つ書き、各行をそれぞれ1行に置く。更新する行ごとに `UPDATE` を1つ書き、値の違う列だけを設定する。
 - 削除はそのあとに、逆の順でコメントとして置く。テーブルごとに `DELETE` を1つ書き、その行のキーを1行に1つずつ挙げる（[削除](#削除)）。
 - 最後にシーケンスが来る。その前には、文がすることを伝えるコメント行が並ぶ（[シーケンス](#シーケンス)）。各シーケンスには計画の行をコメントで置き、その下に apply が実行するのと同じ文を置く。スクリプトが動くとき、文はスクリプトの挿入と更新のあとで列の最大の値とシーケンスを読み、`nextval` で、100,000 個を超えて進めるときは `setval` で、シーケンスを列の先へ進める。すでに列の先にあるシーケンスは、そのままにする。計画より遅れてスクリプトが動き、その間にアプリケーションが値を取った場合がそうである。
-- スクリプトは、計画したロールによる apply と同じことをし、シーケンスで失敗しない。文が実行されるのは、apply が進めると計画が示したシーケンス、つまり計画したロールが読めて進められるシーケンスだけである。値を取れるがシーケンスを設定できないロールの文は `setval` を持たず、100,000 個を超える値が要るシーケンスはそのままにする。そのときの行は、列 `how` で `left: it needs setval, which the role of the plan may not run` と伝える。進める必要を示すほかの行と、計画が読めなかったシーケンスの行の下では、文をコメントにする。それは実行を許されたロールのためであり、上の行が計画と同じく理由を伝える。循環するシーケンスと上限が先に来るシーケンスには、コメントの行だけを置き、文は置かない。
+- スクリプトは、計画したロールによる apply と同じことをし、そのロールで実行すればシーケンスで失敗しない。文が実行されるのは、apply が進めると計画が示したシーケンス、つまり計画したロールが読めて進められるシーケンスだけである。値を取れるがシーケンスを設定できないロールの文は `setval` を持たず、100,000 個を超える値が要るシーケンスはそのままにする。そのときの行は、列 `how` で `left: it needs setval, which the role of the plan may not run` と伝える。進める必要を示すほかの行と、計画が読めなかったシーケンスの行の下では、文をコメントにする。それは実行を許されたロールのためであり、上の行が計画と同じく理由を伝える。循環するシーケンスと上限が先に来るシーケンスには、コメントの行だけを置き、文は置かない。
 - 名前はすべて二重引用符で囲む。PostgreSQL のある版でそのまま書ける名前が、別の版ではキーワードでありうるからである。ふつうのテーブルには適用と同じく `ONLY` を付け、パーティションテーブルには付けない。
 - スキーマの変更を待つテーブルには文を書かない。スキーマの変更を待つ列は、そのテーブルの文から除く。
 - `on_insert` の値を持つテーブルの `INSERT` は、宣言した列のあとにその列を挙げ、すべての行にその値を与える。文の前には、2行のコメントを置く。
@@ -960,6 +962,8 @@ psql --single-transaction -v ON_ERROR_STOP=1 -f rows.sql
 
 スクリプトのあとの `kortopi plan --exit-code` は、コメントのまま残った削除と、トリガーやルールが宣言と違うものにした値を示す。
 宣言にない保存された行も数え直すが、それ自体は終了コードに表れない（[宣言にない保存された行](#宣言にない保存された行)）。
+コメントのまま残ったシーケンスの進め方は示さない。計画も apply も、列に書く値があるときにだけシーケンスを示し、その値はスクリプトがすでに書いたからである。
+スクリプトは、それを実行するロールで計画する。そうすれば、スクリプトはそのロールが進められるシーケンスをすべて進める。それでもコメントのまま残る文は、スクリプトのあとで、その進め方を許されたロールが、その文のコメントの印を外して実行する。列の値の手前に残ったシーケンスから値を取る挿入は、一意な列では重複したキーで失敗することがある。
 
 ### 削除
 
@@ -1089,4 +1093,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:f49dbc581c63f13df137bc27d143b898e13758f96fadf3825e9866829841657a -->
+<!-- i18n-source: plan.md sha256:e80c8773310c791b7a3745aff236d2ee6384ca319f8a0ad82dfff9e804da2a88 -->

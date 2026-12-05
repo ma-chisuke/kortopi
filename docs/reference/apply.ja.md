@@ -84,7 +84,9 @@ apply は最初の書き込みの前にそれを確かめ、なければ止ま�
 削除する行を持つ `--allow-delete` 付きの apply は、削除のあとに、データベースへの2つ目の接続を開く。接続先は自分の接続が届いたアドレスであり、設定も同じである。削除が着くテーブルのスキーマを、今のものと比べるためである（[削除の安全策](#削除の安全策)）。
 そのため、`max_connections`・ロールの接続数の上限・コネクションプーラーのプールの範囲で、空いた接続枠が要る。しかも、その接続は同じサーバーとデータベースに届かなければならない。
 2つ目の接続は、セッションの設定によらず、接続を最大 10 秒待ち、システムカタログのロックを最大 5 秒待つ。`connect_timeout` や `--lock-timeout` のほうが短ければ、そちらに従う。
-接続できないとき、待ちが上限に達したとき、別のサーバーに届いたときは、apply はコミットの前に止まり、何も変わらない。
+トランザクションモードのコネクションプーラーの後ろでは、2つ目の接続はすぐにプーラーへ届き、トランザクションを始めるときにプールのサーバー接続を待つ。この待ちには、どちらの上限も及ばない。待ちは、サーバー接続が空くか、プーラーやサーバーの制限が終わらせるまで続く。その間待っている apply のセッションへの `idle_in_transaction_session_timeout` が、そうした制限の例である。
+プールでは、apply は動いている間サーバー接続を1つ持ち、それを待つ apply もそれぞれ1つ持つ。2つ目の接続には、さらに1つが要る。サーバー接続が1つのプールでは、削除をする apply はどれも、そうした制限が待ちを終わらせるまで待つ。
+接続できないとき、待ちが上限に達したかそうした制限で終わったとき、別のサーバーに届いたときは、apply はコミットの前に止まり、何も変わらない。
 
 ```sql
 GRANT CONNECT, TEMPORARY ON DATABASE app TO deployer;
@@ -130,7 +132,7 @@ GRANT SELECT, UPDATE ON SEQUENCE catalog.plans_id_seq TO deployer;
 
 apply の文を書き換えるルールは、それより前に計画を止める（[宣言のファイル](declaration.ja.md#ルールを持つテーブル)）。
 計画と書き込みは1つのスナップショットから来るので、出力した計画が、apply の書き込むものである。
-その間に別のトランザクションが同じ行を変えれば、apply は失敗し、もう一度実行するよう求める。
+その間に別のトランザクションが同じ行を変えれば、apply は失敗し、もう一度実行するよう求める（[同時の変更](#同時の変更)）。
 
 挿入は、宣言した列と `kortopi.toml` の `on_insert` の列を挙げる。`on_insert` の列は、挿入するすべての行でその値を得る（[宣言のファイル](declaration.ja.md#kortopitoml)）。ほかの列には既定値が入る。
 kortopi は `on_insert` の列を更新しない。すでにある行は、持っている値を保つ。
@@ -511,7 +513,7 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
   計画を超えたもののないテーブルには、行がない。
 - 削除の `SET NULL` か `SET DEFAULT` がパーティションキーの列を設定するテーブルは、それでも計画に合わせる。PostgreSQL は、動作がほかのパーティションへ動かした行を削除と挿入として数え、それはトリガーが削除した行と挿入した別の行と、数からは見分けられないからである。エラーはそれを伝える。
 - 挙げたテーブルの数は、`TRUNCATE` が戻すようには戻ってはならない。挙げたマテリアライズドビューの数も、`CONCURRENTLY` のない `REFRESH MATERIALIZED VIEW` が戻すようには戻ってはならない。
-  そうなると、apply はその数を伝えられないからである（[削除が着くテーブルにトリガーが挿入する行](#削除が着くテーブルにトリガーが挿入する行)）。
+  そうなると、apply はその数を伝えられないからである。そのとき apply は止まる。apply の挿入と更新のトリガーが最初の削除の前にテーブルを書いた場合も同じである（[削除が着くテーブルにトリガーが挿入する行](#削除が着くテーブルにトリガーが挿入する行)）。
   最初の削除の前にトランザクションが書かなかったテーブルの `TRUNCATE` は通る。そのときの数は0だからである。`TRUNCATE` は `ACCESS EXCLUSIVE` モードのロックを取り、削除が着きうるほかのリレーションではそれが apply を止めるが、挙げたテーブルやビューと挙げたテーブルのパーティションでは止めない。
   そのため、`DROP COLUMN` や `ALTER COLUMN ... TYPE` のような、挙げたテーブルの定義の変更も、どの数にも表れずに通り、apply はそれについて何も伝えない（[分かっている制限](#分かっている制限)）。
   挙げたテーブルやビューと挙げたテーブルのパーティションには、トリガーが `DROP`・名前の変更・別のスキーマへの移動・スキーマの名前の変更・パーティションのデタッチ・テーブルのアタッチのどれもしてはならない。それへの書き込みが最初の削除の前にあったかどうかを問わず、apply は止まる（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
@@ -588,6 +590,9 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
   ```
 
   データベースに対して `kortopi plan` を実行して、どちらの状態かを確かめ、必要ならもう一度 apply する。すでに適用した宣言の apply は、何も変えない。
+  計画が結果を示すのは、apply のセッションがサーバーでコミットを終えてからである。それまで、計画に変更は見えない。別の apply は、そのセッションを待つ。
+  そのセッションは、`pg_stat_activity` で探す。`application_name` は `kortopi` であり、`PGAPPNAME` が別の名前を挙げていれば、その名前である。`query` は `COMMIT` で終わる。サーバーがコミットを実行している間、その `state` は `active` である。同期スタンバイを待つコミットでは、`wait_event` が `SyncRep` になる。
+  その待ちの間に `pg_terminate_backend` でセッションを終わらせても、コミットは取り消されない。トランザクションは、そのサーバーでコミットされたままになる。ただし、スタンバイはそれを持たないことがある。
   apply がコミットの前にシーケンスを進めていたときは、エラーのあとの行がそれを挙げる。コミットされたかどうかによらず、シーケンスは進んだままだからである。
 
   ```text
@@ -670,12 +675,13 @@ kortopi: the commit has started, so the interrupt does not stop it: waiting for 
 kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: run kortopi plan to see the state of the database (cause: a second interrupt gave up the wait for the answer)
 ```
 
-kortopi はコミットをキャンセルしないので、サーバーはコミットを済ませるか、遅らせた制約が失敗すればロールバックする。どちらだったかは `kortopi plan` を実行して確かめる。
+kortopi はコミットをキャンセルしないので、サーバーはコミットを済ませるか、遅らせた制約が失敗すればロールバックする。どちらだったかは、apply のセッションがコミットを終えてから、`kortopi plan` を実行して確かめる（[出力の読み方](#出力の読み方)）。
 2度目の割り込みのあと、kortopi はシグナルを受け取らなくなり、3度目の割り込みを受けるとすぐに終わる。
 
 サーバーに届かなくなった接続は、コミットの応答を待つことも含め、kortopi の待ちをすべて終わらせる。kortopi は、通信のない接続に 10 秒後からプローブを送り、5 秒おきに送り、応答のないプローブが4回で待つのをやめる。つまり、約 30 秒の沈黙のあとである（[接続の設定](plan.ja.md#接続の設定)）。
 プローブを送るのは、サーバーの確認応答を待つデータのない接続だけである。kortopi が文や `COMMIT` を送った直後、サーバーが確認応答する前に切れたときは、待つのは TCP の再送に委ねられ、何分もかかることがある。その待ちも、2度目の割り込みで終わらせられる。
-応答する接続で遅いコミットには上限がない。同期スタンバイを待つときがそうである。そこから抜け出す手段は2度目の割り込みである。
+プローブに応答するのはサーバーのホストである。そのため、ホストが動いたままサーバーやコネクションプーラーのプロセスが固まっても、接続は応答し続ける。
+応答する接続で遅いコミットには上限がない。同期スタンバイを待つときと、サーバーかコネクションプーラーのプロセスの固まったときがそうである。そこから抜け出す手段は2度目の割り込みである。
 
 ## 終了コード
 
@@ -772,7 +778,8 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 - 外部キー `ON UPDATE CASCADE` でつながる宣言した2つのテーブルが一緒に変わるのは、カスケードする列が参照するテーブルの照合キーにないときだけである。キーにあるなら、参照されるキーを先に変える。2つのテーブルが2つのスキーマにあればそのスキーマだけの apply で、そうでなければ自分の `UPDATE` で変える（[コミット前の比較](#コミット前の比較)）。
 - コミット前の比較は、実行の宣言したすべてのテーブルを、変更のないテーブルも含めてもう一度読む。宣言した行を読み込んで確かめる手間がない分、計画の比較より費用は小さい。[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md) に測った値がある。
 - 更新の行数の確認が見るのは、行の数だけである。計画どおりの数の行を書く更新でも、計画した1行には書き込みが要らなくなり、別の宣言した1行には要るようになっていることがある。apply のほかの書き込みがその行を変えたときである。そのとき kortopi は、計画が示していなくても、その別の行を宣言した値に書き戻す。それでも、データベースが宣言のとおりであることは、コミット前の比較が確かめる。
-- apply のほかの書き込みが仕事を済ませていても、削除は計画が示す数だけ行を選ばなければならない。`--allow-delete` があるとき、計画が削除する行を挿入や更新のトリガーが消すと、結果が宣言のとおりであっても apply は止まる。その行は、先に別の apply で削除する。
+- apply のほかの書き込みが仕事を済ませていても、削除は計画が示す数だけ行を選ばなければならない。`--allow-delete` があるとき、計画が削除する行を挿入や更新のトリガーが消すと、結果が宣言のとおりであっても apply は止まる。削除のトリガーが、計画で後に来る削除の消す行を先に消すときも同じである。apply は、参照するテーブルから参照されるテーブルへの順に削除し、別のテーブルからのカスケードが着くテーブルは、そのテーブルより先にする。そのどちらでも順番の決まらないテーブルの間では、スキーマと名前の逆の順に従う。そのため、同じトリガーでも、テーブルの名前によって apply を止めたり止めなかったりする。その行は、先に別の apply で削除する。
+- 挿入も同じく、計画が示す数だけ行を選ばなければならない。apply の挿入の前に宣言した行をトリガーやルールが挿入すると、宣言が持つ値と同じであっても apply は止まる（[計画と違う行を見つける挿入](#計画と違う行を見つける挿入)）。apply は、参照されるテーブルから参照するテーブルへの順に挿入し、そのどちらでも順番の決まらないテーブルの間では、スキーマと名前の順に従う。そのため、参照されるテーブルの挿入のトリガーは、それを参照するテーブルの挿入より必ず先に書き、ほかのテーブルの間では名前が決める。
 - apply が列のシーケンスを進めるのは、その実行で列に明示的な値を書くときだけであり、列が所有するシーケンスだけである（[シーケンス](#シーケンス)）。以前の apply が遅れたままにしたシーケンス、複数のテーブルが共有するシーケンス、宣言が持たないテーブルのシーケンスは、そのままである。
 - 進めたことはロールバックされない。進めたあとでコミットが失敗した apply は、シーケンスを進めたまま残し、その値は飛ぶ。値を順に取る作業を `statement_timeout` が終えた場合のように、PostgreSQL が途中で終えた進め方も同じである。
 - 100,000 個を超えて進めるときは `setval` でシーケンスを設定する。その1つの文の中で、ほかのセッションが 100,000 個を超える値を取れば、シーケンスは戻る。書き込みから進めるまでの間にほかのセッションが取った値と、`CACHE` が 1 を超えるシーケンスでほかのセッションがキャッシュに持つ値は、やはり apply が書いた値でありうる。`CACHE` が 1 を超えるシーケンスを値を順に取って進めると、目標より最大でひとまとまり分だけ多く値を飛ばす。
@@ -1079,6 +1086,10 @@ apply のスナップショットが `NOT ENFORCED` と見せる外部キーが�
 kortopi: update table app.t: could not serialize access due to concurrent update: another transaction changed the rows while the apply ran, so nothing was written: run the apply again
 ```
 
+apply は、分離レベル `REPEATABLE READ` の1つのスナップショットで読む。そのスナップショットのあとに別のトランザクションが行を更新か削除してコミットしていれば、その行への apply の更新や削除は失敗する。宣言が挙げない列も含めてどの列の変更でも、行が持っていた値と同じ値への更新でも、そうなる。
+行をロックするだけのトランザクション（`SELECT ... FOR UPDATE` がそうである）や、変更をロールバックするトランザクションは、apply を待たせるが失敗させない。apply が書かない行の変更は、そのどちらも起こさない。
+apply が変える行を更新し続けるアプリケーションは、そうした apply をどれも失敗させる。アプリケーションがその書き込みを止めている間に apply する。
+
 デッドロックはそうと伝え、その詳細の行は1行にまとまる。
 
 ```text
@@ -1159,7 +1170,8 @@ kortopi: nothing was changed
 `m.currency` の更新が `sales.price` の照合キーの列 `currency_iso` にカスケードしたので、計画が挿入すると示す行は、挿入の前からあった。
 テーブルは2つのスキーマにあるので、`kortopi apply --schema m` でスキーマ `m` を先に適用し、それから全体を適用する。
 両方のテーブルが1つのスキーマにあるなら、`UPDATE m.currency SET iso = 'JPN' WHERE id = 1` のような自分の `UPDATE` でキーを先に変えてから適用する（[コミット前の比較](#コミット前の比較)）。
-別のテーブルのトリガーやルールが挿入する行でも、同じエラーになる。その値は、計画が示したものではないからである。トリガーかルールを変えるか、テーブルを宣言から外す。
+別のテーブルのトリガーやルールが挿入する行でも、同じエラーになる。その値が宣言の持つ値と同じでも変わらない。挿入が選ぶのは、照合キーがその時点のテーブルにない宣言した行である。そのため、トリガーやルールが書いた行は選ばれない。計画が示すより少ない行を選んだ挿入は、値にかかわらず apply を止める。
+トリガーかルールを変えるか、テーブルを宣言から外す。または、モード `upsert` のテーブルなら、トリガーがその行を書いたあとの apply でその行を宣言する。
 計画が示すより多くの行を見つけた挿入は、計画のあとでほかの書き込みが消した宣言した行を見つけたのである。
 
 ```text
@@ -1402,6 +1414,10 @@ kortopi: after its first deletion, the database counted fewer deletions, updates
 kortopi: nothing was changed
 ```
 
+`allow_unplanned_changes` が挙げるテーブルでも、最初の削除の前にトランザクションがそのテーブルを書いていれば、ここで apply は止まる。宣言したテーブルのトリガーが、文ごとに合計のテーブルを `TRUNCATE` で空にして埋め直すなら、apply の挿入と更新のうちにそのテーブルを書いてしまう。
+そこでテーブルを挙げて役に立つのは、最初の削除の前にトランザクションがそのテーブルを書いていないときだけである。
+抜け出す手段は3つある。削除がそのテーブルに着かず、宣言もしていなければ、テーブルを設定から外す。そこでの `TRUNCATE` も挿入も検査されなくなるからである。2回の apply で書き込みと削除を分け、先に `--allow-delete` なしで、次にそれ付きで実行する。または、テーブルを `TRUNCATE` するのでなく行を削除するようにトリガーを変える。設定はその削除を許す。
+
 `CONCURRENTLY` のない `REFRESH MATERIALIZED VIEW` も、同じようにビューの数を戻す。設定がそのビューを挙げ、その数が最初の削除のときより少なくなれば、apply を止める。
 削除はビューに着かず、そうしたリフレッシュについてデータベースは挿入だけを数えるので、そのためにビューを挙げる必要はない。`CONCURRENTLY` のあるリフレッシュは削除と挿入を数え、apply はそれを読む。
 
@@ -1449,4 +1465,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:3f517827a237e645a2b64af0d0a68c95409767ac0a55ddc1ff12d44ed1c4156c -->
+<!-- i18n-source: apply.md sha256:1ad50940214073f1768d025cb34a32bf7a2646326f18e65d4a6ae4f7b9a2fcba -->

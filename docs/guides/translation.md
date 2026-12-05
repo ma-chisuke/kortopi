@@ -205,6 +205,7 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | advisory lock | アドバイザリロック |
 | serialization failure, deadlock | 直列化の失敗、デッドロック |
 | connection pooler, transaction mode (of a pooler) | コネクションプーラー、トランザクションモード |
+| pool, server connection (of a connection pooler) | プール、サーバー接続 |
 | defer (a constraint) | 遅らせる |
 | cascade (of a foreign key) | カスケード |
 | level (of a cascade) | 段 |
@@ -289,6 +290,7 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | line break, end of a line | 改行、行の終わり |
 | string constant (in SQL) | 文字列定数 |
 | checkout (in Git), check out | チェックアウト、チェックアウトする |
+| working tree (in Git) | 作業ツリー |
 | revert (a commit, in Git) | revert する |
 | base (of a pull request), merge | ベース、マージ |
 | event trigger (of PostgreSQL) | イベントトリガー |

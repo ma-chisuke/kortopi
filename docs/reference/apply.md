@@ -83,7 +83,9 @@ An apply checks it before the first write, and stops without it.
 An apply with `--allow-delete` that has rows to delete opens a second connection to the database after its deletions, to the address that its own connection reached and with the same settings, to compare the schema of the tables that the deletions reach with what it is now ([The guards on deletions](#the-guards-on-deletions)).
 It needs a free connection slot for it, within `max_connections`, the connection limit of the role, and the pool of a connection pooler, and the connection must reach the same server and database.
 The second connection waits 10 seconds at most to connect, or `connect_timeout` when that is shorter, and 5 seconds at most for a lock on a system catalog, or `--lock-timeout` when that is shorter, whatever the settings of the session say.
-A connection that cannot be made, a wait that reaches its bound, and another server stop the apply before its commit, and nothing is changed.
+Behind a connection pooler in transaction mode, the second connection reaches the pooler at once, and waits for a server connection of the pool as it begins its transaction, a wait that neither bound covers: it lasts until a server connection is free, or until a limit of the pooler or of the server ends it, such as `idle_in_transaction_session_timeout` for the session of the apply, which waits meanwhile.
+In the pool, an apply holds a server connection while it runs, and so does each apply that waits for it, and the second connection needs one more: with a pool of one server connection, every apply that deletes waits until such a limit ends the wait.
+A connection that cannot be made, a wait that reaches its bound or that such a limit ends, and another server stop the apply before its commit, and nothing is changed.
 
 ```sql
 GRANT CONNECT, TEMPORARY ON DATABASE app TO deployer;
@@ -129,7 +131,7 @@ Each write picks its rows when it runs, with the conditions of the plan, and the
 
 A rule that would rewrite the statements of an apply stops the plan before that ([Declaration files](declaration.md#a-table-with-a-rule)).
 Because the plan and the writes come from one snapshot, the printed plan is what the apply writes.
-When another transaction changes the same rows in the meantime, the apply fails and asks you to run it again.
+When another transaction changes the same rows in the meantime, the apply fails and asks you to run it again ([A concurrent change](#a-concurrent-change)).
 
 An insert names the declared columns and the columns of `on_insert` in `kortopi.toml`, which get their values in every row that it inserts ([Declaration files](declaration.md#kortopitoml)), so every other column gets its default.
 kortopi never updates a column of `on_insert`: a row that exists keeps what it holds.
@@ -489,7 +491,7 @@ For a table of the setting, a partitioned table with its partitions, or a materi
 - The deletions beyond the plan that the database counts there count against `--max-delete`, with the rows that the plan counted. The plan cannot know them, so the apply checks the limit again after the deletions, and stops before its commit when they pass it ([More deletions than the limit](#more-deletions-than-the-limit)). Since the count can exceed the rows that are gone, this check errs on the side of stopping. Updates do not count: the database counts updates, not the rows that they change, and one row can be updated more than once.
 - After the commit, a line for each such table where the counts show something beyond the plan gives them: the deletions beyond the plan, the insertions, and the updates. In a table where `SET NULL` or `SET DEFAULT` of the deletions update rows too, the line counts the updates only when they are more than those actions can make, and names that most: `Unplanned changes in t.events, by the counts of the database: 7 updates, at most 5 of them by foreign keys.` A table without anything beyond the plan gets no line.
 - A table in which `SET NULL` or `SET DEFAULT` of the deletions sets a column of a partition key is held to the plan all the same: PostgreSQL counts a row that the action moves to another partition as a deletion and an insertion, which the counts cannot tell from a row that a trigger deletes and another that it inserts. The error says so.
-- The counts of a named table must not go back, as a `TRUNCATE` sets them back, and those of a named materialized view as a `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` does: the apply could not report them then ([Rows that a trigger inserts where the deletions reach](#rows-that-a-trigger-inserts-where-the-deletions-reach)). A `TRUNCATE` of a table that the transaction had not written before the first deletion passes, since its counts were zero then: the lock in `ACCESS EXCLUSIVE` mode that it takes, which stops the apply on the other relations that the deletions can reach, does not on a named table or view, nor on a partition of a named table. So a change of the definition of a named table, such as `DROP COLUMN` or `ALTER COLUMN ... TYPE`, which no count shows, passes too, and the apply says nothing of it ([Known limits](#known-limits)). Nor may a trigger drop a named table or view, or a partition of a named table, rename it, move it to another schema, rename its schema, detach a partition from it, or attach a table to it, whether or not the transaction wrote it before: the apply stops ([The schema changed while the apply ran](#the-schema-changed-while-the-apply-ran)). A view needs a name only for a refresh with `CONCURRENTLY`, whose deletions and insertions the database counts.
+- The counts of a named table must not go back, as a `TRUNCATE` sets them back, and those of a named materialized view as a `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` does: the apply could not report them then, and stops, also when a trigger of the inserts and updates of the apply wrote the table before the first deletion ([Rows that a trigger inserts where the deletions reach](#rows-that-a-trigger-inserts-where-the-deletions-reach)). A `TRUNCATE` of a table that the transaction had not written before the first deletion passes, since its counts were zero then: the lock in `ACCESS EXCLUSIVE` mode that it takes, which stops the apply on the other relations that the deletions can reach, does not on a named table or view, nor on a partition of a named table. So a change of the definition of a named table, such as `DROP COLUMN` or `ALTER COLUMN ... TYPE`, which no count shows, passes too, and the apply says nothing of it ([Known limits](#known-limits)). Nor may a trigger drop a named table or view, or a partition of a named table, rename it, move it to another schema, rename its schema, detach a partition from it, or attach a table to it, whether or not the transaction wrote it before: the apply stops ([The schema changed while the apply ran](#the-schema-changed-while-the-apply-ran)). A view needs a name only for a refresh with `CONCURRENTLY`, whose deletions and insertions the database counts.
 
 What naming a table gives up: the apply can no longer tell a counted row that a trigger kept from the other work of the trigger.
 The check finds a counted row by its identity, so a row that a trigger `BEFORE DELETE` updates and keeps, by returning `NULL`, no longer counts as there, and only the count of the deletions shows that it stayed.
@@ -559,6 +561,9 @@ It changes no exit status.
   ```
 
   Run `kortopi plan` against the database to see which state it is in, and apply again if needed: an apply of a declaration that is already applied changes nothing.
+  A plan tells only once the session of the apply has ended its commit on the server: until then, a plan does not see the changes, and another apply waits for that session.
+  Find it in `pg_stat_activity`, where `application_name` is `kortopi`, unless `PGAPPNAME` names another, and `query` ends with `COMMIT`: its `state` is `active` while the server runs the commit, and its `wait_event` is `SyncRep` while the commit waits for a synchronous standby.
+  Ending it with `pg_terminate_backend` during that wait does not undo the commit: the transaction stays committed on that server, although the standby may not have it.
   When the apply had moved sequences before the commit, a line after the error names them, since they stay moved whether or not the commit was made:
 
   ```text
@@ -640,12 +645,13 @@ A second interrupt gives up the wait for the answer, and kortopi exits with stat
 kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: run kortopi plan to see the state of the database (cause: a second interrupt gave up the wait for the answer)
 ```
 
-kortopi does not cancel a commit, so the server finishes it, or rolls it back when a deferred constraint fails: run `kortopi plan` to see which.
+kortopi does not cancel a commit, so the server finishes it, or rolls it back when a deferred constraint fails: run `kortopi plan` to see which, once the session of the apply has ended its commit ([Read the output](#read-the-output)).
 After the second interrupt, kortopi no longer catches the signals, and a third one ends it at once.
 
 A connection that no longer reaches the server ends every wait of kortopi, the wait for the answer of the commit among them: kortopi probes an idle connection after 10 seconds, every 5 seconds, and gives up after 4 probes without an answer, so after about 30 seconds of silence ([Connection settings](plan.md#connection-settings)).
 The probes go only on a connection with no data that waits for the server to acknowledge it: when the cut comes just after kortopi sent a statement or `COMMIT`, before the server acknowledged it, the wait is left to the retransmissions of TCP, which can take many minutes. The second interrupt ends that wait too.
-A commit that is slow on a connection that answers, as when it waits for a synchronous standby, has no limit: the second interrupt is the way out.
+The host of the server answers the probes, so a server or a connection pooler whose process hangs while its host runs keeps the connection answering.
+A commit that is slow on a connection that answers, as when it waits for a synchronous standby, or on such a process, has no limit: the second interrupt is the way out.
 
 ## Exit status
 
@@ -728,7 +734,8 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 - Two declared tables that a foreign key `ON UPDATE CASCADE` links change together only when the cascaded column is not in the match key of the referencing table. When it is, change the referenced key first: with an apply of its schema alone when the tables are in two schemas, or with an `UPDATE` of your own ([The check before the commit](#the-check-before-the-commit)).
 - The check before the commit reads every declared table of the run a second time, also the tables without changes. It costs less than the comparison of the plan, which loads and checks the declared rows too; [ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.md) records a measurement.
 - The count of an update sees only the number of rows. When an update writes as many rows as the plan shows, but one planned row no longer needed the write and one other declared row did, because another write of the apply changed it, kortopi writes that other row back to its declared values, although the plan did not show it. The check before the commit still makes sure that the database is as declared.
-- A deletion must pick as many rows as the plan shows, also when the other writes of the apply did its work: with `--allow-delete`, a trigger of an insert or an update that deletes a row that the plan deletes stops the apply, although the result would be as declared. Delete that row in an apply of its own first.
+- A deletion must pick as many rows as the plan shows, also when the other writes of the apply did its work: with `--allow-delete`, a trigger of an insert or an update that deletes a row that the plan deletes stops the apply, although the result would be as declared. So does a trigger of a deletion that deletes a row that the plan deletes from a table later. The apply deletes from referencing tables before referenced ones, and from a table that a cascade from another table reaches before that table; between tables that neither orders, it follows the reverse order of their schemas and names, so the same trigger stops the apply or not by the names of the tables. Delete that row in an apply of its own first.
+- An insert must pick as many rows as the plan shows in the same way: a trigger or a rule that inserts a declared row before the insert of the apply stops the apply, also with the values that the declaration holds ([An insert that finds other rows to insert than the plan shows](#an-insert-that-finds-other-rows-to-insert-than-the-plan-shows)). The apply inserts into referenced tables before referencing ones, and between tables that neither orders, in the order of their schemas and names, so a trigger of the insert of a referenced table always writes before the insert of a table that references it, and between other tables the names decide.
 - An apply moves the sequence of a column only when it writes explicit values into the column in that run, and only a sequence that the column owns ([Sequences](#sequences)). A sequence that an earlier apply left behind, a sequence that several tables share, and the sequences of tables that the declaration does not hold stay where they are.
 - A move is not rolled back: an apply whose commit fails after it leaves the sequences moved, and their values skipped. So does a move that PostgreSQL ends part way, as `statement_timeout` can end a walk.
 - A move of more than 100,000 values sets the sequence with `setval`, which moves it back if other sessions take more than 100,000 values from it within that one statement. Values that another session took between the writes and the move, or holds in its cache of a sequence with `CACHE` above 1, can still be values that the apply wrote. The walk of a sequence with `CACHE` above 1 skips up to a block of values more than the goal.
@@ -1033,6 +1040,10 @@ When another session also rewrote the table that the key references, the error n
 kortopi: update table app.t: could not serialize access due to concurrent update: another transaction changed the rows while the apply ran, so nothing was written: run the apply again
 ```
 
+The apply reads in one snapshot, at the isolation level `REPEATABLE READ`, and its update or deletion of a row fails when another transaction updated or deleted the row and committed after that snapshot: in any column, also one that the declaration does not name, and also with the value that the row held.
+A transaction that only locks the row, as `SELECT ... FOR UPDATE` does, or that rolls its change back, makes the apply wait, not fail, and a change of a row that the apply does not write does neither.
+An application that keeps updating the rows that an apply changes fails every such apply: apply while the application pauses those writes.
+
 A deadlock says so, and the lines of its detail stay on one line:
 
 ```text
@@ -1113,7 +1124,8 @@ kortopi: nothing was changed
 The update of `m.currency` cascaded into `currency_iso`, a column of the match key of `sales.price`, so the row that the plan shows to insert was there before the insert.
 The tables are in two schemas, so apply schema `m` first, with `kortopi apply --schema m`, and then all.
 With both tables in one schema, change the key with an `UPDATE` of your own first, such as `UPDATE m.currency SET iso = 'JPN' WHERE id = 1`, and then apply ([The check before the commit](#the-check-before-the-commit)).
-A row that a trigger or a rule of another table inserts gets the same error, because its values are not the ones that the plan showed: change the trigger or the rule, or leave the table out of the declaration.
+A row that a trigger or a rule of another table inserts gets the same error, also when it holds the values that the declaration holds: the insert picks the declared rows whose match key the table lacks when it runs, so it leaves that row out, and an insert that picks fewer rows than the plan shows stops the apply whatever their values.
+Change the trigger or the rule, leave the table out of the declaration, or, in a table of mode `upsert`, declare the row in a later apply, once the trigger has written it.
 An insert that finds more rows to insert than the plan shows found declared rows that another write deleted after the plan:
 
 ```text
@@ -1344,6 +1356,10 @@ There, when a table that the deletions reach, with its whole tree, or a table of
 kortopi: after its first deletion, the database counted fewer deletions, updates, or insertions in table app.orders for the transaction than before it, which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: find the trigger, the rule, or the constraint trigger that empties table app.orders, on that table or on another, and change it
 kortopi: nothing was changed
 ```
+
+A table that `allow_unplanned_changes` names stops the apply here too when the transaction wrote it before the first deletion: a trigger of a declared table that empties a table of totals with `TRUNCATE` and fills it again on every statement writes it already in the inserts and updates of the apply.
+Naming the table helps there only when the transaction has not written it before the first deletion.
+The ways out: take the table out of the setting when the deletions do not reach it and it is not declared, since a `TRUNCATE` and the insertions there are then not checked; write and delete in two applies, first without `--allow-delete` and then with it; or have the trigger delete the rows, which the setting allows, rather than truncate the table.
 
 A `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` sets the counts of a view back the same way, and stops the apply when the setting names the view and its counts come out below those of the first deletion.
 The deletions never reach a view, and the database counts only insertions for such a refresh, so the view needs no name for it; a refresh with `CONCURRENTLY` counts deletions and insertions, which the apply reads:
