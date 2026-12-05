@@ -132,7 +132,7 @@ GRANT SELECT, UPDATE ON SEQUENCE catalog.plans_id_seq TO deployer;
 
 apply の文を書き換えるルールは、それより前に計画を止める（[宣言のファイル](declaration.ja.md#ルールを持つテーブル)）。
 計画と書き込みは1つのスナップショットから来るので、出力した計画が、apply の書き込むものである。
-その間に別のトランザクションが同じ行を変えれば、apply は失敗し、もう一度実行するよう求める。
+その間に別のトランザクションが同じ行を変えれば、apply は失敗し、もう一度実行するよう求める（[同時の変更](#同時の変更)）。
 
 挿入は、宣言した列と `kortopi.toml` の `on_insert` の列を挙げる。`on_insert` の列は、挿入するすべての行でその値を得る（[宣言のファイル](declaration.ja.md#kortopitoml)）。ほかの列には既定値が入る。
 kortopi は `on_insert` の列を更新しない。すでにある行は、持っている値を保つ。
@@ -1085,6 +1085,10 @@ apply のスナップショットが `NOT ENFORCED` と見せる外部キーが�
 kortopi: update table app.t: could not serialize access due to concurrent update: another transaction changed the rows while the apply ran, so nothing was written: run the apply again
 ```
 
+apply は、分離レベル `REPEATABLE READ` の1つのスナップショットで読む。そのスナップショットのあとに別のトランザクションが行を更新か削除してコミットしていれば、その行への apply の更新や削除は失敗する。宣言が挙げない列も含めてどの列の変更でも、行が持っていた値と同じ値への更新でも、そうなる。
+行をロックするだけのトランザクション（`SELECT ... FOR UPDATE` がそうである）や、変更をロールバックするトランザクションは、apply を待たせるが失敗させない。apply が書かない行の変更は、そのどちらも起こさない。
+apply が変える行を更新し続けるアプリケーションは、そうした apply をどれも失敗させる。アプリケーションがその書き込みを止めている間に apply する。
+
 デッドロックはそうと伝え、その詳細の行は1行にまとまる。
 
 ```text
@@ -1455,4 +1459,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:4910c6905942234f1ffcae58af58d216180ea63fd7cb9ba1bb55cfe4bf26a92e -->
+<!-- i18n-source: apply.md sha256:5ce8ce9bae353ac3df4167911b07ee1004341b27e16d2e9728b2e7cb2bcc6305 -->

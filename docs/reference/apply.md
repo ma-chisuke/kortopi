@@ -131,7 +131,7 @@ Each write picks its rows when it runs, with the conditions of the plan, and the
 
 A rule that would rewrite the statements of an apply stops the plan before that ([Declaration files](declaration.md#a-table-with-a-rule)).
 Because the plan and the writes come from one snapshot, the printed plan is what the apply writes.
-When another transaction changes the same rows in the meantime, the apply fails and asks you to run it again.
+When another transaction changes the same rows in the meantime, the apply fails and asks you to run it again ([A concurrent change](#a-concurrent-change)).
 
 An insert names the declared columns and the columns of `on_insert` in `kortopi.toml`, which get their values in every row that it inserts ([Declaration files](declaration.md#kortopitoml)), so every other column gets its default.
 kortopi never updates a column of `on_insert`: a row that exists keeps what it holds.
@@ -1038,6 +1038,10 @@ When another session also rewrote the table that the key references, the error n
 ```text
 kortopi: update table app.t: could not serialize access due to concurrent update: another transaction changed the rows while the apply ran, so nothing was written: run the apply again
 ```
+
+The apply reads in one snapshot, at the isolation level `REPEATABLE READ`, and its update or deletion of a row fails when another transaction updated or deleted the row and committed after that snapshot: in any column, also one that the declaration does not name, and also with the value that the row held.
+A transaction that only locks the row, as `SELECT ... FOR UPDATE` does, or that rolls its change back, makes the apply wait, not fail, and a change of a row that the apply does not write does neither.
+An application that keeps updating the rows that an apply changes fails every such apply: apply while the application pauses those writes.
 
 A deadlock says so, and the lines of its detail stay on one line:
 
