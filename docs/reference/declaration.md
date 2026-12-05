@@ -66,6 +66,9 @@ Keep the files of the data directory out of the conversion, with these lines in 
 
 Git then checks out each such file with the bytes that were committed, whatever the settings of the checkout, and commits it with the bytes that it holds, so a value holds the line breaks that its file was committed with.
 
+The lines do not change a file that was committed before them under a conversion, such as `* text=auto`: that commit holds LF where the file held CRLF, also inside a value.
+After the lines, `git add --renormalize .` and a commit store such a file again with the bytes of the working tree, so run them where the files hold the bytes to declare, such as the working tree where they were written: a checkout of the old commit holds the converted bytes, and `--renormalize` finds nothing to change there.
+
 ## CSV files
 
 ```csv
