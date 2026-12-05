@@ -70,6 +70,7 @@
 | [ADR-0062](ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.ja.md) | sslmode と sslrootcert を libpq と同じに読み、ルート証明書なしにはサーバーを検証しない | accepted | 2026-12-01 |
 | [ADR-0063](ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md) | 削除が着きうるリレーションをトランザクションが変えるかロックする apply を止める | accepted | 2026-12-04 |
 | [ADR-0064](ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.ja.md) | 失敗のあとに参照されるテーブルをロックなしで読み、デタッチ待ちのパーティションでは止める | accepted | 2026-12-04 |
+| [ADR-0065](ADR-0065-keep-the-outcome-in-the-last-line-of-a-failed-run-and-say-where-the-cause-stands.ja.md) | 失敗した実行の最後の行には結果を置いたままにし、原因のある場所とアラートが含めるべきものを述べる | accepted | 2026-12-05 |
 | [ADR-0066](ADR-0066-read-a-set-of-datestyle-by-its-parts-and-say-when-a-sql-declaration-means-to-psql-what-a-plan-shows.ja.md) | DateStyle の SET を出力形式と日付の順序で読み、SQL の宣言が psql にとって計画の示すものを意味するときを述べる | accepted | 2026-12-04 |
 
-<!-- i18n-source: README.md sha256:49ac21a4bce5ed2b438eb3ea1a8f51bf7b25369f9e398abe95f5ce50f83a5266 -->
+<!-- i18n-source: README.md sha256:54e654e754155b5958ff0fba3bad09554e8b75d376fe2b79210c8e173079b04a -->
