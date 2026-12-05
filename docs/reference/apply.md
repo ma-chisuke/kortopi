@@ -642,6 +642,7 @@ kortopi: nothing was changed
 ```
 
 Nothing was changed all the same: the transaction never committed, and the server rolls it back when the session ends.
+Behind a connection pooler in transaction mode, the pid names the server connection that the apply had. Once the session of the apply has ended, the pooler can hand that server connection to another client, and it can keep the `application_name` of the apply while it is `idle`: end it only while its `state` is `active`, `idle in transaction`, or `idle in transaction (aborted)`, as after the cancel of its statement, and its `query` is a statement of the apply.
 A second interrupt ends the wait at once, and the line then starts with `kortopi stopped waiting for the server to end the session of the apply`.
 
 kortopi reads the process ID of its session once its transaction has begun.
@@ -650,6 +651,8 @@ Before that, as while an apply waits in a connection pooler for a server connect
 ```text
 kortopi: the server did not confirm within 5s that the session of the apply ended: kortopi does not know the process ID of the session, and the apply may never have reached the server, as when it waits in a connection pooler for a server connection: if it did, its statement may still run on the server and hold its locks until the server notices that kortopi has gone, although its transaction can no longer commit: a session in pg_stat_activity where application_name is "kortopi" may also be of another run: check first that it is of the apply, by its query and by when the query started, and only then end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end
 ```
+
+The session of the apply is one whose `state` is `active`, `idle in transaction`, or `idle in transaction (aborted)`: an `idle` server connection of the pool can keep the `application_name` of its last client.
 
 An interrupt that comes while the second connection of the check after the deletions reads the catalogs ([The guards on deletions](#the-guards-on-deletions)) asks the server to cancel that read, and ends the session of the apply first, which holds the locks and the deleted rows.
 The second session ends after it, once its read has ended, each with a wait of its own of up to 5 seconds, so kortopi exits within 10 seconds when the server answers neither.
