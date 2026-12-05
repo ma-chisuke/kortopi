@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/ma-chisuke/kortopi/internal/apply"
 )
 
 // The SQLSTATEs of PostgreSQL for a statement that waited too long: lock_timeout
@@ -74,12 +76,15 @@ func (s *Session) explainRead(ctx context.Context, err *error) {
 
 // explain adds to *err what happened, for explainWait and explainRead: waits
 // says whether a cancel most likely came while the statement waited for a
-// lock.
+// lock. The error of a commit whose outcome is not known stays as it is,
+// also when its cause is such an error message: the advice to run the apply
+// again is not true of it (ADR-0069).
 func (s *Session) explain(ctx context.Context, err *error, waits bool) {
 	var pgErr *pgconn.PgError
 	var explained *waitError
 	var check *checkError
-	if *err == nil || ctx.Err() != nil || !errors.As(*err, &pgErr) || errors.As(*err, &explained) || errors.As(*err, &check) {
+	if *err == nil || ctx.Err() != nil || !errors.As(*err, &pgErr) || errors.As(*err, &explained) || errors.As(*err, &check) ||
+		errors.Is(*err, apply.ErrUnknownOutcome) {
 		return
 	}
 	// The last line of a failed apply says that nothing was changed.

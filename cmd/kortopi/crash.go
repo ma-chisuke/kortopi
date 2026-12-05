@@ -26,10 +26,9 @@ var (
 	// the process ends, without naming them.
 	errExportCrashed = errors.New("the export was stopped: it may have written files of the tables, " +
 		"and left temporary files, whose names start with a dot and end with .tmp, in the data directory: remove the temporary files, and export again")
-	// errCommitCrashed is the error of an apply that a panic stopped once
-	// its commit had started: the commit may have gone to the database, and
-	// the server then finishes it without kortopi.
-	errCommitCrashed = fmt.Errorf("commit the apply: %w (cause: kortopi stopped on an internal error after the commit had started)", apply.ErrUnknownOutcome)
+	// errCrashedInCommit is the cause of the error of an apply that a panic
+	// stopped once its commit had started (crash.commitCrashed).
+	errCrashedInCommit = errors.New("kortopi stopped on an internal error after the commit had started")
 	// errMovedCrashed is the last line of an apply that a panic stopped
 	// before its commit, after it had moved sequences or started to, when
 	// the line that names them could not be written (crash.leastOutcome).
@@ -52,7 +51,8 @@ var (
 //
 // The report is whole, and the line of its outcome is the last line of
 // kortopi: mu orders the report with what the run does that the outcome
-// speaks of (start, startMoves, endMoves, beforeCommit, startCommit), with
+// speaks of (start, startMoves, endMoves, beforeCommit, startCommit,
+// commitStarting), with
 // every line of the run (writer), and with the exit of main (end).
 type crash struct {
 	stderr io.Writer
@@ -70,7 +70,11 @@ type crash struct {
 	command string
 	// committing is true once an apply has called the commit of its
 	// session: from then on, the commit may have gone to the database.
+	// advice is what the session said, right before it sent the commit, of
+	// how to learn its outcome, which names the session and the transaction
+	// (dialect.CommitStarting); empty until then.
 	committing bool
+	advice     string
 	// moved holds the sequences that an apply moved, or may have moved, as
 	// its session said; moving holds those of the table whose moves run,
 	// each of which may have moved forward.
@@ -104,6 +108,27 @@ func (c *crash) startCommit() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.committing = true
+}
+
+// commitStarting records the advice of the session of an apply, right
+// before it sends the commit, on how to learn the outcome of the commit
+// (dialect.WithCommitStarting). Once a report of another goroutine has
+// begun, it never returns, so that no commit leaves kortopi after a report
+// that names no session.
+func (c *crash) commitStarting(advice string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.advice = advice
+}
+
+// commitCrashed returns the error of an apply that a panic stopped once its
+// commit had started: the commit may have gone to the database, and the
+// server then finishes it without kortopi. It gives the advice of the
+// session, which names the session and the transaction, once the session has
+// said it (commitStarting), as the error of a commit whose outcome is not
+// known does (ADR-0069).
+func (c *crash) commitCrashed() error {
+	return &apply.UnknownOutcomeError{Advice: c.advice, Cause: errCrashedInCommit}
 }
 
 // beforeCommit records, last before an apply commits, the sequences that it
@@ -230,7 +255,7 @@ func (c *crash) report(value any, stack []byte) {
 	case "apply":
 		moved := slices.Concat(c.moved, c.moving)
 		if c.committing {
-			printUnknownOutcome(c.stderr, &apply.SequencesMovedError{Err: errCommitCrashed, Moved: moved, Left: c.left})
+			printUnknownOutcome(c.stderr, &apply.SequencesMovedError{Err: c.commitCrashed(), Moved: moved, Left: c.left})
 			return
 		}
 		// The process ends without a commit, so the server rolls the
@@ -268,7 +293,7 @@ func (c *crash) leastOutcome() error {
 	case "apply":
 		switch {
 		case c.committing:
-			return errCommitCrashed
+			return c.commitCrashed()
 		case len(c.moved) > 0 || len(c.moving) > 0:
 			return errMovedCrashed
 		}

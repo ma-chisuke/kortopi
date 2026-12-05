@@ -36,9 +36,11 @@ var planWithSequence = strings.Replace(planOfGold, "  1 to insert, 0 to update\n
 	"  1 to insert, 0 to update\n  sequence app.plans_id_seq of column id: next value 2 -> 3\n", 1)
 
 // unknownAfterCrash is the line of the outcome of an apply that crashed once
-// its commit had started.
+// its commit had started, before its session said how to learn the outcome
+// of the commit.
 const unknownAfterCrash = "kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
-	"run kortopi plan to see the state of the database (cause: kortopi stopped on an internal error after the commit had started)\n"
+	"run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before " +
+	"(cause: kortopi stopped on an internal error after the commit had started)\n"
 
 // TestCrashOfARun stops runs with a panic of their session, at the calls
 // that change what kortopi knows of the database. The run ends with status
@@ -83,6 +85,15 @@ func TestCrashOfARun(t *testing.T) {
 			session:    &fakeSession{diffs: newPlan},
 			wantStdout: planOfGold,
 			wantTail:   unknownAfterCrash,
+		},
+		{
+			// The session said how to learn the outcome as it sent the
+			// commit, and the line says it (ADR-0069).
+			name: "an apply, once its session has sent the commit", args: []string{"apply"}, at: "Commit",
+			session:    &fakeSession{diffs: newPlan, starting: "ask the server about pid 567"},
+			wantStdout: planOfGold,
+			wantTail: "kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
+				"ask the server about pid 567 (cause: kortopi stopped on an internal error after the commit had started)\n",
 		},
 		{
 			name: "an apply, once its commit has started after a sequence moved", args: []string{"apply"}, at: "Commit",

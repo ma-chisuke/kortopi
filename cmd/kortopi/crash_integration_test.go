@@ -4,8 +4,10 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -83,7 +85,14 @@ func TestCrashCommand(t *testing.T) {
 		"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
 	)
 	nothing := "kortopi: nothing was changed\n"
-	unknown := "kortopi: " + errCommitCrashed.Error() + "\n"
+	// unknown names the session of the apply and its transaction, which the
+	// session read right before it sent the commit (ADR-0069): the test
+	// fills them in.
+	unknown := "kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
+		"run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: " +
+		"the session is pid %s in pg_stat_activity, and SELECT pg_xact_status('%s') on that server tells what became of its transaction: committed, aborted, or in progress " +
+		"(cause: kortopi stopped on an internal error after the commit had started)\n"
+	named := regexp.MustCompile(`the session is pid (\d+) in pg_stat_activity, and SELECT pg_xact_status\('(\d+)'\)`)
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			t.Parallel()
@@ -129,9 +138,10 @@ func TestCrashCommand(t *testing.T) {
 						args = append(args, "--exit-code")
 					}
 					p := e.crashed(t, tt.how, args...)
-					var pid string
+					var pid, xid string
 					if tt.state != "" {
 						pid = waitForKortopi(t, db, tt.state)
+						xid = db.Query(t, "SELECT coalesce(backend_xid::text, '') FROM pg_stat_activity WHERE pid = "+pid)[0][0]
 						if _, err := io.WriteString(p.stdin, "\n"); err != nil {
 							t.Fatal(err)
 						}
@@ -151,8 +161,23 @@ func TestCrashCommand(t *testing.T) {
 						t.Errorf("kortopi %s ended with %s, stdout\n%s\nwant status 1, stdout\n%s", tt.command, got, p.stdout.String(), wantStdout)
 					}
 					head, stack, tail := crashReport(t, stderr)
-					if head != internalError || tail != tt.wantTail || !strings.Contains(stack, "(*panickingSession).") {
-						t.Errorf("stderr:\n%s\nwant\n%s<the stack of the panic>\n%s", stderr, internalError, tt.wantTail)
+					wantTail := tt.wantTail
+					if wantTail == unknown {
+						// A session that the test did not see waiting had
+						// ended its commit by then, and has gone: the test
+						// takes what the line names, and checks below that
+						// the transaction committed.
+						namedPID, namedXID := pid, xid
+						if pid == "" {
+							if m := named.FindStringSubmatch(tail); m != nil {
+								namedPID, namedXID = m[1], m[2]
+							}
+						}
+						xid = namedXID
+						wantTail = fmt.Sprintf(unknown, namedPID, namedXID)
+					}
+					if head != internalError || tail != wantTail || !strings.Contains(stack, "(*panickingSession).") {
+						t.Errorf("stderr:\n%s\nwant\n%s<the stack of the panic>\n%s", stderr, internalError, wantTail)
 					}
 					if pid != "" {
 						// The statement goes on without kortopi, until the other
@@ -171,6 +196,12 @@ func TestCrashCommand(t *testing.T) {
 					}
 					if got := db.Query(t, "SELECT string_agg(code || '=' || label, ' ' ORDER BY code) FROM m.status"); got[0][0] != want {
 						t.Errorf("rows after the crash: %v, want %s", got, want)
+					}
+					// The question that the line names tells the outcome.
+					if xid != "" && tt.committed {
+						if got := db.Query(t, "SELECT pg_xact_status('"+xid+"')"); got[0][0] != "committed" {
+							t.Errorf("pg_xact_status of the transaction that the line names = %v, want committed", got)
+						}
 					}
 				})
 			}

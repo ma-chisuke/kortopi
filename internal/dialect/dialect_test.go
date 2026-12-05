@@ -116,3 +116,17 @@ func TestRecover(t *testing.T) {
 		t.Errorf("without a reporter, the panic became %v, want it to go on", value)
 	}
 }
+
+// A session hands the advice of an unknown outcome to the function of the
+// context before it sends the commit, and a context without one takes none.
+func TestCommitStarting(t *testing.T) {
+	t.Parallel()
+
+	var got []string
+	ctx := WithCommitStarting(t.Context(), func(advice string) { got = append(got, advice) })
+	CommitStarting(ctx, "ask the server")
+	CommitStarting(t.Context(), "nobody hears this")
+	if len(got) != 1 || got[0] != "ask the server" {
+		t.Errorf("the function of the context got %q, want the advice once", got)
+	}
+}

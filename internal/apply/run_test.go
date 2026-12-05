@@ -1030,6 +1030,30 @@ func TestRunUnknownOutcome(t *testing.T) {
 	}
 }
 
+// The error of a commit whose outcome is not known starts with the words
+// that a pipeline looks for, gives the advice of the database, or that of
+// ErrUnknownOutcome without one, and keeps its cause (ADR-0065, ADR-0069).
+func TestUnknownOutcomeError(t *testing.T) {
+	t.Parallel()
+
+	cause := errors.New("conn closed")
+	for _, tt := range []struct {
+		advice, want string
+	}{
+		{"", "commit the apply: " + ErrUnknownOutcome.Error() + " (cause: conn closed)"},
+		{"ask the server", "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
+			"ask the server (cause: conn closed)"},
+	} {
+		err := &UnknownOutcomeError{Advice: tt.advice, Cause: cause}
+		if err.Error() != tt.want || !errors.Is(err, ErrUnknownOutcome) || !errors.Is(err, cause) {
+			t.Errorf("UnknownOutcomeError{%q} = %v, want %s, matching ErrUnknownOutcome and the cause", tt.advice, err, tt.want)
+		}
+	}
+	if !strings.HasPrefix(ErrUnknownOutcome.Error(), UnknownOutcome+": ") {
+		t.Errorf("ErrUnknownOutcome = %q, which does not start with UnknownOutcome", ErrUnknownOutcome)
+	}
+}
+
 func TestRunInterrupted(t *testing.T) {
 	t.Parallel()
 

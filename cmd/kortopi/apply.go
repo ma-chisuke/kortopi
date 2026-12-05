@@ -266,9 +266,10 @@ func makeApply(ctx context.Context, o applyOptions, e env) (r *apply.Result, clo
 // committing is the session of an apply, whose commit says on standard error
 // when an interrupt comes while it runs. The commit goes on, so that its
 // outcome is known, and the second interrupt gives up the wait for its
-// answer (ADR-0043). It tells the reporter of a panic when the commit starts
-// and which sequences move, so that the report of a panic says what may
-// have changed (ADR-0068).
+// answer (ADR-0043). It tells the reporter of a panic when the commit starts,
+// which sequences move, and how the session says to learn the outcome of the
+// commit, so that the report of a panic says what may have changed and how
+// to find out (ADR-0068, ADR-0069).
 type committing struct {
 	dialect.Session
 	// run is the context of the run, which the first interrupt cancels.
@@ -321,7 +322,8 @@ func (c committing) Commit(ctx context.Context) error {
 	}()
 	// From here on, the commit may have gone to the database.
 	c.crash.startCommit()
-	err := c.Session.Commit(dialect.WithCommitAnswered(ctx, func() { answered.Store(true) }))
+	ctx = dialect.WithCommitStarting(dialect.WithCommitAnswered(ctx, func() { answered.Store(true) }), c.crash.commitStarting)
+	err := c.Session.Commit(ctx)
 	close(done)
 	// Nothing writes to stderr until the line has been written.
 	<-exited

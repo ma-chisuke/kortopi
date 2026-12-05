@@ -1,0 +1,308 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/ma-chisuke/kortopi/internal/apply"
+)
+
+// This file holds how an apply learns the outcome of a commit whose answer
+// is an error message that may not come from PostgreSQL, as one that a
+// connection pooler between kortopi and the server sends: it asks the server
+// what became of the transaction, and names the session and the transaction
+// in the error of a commit whose outcome is not known (ADR-0069).
+
+// identitySQL reads, in the transaction of an apply, last before its commit,
+// the ID of the transaction, in text, or NULL when the transaction has none,
+// as when it wrote nothing; the process ID of the server that runs it; and
+// the start of the server (serverStartSQL).
+const identitySQL = `SELECT pg_catalog.pg_current_xact_id_if_assigned()::pg_catalog.text, pg_catalog.pg_backend_pid(), ` + serverStartSQL
+
+// statusSQL asks, after the commit, what became of the transaction $1, as
+// pg_xact_status tells it: committed, aborted, in progress, or NULL for a
+// transaction too old to be known; whether the server is in recovery, as a
+// standby is; and the start of the server (serverStartSQL).
+const statusSQL = `SELECT pg_catalog.pg_xact_status($1::pg_catalog.text::pg_catalog.xid8), pg_catalog.pg_is_in_recovery(), ` + serverStartSQL
+
+// serverStartSQL reads what tells a run of a server from another
+// (serverStart): when its postmaster started, and when the statistics of its
+// archiver were last reset, which a restart after a crash does.
+const serverStartSQL = `pg_catalog.pg_postmaster_start_time(), (SELECT a.stats_reset FROM pg_catalog.pg_stat_get_archiver() AS a)`
+
+// commitStatusWait bounds the question of what became of a commit, and
+// commitStatusPoll is how often the question is asked again while the
+// server says that the transaction is in progress. A commit that a cancel or
+// the end of its session stops, as a connection pooler may do when its own
+// limit of time passes, ends on the server within milliseconds; a commit that
+// waits for a synchronous standby or for a lock in a deferred trigger may
+// take longer than any wait, and its outcome is then not known.
+const (
+	commitStatusWait = 2 * time.Second
+	commitStatusPoll = 100 * time.Millisecond
+)
+
+// commitIdentity is what the session of an apply reads in its transaction,
+// last before the commit (readIdentity): the transaction and the session as
+// the server knows them, and the run of the server. With them, the session
+// can ask the server what became of the transaction, and the error of a
+// commit whose outcome is not known can say how to learn it.
+type commitIdentity struct {
+	// xid is the ID of the transaction, in text, as pg_xact_status takes it:
+	// empty when the transaction has none, or when the session could not
+	// read it.
+	xid string
+	// pid is the process ID of the server that runs the transaction, or 0.
+	pid int32
+	// server is the run of the server that runs the transaction.
+	server serverStart
+}
+
+// serverStart tells a run of a server from another. The start of its
+// postmaster tells another server, or the same one after a restart, but not
+// after the restart that follows a crash of one of its processes, which
+// keeps the postmaster and so its start: that restart resets the statistics
+// of the server, among them the time of the last reset of the statistics of
+// the archiver, which any role reads. Recovery after such a crash can give
+// the ID of a transaction whose records were lost to a new transaction, so a
+// question to that server could get the outcome of another transaction.
+type serverStart struct {
+	postmaster time.Time
+	reset      pgtype.Timestamptz
+}
+
+// equal reports whether s and o are the same run of a server.
+func (s serverStart) equal(o serverStart) bool {
+	if !s.postmaster.Equal(o.postmaster) || s.reset.Valid != o.reset.Valid {
+		return false
+	}
+	return !s.reset.Valid || s.reset.Time.Equal(o.reset.Time)
+}
+
+// readIdentity reads the identity of the commit of the apply, in a savepoint,
+// last before the commit. A transaction that had failed before refuses every
+// statement, and its commit rolls back: the commit then goes on without the
+// identity, as it does when the read alone fails, as for a role that lacks
+// EXECUTE on one of its functions, once the savepoint has kept the
+// transaction from that failure. Any other error, as of a connection that
+// broke, is an error of the commit, which then does not start.
+func (s *Session) readIdentity(ctx context.Context) (commitIdentity, error) {
+	if s.identityHook != nil {
+		return s.identityHook(ctx)
+	}
+	var id commitIdentity
+	var xid pgtype.Text
+	var readErr error
+	err := s.savepoint(ctx, true, func(tx pgx.Tx) error {
+		readErr = tx.QueryRow(ctx, identitySQL).Scan(&xid, &id.pid, &id.server.postmaster, &id.server.reset)
+		return readErr
+	})
+	var pgErr *pgconn.PgError
+	switch {
+	case err == nil:
+		id.xid = xid.String
+		return id, nil
+	case errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
+		return commitIdentity{}, nil
+	case readErr != nil && errors.As(readErr, &pgErr) && !fatal(pgErr) && s.conn.PgConn().TxStatus() == 'T':
+		return commitIdentity{}, nil
+	}
+	return commitIdentity{}, fmt.Errorf("commit the apply: read the ID of the transaction before the commit: %w", err)
+}
+
+// fatal reports whether err is an error message that ends the session:
+// FATAL or PANIC.
+func fatal(err *pgconn.PgError) bool {
+	return err.SeverityUnlocalized == "FATAL" || err.SeverityUnlocalized == "PANIC"
+}
+
+// askedStatus is what the server answered when the session asked what became
+// of a transaction (statusSQL).
+type askedStatus struct {
+	// status is committed, aborted, or in progress, or NULL.
+	status   pgtype.Text
+	recovery bool
+	server   serverStart
+}
+
+// commitStatus is what an apply learned of a commit whose answer was an
+// error message (askCommit).
+type commitStatus struct {
+	// committed and aborted say that the server that ran the transaction
+	// said so; neither, that the outcome is not known. pending says that
+	// the server said that the transaction is in progress.
+	committed, aborted, pending bool
+	// found says what the session learned when it asked, for the error of
+	// an outcome not known: empty when it did not ask.
+	found string
+}
+
+// askable reports whether err, the error of COMMIT, is an error message
+// that the server may not have sent, whose outcome the session can ask
+// about: an error that is neither FATAL nor PANIC, which ends the session,
+// nor the error of a transaction that had failed before the commit. After
+// the second interrupt, kortopi waits for the server no more, and asks
+// nothing.
+func (s *Session) askable(id commitIdentity, err error) bool {
+	var pgErr *pgconn.PgError
+	return id.xid != "" && errors.As(err, &pgErr) && !fatal(pgErr) && pgErr.Code != inFailedTransaction && !s.gaveUp()
+}
+
+// askCommit asks the server what became of the transaction of a commit
+// whose answer was err, an error message that may not come from PostgreSQL
+// (askable), on the connection of the session: PostgreSQL refuses a commit
+// with such a message, and the transaction is then aborted, but a connection
+// pooler can send one while the server goes on with the commit. The session
+// believes the answer only from the run of the server that ran the
+// transaction, and not in recovery (serverStart).
+//
+// The question asks again while the transaction is in progress, every
+// commitStatusPoll, as long as commitStatusWait leaves time for it. No
+// cancel request leaves kortopi, as during the commit (ADR-0043): the bound
+// and the second interrupt end the wait for the answer, and with it the
+// connection, and the last answer stands. The first interrupt does not end
+// it, as it does not end the wait for the answer of the commit.
+func (s *Session) askCommit(ctx context.Context, id commitIdentity, err error) commitStatus {
+	if !s.askable(id, err) {
+		return commitStatus{}
+	}
+	wait := commitStatusWait
+	if s.statusWait > 0 {
+		wait = s.statusWait
+	}
+	deadline := time.Now().Add(wait)
+	askCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	var last commitStatus
+	for {
+		answer, err := s.askStatus(askCtx, id.xid)
+		switch {
+		case err != nil && last.pending:
+			return last
+		case err != nil:
+			return commitStatus{found: "and then the question of what became of the transaction failed: " + err.Error()}
+		}
+		last = id.judge(answer)
+		if !last.pending || time.Until(deadline) < 2*commitStatusPoll {
+			return last
+		}
+		select {
+		case <-askCtx.Done():
+			return last
+		case <-time.After(commitStatusPoll):
+		}
+	}
+}
+
+// askStatus asks the server what became of transaction xid (statusSQL).
+func (s *Session) askStatus(ctx context.Context, xid string) (askedStatus, error) {
+	if s.statusHook != nil {
+		return s.statusHook(ctx, xid)
+	}
+	var a askedStatus
+	err := s.conn.QueryRow(ctx, statusSQL, xid).Scan(&a.status, &a.recovery, &a.server.postmaster, &a.server.reset)
+	return a, err
+}
+
+// judge returns what answer tells of the commit of the transaction of id.
+func (id commitIdentity) judge(answer askedStatus) commitStatus {
+	switch {
+	case answer.recovery:
+		return commitStatus{found: "and then the server that answered the question of what became of the transaction was in recovery, as a standby is"}
+	case !id.server.equal(answer.server):
+		return commitStatus{found: "and then the server that answered the question of what became of the transaction was not the run of the server " +
+			"that ran it, as after a restart or behind a connection pooler that reaches another server"}
+	case !answer.status.Valid:
+		return commitStatus{found: "and then the server no longer knew what became of the transaction"}
+	case answer.status.String == "committed":
+		return commitStatus{committed: true}
+	case answer.status.String == "aborted":
+		return commitStatus{aborted: true}
+	case answer.status.String == "in progress":
+		return commitStatus{pending: true, found: "and then the server said that the transaction was still in progress"}
+	}
+	return commitStatus{found: fmt.Sprintf("and then the server said that the transaction was %q", answer.status.String)}
+}
+
+// answerError is the error that answered COMMIT, with what the session
+// learned when it asked the server what became of the transaction, for the
+// error of a commit whose outcome is not known.
+type answerError struct {
+	err   error
+	found string
+}
+
+func (e *answerError) Error() string {
+	return e.err.Error() + ", " + e.found
+}
+
+func (e *answerError) Unwrap() error {
+	return e.err
+}
+
+// cause returns the error that answered COMMIT, with what the question
+// found, if it asked.
+func (c commitStatus) cause(err error) error {
+	if c.found == "" {
+		return err
+	}
+	return &answerError{err: err, found: c.found}
+}
+
+// committedNote is the note of a commit that the server made, although the
+// answer of COMMIT was err, an error message that did not come from
+// PostgreSQL, which never refuses a commit that it made.
+func committedNote(err error) string {
+	return "note: the commit was made, although its answer was an error that did not come from the commit of PostgreSQL, " +
+		"such as one of a connection pooler between kortopi and the server: " + noticeLine(err.Error()) +
+		": the server confirms that the transaction committed"
+}
+
+// identityAdvice names the session and the transaction of a commit, for the
+// advice of a commit whose outcome is not known: the session in
+// pg_stat_activity, by its process ID, pid, and the transaction xid, by the
+// question that tells what became of it. pid 0 and an empty xid are not
+// known.
+func identityAdvice(pid int32, xid string) string {
+	var advice string
+	if pid != 0 {
+		advice = fmt.Sprintf(": the session is pid %d in pg_stat_activity", pid)
+	}
+	if xid != "" {
+		join := ", and "
+		if advice == "" {
+			join = ": "
+		}
+		advice += fmt.Sprintf("%sSELECT pg_xact_status('%s') on that server tells what became of its transaction: committed, aborted, or in progress", join, xid)
+	}
+	return advice
+}
+
+// unknownOutcome returns the error of a commit whose outcome is not known,
+// whose cause is cause, with its advice (unknownAdvice).
+func (s *Session) unknownOutcome(id commitIdentity, cause error) error {
+	return &apply.UnknownOutcomeError{Advice: s.unknownAdvice(id), Cause: cause}
+}
+
+// unknownAdvice returns the advice of a commit whose outcome is not known:
+// apply.UnknownOutcomeAdvice, with the names of the session and of the
+// transaction of id (identityAdvice).
+func (s *Session) unknownAdvice(id commitIdentity) string {
+	return apply.UnknownOutcomeAdvice + identityAdvice(s.commitPID(id), id.xid)
+}
+
+// commitPID returns the process ID of the session that runs the commit of
+// id: the one that the session read last before its commit, or else the one
+// that it read as its transaction began, in the same transaction.
+func (s *Session) commitPID(id commitIdentity) int32 {
+	if id.pid != 0 {
+		return id.pid
+	}
+	return s.pid
+}
