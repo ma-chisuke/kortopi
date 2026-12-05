@@ -59,7 +59,12 @@ INSERT INTO app.orders VALUES (1, 'basic');
 // lock in a weaker mode passes, and so do CREATE INDEX, ANALYZE, and GRANT. A
 // table of allow_unplanned_changes keeps the rules of its counts, which a
 // TRUNCATE or a REFRESH MATERIALIZED VIEW that leaves no counts below those
-// of the first deletion passes.
+// of the first deletion passes. A partition pending detach beside a declared
+// partition, or below a table of allow_unplanned_changes, which the check of
+// ADR-0064 does not read, is a partition of its tree for the reads, which see
+// it alike before the first deletion and after the deletions, so the apply
+// commits; a trigger that finishes its detach with FINALIZE stops the apply
+// as a detach does.
 func TestApplyStopsOnRelationsThatTheDeletionsDropOrRename(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -144,8 +149,12 @@ func TestApplyStopsOnRelationsThatTheDeletionsDropOrRename(t *testing.T) {
 			for _, tt := range []struct {
 				name   string
 				schema string
-				// setUp follows schema.
+				// setUp follows schema. pending, the partitioned table and a
+				// partition of it, follows setUp: the partition is left pending
+				// detach, as a DETACH PARTITION ... CONCURRENTLY that was
+				// cancelled leaves it (ADR-0064).
 				setUp     string
+				pending   [2]string
 				files     map[string]string
 				modes     map[declaration.TableName]config.Mode
 				unplanned []declaration.TableName
@@ -168,6 +177,25 @@ func TestApplyStopsOnRelationsThatTheDeletionsDropOrRename(t *testing.T) {
 					schema: regionsSchema, setUp: onTable("app.orders_eu", "DROP TABLE app.orders_us;"),
 					files: regions, modes: regionModes, tables: regionTables,
 					wantErr: goneCounts("table", "app.orders_us"),
+				},
+				{
+					// The check of ADR-0064 reads the declared partition down, and
+					// not the partition beside it. The reads of the set follow
+					// pg_inherits, which still holds the partition, and see it
+					// alike before the first deletion and after the deletions.
+					name:   "another partition of the tree of a declared partition, pending detach, without a trigger",
+					schema: regionsSchema, pending: [2]string{"app.orders", "app.orders_us"},
+					files: regions, modes: regionModes, tables: regionTables,
+					rows: []string{"app.orders_us (2,us)", "app.orders_us (3,us)"},
+				},
+				{
+					// FINALIZE runs in the transaction, unlike CONCURRENTLY, and
+					// removes the row of pg_inherits.
+					name:   "another partition of the tree of a declared partition, pending detach, whose detach a trigger finalizes",
+					schema: regionsSchema, setUp: onTable("app.orders_eu", "ALTER TABLE app.orders DETACH PARTITION app.orders_us FINALIZE;"),
+					pending: [2]string{"app.orders", "app.orders_us"},
+					files:   regions, modes: regionModes, tables: regionTables,
+					wantErr: detached(counted, "app.orders_us", "app.orders"),
 				},
 				{
 					// The limit counts the row of the plan alone, which it allows,
@@ -500,6 +528,17 @@ func TestApplyStopsOnRelationsThatTheDeletionsDropOrRename(t *testing.T) {
 					wantErr: goneCounts("table", "app.plog_a"),
 				},
 				{
+					// No check of ADR-0064 reads a table of the setting that is
+					// neither declared nor of the walk.
+					name:   "a partition of a table of allow_unplanned_changes, pending detach, without a trigger",
+					schema: plansSchema, setUp: `CREATE TABLE app.plog (what text) PARTITION BY LIST (what);
+						CREATE TABLE app.plog_a PARTITION OF app.plog FOR VALUES IN ('a'); CREATE TABLE app.plog_b PARTITION OF app.plog FOR VALUES IN ('b');
+						INSERT INTO app.plog VALUES ('a'), ('b');`,
+					pending: [2]string{"app.plog", "app.plog_b"},
+					files:   plans, modes: planModes, unplanned: []declaration.TableName{tn("app", "plog")}, tables: []string{"app.plans", "app.plog_a", "app.plog_b"},
+					rows: []string{"app.plans (basic)", "app.plog_a (a)", "app.plog_b (b)"},
+				},
+				{
 					name:   "a materialized view of allow_unplanned_changes, which a trigger drops",
 					schema: plansSchema, setUp: `CREATE MATERIALIZED VIEW app.plan_list AS SELECT code FROM app.plans;` +
 						onTable("app.plans", "DROP MATERIALIZED VIEW app.plan_list;"),
@@ -519,6 +558,9 @@ func TestApplyStopsOnRelationsThatTheDeletionsDropOrRename(t *testing.T) {
 				t.Run(tt.name, func(t *testing.T) {
 					db := database(t, srv)
 					db.Exec(t, tt.schema+tt.setUp)
+					if tt.pending[0] != "" {
+						db.LeaveDetachPending(t, tt.pending[0], tt.pending[1])
+					}
 					dir := writeFiles(t, tt.files)
 					decl, err := declaration.Load(dir, Parser{})
 					if err != nil {
