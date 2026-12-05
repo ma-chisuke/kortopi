@@ -961,9 +961,9 @@ psql --single-transaction -v ON_ERROR_STOP=1 -f rows.sql
 `SET LOCAL client_encoding` が効くのは、クライアントがそのあとに別のメッセージとして送る文である。`psql` はそう送る。スクリプト全体を1つのメッセージで送るクライアントでは、スクリプトはすでにそのクライアントの符号化方式で読まれている。そのため、そうしたクライアントは `client_encoding` を UTF8 にして接続する必要がある。データベースのドライバーは、ふつうそうする。
 
 スクリプトのあとの `kortopi plan --exit-code` は、コメントのまま残った削除と、トリガーやルールが宣言と違うものにした値を示す。
+宣言にない保存された行も数え直すが、それ自体は終了コードに表れない（[宣言にない保存された行](#宣言にない保存された行)）。
 コメントのまま残ったシーケンスの進め方は示さない。計画も apply も、列に書く値があるときにだけシーケンスを示し、その値はスクリプトがすでに書いたからである。
 スクリプトは、それを実行するロールで計画する。そうすれば、スクリプトはそのロールが進められるシーケンスをすべて進める。それでもコメントのまま残る文は、スクリプトのあとで、その進め方を許されたロールが、その文のコメントの印を外して実行する。列の値の手前に残ったシーケンスから値を取る挿入は、一意な列では重複したキーで失敗することがある。
-宣言にない保存された行も数え直すが、それ自体は終了コードに表れない（[宣言にない保存された行](#宣言にない保存された行)）。
 
 ### 削除
 
@@ -1093,4 +1093,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:4ff765c4e326cb9b67122a75b3df80f868b265a1479337e4a320177d0bb020e5 -->
+<!-- i18n-source: plan.md sha256:e80c8773310c791b7a3745aff236d2ee6384ca319f8a0ad82dfff9e804da2a88 -->

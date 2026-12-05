@@ -948,9 +948,9 @@ The `SET LOCAL` statements need the transaction: outside one, they only warn.
 `SET LOCAL client_encoding` applies to the statements that the client sends after it as messages of their own, as `psql` does. A client that sends the whole script as one message has had it read in its own encoding already, so it must connect with `client_encoding` set to UTF8, as database drivers usually do.
 
 After the script, `kortopi plan --exit-code` shows the deletions that stayed comments, and the values that a trigger or a rule made other than the declaration says.
+It also counts again the stored rows that the declaration lacks, which give no status of their own ([Stored rows that the declaration lacks](#stored-rows-that-the-declaration-lacks)).
 It does not show a move of a sequence that stayed a comment: a plan or an apply shows a sequence only when it has values to write into its column, and the script wrote them already.
 Plan the script as the role that runs it, so that it moves every sequence that this role may move, and run a statement that still stays a comment after the script, without its comment marks, as a role that may make the move: an insert that takes a value from a sequence left behind the values of its column can fail on a duplicate key of a unique column.
-It also counts again the stored rows that the declaration lacks, which give no status of their own ([Stored rows that the declaration lacks](#stored-rows-that-the-declaration-lacks)).
 
 ### Deletions
 
