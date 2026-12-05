@@ -205,6 +205,9 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 					if _, err := s.Insert(ctx, req); err != nil || !deferred {
 						return err
 					}
+					if err := s.PrepareCommit(ctx); err != nil {
+						return err
+					}
 					// The commit runs under a context that no interrupt
 					// cancels, as an apply runs it.
 					return s.Commit(context.WithoutCancel(ctx))
@@ -250,6 +253,9 @@ func TestReadOfAReferencedTableAfterAFailure(t *testing.T) {
 						var answered atomic.Bool
 						if deferred {
 							if _, err := s.Insert(ctx, req); err != nil {
+								t.Fatal(err)
+							}
+							if err := s.PrepareCommit(ctx); err != nil {
 								t.Fatal(err)
 							}
 							if err := lock(); err != nil {

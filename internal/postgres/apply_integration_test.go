@@ -198,6 +198,11 @@ func applyAll(ctx context.Context, s *Session, reqs []plan.DiffRequest, allowDel
 			}
 		}
 	}
+	// The read before the commit, as apply.Run makes it, so that the
+	// session can tell a commit that PostgreSQL refuses.
+	if err := s.PrepareCommit(ctx); err != nil {
+		return r, err
+	}
 	return r, s.Commit(ctx)
 }
 
