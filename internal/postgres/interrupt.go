@@ -357,8 +357,11 @@ func (s *Session) gaveUp() bool {
 // Without the process ID, the session may never have reached the server, as
 // when it waits in a connection pooler for a server connection of the pool,
 // and a session of the server with the same application_name may be of
-// another run, as of the same command in another job: the error says what to
-// check before ending one, and names none to end (ADR-0070).
+// another run, as of the same command in another job. While such a run is in
+// progress, nothing in pg_stat_activity tells its session from this one: its
+// state, its query, and when it began can all be those of this one. The
+// error says to end a session found by the name only when no other run with
+// the name is in progress, and names none to end (ADR-0070).
 func (s *Session) notEnded() error {
 	session := "the session of the " + s.work()
 	still := "its statement may still run on the server and hold its locks until the server notices that kortopi has gone, " +
@@ -377,8 +380,9 @@ func (s *Session) notEnded() error {
 		return &dialect.NotEndedError{Message: fmt.Sprintf("%s: kortopi does not know the process ID of the session, and %s may never have reached the server, "+
 			"as when it waits in a connection pooler for a server connection: if it did, %s: "+
 			"a session in pg_stat_activity where application_name is %q may also be of another run: "+
-			"check first that its state is active, idle in transaction, or idle in transaction (aborted), and that it is of %s, by its query and by when the query started, "+
-			"and only then end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end",
+			"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), "+
+			"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: "+
+			"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of %s",
 			why, s.of(), still, s.application, s.of())}
 	}
 	return &dialect.NotEndedError{Message: fmt.Sprintf("%s: %s: find the session in pg_stat_activity, where application_name is %q and pid is %d, "+

@@ -181,8 +181,9 @@ func TestNotEnded(t *testing.T) {
 				"if it did, its statement may still run on the server and hold its locks until the server notices that kortopi has gone, " +
 				"although its transaction can no longer commit: " +
 				`a session in pg_stat_activity where application_name is "deploy-rows" may also be of another run: ` +
-				"check first that its state is active, idle in transaction, or idle in transaction (aborted), and that it is of the plan, by its query and by when the query started, " +
-				"and only then end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end",
+				"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), " +
+				"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: " +
+				"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the plan",
 		},
 		{
 			name: "the second session of an apply before its process ID was read, after the second interrupt",
@@ -192,8 +193,9 @@ func TestNotEnded(t *testing.T) {
 				"and the check after the deletions may never have reached the server, as when it waits in a connection pooler for a server connection: " +
 				"if it did, its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: " +
 				`a session in pg_stat_activity where application_name is "kortopi" may also be of another run: ` +
-				"check first that its state is active, idle in transaction, or idle in transaction (aborted), and that it is of the check after the deletions, by its query and by when the query started, " +
-				"and only then end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end",
+				"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), " +
+				"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: " +
+				"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the check after the deletions",
 		},
 	}
 	for _, tt := range tests {
