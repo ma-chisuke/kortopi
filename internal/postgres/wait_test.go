@@ -108,7 +108,9 @@ func TestExplainWait(t *testing.T) {
 	}
 
 	stopped := "run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, " +
-		"as an apply that was stopped may leave it, and end it with pg_terminate_backend"
+		"as an apply that was stopped may leave it, and end it with pg_terminate_backend; " +
+		"ending a session in its commit does not undo a commit that the server has made, as for a session that waits for a synchronous standby: " +
+		"the commit stays on that server, and a synchronous standby may lack it, so run kortopi plan after you end the session, before you apply again"
 	// The error names the limit that ended the wait: a lock timeout, of the
 	// flag or of the session, or a cancel, by statement_timeout or by another
 	// session, which the flag does not set.

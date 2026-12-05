@@ -107,7 +107,10 @@ func (s *Session) explain(ctx context.Context, err *error, waits bool) {
 // waitForLockError is the error of an apply that waited for the lock of
 // kortopi until lock_timeout or statement_timeout ended the wait: another
 // apply held it all that time, or the session of an apply that was stopped
-// and that the server has not ended yet.
+// and that the server has not ended yet. Such a session may be in its
+// commit, as while it waits for a synchronous standby, after the server made
+// the commit: ending it does not undo the commit, so the advice says to run
+// a plan before the next apply (ADR-0069).
 func (s *Session) waitForLockError(database string, err error) error {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
@@ -126,5 +129,8 @@ func (s *Session) waitForLockError(database string, err error) error {
 	}
 	return fmt.Errorf("wait for another apply on database %q: %w: %s: "+
 		"run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, "+
-		"as an apply that was stopped may leave it, and end it with pg_terminate_backend", database, err, what)
+		"as an apply that was stopped may leave it, and end it with pg_terminate_backend; "+
+		"ending a session in its commit does not undo a commit that the server has made, as for a session that waits for a synchronous standby: "+
+		"the commit stays on that server, and a synchronous standby may lack it, so run kortopi plan after you end the session, before you apply again",
+		database, err, what)
 }
