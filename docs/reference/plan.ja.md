@@ -207,10 +207,10 @@ PostgreSQL は、送るエラーメッセージのそれぞれに、発生箇所
 kortopi はこれでそうしたメッセージを見分け、その SQLSTATE の助言の代わりに次の助言を付ける。接続の試みの行でも同じである。
 
 ```text
-kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: look there for a limit on the time of a query, or on the wait for a server connection of a pool
+kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
 ```
 
-重大度が `ERROR` のメッセージのあとにプーラーが接続を閉じると、そのメッセージは代わりに `unexpected EOF` として kortopi に届くことがあり、助言は付かない。kortopi のドライバーは、トランザクションの開始、apply の書き込み、そのコミットでは、そうしたメッセージを失う。
+重大度が `ERROR` のメッセージのあとにプーラーが接続を閉じると、そのメッセージは代わりに `unexpected EOF` として kortopi に届くことがあり、助言は付かない。kortopi のドライバーがそうしたメッセージを保つのは、PostgreSQL の拡張プロトコルで単独に実行する文の答えだけである。問い合わせやパラメータを持つ文がそうであり、文が実行に入ってからに限る。サーバーがそうした文を解析している間は、メッセージを失う。パラメータを持たない文はすべて単純プロトコルで送るので、その答えでもメッセージを失う。トランザクションの開始・セーブポイント・コミット・ロールバック、`SET CONSTRAINTS`、`ANALYZE`、そして実行の一時テーブルを作り、埋め、捨てる文がそうである。apply の書き込みのような文のバッチと、`COPY` の答えでも失う。重大度が `FATAL` のメッセージは、どの場合も kortopi に届く。
 
 ### サーバーの検証
 
@@ -1146,4 +1146,4 @@ esac
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:3b55180519d463655b6ade94bf57b74051062f03ce20cd4ef71820fe6e10a796 -->
+<!-- i18n-source: plan.md sha256:dbfbe7494d9c62f3c38afb9adcd0b993ccce41377c5893cc609d3a9dc8d8cf84 -->

@@ -672,17 +672,17 @@ kortopi: nothing was changed
 ```
 
 それでも何も変わっていない。トランザクションはコミットしておらず、セッションが終わるときにサーバーがロールバックする。
-トランザクションモードのコネクションプーラーの後ろでは、pid は apply が持っていたサーバー接続を指す。apply のセッションが終わると、プーラーはそのサーバー接続を別のクライアントに渡すことがある。そのサーバー接続は、`idle` の間、apply の `application_name` を保つこともある。終わらせるのは、その `state` が `active`・`idle in transaction`・`idle in transaction (aborted)` のいずれかで、`query` が apply の文である間に限る。文のキャンセルのあとは `idle in transaction (aborted)` になる。
+トランザクションモードのコネクションプーラーの後ろでは、pid は apply が持っていたサーバー接続を指す。kortopi が去ったあと、そのサーバー接続は別のクライアントに使われることがあり、apply の `application_name` を保つこともある。apply のトランザクションは割り込みより前に始まり、そのサーバー接続での別のクライアントのトランザクションは割り込みよりあとに始まる。そこで、セッションを終わらせるのは、その `xact_start` が割り込みの時刻より前である間に限る。`state` が `idle in transaction (aborted)` のとき、PostgreSQL は `xact_start` を示さない。文のキャンセルのあとがそうである。そのときは、`query_start` が割り込みより前である間に限って終わらせる。
 2度目の割り込みは待つのをその場で終え、そのとき行は `kortopi stopped waiting for the server to end the session of the apply` で始まる。
 
 kortopi は、セッションのプロセス ID をトランザクションが始まってから読む。
 それより前、たとえば apply がコネクションプーラーでサーバー接続を待つ間は、行は次のことを伝える。apply はサーバーに届いていないかもしれないこと、そして、その `application_name` を持つセッションは別の実行のものかもしれないことである。同じデプロイの別の apply がプールのサーバー接続を持っている場合がそうである。
 
 ```text
-kortopi: the server did not confirm within 5s that the session of the apply ended: kortopi does not know the process ID of the session, and the apply may never have reached the server, as when it waits in a connection pooler for a server connection: if it did, its statement may still run on the server and hold its locks until the server notices that kortopi has gone, although its transaction can no longer commit: a session in pg_stat_activity where application_name is "kortopi" may also be of another run: check first that its state is active, idle in transaction, or idle in transaction (aborted), and that it is of the apply, by its query and by when the query started, and only then end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end
+kortopi: the server did not confirm within 5s that the session of the apply ended: kortopi does not know the process ID of the session, and the apply may never have reached the server, as when it waits in a connection pooler for a server connection: if it did, its statement may still run on the server and hold its locks until the server notices that kortopi has gone, although its transaction can no longer commit: a session in pg_stat_activity where application_name is "kortopi" may also be of another run: end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the apply
 ```
 
-apply のセッションは、`state` が `active`・`idle in transaction`・`idle in transaction (aborted)` のいずれかのものである。プールの `idle` のサーバー接続は、最後のクライアントの `application_name` を保つことがある。
+同じ `application_name` を持つ別の実行が進んでいる間は、`pg_stat_activity` のどの列も、その実行のセッションを apply のセッションと見分けられない。`state` も `query` も始まった時刻も、apply のものと同じでありうる。その名前で見つけたセッションを終わらせるのは、その名前を持つ別の実行が進んでいないときに限る。しかも、`state` が `active`・`idle in transaction`・`idle in transaction (aborted)` のいずれかである間に限る。プールの `idle` のサーバー接続は、最後のクライアントの `application_name` を保つことがあるからである。実行ごとに別の `PGAPPNAME` を与えれば、名前がサーバーに届く限り、2つの実行のセッションを見分けられる。ジョブの ID を含む名前がその例である。
 
 削除のあとの検査の2つ目の接続がカタログを読んでいる間に割り込みが来ると（[削除の安全策](#削除の安全策)）、その読み取りのキャンセルをサーバーに求め、まず apply のセッションを終える。ロックと削除した行を持つのはこのセッションである。
 2つ目のセッションは、読み取りが終わってからそのあとに終える。それぞれが最大 5 秒の自分の待ちを持つので、サーバーがどちらにも答えなければ、kortopi は 10 秒以内に終わる。
@@ -1395,7 +1395,8 @@ kortopi: nothing was changed
 上限がなければ、apply は終わるまでロックを持つので、apply の背後でシステムカタログのロックを待つセッションと、互いを際限なく待つことになる。この循環は kortopi を通るので、PostgreSQL には見えない。
 上限が接続を終わらせたときは、`could not open its second connection within 10s, the most that the check waits` と伝える。
 サーバーか、プールのふさがったコネクションプーラーが、新しい接続を間に合うように受け付けなかったことも伝える。
-接続はできたが、トランザクションの開始を上限が終わらせたときは、apply がプールに何を要するかを伝える。空いたサーバー接続のないプールを持つコネクションプーラーの後ろが、その例である。トランザクションの開始に PostgreSQL から来なかったエラーメッセージが答えたときも同じである。サーバー接続の待ちに対するプーラーの制限が、その例である。
+接続が上限をすべて使ったときも、そう伝え、トランザクションの開始を送らなかったことを添える。
+接続はできたが、トランザクションの開始を上限が終わらせたときは、apply がプールに何を要するかを伝える。空いたサーバー接続のないプールを持つコネクションプーラーの後ろが、その例である。トランザクションの開始に PostgreSQL から来なかったエラーメッセージが答えたときは、そのエラーがサーバー接続の待ちを終わらせた場合に限るという条件を付けて、同じことを伝える。プーラーはほかのエラーも送るからである。サーバー接続の待ちに対するプーラーの制限は、そうしたエラーの例である。
 
 ```text
 kortopi: the check after the deletions could not open its second connection within 10s, the most that the check waits, so the apply stops before its commit, and nothing was changed: the connection was made, but the start of its transaction got no answer: behind a connection pooler, the start of a transaction waits for a server connection of the pool, and an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: give the pool enough server connections, or apply without deleting rows: begin the transaction of the check: timeout: context deadline exceeded
@@ -1403,7 +1404,7 @@ kortopi: nothing was changed
 ```
 
 ```text
-kortopi: the check after the deletions could not start the transaction of its second connection, so the apply stops before its commit, and nothing was changed: behind a connection pooler, the start of a transaction waits for a server connection of the pool, and an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: give the pool enough server connections, or apply without deleting rows: begin the transaction of the check: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: look there for a limit on the time of a query, or on the wait for a server connection of a pool
+kortopi: the check after the deletions could not start the transaction of its second connection, so the apply stops before its commit, and nothing was changed: if the error that follows ended a wait for a server connection of a connection pooler, an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: give the pool enough server connections, or apply without deleting rows: begin the transaction of the check: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
 kortopi: nothing was changed
 ```
 
@@ -1528,4 +1529,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:2c6ab5a4da843f94ed6c86e4d7d103cbc0401a14c322aa36a3996da37a8c80d4 -->
+<!-- i18n-source: apply.md sha256:113f0dafb375c20324d72e5366294d8db687c59ca55cd201132baa540b9fba6f -->

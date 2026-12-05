@@ -207,10 +207,10 @@ PostgreSQL names the file, the line, and the routine of its source in each error
 kortopi tells it apart so, and gives it this advice in place of the advice of its SQLSTATE, also on the line of an attempt to connect:
 
 ```text
-kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: look there for a limit on the time of a query, or on the wait for a server connection of a pool
+kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
 ```
 
-A message whose severity is `ERROR`, after which the pooler closes the connection, can reach kortopi as `unexpected EOF` instead, without the advice: the driver of kortopi loses such a message for the start of a transaction, the writes of an apply, and its commit.
+A message whose severity is `ERROR`, after which the pooler closes the connection, can reach kortopi as `unexpected EOF` instead, without the advice. The driver of kortopi keeps such a message only in the answer to a statement that it runs alone in the extended protocol of PostgreSQL, as a query or a statement with parameters, once the statement runs. It loses the message while the server parses such a statement, and in the answer to every statement without parameters, which it sends in the simple protocol, as the start, the savepoints, the commit, and the rollback of a transaction, `SET CONSTRAINTS`, `ANALYZE`, and the statements that create, fill, and drop the temporary tables of a run. It loses it too in the answer to a batch of statements, as the writes of an apply, and to `COPY`. A message whose severity is `FATAL` reaches kortopi in each case.
 
 ### Verify the server
 

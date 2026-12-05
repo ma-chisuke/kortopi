@@ -221,6 +221,7 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | phase (of an apply) | 段階 |
 | outcome (of a commit) | 結果 |
 | cancel request (of the protocol of PostgreSQL) | キャンセル要求 |
+| simple protocol, extended protocol (of PostgreSQL) | 単純プロトコル、拡張プロトコル |
 | lock timeout (`lock_timeout`, `--lock-timeout`) | ロック待ちの上限 |
 | keepalive, probe (of TCP) | キープアライブ、プローブ |
 | second connection (of an apply), connection slot | 2つ目の接続、接続枠 |

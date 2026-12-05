@@ -221,6 +221,7 @@
 | phase（apply の） | 段階 |
 | outcome（コミットの） | 結果 |
 | cancel request（PostgreSQL のプロトコルの） | キャンセル要求 |
+| simple protocol, extended protocol（PostgreSQL の） | 単純プロトコル、拡張プロトコル |
 | lock timeout（`lock_timeout`、`--lock-timeout`） | ロック待ちの上限 |
 | keepalive, probe（TCP の） | キープアライブ、プローブ |
 | second connection（apply の）、connection slot | 2つ目の接続、接続枠 |
@@ -328,4 +329,4 @@
 | line of a wait（手順がしばらくデータベースから答えを得ないときに kortopi が出す行） | 待ちの行 |
 | step（実行の、データベースの答えを待つもの） | 手順 |
 
-<!-- i18n-source: translation.md sha256:7ae7784b85744e403ef3cac221ebbd4cf77d07d7146cd18329279fad762e131f -->
+<!-- i18n-source: translation.md sha256:80bd08017cfedcbcef6b1a91fb942eabd68188e3a0ec110f291b3c1cf33ba177 -->
