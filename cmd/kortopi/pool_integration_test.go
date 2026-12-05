@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -71,11 +72,54 @@ type poolStandIn struct {
 	// pooler does not.
 	waiting, waited, passed, ignored atomic.Int32
 
+	// held is the statement that the stand-in holds back, or nil
+	// (holdBack).
+	held atomic.Pointer[heldStatement]
+
 	mu      sync.Mutex
 	idle    []*pgconn.HijackedConn
 	clients map[uint32]*poolClient
 	nextPID uint32
 	conns   []net.Conn
+}
+
+// heldStatement is a statement that the stand-in holds back from the server
+// connection of the first client that sends it: came is closed when it
+// comes, and release lets it go on.
+type heldStatement struct {
+	sql     []byte
+	came    chan struct{}
+	release chan struct{}
+	taken   atomic.Bool
+}
+
+// holdBack makes the stand-in hold back the first message of a client that
+// holds sql, before it reaches the server connection of the client, until
+// release is called; came is closed when such a message comes. The client
+// keeps its server connection meanwhile, as in a transaction.
+func (p *poolStandIn) holdBack(sql string) (came <-chan struct{}, release func()) {
+	h := &heldStatement{sql: []byte(sql), came: make(chan struct{}), release: make(chan struct{})}
+	p.held.Store(h)
+	var once sync.Once
+	return h.came, func() { once.Do(func() { close(h.release) }) }
+}
+
+// hold holds back m when it is the statement of holdBack, until the test
+// releases it, and reports whether the client can go on.
+func (c *poolClient) hold(m clientMessage) bool {
+	h := c.p.held.Load()
+	if h == nil || !bytes.Contains(m.buf, h.sql) || !h.taken.CompareAndSwap(false, true) {
+		return true
+	}
+	close(h.came)
+	select {
+	case <-h.release:
+		return true
+	case <-c.gone:
+		return false
+	case <-c.p.stop:
+		return false
+	}
 }
 
 // startPool starts a stand-in in front of db with a pool of size server
@@ -175,16 +219,16 @@ func (p *poolStandIn) hold(t *testing.T) (release func()) {
 	}
 }
 
-// waitForWaiting waits until n clients wait for a server connection, and
+// waitForWaiting waits until one client waits for a server connection, and
 // fails the test after a minute.
-func (p *poolStandIn) waitForWaiting(t *testing.T, n int32) {
+func (p *poolStandIn) waitForWaiting(t *testing.T) {
 	t.Helper()
 	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if p.waiting.Load() == n {
+		if p.waiting.Load() == 1 {
 			return
 		}
 	}
-	t.Fatalf("%d clients wait for a server connection of the stand-in, want %d", p.waiting.Load(), n)
+	t.Fatalf("%d clients wait for a server connection of the stand-in, want 1", p.waiting.Load())
 }
 
 func (p *poolStandIn) accept() {
@@ -451,6 +495,9 @@ func (c *poolClient) dispatch() {
 			c.server = srv
 			c.mu.Unlock()
 			go c.fromServer(srv)
+		}
+		if !c.hold(m) {
+			return
 		}
 		if kind := m.kind(); kind == 'S' || kind == 'Q' {
 			c.mu.Lock()

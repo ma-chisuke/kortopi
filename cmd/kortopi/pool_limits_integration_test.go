@@ -211,7 +211,7 @@ func TestWaitInAPool(t *testing.T) {
 				release := p.hold(t)
 				dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 				r, _ := connect(t, db).through(p).start(t, nil, "apply", "--dir", dir)
-				p.waitForWaiting(t, 1)
+				p.waitForWaiting(t)
 				time.Sleep(2 * time.Second)
 				release()
 				code := r.wait(t)
@@ -300,7 +300,7 @@ func TestSecondConnectionInAPool(t *testing.T) {
 				t.Parallel()
 				db, p, e, dir := setUp(t, 1)
 				r, _ := e.start(t, nil, "apply", "--dir", dir, "--allow-delete")
-				p.waitForWaiting(t, 1)
+				p.waitForWaiting(t)
 				start := time.Now()
 				code := r.wait(t)
 				elapsed := time.Since(start)
@@ -330,7 +330,7 @@ func TestSecondConnectionInAPool(t *testing.T) {
 				t.Parallel()
 				db, p, e, dir := setUp(t, 1)
 				r, interrupt := e.start(t, nil, "apply", "--dir", dir, "--allow-delete")
-				p.waitForWaiting(t, 1)
+				p.waitForWaiting(t)
 				interrupt()
 				code := r.wait(t)
 				want := lines(
@@ -359,19 +359,33 @@ func TestSecondConnectionInAPool(t *testing.T) {
 				holder := lockHolder(t, db, "SELECT 1 FROM app.plans WHERE code = 'old' FOR UPDATE")
 				first, _ := e.start(t, nil, "apply", "--dir", dir, "--allow-delete")
 				waitForSession(t, db, "wait_event_type = 'Lock' AND query LIKE 'DELETE%'")
-				second, _ := e.start(t, nil, "apply", "--dir", dir, "--allow-delete", "--lock-timeout", "4s")
+				// The stand-in holds back the statement with which the
+				// second apply waits for the lock of kortopi, in a
+				// transaction that holds the other server connection, until
+				// the second connection of the first apply waits for that
+				// server connection: the lock timeout of the second apply
+				// starts only then, however long the first apply takes to
+				// reach its check. The wait of the first apply, about 2s,
+				// stays below the 5s of the line of a wait and the 10s of the
+				// bound of its opening.
+				locking, release := p.holdBack("pg_catalog.pg_advisory_xact_lock(")
+				second, _ := e.start(t, nil, "apply", "--dir", dir, "--allow-delete", "--lock-timeout", "2s")
 				waiting := fmt.Sprintf("kortopi: waiting for another apply on database %q to finish\n", db.Name)
 				second.stderr.waitFor(t, waiting)
-				waitForSession(t, db, "wait_event = 'advisory'")
-				// The second connection of the first apply waits for the
-				// server connection that the second apply holds.
+				select {
+				case <-locking:
+				case <-time.After(time.Minute):
+					t.Fatal("the second apply did not wait for the lock of kortopi within a minute")
+				}
 				if err := holder.Rollback(t.Context()); err != nil {
 					t.Fatal(err)
 				}
+				p.waitForWaiting(t)
+				release()
 				code := second.wait(t)
 				want := waiting + lines(
 					fmt.Sprintf("kortopi: wait for another apply on database %q: ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): ", db.Name)+
-						"the other apply held the lock of kortopi longer than --lock-timeout 4s allows, "+
+						"the other apply held the lock of kortopi longer than --lock-timeout 2s allows, "+
 						"and behind a connection pooler, the other apply may have waited all that time for a server connection of the pool that this apply held: "+
 						"run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, "+
 						"as an apply that was stopped may leave it, and end it with pg_terminate_backend; "+
