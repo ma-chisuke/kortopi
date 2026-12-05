@@ -693,7 +693,7 @@ billing.fees (upsert, key: id)
 - `next value 3 -> 4` is the value that the sequence gives next, and the value that it would give next after the move: the first value of the sequence, at its increment, beyond the largest value of the column, or below the smallest for a sequence that counts down.
 - The plan counts the stored rows and the declared values that the apply would write. A stored row that the apply updates or deletes counts with its stored value, so an apply, which computes the move again after its writes, can move a sequence less far.
 - A sequence that gives values beyond the column already gets no line.
-- A sequence that the apply would leave where it is gets a line that says why, and what to do:
+- A sequence that an apply by the role of the plan would leave where it is gets a line that says why, and what to do:
 
   ```text
   sequence billing.fees_id_seq of column id: next value 3, not moved to 4: the role may not take values from the sequence: grant the role USAGE on sequence billing.fees_id_seq, or take 1 value from it as a role that may, with SELECT pg_catalog.nextval('"billing"."fees_id_seq"'::pg_catalog.regclass) FROM pg_catalog.generate_series(1, 1)
@@ -704,6 +704,7 @@ billing.fees (upsert, key: id)
   ```
 
 - The plan reads each sequence with `SELECT` on it and `USAGE` on its schema, and moves none of them. It decides by the move that the position of the sequence calls for whether the role may make it: a walk with `nextval` needs `USAGE` or `UPDATE` on the sequence, and a move of more than 100,000 values, which sets it with `setval`, needs `UPDATE`. A sequence that the role may not read or move does not stop the plan, and the exit status does not change. The advice names the sequence and its schema as identifiers of SQL, quoted where PostgreSQL needs it.
+- The lines speak of the role of the plan, not of the role that applies: a role that does nothing but plan needs none of the grants that they advise, and a plan as the role of the apply shows the moves that its apply makes.
 - The read of a sequence waits for a lock that another session holds on it 5 seconds at most, or for `--lock-timeout` when it is shorter, in a savepoint of its own that gives `lock_timeout` its value again afterwards. When PostgreSQL ends the read, by that bound or another error, the plan says so and goes on, and an apply tries the move all the same:
 
   ```text
@@ -891,7 +892,7 @@ INSERT INTO "facility"."rooms" ("id", "room_type", "note") VALUES
 - The tables follow in the order of an apply, from referenced tables to referencing ones, each under a comment line with its counts. A table gets one `INSERT` for its rows to insert, each row on a line of its own, and one `UPDATE` for each row to update, which sets only the columns that differ.
 - The deletions come next, in the reverse order, as comments: one `DELETE` for each table, which lists the keys of its rows one on each line ([Deletions](#deletions)).
 - Last come the sequences, under comment lines that say what their statements do ([Sequences](#sequences)). Each sequence gets its line of the plan as a comment, and under it the statement that an apply runs: when the script runs, it reads the largest value of the column, after the inserts and updates of the script, and the sequence, and moves the sequence beyond the column with `nextval`, or with `setval` for a move of more than 100,000 values. A sequence beyond the column already, as after the application took values when the script runs later than the plan, stays where it is.
-- The script does what an apply by the role of the plan would do, and never fails on a sequence. The statement runs only for a sequence that the plan shows moving, which the role of the plan may read and move. For a role that may take values from the sequence and may not set it, the statement has no `setval`: it leaves a sequence that needs more than 100,000 values where it is, and its row says so in the column `how`: `left: it needs setval, which the role of the plan may not run`. Under every other line that calls for a move, or of a sequence that the plan could not read, the statement is a comment, for a role that may run it, and the line above it gives the reason, as the plan does. A sequence that cycles, or whose limit comes first, gets its comment line and no statement.
+- The script does what an apply by the role of the plan would do, and, run as that role, never fails on a sequence. The statement runs only for a sequence that the plan shows moving, which the role of the plan may read and move. For a role that may take values from the sequence and may not set it, the statement has no `setval`: it leaves a sequence that needs more than 100,000 values where it is, and its row says so in the column `how`: `left: it needs setval, which the role of the plan may not run`. Under every other line that calls for a move, or of a sequence that the plan could not read, the statement is a comment, for a role that may run it, and the line above it gives the reason, as the plan does. A sequence that cycles, or whose limit comes first, gets its comment line and no statement.
 - Every name is in double quotes, because a name that is plain on one version of PostgreSQL can be a keyword on another. An ordinary table has `ONLY`, as in an apply, and a partitioned table does not.
 - A table that waits for a schema change has no statement, and a column that waits for one is left out of the statements of its table.
 - The `INSERT` of a table with values of `on_insert` names their columns after the declared ones and gives every row the values, under two comment lines:
@@ -947,6 +948,8 @@ The `SET LOCAL` statements need the transaction: outside one, they only warn.
 `SET LOCAL client_encoding` applies to the statements that the client sends after it as messages of their own, as `psql` does. A client that sends the whole script as one message has had it read in its own encoding already, so it must connect with `client_encoding` set to UTF8, as database drivers usually do.
 
 After the script, `kortopi plan --exit-code` shows the deletions that stayed comments, and the values that a trigger or a rule made other than the declaration says.
+It does not show a move of a sequence that stayed a comment: a plan or an apply shows a sequence only when it has values to write into its column, and the script wrote them already.
+Plan the script as the role that runs it, so that it moves every sequence that this role may move, and run a statement that still stays a comment after the script, without its comment marks, as a role that may make the move: an insert that takes a value from a sequence left behind the values of its column can fail on a duplicate key of a unique column.
 It also counts again the stored rows that the declaration lacks, which give no status of their own ([Stored rows that the declaration lacks](#stored-rows-that-the-declaration-lacks)).
 
 ### Deletions

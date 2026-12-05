@@ -127,6 +127,7 @@ kortopi plan --dir data --exit-code
 - Check the result of the merge. Two pull requests that each add a row with the same key pass their checks, and Git merges them without a conflict when the rows stand apart in the file: the plan of the merge then stops on the key that two rows hold ([Declaration files](declaration.md#a-key-that-two-rows-hold)). Run the check on the merge of the pull request into its base, and again when the base has moved before the merge.
 
 A plan against a real environment, to show a reviewer what the merge will change, belongs in a run that you trust, such as one that a maintainer starts, as a role that has [what the session of a plan needs](plan.md#what-the-session-needs) and no privilege to change the declared tables, such as `UPDATE`.
+Its lines on sequences say what an apply by that role would do: the role needs none of the grants that they advise, since the apply of the deployment moves the sequences as its own role may ([kortopi plan](plan.md#sequences)).
 
 ## A scheduled drift check
 
@@ -165,7 +166,7 @@ psql --single-transaction -v ON_ERROR_STOP=1 -f rows.sql
 
 - The script is the difference from one database at one moment: run it against the database that the plan read, soon after the plan ([kortopi plan](plan.md#print-the-plan-as-sql)).
 - Its deletions are comments, which run only when someone removes the comment marks.
-- It ends with the sequences of the columns that it writes explicit values into: a statement that moves a sequence beyond them when the script runs, as an apply by the role of the plan does, and, for a sequence that this role may not read or move, the statement as a comment under the reason. Run the script as the role that planned it, and it never fails on a sequence ([kortopi plan](plan.md#read-the-script)).
+- It ends with the sequences of the columns that it writes explicit values into: a statement that moves a sequence beyond them when the script runs, as an apply by the role of the plan does, and, for a sequence that this role may not read or move, the statement as a comment under the reason. Plan the script as the role that runs it, and it never fails on a sequence ([kortopi plan](plan.md#read-the-script)). A move that stays a comment leaves the sequence behind the values that the script writes, and a later plan or apply shows it only when it writes values into that column again: run the statement after the script, without its comment marks, as a role that may make the move, or the next insert of the application can fail on a duplicate key ([kortopi plan](plan.md#run-the-script)).
 - `--exit-code` works with `--format sql` as with the text: status 2 when the plan is not empty.
 - The script updates one row in each statement, where an apply updates the rows of a table in one. A change that holds only once every row of the table has changed, such as two rows that swap the values of a unique key, works in an apply and fails in the script ([kortopi plan](plan.md#what-the-script-does-not-do)).
 - The script does not compare the tables again before the commit, as an apply does, so a trigger that rewrites a declared value commits what it wrote. After the script, `kortopi plan --exit-code` shows the deletions that stayed comments, and such values. It also counts again the stored rows that the declaration lacks, which give no status of their own.
