@@ -237,7 +237,8 @@ func TestInterruptedCommitCommand(t *testing.T) {
 						code, _, stderr := e.command(t, "apply", "--dir", dir, "--lock-timeout", "200ms")
 						wantNext := fmt.Sprintf("kortopi: waiting for another apply on database %q to finish\n", db.Name) +
 							fmt.Sprintf("kortopi: wait for another apply on database %q: ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): ", db.Name) +
-							"the other apply held the lock of kortopi longer than --lock-timeout 200ms allows: run the apply again once the other apply has ended, " +
+							"the other apply held the lock of kortopi longer than --lock-timeout 200ms allows, " +
+							"and behind a connection pooler, the other apply may have waited all that time for a server connection of the pool that this apply held: run the apply again once the other apply has ended, " +
 							"or, when no other apply runs, find the session that holds the lock in pg_stat_activity, as an apply that was stopped may leave it, " +
 							"and end it with pg_terminate_backend; ending a session in its commit does not undo a commit that the server has made, " +
 							"as for a session that waits for a synchronous standby: the commit stays on that server, and a synchronous standby may lack it, " +
@@ -339,7 +340,8 @@ func TestLockTimeoutCommand(t *testing.T) {
 				},
 				{
 					name: "the wait for another apply", lock: fmt.Sprintf("SELECT pg_advisory_xact_lock(%d)", kortopiLock), command: "apply",
-					errParts: []string{"(SQLSTATE 55P03): the other apply held the lock of kortopi longer than --lock-timeout 200ms allows: run the apply again once the other apply has ended, or", "kortopi: nothing was changed\n"},
+					errParts: []string{"(SQLSTATE 55P03): the other apply held the lock of kortopi longer than --lock-timeout 200ms allows, " +
+						"and behind a connection pooler, the other apply may have waited all that time for a server connection of the pool that this apply held: run the apply again once the other apply has ended, or", "kortopi: nothing was changed\n"},
 				},
 				{
 					name: "the writes", lock: "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE", command: "apply",

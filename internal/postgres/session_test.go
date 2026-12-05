@@ -259,7 +259,7 @@ func TestConnectionSettingErrors(t *testing.T) {
 func TestAttemptCauses(t *testing.T) {
 	refused := errors.New("127.0.0.1:5432 (127.0.0.1): tls error: server refused TLS connection")
 	refused2 := errors.New("10.0.0.2:5432 (db2.example.test): tls error: server refused TLS connection")
-	pgErr := &pgconn.PgError{Severity: "FATAL", Code: invalidPassword, Message: `password authentication failed for user "app"`}
+	pgErr := &pgconn.PgError{Routine: serverRoutine, Severity: "FATAL", Code: invalidPassword, Message: `password authentication failed for user "app"`}
 	password := fmt.Errorf("127.0.0.1:5432 (127.0.0.1): failed SASL auth: %w", pgErr)
 	dial := errors.New("127.0.0.1:1 (127.0.0.1): dial error: dial tcp 127.0.0.1:1: connect: connection refused")
 	dialSame := errors.New("127.0.0.1:5432 (127.0.0.1): dial error: dial tcp 127.0.0.1:5432: connect: connection refused")

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -71,8 +72,13 @@ func (s *Session) readSessionSettings(ctx context.Context) error {
 		names[i] = p[0]
 	}
 	var values []string
+	// The read is the first statement of the session, outside a transaction:
+	// behind a connection pooler in transaction mode, it waits for a server
+	// connection of the pool (waitLine).
+	stop := s.lines.waitFor(ctx, "answer the read of the settings of the session of "+s.of())
 	err := s.conn.QueryRow(ctx, `SELECT pg_catalog.array_agg(pg_catalog.current_setting(n.name) ORDER BY n.i)
 		FROM pg_catalog.unnest($1::pg_catalog.text[]) WITH ORDINALITY AS n(name, i)`, names).Scan(&values)
+	stop()
 	if err != nil {
 		return fmt.Errorf("read the settings of the session: %w", err)
 	}
@@ -129,7 +135,12 @@ type batchStatement struct {
 // setting is local to the transaction.
 //
 // On an error, failed says what the statement that failed did, and
-// isWrite is true when it is write itself.
+// isWrite is true when it is write itself. An error message that did not
+// come from PostgreSQL, as one of a connection pooler that ended the batch,
+// tells not which statement it ended: the server may hold the results of
+// the statements before the one that ran until the batch ends, so they may
+// not have come. Its failed is what write did, for the whole batch, and
+// isWrite is false (ADR-0070).
 func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write batchStatement) (pick, wrote pgconn.CommandTag, failed string, isWrite bool, _ error) {
 	b := &pgconn.Batch{}
 	whats := make([]string, 0, len(prepare)+3)
@@ -146,6 +157,9 @@ func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write
 	written := len(prepare) + 1
 	if err == nil {
 		return results[0].CommandTag, results[written].CommandTag, "", false, nil
+	}
+	if pgErr := (*pgconn.PgError)(nil); errors.As(err, &pgErr) && !fromPostgreSQL(pgErr) {
+		return pgconn.CommandTag{}, pgconn.CommandTag{}, write.what, false, err
 	}
 	i := min(failedStatement(results), len(whats)-1)
 	return pgconn.CommandTag{}, pgconn.CommandTag{}, whats[i], i == written, err

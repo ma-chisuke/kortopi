@@ -171,9 +171,31 @@ func TestNotEnded(t *testing.T) {
 				`application_name is "kortopi" and pid is 386, and end it with pg_cancel_backend(386), or with pg_terminate_backend(386) if it does not end`,
 		},
 		{
+			// The plan may never have reached the server, as while it waits
+			// in a connection pooler for a server connection, and another
+			// run may have the same application_name: the error names no
+			// session to end (ADR-0070).
 			name: "a plan before its process ID was read", s: &Session{guard: &guard{wait: 5 * time.Second}, application: "deploy-rows"},
-			want: "the server did not confirm within 5s that the session of the plan ended" + tail +
-				`application_name is "deploy-rows", and end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end`,
+			want: "the server did not confirm within 5s that the session of the plan ended: kortopi does not know the process ID of the session, " +
+				"and the plan may never have reached the server, as when it waits in a connection pooler for a server connection: " +
+				"if it did, its statement may still run on the server and hold its locks until the server notices that kortopi has gone, " +
+				"although its transaction can no longer commit: " +
+				`a session in pg_stat_activity where application_name is "deploy-rows" may also be of another run: ` +
+				"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), " +
+				"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: " +
+				"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the plan",
+		},
+		{
+			name: "the second session of an apply before its process ID was read, after the second interrupt",
+			s:    &Session{newest: true, guard: &guard{wait: 5 * time.Second}, application: "kortopi", interrupt: interruption{gaveUp: true}},
+			want: "kortopi stopped waiting for the server to end the read-only session of the check after the deletions: " +
+				"kortopi does not know the process ID of the session, " +
+				"and the check after the deletions may never have reached the server, as when it waits in a connection pooler for a server connection: " +
+				"if it did, its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: " +
+				`a session in pg_stat_activity where application_name is "kortopi" may also be of another run: ` +
+				"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), " +
+				"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: " +
+				"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the check after the deletions",
 		},
 	}
 	for _, tt := range tests {

@@ -44,7 +44,9 @@ type Options struct {
 	// it also runs on a standby. It implements export.Database. Apply and
 	// Export exclude each other.
 	Export bool
-	// Wait gets one line when an apply waits for another apply to finish. It
+	// Wait gets one line when an apply waits for another apply to finish, and
+	// one when the start of the session, or of a transaction as the session
+	// opens, has had no answer of the database for answerWait (waitLine). It
 	// may be nil.
 	Wait io.Writer
 	// Notes gets a note for each warning that the server sends to the
@@ -96,6 +98,14 @@ type Options struct {
 	// of an attempt that the timeout ended (connectTimeoutSource). Connect
 	// sets it; without it, the line names no setting.
 	timeout timeoutSource
+	// opening, for the second session of an apply, bounds its opening as a
+	// whole: its connection, and the start of its transaction up to its
+	// answer, which behind a connection pooler waits for a server connection
+	// of the pool (ADR-0070).
+	opening time.Duration
+	// answerWait, when it is not zero, replaces the constant of the same
+	// name, so that a test can wait less.
+	answerWait time.Duration
 }
 
 // settings are the settings that change how PostgreSQL reads and prints a
@@ -266,6 +276,13 @@ type Session struct {
 	commitSQL       string
 	// lockTimeout is Options.LockTimeout.
 	lockTimeout time.Duration
+	// lines is where the session says that a step waits for an answer of the
+	// database (waitLine). openBy, until the first transaction of the second
+	// session of an apply has begun, is when its opening ends
+	// (Options.opening), and opening is that bound.
+	lines   waitLines
+	openBy  time.Time
+	opening time.Duration
 	// guard is what the connection shares with the session, and interrupt
 	// what the session knows of the interrupt of its run, whose context is
 	// run. stopWatch stops watching run (watchInterrupt).
@@ -644,7 +661,8 @@ func (e *prefixedError) Unwrap() error {
 // every refusal of TLS is a cause and stays. An attempt that says the same as
 // an earlier one is left out. A refused password, when the settings held
 // none for the host of the attempt, as given tells by the text of the
-// attempt, gets missingPassword after it.
+// attempt, gets missingPassword after it. An error message that did not come
+// from PostgreSQL gets betweenAdvice after it (ADR-0070).
 func attemptCauses(attempts []error, given func(attempt string) bool, plain bool) []string {
 	var lines []string
 	for i, a := range attempts {
@@ -657,6 +675,9 @@ func attemptCauses(attempts []error, given func(attempt string) bool, plain bool
 		var pgErr *pgconn.PgError
 		if errors.As(a, &pgErr) && pgErr.Code == invalidPassword && !given(text) {
 			text += ": " + missingPassword
+		}
+		if errors.As(a, &pgErr) && !fromPostgreSQL(pgErr) {
+			text += ": " + betweenAdvice
 		}
 		if !slices.Contains(lines, text) {
 			lines = append(lines, text)
@@ -762,7 +783,18 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 		given = attempts.given
 		connectCtx = attemptsContext(ctx, attempts)
 	}
+	// The line of a start of the session that waits runs from the first
+	// connection that the dialer makes (waitLine.start).
+	lines := waitLines{w: opts.Wait, after: cmp.Or(opts.answerWait, answerWait), database: cfg.Database, crash: opts.Crash}
+	work := (&Session{apply: opts.Apply, export: opts.Export, newest: opts.newest}).of()
+	login := lines.line(ctx, "answer the start of the session of "+work, pooledLoginWait)
+	g.dialed = login.start
+	var openBy time.Time
+	if opts.opening > 0 {
+		openBy = time.Now().Add(opts.opening)
+	}
 	conn, err := pgx.ConnectConfig(connectCtx, cfg)
+	login.stop()
 	if attempts != nil {
 		attempts.finish()
 	}
@@ -778,7 +810,7 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 		conn: conn, dir: opts.Dir, notes: notes, ownNotes: ownNotes, tables: make(map[declaration.TableName]*tableMeta), major: serverMajor(conn),
 		apply: opts.Apply, export: opts.Export, newest: opts.newest, loaded: make(map[declaration.TableName]*loadedTable),
 		lockTimeout: opts.LockTimeout, guard: g, application: cfg.RuntimeParams["application_name"],
-		config: config, giveUp: opts.GiveUp, crash: opts.Crash,
+		config: config, giveUp: opts.GiveUp, crash: opts.Crash, lines: lines, openBy: openBy, opening: opts.opening,
 	}
 	s.watchInterrupt(ctx, opts.GiveUp)
 	if s.apply {
@@ -788,6 +820,9 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 		err = s.begin(ctx, opts.Wait)
 	}
 	if err != nil {
+		// An error message that did not come from PostgreSQL says so, before
+		// the line of a session whose end the server did not confirm.
+		err = fromBetween(err)
 		// Close rolls back what began, with a context of its own, also after
 		// an interrupt, and says when the server did not confirm the end of
 		// the session.
@@ -800,6 +835,16 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 		return nil, err
 	}
 	return s, nil
+}
+
+// of names what a session is for in the lines of its waits, after "the
+// session of" or "the transaction of": a plan, an apply, or an export, or
+// the check after the deletions of an apply, for its second session.
+func (s *Session) of() string {
+	if s.newest {
+		return "the check after the deletions"
+	}
+	return "the " + s.work()
 }
 
 // lockKey is the key of the advisory lock that keeps two applies on one
@@ -827,7 +872,7 @@ const lockKey = 0x6b6f72746f7069
 func (s *Session) begin(ctx context.Context, wait io.Writer) error {
 	waited := false
 	for {
-		tx, err := s.beginTx(ctx, s.beginSQL(s.export || s.newest), s.commitSQL)
+		tx, err := s.beginWaiting(ctx, "the transaction of "+s.of(), s.beginSQL(s.export || s.newest), s.commitSQL)
 		if err != nil {
 			return fmt.Errorf("begin the transaction of the %s: %w", s.work(), err)
 		}
@@ -902,6 +947,66 @@ func (s *Session) beginTx(ctx context.Context, begin, commit string) (pgx.Tx, er
 	return tx, nil
 }
 
+// errOpeningBound is the cause of the context of the start of the first
+// transaction of the second session of an apply when the bound of its
+// opening ends it (beginWaiting).
+var errOpeningBound = errors.New("the opening of the second session of the check after the deletions reached its bound")
+
+// openingError is the error of the start of the first transaction of the
+// second session of an apply: bound is the bound of its opening when that
+// ended the start, and zero when the start failed otherwise. unsent is true
+// when the start was not sent, as when the connection used the whole bound.
+type openingError struct {
+	err    error
+	bound  time.Duration
+	unsent bool
+}
+
+func (e *openingError) Error() string {
+	return e.err.Error()
+}
+
+func (e *openingError) Unwrap() error {
+	return e.err
+}
+
+// beginWaiting begins a transaction, which the lines of the session call
+// what, with beginTx, and says once when its start has had no answer for a
+// while: behind a connection pooler in transaction mode, the start of a
+// transaction waits for a server connection of the pool (waitLine).
+//
+// The first transaction of the second session of an apply starts within the
+// bound of the opening of the session, which its connection used a part of
+// (Options.opening): the bound ends the wait with the deadline of the
+// connection at once, and does not first send a cancel request and wait for
+// it to end the wait, as an interrupt does: the start of a transaction has
+// no work on the server to cancel, and a connection pooler does not pass on
+// the cancel request of a client that waits for a server connection, so the
+// wait would last until the deadline that follows the request. An
+// interrupt ends the wait as it ends any (ADR-0043).
+func (s *Session) beginWaiting(ctx context.Context, what, begin, commit string) (pgx.Tx, error) {
+	defer s.lines.waitFor(ctx, "answer the start of "+what)()
+	if s.openBy.IsZero() {
+		return s.beginTx(ctx, begin, commit)
+	}
+	bounded, cancel := context.WithDeadlineCause(ctx, s.openBy, errOpeningBound)
+	defer cancel()
+	s.openBy = time.Time{}
+	// The connection can use the whole bound. The start is then not sent:
+	// beginTx returns the error of the context, or the driver an error that
+	// says that it sent nothing, which is safe to retry.
+	late := bounded.Err() != nil
+	tx, err := s.beginTx(bounded, begin, commit)
+	if err != nil && ctx.Err() == nil {
+		opening := &openingError{err: err, unsent: late || pgconn.SafeToRetry(err)}
+		if errors.Is(context.Cause(bounded), errOpeningBound) {
+			opening.bound = s.opening
+		}
+		return nil, opening
+	}
+	return tx, err
+}
+
 // beginSQL returns the statements that begin a transaction of the session:
 // at the isolation level REPEATABLE READ, or READ COMMITTED for the second
 // session of an apply, which reads the newest catalogs (ADR-0048), and READ
@@ -934,7 +1039,7 @@ func (s *Session) lockTimeoutSQL() string {
 // waitForLock waits until the apply that holds the lock of kortopi ends, in
 // a transaction of its own that takes the lock and lets it go at once.
 func (s *Session) waitForLock(ctx context.Context, database string) error {
-	tx, err := s.beginTx(ctx, "BEGIN"+s.lockTimeoutSQL(), "")
+	tx, err := s.beginWaiting(ctx, "the transaction that waits for another apply", "BEGIN"+s.lockTimeoutSQL(), "")
 	if err != nil {
 		return fmt.Errorf("wait for another apply on database %q: %w", database, err)
 	}
@@ -1070,12 +1175,15 @@ func (s *Session) closeOwn(ctx context.Context) error {
 		var pgErr *pgconn.PgError
 		switch err := s.tx.Rollback(ctx); {
 		case err == nil, errors.Is(err, pgx.ErrTxClosed):
-		case errors.As(err, &pgErr):
+		case errors.As(err, &pgErr) && fromPostgreSQL(pgErr):
 			// The server answered: its work has ended.
 			errs = append(errs, fmt.Errorf("roll back the transaction of the %s: %w", s.work(), err))
 		default:
+			// An error message that did not come from PostgreSQL, as of a
+			// connection pooler, does not say that the work of the server
+			// ended (ADR-0070).
 			answered = false
-			errs = append(errs, fmt.Errorf("roll back the transaction of the %s: %w", s.work(), err))
+			errs = append(errs, fromBetween(fmt.Errorf("roll back the transaction of the %s: %w", s.work(), err)))
 		}
 	}
 	if err := s.conn.Close(ctx); err != nil {

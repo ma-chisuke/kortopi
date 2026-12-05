@@ -78,13 +78,19 @@ func (s *Session) explainRead(ctx context.Context, err *error) {
 // says whether a cancel most likely came while the statement waited for a
 // lock. The error of a commit whose outcome is not known stays as it is,
 // also when its cause is such an error message: the advice to run the apply
-// again is not true of it (ADR-0069).
+// again is not true of it (ADR-0069). An error message that did not come
+// from PostgreSQL gets betweenAdvice alone, whatever its SQLSTATE says
+// (ADR-0070).
 func (s *Session) explain(ctx context.Context, err *error, waits bool) {
 	var pgErr *pgconn.PgError
 	var explained *waitError
 	var check *checkError
 	if *err == nil || ctx.Err() != nil || !errors.As(*err, &pgErr) || errors.As(*err, &explained) || errors.As(*err, &check) ||
 		errors.Is(*err, apply.ErrUnknownOutcome) {
+		return
+	}
+	if !fromPostgreSQL(pgErr) {
+		*err = fromBetween(*err)
 		return
 	}
 	// The last line of a failed apply says that nothing was changed.
@@ -116,9 +122,16 @@ func (s *Session) explain(ctx context.Context, err *error, waits bool) {
 // commit, as while it waits for a synchronous standby, after the server made
 // the commit: ending it does not undo the commit, so the advice says to run
 // a plan before the next apply (ADR-0069).
+//
+// Behind a connection pooler, this apply holds a server connection of the
+// pool while it waits, and the other apply may wait all that time for one,
+// as the second connection of the check after its deletions does, so the
+// error says so, as kortopi cannot see whether a pooler is there (ADR-0070).
+// An error message that did not come from PostgreSQL is not one of these
+// limits: the error says where it came from (fromBetween).
 func (s *Session) waitForLockError(database string, err error) error {
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) {
+	if !errors.As(err, &pgErr) || !fromPostgreSQL(pgErr) {
 		return fmt.Errorf("wait for another apply on database %q: %w", database, err)
 	}
 	// What ended the wait: a lock timeout, which is the flag's when the run
@@ -132,7 +145,8 @@ func (s *Session) waitForLockError(database string, err error) error {
 	default:
 		return fmt.Errorf("wait for another apply on database %q: %w", database, err)
 	}
-	return fmt.Errorf("wait for another apply on database %q: %w: %s: "+
+	return fmt.Errorf("wait for another apply on database %q: %w: %s, "+
+		"and behind a connection pooler, the other apply may have waited all that time for a server connection of the pool that this apply held: "+
 		"run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, "+
 		"as an apply that was stopped may leave it, and end it with pg_terminate_backend; "+
 		"ending a session in its commit does not undo a commit that the server has made, as for a session that waits for a synchronous standby: "+

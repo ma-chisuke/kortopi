@@ -190,6 +190,28 @@ kortopi は、通信のない接続に 10 秒後からプローブを送り、5 
 サービスファイルでは、そのための libpq の設定でこれを変えられる。これらの設定に環境変数はない。`keepalives=0` はプローブを止める。`keepalives_idle`・`keepalives_interval`・`keepalives_count` は、待つ秒数・間隔の秒数・プローブの回数を設定する。libpq と同じく、0 と負の値はシステムの値を保つ。
 これらのプローブは、サーバーがいなくなったことを kortopi に知らせる。クライアントのいなくなったセッションをサーバーがどう保つかは、[スクリプトから kortopi を実行する](automation.ja.md#途中で途切れた実行)にある。
 
+### データベースの待ちと、PostgreSQL から来なかったエラー
+
+実行を開く手順がデータベースから 5 秒の間答えを得ないと、標準エラー出力に1行を1回だけ出し、実行は待ち続ける。
+
+```text
+kortopi: still waiting for database "app" to answer the start of the transaction of the plan, after 5s: behind a connection pooler, this is the wait for a server connection of its pool
+```
+
+- 対象の手順は、セッションの開始（ホストに届いた最初の接続から数える）と、計画・書き出し・apply のトランザクションの開始である。apply にはさらに2つある。セッションの設定の読み取り（トランザクションの前に実行する最初の文）と、ほかの apply を待つトランザクションの開始である（[kortopi apply](apply.ja.md#2つの-apply-を同時に動かす)）。削除をする apply の2つ目の接続にも、それ自身の手順がある（[kortopi apply](apply.ja.md#apply-に要るもの)）。
+- トランザクションモードのコネクションプーラーの後ろでは、プールのサーバー接続がすべて使われている間、これらの手順はサーバー接続を待つ。プーラーはそのことを kortopi に伝えないので、そこでの待ちが何であるかは、行が伝える。セッションの開始の行は `this can be the wait` と言う。この手順は認証も待つからである。答えの遅いサーバーでも、この行は出る。
+- この行はエラーではない。実行は続き、行は終了コードも標準エラー出力の最後の行も変えない。手順が答えを得たあとや失敗したあと、割り込みのあとには、行は来ない（[スクリプトから kortopi を実行する](automation.ja.md#スクリプトが頼れること)）。
+
+コネクションプーラーなど、kortopi とサーバーの間にあるものは、自分のエラーメッセージで実行を終わらせることがある。問い合わせの時間に対する制限や、サーバー接続の待ちに対する制限がそうである。
+PostgreSQL は、送るエラーメッセージのそれぞれに、発生箇所のファイル・行・ルーチンを書く。そうしたメッセージは、そのどれも書かない（[ADR-0070](../adr/ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.ja.md)）。
+kortopi はこれでそうしたメッセージを見分け、その SQLSTATE の助言の代わりに次の助言を付ける。接続の試みの行でも同じである。
+
+```text
+kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
+```
+
+重大度が `ERROR` のメッセージのあとにプーラーが接続を閉じると、そのメッセージは代わりに `unexpected EOF` として kortopi に届くことがあり、助言は付かない。kortopi のドライバーがそうしたメッセージを保つのは、PostgreSQL の拡張プロトコルで単独に実行する文の答えだけである。問い合わせやパラメータを持つ文がそうであり、文が実行に入ってからに限る。サーバーがそうした文を解析している間は、メッセージを失う。パラメータを持たない文はすべて単純プロトコルで送るので、その答えでもメッセージを失う。トランザクションの開始・セーブポイント・コミット・ロールバック、`SET CONSTRAINTS`、`ANALYZE`、そして実行の一時テーブルを作り、埋め、捨てる文がそうである。apply の書き込みのような文のバッチと、`COPY` の答えでも失う。重大度が `FATAL` のメッセージは、どの場合も kortopi に届く。
+
 ### サーバーの検証
 
 kortopi は、TLS の設定を libpq 16 以降と同じに読む。そのため、これらの設定は `psql` に対するのと同じ意味を持つ（[ADR-0062](../adr/ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.ja.md)）。読む変数は `PGSSLMODE`・`PGSSLROOTCERT`・`PGSSLCRL`・`PGSSLCRLDIR`・`PGSSLMINPROTOCOLVERSION`・`PGSSLMAXPROTOCOLVERSION`・`PGSSLNEGOTIATION` である。
@@ -1124,4 +1146,4 @@ esac
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:2a44b2b956f374bcdd0afd60d7c1a046d5a2338155570e4ef26b302d3b524105 -->
+<!-- i18n-source: plan.md sha256:dbfbe7494d9c62f3c38afb9adcd0b993ccce41377c5893cc609d3a9dc8d8cf84 -->

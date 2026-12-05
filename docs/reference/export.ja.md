@@ -454,6 +454,7 @@ kortopi: no file was written
 
 標準出力には、ファイルごとの1行と要約を出す。
 注記とエラーは、`note: <message>` と `kortopi: <message>` として標準エラー出力に出す。
+実行を開く手順がデータベースから 5 秒の間答えを得ないときの行もそこに出る。この行は `kortopi:` で始まり、エラーではない（[kortopi plan](plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。
 
 kortopi は次の順に進み、最後の手順の前までがすべて通るまで、どのファイルも所定の場所へ移さない。
 
@@ -594,4 +595,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:b90564929fb6a615f06c34f1692c09b5369acc31ee31bcbe1d24f690fe7f51c0 -->
+<!-- i18n-source: export.md sha256:23def359161f3fb72757c0f2030b9f977b7685d9b45b8ee6d345863c01044363 -->

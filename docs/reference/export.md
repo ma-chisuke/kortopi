@@ -454,6 +454,7 @@ A session that the standby ends after the last read of the export, before its ro
 
 Standard output gets one line for each file and a summary.
 Notes and errors go to standard error, as `note: <message>` and `kortopi: <message>`.
+So does the line of a step of the opening that has had no answer from the database for 5 seconds, which starts with `kortopi:` and is no error ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 
 kortopi works in this order, and moves no file into place until every step before the last has passed:
 

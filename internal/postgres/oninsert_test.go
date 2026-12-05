@@ -66,11 +66,11 @@ func TestRefusedValue(t *testing.T) {
 		"53200": false, "55P03": false, "57014": false, "57P01": false, "58030": false,
 		"72000": false, "F0000": false, "HV000": false, "42501": false,
 	} {
-		if got := refusesValue(&pgconn.PgError{Code: code}); got != want {
+		if got := refusesValue(&pgconn.PgError{Routine: serverRoutine, Code: code}); got != want {
 			t.Errorf("refusesValue(%s) = %v, want %v", code, got, want)
 		}
 	}
-	err := &pgconn.PgError{Code: "22007", Message: `invalid input syntax for type timestamp with time zone: "soon"`}
+	err := &pgconn.PgError{Routine: serverRoutine, Code: "22007", Message: `invalid input syntax for type timestamp with time zone: "soon"`}
 	if got := refusal(err); got != err.Message {
 		t.Errorf("refusal = %s", got)
 	}

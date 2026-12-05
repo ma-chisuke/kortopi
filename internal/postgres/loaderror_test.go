@@ -55,17 +55,17 @@ func TestLoadErrorMessage(t *testing.T) {
 		want string
 	}{
 		{
-			err:  &LoadError{File: "s/t.csv", Line: 3, Column: "n", Err: &pgconn.PgError{Message: `invalid input syntax for type integer: "x"`}},
+			err:  &LoadError{File: "s/t.csv", Line: 3, Column: "n", Err: &pgconn.PgError{Routine: serverRoutine, Message: `invalid input syntax for type integer: "x"`}},
 			want: `s/t.csv:3: column "n": invalid input syntax for type integer: "x"`,
 		},
 		{
-			err: &LoadError{File: "data.sql", Line: 7, Err: &pgconn.PgError{
+			err: &LoadError{File: "data.sql", Line: 7, Err: &pgconn.PgError{Routine: serverRoutine,
 				Message: "invalid input syntax for type json", Detail: `Token "x" is invalid.`, Hint: "Fix it.",
 			}},
 			want: `data.sql:7: invalid input syntax for type json (detail: Token "x" is invalid.) (hint: Fix it.)`,
 		},
 		{
-			err:  &LoadError{File: "s/t.csv", Err: &pgconn.PgError{Message: "something"}, context: "COPY somewhere"},
+			err:  &LoadError{File: "s/t.csv", Err: &pgconn.PgError{Routine: serverRoutine, Message: "something"}, context: "COPY somewhere"},
 			want: `s/t.csv: something (context: COPY somewhere)`,
 		},
 	}
@@ -97,7 +97,7 @@ func TestCSVError(t *testing.T) {
 		{"line out of range", `COPY kortopi_1, line 99999999999999999999`, file + `: bad (context: COPY kortopi_1, line 99999999999999999999)`},
 	}
 	for _, tt := range tests {
-		err := s.csvError(table, &pgconn.PgError{Message: "bad", Where: tt.where})
+		err := s.csvError(table, &pgconn.PgError{Routine: serverRoutine, Message: "bad", Where: tt.where})
 		if err.Error() != tt.want {
 			t.Errorf("%s: csvError = %s, want %s", tt.name, err, tt.want)
 		}
@@ -143,7 +143,7 @@ func TestCSVErrorFieldCount(t *testing.T) {
 		{three, `données manquantes pour la colonne « m »`, `COPY kortopi_1, line 4: "1,a"`, file + `:4: (the line as COPY counts the lines) données manquantes pour la colonne « m »`},
 	}
 	for _, tt := range tests {
-		err := s.csvError(tt.table, &pgconn.PgError{Code: badCopyFileFormat, Message: tt.message, Where: tt.where})
+		err := s.csvError(tt.table, &pgconn.PgError{Routine: serverRoutine, Code: badCopyFileFormat, Message: tt.message, Where: tt.where})
 		if err.Error() != tt.want {
 			t.Errorf("csvError(%q) =\n%s\nwant\n%s", tt.message, err, tt.want)
 		}
@@ -187,7 +187,7 @@ func TestCSVErrorValueHints(t *testing.T) {
 		{"22P02", `invalid input syntax for type integer: "abc"`, file + `:2: (the line as COPY counts the lines) column "n": invalid input syntax for type integer: "abc"`},
 	}
 	for _, tt := range tests {
-		err := s.csvError(table, &pgconn.PgError{Code: tt.code, Message: tt.message, Where: `COPY kortopi_1, line 2, column n: ""`})
+		err := s.csvError(table, &pgconn.PgError{Routine: serverRoutine, Code: tt.code, Message: tt.message, Where: `COPY kortopi_1, line 2, column n: ""`})
 		if err.Error() != tt.want {
 			t.Errorf("csvError(%q) =\n%s\nwant\n%s", tt.message, err, tt.want)
 		}
@@ -199,7 +199,7 @@ func TestCSVErrorValueHints(t *testing.T) {
 		`invalid input syntax for type integer: ""`: `data.sql:3: invalid input syntax for type integer: "" ` +
 			"(hint: '' is the empty string, which the type does not take: write NULL for NULL, or write a value)",
 	} {
-		if err := sqlError("data.sql", ins, "pg_temp.x", &pgconn.PgError{Code: "22P02", Message: message}); err.Error() != want {
+		if err := sqlError("data.sql", ins, "pg_temp.x", &pgconn.PgError{Routine: serverRoutine, Code: "22P02", Message: message}); err.Error() != want {
 			t.Errorf("sqlError(%q) =\n%s\nwant\n%s", message, err, want)
 		}
 	}
@@ -227,7 +227,7 @@ func TestCSVErrorEmptyLine(t *testing.T) {
 	}
 	missing := func(s *Session, table declaration.Table, line int) error {
 		where := "COPY kortopi_1, line " + strconv.Itoa(line) + `: ""`
-		return s.csvError(table, &pgconn.PgError{Code: badCopyFileFormat, Message: `missing data for column "n"`, Where: where})
+		return s.csvError(table, &pgconn.PgError{Routine: serverRoutine, Code: badCopyFileFormat, Message: `missing data for column "n"`, Where: where})
 	}
 	const empty = ` (hint: the line is empty, and COPY reads an empty line as a row: remove the line)`
 	const fewer = ` (hint: the row has fewer fields than the header, which names 3 columns: give the row a field for every column, an empty one for NULL)`
@@ -272,38 +272,38 @@ func TestLoadErrorOfTheSession(t *testing.T) {
 		want string
 	}{
 		{
-			&pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout", Where: where},
+			&pgconn.PgError{Routine: serverRoutine, Code: "57014", Message: "canceling statement due to statement timeout", Where: where},
 			file + ": load the rows of table s.t: canceling statement due to statement timeout",
 		},
 		{
-			&pgconn.PgError{Code: "53100", Message: `could not extend file "base/1/2": No space left on device`, Hint: "Check free disk space.", Where: where},
+			&pgconn.PgError{Routine: serverRoutine, Code: "53100", Message: `could not extend file "base/1/2": No space left on device`, Hint: "Check free disk space.", Where: where},
 			file + `: load the rows of table s.t: could not extend file "base/1/2": No space left on device (hint: Check free disk space.)`,
 		},
 		{
-			&pgconn.PgError{Code: "25P04", Message: "terminating connection due to transaction timeout", Where: where},
+			&pgconn.PgError{Routine: serverRoutine, Code: "25P04", Message: "terminating connection due to transaction timeout", Where: where},
 			file + ": load the rows of table s.t: terminating connection due to transaction timeout",
 		},
 		{
-			&pgconn.PgError{Code: "72000", Message: "snapshot too old", Where: where},
+			&pgconn.PgError{Routine: serverRoutine, Code: "72000", Message: "snapshot too old", Where: where},
 			file + ": load the rows of table s.t: snapshot too old",
 		},
 		{
 			// A value of the row is the cause. The test has no file to read
 			// again, so the line is the one that COPY counted (fileLine).
-			&pgconn.PgError{Code: "22P02", Message: `invalid input syntax for type integer: "x"`, Where: where},
+			&pgconn.PgError{Routine: serverRoutine, Code: "22P02", Message: `invalid input syntax for type integer: "x"`, Where: where},
 			file + `:437: (the line as COPY counts the lines) column "name": invalid input syntax for type integer: "x"`,
 		},
 		{
-			&pgconn.PgError{Code: "XX000", Message: `invalid input syntax for type ext: "n437"`, Where: where},
+			&pgconn.PgError{Routine: serverRoutine, Code: "XX000", Message: `invalid input syntax for type ext: "n437"`, Where: where},
 			file + `:437: (the line as COPY counts the lines) column "name": invalid input syntax for type ext: "n437"`,
 		},
 		{
-			&pgconn.PgError{Code: "54000", Message: "string is too long for tsvector (1048577 bytes, max 1048575 bytes)", Where: where},
+			&pgconn.PgError{Routine: serverRoutine, Code: "54000", Message: "string is too long for tsvector (1048577 bytes, max 1048575 bytes)", Where: where},
 			file + `:437: (the line as COPY counts the lines) column "name": string is too long for tsvector (1048577 bytes, max 1048575 bytes)`,
 		},
 		{
 			// The row names the column whose domain calls the function.
-			&pgconn.PgError{Code: "42501", Message: "permission denied for function check_name", Where: where},
+			&pgconn.PgError{Routine: serverRoutine, Code: "42501", Message: "permission denied for function check_name", Where: where},
 			file + `:437: (the line as COPY counts the lines) column "name": permission denied for function check_name`,
 		},
 	} {
@@ -312,7 +312,7 @@ func TestLoadErrorOfTheSession(t *testing.T) {
 		}
 	}
 	ins := declaration.Insert{Table: table.Name, SQL: "INSERT INTO s.t (a) VALUES\n(1)", Line: 4, TableStart: 12, TableEnd: 15}
-	err := sqlError("data.sql", ins, "pg_temp.x", &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout", Position: 36})
+	err := sqlError("data.sql", ins, "pg_temp.x", &pgconn.PgError{Routine: serverRoutine, Code: "57014", Message: "canceling statement due to statement timeout", Position: 36})
 	if want := "data.sql: load the rows of table s.t: canceling statement due to statement timeout"; err.Error() != want {
 		t.Errorf("sqlError = %s, want %s", err, want)
 	}
@@ -321,7 +321,7 @@ func TestLoadErrorOfTheSession(t *testing.T) {
 func TestSQLError(t *testing.T) {
 	ins := declaration.Insert{SQL: "INSERT INTO s.t (a) VALUES\n(1)", Line: 4, TableStart: 12, TableEnd: 15}
 	// "(1)" is the 36th character of "INSERT INTO  pg_temp.x  (a) VALUES\n(1)".
-	err := sqlError("data.sql", ins, "pg_temp.x", &pgconn.PgError{Message: "bad", Position: 36})
+	err := sqlError("data.sql", ins, "pg_temp.x", &pgconn.PgError{Routine: serverRoutine, Message: "bad", Position: 36})
 	if want := "data.sql:5: bad"; err.Error() != want {
 		t.Errorf("sqlError = %s, want %s", err, want)
 	}
@@ -374,7 +374,7 @@ func TestEndMarkerGuard(t *testing.T) {
 
 func TestMissingTypeHint(t *testing.T) {
 	ins := declaration.Insert{SQL: "INSERT INTO s.t (a) VALUES ('x'::s.level)", Line: 2, TableStart: 12, TableEnd: 15}
-	err := sqlError("data.sql", ins, "pg_temp.x", &pgconn.PgError{Code: "42704", Message: `type "s.level" does not exist`})
+	err := sqlError("data.sql", ins, "pg_temp.x", &pgconn.PgError{Routine: serverRoutine, Code: "42704", Message: `type "s.level" does not exist`})
 	want := `data.sql:2: type "s.level" does not exist (hint: if the schema change adds the type, apply the schema first, or remove the cast)`
 	if err.Error() != want {
 		t.Errorf("sqlError = %s, want %s", err, want)

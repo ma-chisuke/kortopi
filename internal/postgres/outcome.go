@@ -111,6 +111,11 @@ func (s *Session) PrepareCommit(ctx context.Context) error {
 	}
 	id, err := s.readIdentity(ctx)
 	if err != nil {
+		if ctx.Err() == nil {
+			// An error message that did not come from PostgreSQL says so
+			// (ADR-0070).
+			return fromBetween(err)
+		}
 		return err
 	}
 	s.commitID = id

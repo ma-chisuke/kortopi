@@ -156,7 +156,7 @@ func makeExport(ctx context.Context, o exportOptions, e env) (err error) {
 	if err := export.Check(decl, opts); err != nil {
 		return err
 	}
-	db, err := o.open(ctx, d, dialect.Options{Dir: decl.Dir, Export: true, Notes: e.stderr}, e)
+	db, err := o.open(ctx, d, dialect.Options{Dir: decl.Dir, Export: true, Wait: e.stderr, Notes: e.stderr}, e)
 	if err != nil {
 		return err
 	}

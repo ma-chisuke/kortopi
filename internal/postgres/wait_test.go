@@ -14,9 +14,9 @@ import (
 // says what happened in the words of kortopi, and keeps the error of
 // PostgreSQL. Other errors, and the cancel of an interrupt, stay as they are.
 func TestExplainWait(t *testing.T) {
-	lock := &pgconn.PgError{Severity: "ERROR", Code: lockNotAvailable, Message: "canceling statement due to lock timeout"}
-	cancel := &pgconn.PgError{Severity: "ERROR", Code: queryCanceled, Message: "canceling statement due to statement timeout"}
-	other := &pgconn.PgError{Severity: "ERROR", Code: "22P02", Message: "invalid input syntax"}
+	lock := &pgconn.PgError{Routine: serverRoutine, Severity: "ERROR", Code: lockNotAvailable, Message: "canceling statement due to lock timeout"}
+	cancel := &pgconn.PgError{Routine: serverRoutine, Severity: "ERROR", Code: queryCanceled, Message: "canceling statement due to statement timeout"}
+	other := &pgconn.PgError{Routine: serverRoutine, Severity: "ERROR", Code: "22P02", Message: "invalid input syntax"}
 	wrap := func(err error) error { return fmt.Errorf("create the temporary table of table s.t: %w", err) }
 	done, stop := context.WithCancel(t.Context())
 	stop()
@@ -107,6 +107,10 @@ func TestExplainWait(t *testing.T) {
 		}
 	}
 
+	// Behind a connection pooler, the other apply may have waited for a
+	// server connection that this one held, which kortopi cannot see, so the
+	// error says so whatever the limit (ADR-0070).
+	pooled := "and behind a connection pooler, the other apply may have waited all that time for a server connection of the pool that this apply held: "
 	stopped := "run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, " +
 		"as an apply that was stopped may leave it, and end it with pg_terminate_backend; " +
 		"ending a session in its commit does not undo a commit that the server has made, as for a session that waits for a synchronous standby: " +
@@ -114,19 +118,19 @@ func TestExplainWait(t *testing.T) {
 	// The error names the limit that ended the wait: a lock timeout, of the
 	// flag or of the session, or a cancel, by statement_timeout or by another
 	// session, which the flag does not set.
-	cancelled := "the wait for the lock of kortopi, which the other apply held, was cancelled, by statement_timeout of the session or by another session: "
+	cancelled := "the wait for the lock of kortopi, which the other apply held, was cancelled, by statement_timeout of the session or by another session, "
 	for _, tt := range []struct {
 		s    *Session
 		err  *pgconn.PgError
 		what string
 	}{
-		{&Session{apply: true}, lock, "the other apply held the lock of kortopi longer than lock_timeout of the session allows: "},
-		{&Session{apply: true, lockTimeout: 3 * time.Second}, lock, "the other apply held the lock of kortopi longer than --lock-timeout 3s allows: "},
+		{&Session{apply: true}, lock, "the other apply held the lock of kortopi longer than lock_timeout of the session allows, "},
+		{&Session{apply: true, lockTimeout: 3 * time.Second}, lock, "the other apply held the lock of kortopi longer than --lock-timeout 3s allows, "},
 		{&Session{apply: true}, cancel, cancelled},
 		{&Session{apply: true, lockTimeout: 10 * time.Second}, cancel, cancelled},
 	} {
 		err := tt.s.waitForLockError("app", tt.err)
-		want := `wait for another apply on database "app": ` + tt.err.Error() + ": " + tt.what + stopped
+		want := `wait for another apply on database "app": ` + tt.err.Error() + ": " + tt.what + pooled + stopped
 		if err.Error() != want || !errors.Is(err, tt.err) {
 			t.Errorf("waitForLockError with --lock-timeout %v =\n%s\nwant\n%s", tt.s.lockTimeout, err, want)
 		}

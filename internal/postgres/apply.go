@@ -614,14 +614,16 @@ func (s *Session) commitError(id commitIdentity, err error, standby bool, status
 	var pgErr *pgconn.PgError
 	switch {
 	case standby:
-		return &standbyError{cause: status.cause(err), pid: s.commitPID(id), xid: id.xid}
+		return &standbyError{cause: status.cause(causeFromBetween(err)), pid: s.commitPID(id), xid: id.xid}
 	case errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
 		// PostgreSQL answered with ROLLBACK: the transaction had failed.
 		return fmt.Errorf("commit the apply: PostgreSQL rolled the transaction back, so nothing was changed: %w", err)
 	case status.aborted && errors.As(err, &pgErr):
 		return &writeError{statement: "commit", err: pgErr, advice: adviceFor(pgErr, "commit", declaration.TableName{})}
 	}
-	return s.unknownOutcome(id, status.cause(err))
+	// The cause says when the error message did not come from PostgreSQL
+	// (ADR-0070).
+	return s.unknownOutcome(id, status.cause(causeFromBetween(err)))
 }
 
 // standbyError is the error of a commit that got no answer after the server
@@ -1109,7 +1111,9 @@ func (lt *loadedTable) refersToMissing(err *pgconn.PgError, verb string) bool {
 // Error returns the statement, what PostgreSQL said, and the advice, on one
 // line: a detail or a hint that PostgreSQL writes on several lines, as the
 // detail of a deadlock names each process on a line of its own, has its
-// lines joined with spaces.
+// lines joined with spaces. An error message that did not come from
+// PostgreSQL gets betweenAdvice in place of the advice, which reads it as
+// one of PostgreSQL by its SQLSTATE (ADR-0070).
 func (e *writeError) Error() string {
 	var b strings.Builder
 	b.WriteString(e.statement + ": " + e.err.Message)
@@ -1122,8 +1126,12 @@ func (e *writeError) Error() string {
 	if e.err.ConstraintName != "" {
 		b.WriteString(" (constraint: " + e.err.ConstraintName + ")")
 	}
-	if e.advice != "" {
-		b.WriteString(": " + e.advice)
+	advice := e.advice
+	if !fromPostgreSQL(e.err) {
+		advice = betweenAdvice
+	}
+	if advice != "" {
+		b.WriteString(": " + advice)
 	}
 	return b.String()
 }
