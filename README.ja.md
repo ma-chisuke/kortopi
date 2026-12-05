@@ -34,6 +34,17 @@ data/
 
 ## インストールする
 
+macOS と Linux では、amd64 でも arm64 でも、[Homebrew](https://brew.sh/) で kortopi を入れられる。
+
+```sh
+brew install ma-chisuke/kortopi/kortopi
+```
+
+以後は、`brew upgrade` で新しいリリースが入る。
+タップ `ma-chisuke/homebrew-kortopi` にあるフォーミュラは、下で説明するリリースのアーカイブのうち使っているプラットフォームのものから、バイナリを入れる。その前に Homebrew は、アーカイブをチェックサムのファイルにあるその行と照らし合わせる。
+来歴も確かめるには、まず `brew fetch ma-chisuke/kortopi/kortopi` を実行する。そのあと、`brew --cache ma-chisuke/kortopi/kortopi` が出力するファイルに、下の `gh attestation verify` を実行する。
+
+Homebrew を使わないときと Windows では、アーカイブからインストールする。
 リリースは[リリースのページ](https://github.com/ma-chisuke/kortopi/releases)にある。
 各リリースには、Linux・macOS・Windows のそれぞれについて amd64 と arm64 のアーカイブがあり、チェックサムのファイルが1つ付く。
 アーカイブには、バイナリ、ライセンス、この README、バイナリに組み込まれたサードパーティのソフトウェアの表示が入っている。
@@ -56,7 +67,7 @@ tar -xzf "kortopi_${version}_linux_amd64.tar.gz"
 - `gh release verify-asset "$version" <file> --repo ma-chisuke/kortopi` で、ファイルがそのリリースのアセットとして公開されたとおりであることがわかる。
 - 誰でもタグからリリースをもう一度ビルドして、同じバイトを得られる。手順は[リリースのガイド](docs/guides/release.ja.md#公開したリリースをもう一度ビルドする)にある。
 
-バイナリには macOS のための署名がない。ブラウザーでダウンロードしたバイナリの実行を macOS が拒むときは、`xattr -d com.apple.quarantine kortopi` で隔離の属性を外す。
+バイナリには macOS のための署名がない。ブラウザーでダウンロードしたアーカイブのバイナリの実行を macOS が拒むときは、`xattr -d com.apple.quarantine kortopi` で隔離の属性を外す。
 
 自分の Go でリリースをソースからビルドするには、`go install` を実行する。
 
@@ -202,4 +213,4 @@ make build    # bin/kortopi をビルドする
 
 [MIT](LICENSE)
 
-<!-- i18n-source: README.md sha256:75d6ade9bc7575f9d598b6495d7f2a38f1e7cdae8711e9cd0129327849151fff -->
+<!-- i18n-source: README.md sha256:92cf990a7ef7fc991a2ae20258a665bebbea355e1079da7e8454beca87370451 -->

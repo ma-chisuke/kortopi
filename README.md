@@ -34,6 +34,17 @@ data/
 
 ## Install
 
+On macOS and Linux, on amd64 and arm64, install kortopi with [Homebrew](https://brew.sh/):
+
+```sh
+brew install ma-chisuke/kortopi/kortopi
+```
+
+`brew upgrade` then installs each new release.
+The formula, in the tap `ma-chisuke/homebrew-kortopi`, installs the binary from the archive of the release for your platform, described below, after Homebrew has checked the archive against its line of the checksum file.
+To check its provenance as well, run `brew fetch ma-chisuke/kortopi/kortopi`, then the `gh attestation verify` below on the file that `brew --cache ma-chisuke/kortopi/kortopi` prints.
+
+Without Homebrew, and on Windows, install from an archive.
 Releases are on the [releases page](https://github.com/ma-chisuke/kortopi/releases).
 Each release has an archive for Linux, macOS, and Windows, each on amd64 and arm64, and a checksum file.
 An archive holds the binary, the license, this README, and the notices of the third-party software compiled into the binary.
@@ -56,7 +67,7 @@ tar -xzf "kortopi_${version}_linux_amd64.tar.gz"
 - `gh release verify-asset "$version" <file> --repo ma-chisuke/kortopi` shows that a file is an asset of that release, as published.
 - Anyone can build a release again from its tag and get the same bytes, as the [release guide](docs/guides/release.md#build-a-published-release-again) shows.
 
-The binaries are not signed for macOS. If macOS refuses to run one that a browser downloaded, remove the quarantine with `xattr -d com.apple.quarantine kortopi`.
+The binaries are not signed for macOS. If macOS refuses to run one from an archive that a browser downloaded, remove the quarantine with `xattr -d com.apple.quarantine kortopi`.
 
 To build a release from source with your own Go, run `go install`:
 
