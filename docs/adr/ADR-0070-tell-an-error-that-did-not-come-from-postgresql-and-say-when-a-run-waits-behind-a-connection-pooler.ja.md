@@ -53,7 +53,7 @@ PostgreSQL から来なかったエラーメッセージを見分ける方法：
 
 ## 決定
 
-採用：「テストのコードの中の、トランザクションモードのコネクションプーラーの代役」。PostgreSQL 以外のコンテナなしに、kortopi が対応する PostgreSQL の各バージョンで issue のすべての場合をテストできるからである。もう1つは「PostgreSQL の発生箇所の欄を持たないエラーメッセージ」である。PostgreSQL は送るどのエラーメッセージにもこの欄を付け（下の実験がそれを確かめた）、メッセージを自分で作るプーラーのメッセージにはこの欄がないからである。
+採用：「テストのコードの中の、トランザクションモードのコネクションプーラーの代役」。PostgreSQL 以外のコンテナなしに、kortopi が対応する PostgreSQL の各バージョンで issue のすべての場合をテストできるからである。もう1つは「PostgreSQL の発生箇所の欄を持たないエラーメッセージ」である。下の実験では、PostgreSQL は送ったどのエラーメッセージにもこの欄を付けたからである。この決まりは、kortopi とサーバーの間にあるものが自分で作るエラーメッセージにはこの欄を付けないと仮定する。代役はそうするが、本物のプーラーが何を送るかは確かめていない。
 
 決まりは次のとおりである。
 
@@ -66,7 +66,7 @@ PostgreSQL から来なかったエラーメッセージを見分ける方法：
 
 見分け方：
 
-- PostgreSQL は、各エラーメッセージに、それを出した発生箇所のファイル・行・ルーチン（プロトコルの `F`・`L`・`R`）を書く。3つのどれも書かないエラーメッセージは、PostgreSQL から来たものではない。どれかを書くものは、プーラーが中継したものでも、PostgreSQL から来たものである。
+- PostgreSQL は、各エラーメッセージに、それを出した発生箇所のファイル・行・ルーチン（プロトコルの `F`・`L`・`R`）を書く。kortopi は、3つのどれも書かないエラーメッセージを PostgreSQL から来なかったものとみなし、どれかを書くものを PostgreSQL のものとみなす。間にあるものが PostgreSQL のメッセージをそのまま中継すれば、3つの欄は残る。欄を落として中継するものがあれば、PostgreSQL のどのエラーもそのもの自身のエラーに見える。下の悪い点がそれを述べる。
 - 実験は、kortopi のドライバーで、コンテナの PostgreSQL 15.20 と 18.7 に対して行った。`log_error_verbosity` は既定値・`terse`・`verbose`、`client_min_messages` は既定値と `error` とし、サーバーとセッションのそれぞれに設定した。どのエラーメッセージも3つすべてを持っていた。対象にしたエラーは次のとおりである。
 
   - ゼロ除算と、存在しないテーブル
@@ -83,8 +83,10 @@ PostgreSQL から来なかったエラーメッセージを見分ける方法：
 - PostgreSQL から来なかったエラーメッセージには、エラー全体のあとに、その SQLSTATE が与えるはずの助言の代わりに、次の助言を付ける。
 
   ```text
-  the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: look there for a limit on the time of a query, or on the wait for a server connection of a pool
+  the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
   ```
+
+  2つの制限は例にすぎない。プーラーは次のときにも自分のエラーを送る。セッションの開始のオプションを拒むとき、パスワードを自分で確かめるとき、データベースやユーザーを知らないときである。一時停止や終了のとき、サーバーがサーバー接続を終わらせたと伝えるときもそうである。
 
 - この助言は、kortopi が接続のエラーメッセージを出すところすべてに付く。失敗した接続の試みの行、トランザクションの開始、計画・apply・書き出しの文、ロールバック、コミットの前の読み取り、apply の2つ目の接続、そして結果が分からないコミットの原因である。結果が分からないコミットの原因では、エラーメッセージのあと、問い合わせで分かったことの前に、次の言葉を足す（ADR-0069）。
 
@@ -100,7 +102,7 @@ PostgreSQL から来なかったエラーメッセージを見分ける方法：
 
 - 接続に対する上限（10 秒か、それより短い `connect_timeout`。ADR-0048）は、2つ目の接続を開くまでの全体に及ぶ。接続と、トランザクションの開始からその答えまでである。接続が使った分だけ、トランザクションの開始に残る時間は減る。
 - 上限がトランザクションの開始を終わらせるとき、kortopi は接続の期限を使って、その場で待ちを終わらせる。割り込みのように、まずキャンセル要求を送って 5 秒待つことはしない。トランザクションの開始には、サーバーでキャンセルする仕事がない。そして、プーラーは、サーバー接続を待つクライアントのキャンセル要求を送り先へ渡さないので、待ちはそのあとの期限まで続いてしまう。ドライバーは、接続を捨てるときにそれでもキャンセル要求を送り、プーラーはそれを待っているクライアントのものとして受け取る。割り込みはキャンセル要求を送り、ADR-0043 が決めたとおりに待つ。サーバーがセッションの終わりを確かめなかったときの行が、下のとおりそのあとに来る。
-- 上限がトランザクションの開始を終わらせたときと、トランザクションの開始に PostgreSQL から来なかったエラーメッセージが答えたときのエラーは、プーラーの後ろで2つ目の接続が何を要するかと、何も変わっていないことを伝える。最後の行もそれを繰り返す。
+- 上限がトランザクションの開始を終わらせたときのエラーは、プーラーの後ろで2つ目の接続が何を要するかと、何も変わっていないことを伝える。最後の行もそれを繰り返す。トランザクションの開始に PostgreSQL から来なかったエラーメッセージが答えたときは、そのメッセージがサーバー接続の待ちを終わらせた場合に限るという条件を付けて、何を要するかを伝える。プーラーはほかのエラーも送るからである。接続が上限をすべて使ったときは、トランザクションの開始は送られない。そのエラーは、プールが何を要するかの代わりに、そのことと、サーバーかプーラーが接続を受け付けるのが遅かったことを伝える。
 
   ```text
   kortopi: the check after the deletions could not open its second connection within 10s, the most that the check waits, so the apply stops before its commit, and nothing was changed: the connection was made, but the start of its transaction got no answer: behind a connection pooler, the start of a transaction waits for a server connection of the pool, and an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: give the pool enough server connections, or apply without deleting rows: begin the transaction of the check: timeout: context deadline exceeded
@@ -137,17 +139,19 @@ PostgreSQL から来なかったエラーメッセージを見分ける方法：
   - kortopi はプロセス ID を知らない。
   - コネクションプーラーでサーバー接続を待つときのように、実行はサーバーに届いていないかもしれない。
   - その `application_name` を持つ `pg_stat_activity` のセッションは、別の実行のものかもしれない。
-  - そうしたセッションは、`state` が `active`・`idle in transaction`・`idle in transaction (aborted)` のいずれかであることを先に確かめる。プールの `idle` のサーバー接続は、最後のクライアントの `application_name` を保つことがあるからである。
-  - 次に、そのセッションがこの実行のものであることを、その問い合わせと問い合わせが始まった時刻で確かめ、それから終わらせる。
+  - そうしたセッションを終わらせるのは、その `application_name` を持つ別の実行が進んでいないときに限る。しかも、`active`・`idle in transaction`・`idle in transaction (aborted)` のいずれかである間に限る。プールの `idle` のサーバー接続は、最後のクライアントの `application_name` を保つことがあるからである。
+  - 別の実行が進んでいる間は、`pg_stat_activity` はその実行のセッションをこの実行のものと見分けられない。
 
-  プロセス ID があるときの行は、ADR-0043 が決めたとおりのままである。
+  別の実行（プールを通る同じデプロイの別の apply など）のセッションは、同じ状態にあり、同じ文を実行し、この実行より遅く始まっていることがある。そのため、どの列も2つを見分けられない。ページは、実行ごとに別の `PGAPPNAME` を与えれば、名前がサーバーに届く限り2つの実行のセッションを見分けられることを添える。ジョブの ID を含む名前がその例である。
+- プロセス ID があるときの行は、ADR-0043 が決めたとおりのままである。プーラーの後ろでは、kortopi が去ったあと、そのプロセス ID のサーバー接続が別のクライアントに使われることがある。実行のトランザクションは割り込みより前に始まったので、ページは、`xact_start` が割り込みより前である間に限ってセッションを終わらせるよう伝える。文のキャンセルのあとの状態である `idle in transaction (aborted)` のセッションは、`xact_start` を示さない。PostgreSQL 15.20 と 18.7 での実験がそれを確かめた。そのため、ページはそうしたセッションには `query_start` を使う。キャンセルで終わった文の始まった時刻である。
 
-この決定は、4つの記録を細かくする。
+この決定は、5つの記録を細かくする。
 
 - ADR-0019：テストは PostgreSQL のサーバーを起動し、それ以外は起動しない。テストのコードの中の代役は、ほかのコンテナなしに、kortopi とサーバーの間に何かを置く。
 - ADR-0043：プロセス ID がないときの割り込みのあとの助言は、終わらせるセッションをもう名指ししない。また、2つ目の接続を開くときの上限は、割り込みのキャンセル要求と待ちを経ずに、そのトランザクションの開始をその場で終わらせる。
-- ADR-0048：「2つ目のセッションは、接続を最大 10 秒待つ。`connect_timeout` のほうが短ければ、そちらに従う」。この上限は、今は最初のトランザクションの開始にも及ぶ。プーラーの後ろでは、それはサーバー接続の待ちである。
+- ADR-0048：2つ目の接続のどの待ちにも上限がある。「接続は最大 10 秒であり、`connect_timeout` のほうが短ければそれに従う」。この上限は、今は最初のトランザクションの開始にも及ぶ。プーラーの後ろでは、それはサーバー接続の待ちである。
 - ADR-0065：標準エラー出力に、`kortopi:` で始まりエラーではない3つ目の行が加わる。データベースの待ちの行である。
+- ADR-0069：結果が分からないコミットの原因は、PostgreSQL から来なかったエラーメッセージのあと、問い合わせで分かったことの前に、kortopi とサーバーの間にあるものから来たことを足す。行の最初の言葉と、サーバーが確かめたコミットの注記は、ADR-0069 が決めたとおりのままである。
 
 ### 結果
 
@@ -161,11 +165,12 @@ PostgreSQL から来なかったエラーメッセージを見分ける方法：
 - 悪い点：待ちの行は、負荷の高いマシンのように、サーバー自身の答えが遅いときにも出る。そのときプーラーについての文は当てはまらない。そのため、文は「behind a connection pooler」と言う。
 - 悪い点：`kortopi:` で始まる標準エラー出力の行をすべてエラーとみなすパイプラインには、そうした行が1つ増える。ほかの apply を待つ apply の行と同じである。
 - 悪い点：プールのサーバー接続がどれも空いていなければ、削除をする apply は 10 秒以内に失敗する。前は、制限が待ちを終わらせない限り待っていた。
-- 悪い点：プーラーがバッチや単純プロトコルの文の間に `ERROR` のエラーメッセージを送り、そのあと接続を閉じると、kortopi には今も `unexpected EOF` として届き、助言は付かない。ドライバーがメッセージの代わりにそう伝えるからである。
+- 悪い点：プーラーが `ERROR` のエラーメッセージを送り、そのあと接続を閉じると、kortopi には今も `unexpected EOF` として届き、助言は付かない。ドライバーがメッセージの代わりにそう伝えるからである。例外は、問い合わせやパラメータを持つ文が実行に入ってからの答えだけである。ドライバーは、単純プロトコルで送るパラメータのない文のすべて、バッチ、`COPY`、文の解析の答えでは、そのメッセージを失う（[kortopi plan](../reference/plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。
+- 悪い点：PostgreSQL のエラーメッセージを、発生箇所の欄を落として中継するものが kortopi とサーバーの間にあれば、PostgreSQL のどのエラーもそのもの自身のエラーに見える。そうしたものは観察していない。そのとき、各エラーには自分の助言の代わりにこの助言が付く。ほかの apply の待ちが終わった apply のエラーは、その説明を失う（`waitForLockError`）。削除のあとの検査の読み取りのロック待ちの上限には、その読み取りの一般的なエラーが付く（`readNewestSchema`）。PostgreSQL がエラーで答えたロールバックは、答えのなかったものとみなされる。
 
 ### 確認の方法
 
-- `internal/postgres` では、`TestFromPostgreSQL` と `TestFromBetween` が、見分け方と助言、接続の行、書き込みのエラーを固定する。`TestExplainWaitOfAnErrorFromBetween` は、PostgreSQL から来なかったロック待ちの上限やキャンセルにロックの待ちの助言が付かないことを固定する。`TestCommitOutcome`・`TestCommitErrorAfterAStandbyWarning`・`TestCommitWithoutTheIdentity` は、結果が分からないときの原因を固定する。`TestExplainWait` はほかの apply を待つときの文を固定し、`TestNotEnded` はプロセス ID がないときの助言を固定する。`TestWaitLine` と `TestWaitLineRecovers` は待ちの行を固定する。`TestOpeningBound` と `TestOpeningBoundEndsTheWaitAtOnce` は、2つ目の接続を開くときの上限を固定する。ほかの単体テストでは、PostgreSQL のエラーメッセージの代わりに使うメッセージが、発生箇所の欄を1つ持つ。
+- `internal/postgres` では、`TestFromPostgreSQL` と `TestFromBetween` が、見分け方と助言、接続の行、書き込みのエラーを固定する。`TestExplainWaitOfAnErrorFromBetween` は、PostgreSQL から来なかったロック待ちの上限やキャンセルにロックの待ちの助言が付かないことを固定する。`TestCommitOutcome`・`TestCommitErrorAfterAStandbyWarning`・`TestCommitWithoutTheIdentity` は、結果が分からないときの原因を固定する。`TestExplainWait` はほかの apply を待つときの文を固定し、`TestNotEnded` はプロセス ID がないときの助言を固定する。`TestWaitLine` と `TestWaitLineRecovers` は待ちの行を固定する。`TestOpeningBound` と `TestOpeningBoundEndsTheWaitAtOnce` は、2つ目の接続を開くときの上限を固定する。`TestNewestOpenFailure` は、開くのに失敗したときのエラーを固定する。ほかの単体テストでは、PostgreSQL のエラーメッセージの代わりに使うメッセージが、発生箇所の欄を1つ持つ。
 - `cmd/kortopi` のテストは、代役を通して各バージョンの PostgreSQL に対して動く。`TestLimitsOfAPooler` は、出力の全体、終了コード、実行のあとのテーブルの行を固定する。対象は、プーラーの制限が終わらせた問い合わせ、サーバー接続の待ち（apply と計画）、セッションの開始である。`TestWaitInAPool` は、apply・計画・書き出し・セッションの開始の待ちの行を固定する。5 秒より短い待ちに行がないことと、待つ apply への割り込みも固定する。`TestSecondConnectionInAPool` は、プーラーの制限、2つ目の接続を開くときの上限、開く間の割り込み、互いを待つ2つの apply を固定する。`TestCommitAnsweredByAPooler` と `TestCommitQuestionThroughAPooler` は、ADR-0069 のプロキシのエラーメッセージの原因と助言を固定する。
 - `TestEveryGoroutineRecovers` は、行のタイマーがパニックを回復することを確かめる（ADR-0068）。
 
@@ -211,4 +216,4 @@ PostgreSQL から来なかったエラーメッセージを見分ける方法：
 - ADR-0019、ADR-0043、ADR-0048、ADR-0056、ADR-0065、ADR-0068、ADR-0069。
 - PostgreSQL のプロトコルの「Error and Notice Message Fields」：欄 `F`・`L`・`R`。
 
-<!-- i18n-source: ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.md sha256:8578bdb37232ad57324a69e40b4d75e8f16fe98a558e1195fbd2684644c14b12 -->
+<!-- i18n-source: ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.md sha256:e0a6365d5854164d6105258a2d993fd7706a8d706a7599bc7b63ea92b5251c1e -->

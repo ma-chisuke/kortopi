@@ -16,10 +16,12 @@ import (
 // source it raised it: the file, the line, and the routine, whatever the
 // error, its severity, its SQLSTATE, and the settings of the server and of
 // the session, as the experiments of ADR-0070 found on PostgreSQL 15 and 18.
-// Something between kortopi and the server that makes up an error message of
-// its own does not, and a message that names none of the three did not come
-// from PostgreSQL. A message that PostgreSQL sent, and that such a thing
-// passes on, keeps them.
+// The rule assumes that something between kortopi and the server that makes
+// up an error message of its own does not, as the stand-in for a connection
+// pooler in the tests does not, and takes a message that names none of the
+// three for one that did not come from PostgreSQL. A message of PostgreSQL
+// that such a thing relays whole keeps them; one that relayed such messages
+// without them would make each look like its own, which was not observed.
 func fromPostgreSQL(err *pgconn.PgError) bool {
 	return err.File != "" || err.Line != 0 || err.Routine != ""
 }
