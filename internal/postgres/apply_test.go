@@ -142,36 +142,36 @@ func TestWriteError(t *testing.T) {
 		verb   string
 		advice string
 	}{
-		{"missing referenced row", &pgconn.PgError{Code: "23503", TableName: "t"}, "insert into", "a row refers to a row that does not exist"},
-		{"update of a row that refers", &pgconn.PgError{Code: "23503", TableName: "t"}, "update", "a row refers to a row that does not exist"},
+		{"missing referenced row", &pgconn.PgError{Routine: serverRoutine, Code: "23503", TableName: "t"}, "insert into", "a row refers to a row that does not exist"},
+		{"update of a row that refers", &pgconn.PgError{Routine: serverRoutine, Code: "23503", TableName: "t"}, "update", "a row refers to a row that does not exist"},
 		{
-			"update of a referenced row", &pgconn.PgError{Code: "23503", SchemaName: "s", TableName: "other", ConstraintName: "other_t_fkey"}, "update",
+			"update of a referenced row", &pgconn.PgError{Routine: serverRoutine, Code: "23503", SchemaName: "s", TableName: "other", ConstraintName: "other_t_fkey"}, "update",
 			`the update changes the values of a row that rows of table s.other still reference through foreign key "other_t_fkey": ` +
 				"change or remove those rows first, or declare the row with the values that they reference",
 		},
-		{"row to delete", &pgconn.PgError{Code: "23503", TableName: "other"}, "delete from", "the row is still referenced"},
+		{"row to delete", &pgconn.PgError{Routine: serverRoutine, Code: "23503", TableName: "other"}, "delete from", "the row is still referenced"},
 		// A key RESTRICT refuses a row that rows still reference, with an
 		// error of its own from PostgreSQL 18, also when the key is one of
 		// the table itself, and never waits for the commit.
-		{"row to delete under RESTRICT", &pgconn.PgError{Code: "23001", TableName: "other"}, "delete from", stillReferencedRow},
+		{"row to delete under RESTRICT", &pgconn.PgError{Routine: serverRoutine, Code: "23001", TableName: "other"}, "delete from", stillReferencedRow},
 		{
-			"update of a referenced row under RESTRICT", &pgconn.PgError{Code: "23001", SchemaName: "s", TableName: "other", ConstraintName: "other_t_fkey"}, "update",
+			"update of a referenced row under RESTRICT", &pgconn.PgError{Routine: serverRoutine, Code: "23001", SchemaName: "s", TableName: "other", ConstraintName: "other_t_fkey"}, "update",
 			`the update changes the values of a row that rows of table s.other still reference through foreign key "other_t_fkey": ` +
 				"change or remove those rows first, or declare the row with the values that they reference",
 		},
 		{
-			"update of a row that its own table references under RESTRICT", &pgconn.PgError{Code: "23001", SchemaName: "s", TableName: "t", ConstraintName: "t_parent_fkey"}, "update",
+			"update of a row that its own table references under RESTRICT", &pgconn.PgError{Routine: serverRoutine, Code: "23001", SchemaName: "s", TableName: "t", ConstraintName: "t_parent_fkey"}, "update",
 			`the update changes the values of a row that rows of table s.t still reference through foreign key "t_parent_fkey"`,
 		},
-		{"RESTRICT at the commit", &pgconn.PgError{Code: "23001"}, "commit", ""},
-		{"RESTRICT before the moves", &pgconn.PgError{Code: "23001"}, checkDeferredVerb, ""},
-		{"RESTRICT in an insert", &pgconn.PgError{Code: "23001"}, "insert into", ""},
-		{"deferred at the commit", &pgconn.PgError{Code: "23503"}, "commit", "a deferred foreign key failed at the commit"},
-		{"deferred before the moves", &pgconn.PgError{Code: "23503"}, checkDeferredVerb, "a deferred foreign key failed before the moves of the sequences, as it would at the commit"},
-		{"check", &pgconn.PgError{Code: "23514"}, "commit", "a row that the apply writes breaks a CHECK constraint of the table: change the value that breaks it"},
-		{"not null", &pgconn.PgError{Code: "23502", ColumnName: "c"}, "insert into", `column "c" gets no value`},
-		{"privilege", &pgconn.PgError{Code: "42501"}, "insert into", "grant it to the role"},
-		{"other", &pgconn.PgError{Code: "22012"}, "update", ""},
+		{"RESTRICT at the commit", &pgconn.PgError{Routine: serverRoutine, Code: "23001"}, "commit", ""},
+		{"RESTRICT before the moves", &pgconn.PgError{Routine: serverRoutine, Code: "23001"}, checkDeferredVerb, ""},
+		{"RESTRICT in an insert", &pgconn.PgError{Routine: serverRoutine, Code: "23001"}, "insert into", ""},
+		{"deferred at the commit", &pgconn.PgError{Routine: serverRoutine, Code: "23503"}, "commit", "a deferred foreign key failed at the commit"},
+		{"deferred before the moves", &pgconn.PgError{Routine: serverRoutine, Code: "23503"}, checkDeferredVerb, "a deferred foreign key failed before the moves of the sequences, as it would at the commit"},
+		{"check", &pgconn.PgError{Routine: serverRoutine, Code: "23514"}, "commit", "a row that the apply writes breaks a CHECK constraint of the table: change the value that breaks it"},
+		{"not null", &pgconn.PgError{Routine: serverRoutine, Code: "23502", ColumnName: "c"}, "insert into", `column "c" gets no value`},
+		{"privilege", &pgconn.PgError{Routine: serverRoutine, Code: "42501"}, "insert into", "grant it to the role"},
+		{"other", &pgconn.PgError{Routine: serverRoutine, Code: "22012"}, "update", ""},
 	}
 	for _, tt := range tests {
 		got := adviceFor(tt.err, tt.verb, table)
@@ -194,7 +194,7 @@ func TestWriteError(t *testing.T) {
 				"change the declared values, or the row of the database that conflicts with them",
 		},
 	} {
-		if got := adviceFor(&pgconn.PgError{Code: tt.code}, tt.verb, table); got != tt.want {
+		if got := adviceFor(&pgconn.PgError{Routine: serverRoutine, Code: tt.code}, tt.verb, table); got != tt.want {
 			t.Errorf("adviceFor(%s, %s) =\n%s\nwant\n%s", tt.code, tt.verb, got, tt.want)
 		}
 	}
@@ -204,19 +204,19 @@ func TestWriteError(t *testing.T) {
 		"40P01": "the apply and another transaction waited for each other's locks, directly or through other transactions, " +
 			"a deadlock, which PostgreSQL broke by ending the apply, so nothing was written: run the apply again",
 	} {
-		if got := adviceFor(&pgconn.PgError{Code: code}, "delete from", table); got != want {
+		if got := adviceFor(&pgconn.PgError{Routine: serverRoutine, Code: code}, "delete from", table); got != want {
 			t.Errorf("adviceFor(%s) =\n%s\nwant\n%s", code, got, want)
 		}
 	}
 
-	e := &writeError{statement: "update table s.t", err: &pgconn.PgError{
+	e := &writeError{statement: "update table s.t", err: &pgconn.PgError{Routine: serverRoutine,
 		Code: "40001", Message: "could not serialize access", Detail: "d", Hint: "h", ConstraintName: "c",
 	}, advice: "a"}
 	if want := "update table s.t: could not serialize access (detail: d) (hint: h) (constraint: c): a"; e.Error() != want {
 		t.Errorf("Error = %s, want %s", e, want)
 	}
 	// A detail on several lines, as a deadlock gives it, stays on one line.
-	deadlock := &writeError{statement: "update table m.status", err: &pgconn.PgError{
+	deadlock := &writeError{statement: "update table m.status", err: &pgconn.PgError{Routine: serverRoutine,
 		Code: "40P01", Message: "deadlock detected",
 		Detail: "Process 6365 waits for ShareLock on transaction 1394; blocked by process 6364.\n" +
 			"Process 6364 waits for ShareLock on transaction 1395; blocked by process 6365.",
@@ -233,7 +233,7 @@ func TestWriteError(t *testing.T) {
 	if !errors.Is(e, ErrConflict) || !errors.As(e, &pgErr) {
 		t.Errorf("%v is not ErrConflict and a *pgconn.PgError", e)
 	}
-	plain := &writeError{statement: "insert into table s.t", err: &pgconn.PgError{Code: "23505", Message: "m"}}
+	plain := &writeError{statement: "insert into table s.t", err: &pgconn.PgError{Routine: serverRoutine, Code: "23505", Message: "m"}}
 	if errors.Is(plain, ErrConflict) || plain.Error() != "insert into table s.t: m" {
 		t.Errorf("writeError = %v", plain)
 	}
@@ -247,19 +247,19 @@ func TestWriteFailure(t *testing.T) {
 	meta.keyIndexes = map[string][]string{"t_pkey": {"id"}}
 	op := equality{kind: compareOperator, schema: "pg_catalog", op: "="}
 	lt := &loadedTable{meta: meta, c: &comparison{key: []column{{name: "id", eq: op}}}}
-	rls := &pgconn.PgError{Code: "42501", Message: `query would be affected by row-level security policy for table "t"`, Detail: "d", Hint: "h", ConstraintName: "c"}
+	rls := &pgconn.PgError{Routine: serverRoutine, Code: "42501", Message: `query would be affected by row-level security policy for table "t"`, Detail: "d", Hint: "h", ConstraintName: "c"}
 	err := lt.writeFailure("pick the rows to update in table s.t", false, "update", rls, writeFacts{})
 	want := `pick the rows to update in table s.t: query would be affected by row-level security policy for table "t" (detail: d) (hint: h) (constraint: c): ` +
 		"the role lacks a privilege that the statement needs: grant it to the role"
 	if err == nil || err.Error() != want {
 		t.Errorf("writeFailure of a pick =\n%v\nwant\n%s", err, want)
 	}
-	serialization := &pgconn.PgError{Code: "40001", Message: "could not serialize access"}
+	serialization := &pgconn.PgError{Routine: serverRoutine, Code: "40001", Message: "could not serialize access"}
 	err = lt.writeFailure("pick the rows to delete from table s.t", false, "delete from", serialization, writeFacts{})
 	if !errors.Is(err, ErrConflict) || !strings.HasPrefix(err.Error(), "pick the rows to delete from table s.t: could not serialize access: ") {
 		t.Errorf("writeFailure of a serialization failure in a pick = %v, want ErrConflict", err)
 	}
-	key := &pgconn.PgError{Code: "23505", Message: "duplicate key value", SchemaName: "s", TableName: "t", ConstraintName: "t_pkey"}
+	key := &pgconn.PgError{Routine: serverRoutine, Code: "23505", Message: "duplicate key value", SchemaName: "s", TableName: "t", ConstraintName: "t_pkey"}
 	// The row that holds the key came from another transaction, or from a
 	// trigger of the write, which kortopi cannot tell apart.
 	err = lt.writeFailure("insert into table s.t", true, "insert into", key, writeFacts{})
@@ -301,7 +301,7 @@ func TestWriteFailure(t *testing.T) {
 	// An index of another table with the name of the index of the match key,
 	// as the primary key of a table of another schema, into which ON DELETE
 	// SET DEFAULT writes, is not the match key.
-	other := &pgconn.PgError{Code: "23505", Message: "duplicate key value", SchemaName: "y", TableName: "t", ConstraintName: "t_pkey"}
+	other := &pgconn.PgError{Routine: serverRoutine, Code: "23505", Message: "duplicate key value", SchemaName: "y", TableName: "t", ConstraintName: "t_pkey"}
 	if err := lt.writeFailure("delete from table s.t", true, "delete from", other, writeFacts{known: true}); errors.Is(err, ErrConflict) ||
 		!strings.Contains(err.Error(), "the deletion wrote a value of a unique key that another row holds") {
 		t.Errorf("writeFailure of an index of another table with the name of the match key = %v, want the advice of a unique key", err)
@@ -438,7 +438,7 @@ func TestWriteFailureOfADomain(t *testing.T) {
 	op := equality{kind: compareOperator, schema: "pg_catalog", op: "="}
 	lt := &loadedTable{meta: meta, c: &comparison{key: []column{{name: "id", eq: op}}}, settingsFile: "d2/kortopi.toml"}
 	domainErr := func(schema, name string) *pgconn.PgError {
-		return &pgconn.PgError{Code: "23502", Message: "domain " + schema + "." + name + " does not allow null values", SchemaName: schema, DataTypeName: name}
+		return &pgconn.PgError{Routine: serverRoutine, Code: "23502", Message: "domain " + schema + "." + name + " does not allow null values", SchemaName: schema, DataTypeName: name}
 	}
 	for _, tt := range []struct {
 		name, verb string
@@ -503,7 +503,7 @@ func TestWriteFailureOfADomain(t *testing.T) {
 func TestWriteFailureOfACheck(t *testing.T) {
 	op := equality{kind: compareOperator, schema: "pg_catalog", op: "="}
 	lt := &loadedTable{meta: testMeta(), c: &comparison{key: []column{{name: "id", eq: op}}}, settingsFile: "d14/kortopi.toml"}
-	check := &pgconn.PgError{Code: "23514", Message: `new row for relation "t" violates check constraint "t_x_check"`, ConstraintName: "t_x_check"}
+	check := &pgconn.PgError{Routine: serverRoutine, Code: "23514", Message: `new row for relation "t" violates check constraint "t_x_check"`, ConstraintName: "t_x_check"}
 	start := `new row for relation "t" violates check constraint "t_x_check" (constraint: t_x_check): `
 	want := "insert into table s.t: " + start + "a row to insert breaks a CHECK constraint of the table with a declared value, " +
 		"the default of a column that the declaration does not name, or a value that a trigger writes: change the value that breaks it"
@@ -702,7 +702,7 @@ func TestUniqueAndExclusionAdvice(t *testing.T) {
 				"change the rows that reference the rows to delete first, or the default of the column, or keep the rows to delete in the declaration",
 		},
 	} {
-		if got := tt.lt.advice(&pgconn.PgError{Code: tt.code, ConstraintName: tt.index}, tt.verb, tt.facts); got != tt.want {
+		if got := tt.lt.advice(&pgconn.PgError{Routine: serverRoutine, Code: tt.code, ConstraintName: tt.index}, tt.verb, tt.facts); got != tt.want {
 			t.Errorf("%s: advice =\n%s\nwant\n%s", tt.name, got, tt.want)
 		}
 	}
@@ -713,7 +713,7 @@ func TestUniqueAndExclusionAdvice(t *testing.T) {
 // key, as the plan shows them.
 func TestWriteFailureOfADeletion(t *testing.T) {
 	op := equality{kind: compareOperator, schema: "pg_catalog", op: "="}
-	refused := &pgconn.PgError{
+	refused := &pgconn.PgError{Routine: serverRoutine,
 		Code: "23503", Message: `update or delete on table "t" violates foreign key constraint "r_t_fkey" on table "r"`,
 		Detail: `Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is still referenced from table "r".`, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey",
 	}
@@ -722,7 +722,7 @@ func TestWriteFailureOfADeletion(t *testing.T) {
 		"the row is still referenced by other rows: "
 	// PostgreSQL 18 refuses the deletion of a key RESTRICT with an error of
 	// its own.
-	restricted := &pgconn.PgError{
+	restricted := &pgconn.PgError{Routine: serverRoutine,
 		Code: "23001", Message: `update or delete on table "t" violates RESTRICT setting of foreign key constraint "r_t_fkey" on table "r"`,
 		Detail: `Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is referenced from table "r".`, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey",
 	}
@@ -864,7 +864,7 @@ func TestCommitGivenUp(t *testing.T) {
 		t.Errorf("Commit rolled back after the second interrupt = %v, want the answer of PostgreSQL", err)
 	}
 
-	rejected := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "23503", Message: "m"}
+	rejected := &pgconn.PgError{Routine: serverRoutine, Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "23503", Message: "m"}
 	s = commitSession(t, rejected, "", false)
 	s.interrupt.gaveUp = true
 	if err := s.Commit(t.Context()); err == nil || !errors.Is(err, apply.ErrUnknownOutcome) || !errors.Is(err, rejected) {
@@ -891,12 +891,12 @@ func TestCommitOutcome(t *testing.T) {
 		{name: "committed"},
 		{
 			name: "rejected by a deferred foreign key",
-			err:  &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "23503", Message: "m"}, status: "aborted", ask: true,
+			err:  &pgconn.PgError{Routine: serverRoutine, Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "23503", Message: "m"}, status: "aborted", ask: true,
 			want: "commit: m: a deferred foreign key failed at the commit",
 		},
 		{
 			name: "rejected by a serialization failure",
-			err:  &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "40001", Message: "m"}, status: "aborted", ask: true,
+			err:  &pgconn.PgError{Routine: serverRoutine, Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "40001", Message: "m"}, status: "aborted", ask: true,
 			want: "commit: m: another transaction changed the rows",
 		},
 		{
@@ -904,11 +904,11 @@ func TestCommitOutcome(t *testing.T) {
 		},
 		{
 			name: "an error message of a commit that is in progress", err: timeout, status: "in progress", ask: true, unknown: true,
-			want: unknown + " (cause: ERROR: query timeout (SQLSTATE 08P01), and then the server said that the transaction was still in progress)",
+			want: unknown + " (cause: ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler, and then the server said that the transaction was still in progress)",
 		},
 		{
 			name: "an error message of a transaction that the server no longer knows", err: timeout, ask: true, unknown: true,
-			want: unknown + " (cause: ERROR: query timeout (SQLSTATE 08P01), and then the server no longer knew what became of the transaction)",
+			want: unknown + " (cause: ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler, and then the server no longer knew what became of the transaction)",
 		},
 		{
 			name: "rolled back by PostgreSQL",
@@ -917,7 +917,7 @@ func TestCommitOutcome(t *testing.T) {
 		},
 		{
 			name: "a transaction that had failed",
-			err:  &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "25P02", Message: "current transaction is aborted"},
+			err:  &pgconn.PgError{Routine: serverRoutine, Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "25P02", Message: "current transaction is aborted"},
 			want: "commit the apply: PostgreSQL rolled the transaction back, so nothing was changed",
 		},
 		{
@@ -928,7 +928,7 @@ func TestCommitOutcome(t *testing.T) {
 		},
 		{
 			name:    "session ended by the server",
-			err:     &pgconn.PgError{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "57P01", Message: "terminating connection"},
+			err:     &pgconn.PgError{Routine: serverRoutine, Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "57P01", Message: "terminating connection"},
 			unknown: true,
 			want:    unknown + " (cause: FATAL: terminating connection (SQLSTATE 57P01))",
 		},
@@ -1056,9 +1056,9 @@ func TestAskCommit(t *testing.T) {
 	}{
 		{name: "no ID of the transaction", id: commitIdentity{pid: 567}, err: timeout},
 		{name: "no run of the server", id: commitIdentity{xid: "1234", pid: 567}, err: timeout},
-		{name: "FATAL", id: testIdentity, err: &pgconn.PgError{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "57P01"}},
-		{name: "PANIC", id: testIdentity, err: &pgconn.PgError{Severity: "PANIC", SeverityUnlocalized: "PANIC", Code: "XX000"}},
-		{name: "a transaction that had failed", id: testIdentity, err: &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: inFailedTransaction}},
+		{name: "FATAL", id: testIdentity, err: &pgconn.PgError{Routine: serverRoutine, Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "57P01"}},
+		{name: "PANIC", id: testIdentity, err: &pgconn.PgError{Routine: serverRoutine, Severity: "PANIC", SeverityUnlocalized: "PANIC", Code: "XX000"}},
+		{name: "a transaction that had failed", id: testIdentity, err: &pgconn.PgError{Routine: serverRoutine, Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: inFailedTransaction}},
 		{name: "a broken connection", id: testIdentity, err: io.ErrUnexpectedEOF},
 		{name: "committed at once", id: testIdentity, err: timeout, answers: []string{"committed"}, want: commitStatus{committed: true}, asked: 1},
 		{
@@ -1231,8 +1231,8 @@ func TestIdentityAdvice(t *testing.T) {
 // declaration of the column nor its default.
 func TestWriteFailureOfAWrittenNull(t *testing.T) {
 	lt := &loadedTable{meta: testMeta()}
-	other := &pgconn.PgError{Code: notNullViolation, SchemaName: "s", TableName: "c", ColumnName: "p"}
-	domain := &pgconn.PgError{Code: notNullViolation, SchemaName: "s", DataTypeName: "note_text"}
+	other := &pgconn.PgError{Routine: serverRoutine, Code: notNullViolation, SchemaName: "s", TableName: "c", ColumnName: "p"}
+	domain := &pgconn.PgError{Routine: serverRoutine, Code: notNullViolation, SchemaName: "s", DataTypeName: "note_text"}
 	for _, tt := range []struct {
 		err  *pgconn.PgError
 		verb string
@@ -1266,7 +1266,7 @@ func TestWriteFailureOfAWrittenNull(t *testing.T) {
 		}
 	}
 	// A column of the table itself gets the advice of the declaration.
-	own := &pgconn.PgError{Code: notNullViolation, SchemaName: "s", TableName: "t", ColumnName: "name"}
+	own := &pgconn.PgError{Routine: serverRoutine, Code: notNullViolation, SchemaName: "s", TableName: "t", ColumnName: "name"}
 	if got := lt.advice(own, "insert into", writeFacts{known: true}); got != `column "name" gets no value: declare the column, or give it a default` {
 		t.Errorf("advice of a column of the table = %s", got)
 	}
@@ -1283,7 +1283,7 @@ func TestReferencedChangeNotKnown(t *testing.T) {
 	key := constraintKey{schema: "m", table: "city", name: "city_country_fkey"}
 	country := declaration.TableName{Schema: "m", Name: "country"}
 	refused := func() *writeError {
-		pgErr := &pgconn.PgError{
+		pgErr := &pgconn.PgError{Routine: serverRoutine,
 			Code: foreignKeyViolation, SchemaName: "m", TableName: "city", ConstraintName: "city_country_fkey",
 			Message: `insert or update on table "city" violates foreign key constraint "city_country_fkey"`,
 			Detail:  `Key (country)=(FR) is not present in table "country".`,
@@ -1368,8 +1368,8 @@ func TestCommitErrorAfterAStandbyWarning(t *testing.T) {
 		cause  string
 	}{
 		{err: errors.New("conn closed"), cause: "conn closed"},
-		{err: timeout, status: "in progress", cause: "ERROR: query timeout (SQLSTATE 08P01), and then the server said that the transaction was still in progress"},
-		{err: timeout, status: "aborted", cause: "ERROR: query timeout (SQLSTATE 08P01)"},
+		{err: timeout, status: "in progress", cause: "ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler, and then the server said that the transaction was still in progress"},
+		{err: timeout, status: "aborted", cause: "ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler"},
 		{err: pgx.ErrTxCommitRollback, cause: pgx.ErrTxCommitRollback.Error()},
 	} {
 		s := commitSession(t, nil, tt.status, tt.status != "")
@@ -1422,7 +1422,7 @@ func TestCommitWithoutTheIdentity(t *testing.T) {
 	s.commitID = commitIdentity{}
 	err := s.Commit(t.Context())
 	want := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
-		apply.UnknownOutcomeAdvice + ": the session is pid 890 in pg_stat_activity" + pidUnless + " (cause: ERROR: query timeout (SQLSTATE 08P01))"
+		apply.UnknownOutcomeAdvice + ": the session is pid 890 in pg_stat_activity" + pidUnless + " (cause: ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler)"
 	if err == nil || err.Error() != want {
 		t.Errorf("Commit without the identity = %v, want %s", err, want)
 	}
@@ -1431,7 +1431,7 @@ func TestCommitWithoutTheIdentity(t *testing.T) {
 	s.commitID = commitIdentity{xid: testIdentity.xid, pid: testIdentity.pid}
 	err = s.Commit(t.Context())
 	want = "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
-		testAdvice + " (cause: ERROR: query timeout (SQLSTATE 08P01))"
+		testAdvice + " (cause: ERROR: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler)"
 	if err == nil || err.Error() != want || !errors.Is(err, apply.ErrUnknownOutcome) {
 		t.Errorf("Commit without the run of the server = %v, want %s", err, want)
 	}

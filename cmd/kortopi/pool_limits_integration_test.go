@@ -1,0 +1,416 @@
+//go:build integration
+
+package main
+
+import (
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
+)
+
+// The tests of this file run kortopi through the stand-in for a connection
+// pooler in transaction mode (poolStandIn): its limits, which end a query or
+// the wait of a client for a server connection of the pool with error
+// messages that did not come from PostgreSQL; a run that waits in the pool,
+// and says so; and the second connection of an apply that deletes, which
+// needs a second server connection of the pool (ADR-0070).
+
+// fromBetween is what kortopi says after an error message that did not come
+// from PostgreSQL.
+const fromBetween = "the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: " +
+	"look there for a limit on the time of a query, or on the wait for a server connection of a pool"
+
+// stillWaiting is the line of a step of a run on db that has waited 5s for
+// the database to do what, behind a connection pooler for a server
+// connection of its pool; login says that the step is the start of the
+// session, whose wait can be another.
+func stillWaiting(db *pgtest.DB, what string, login bool) string {
+	is := "is"
+	if login {
+		is = "can be"
+	}
+	return fmt.Sprintf("kortopi: still waiting for database %q to %s, after 5s: behind a connection pooler, this %s the wait for a server connection of its pool\n",
+		db.Name, what, is)
+}
+
+// The schema and the declaration of an apply that deletes a row, and so
+// opens the second connection of the check after its deletions.
+const deletingSchema = `CREATE SCHEMA app; CREATE TABLE app.plans (code text PRIMARY KEY); INSERT INTO app.plans VALUES ('old'), ('kept');`
+
+var deletingFiles = map[string]string{"app/plans.csv": "code\nkept\nnew\n", "kortopi.toml": "[tables.\"app.plans\"]\nmode = \"sync\"\n"}
+
+const plansRows = "SELECT string_agg(code, ' ' ORDER BY code) FROM app.plans"
+
+// The plan of the apply of statusSchema with interruptFiles["m/status.csv"],
+// and of the apply of deletingSchema with deletingFiles.
+var (
+	statusPlan = lines(
+		"m.status (upsert, key: code)",
+		`  ~ code=paid  label: Paid -> "Paid in full"`,
+		"  0 to insert, 1 to update",
+		"",
+		"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
+	)
+	statusApplied = statusPlan + lines("", "Applied: 0 inserted, 1 updated, 0 deleted.")
+	deletingPlan  = lines(
+		"app.plans (sync, key: code)",
+		"  + code=new",
+		"  - code=old",
+		"  1 to insert, 0 to update, 1 to delete",
+		"",
+		"Plan: 1 to insert, 0 to update, 1 to delete in 1 table.",
+	)
+	deletingApplied = deletingPlan + lines("", "Applied: 1 inserted, 0 updated, 1 deleted.")
+)
+
+// TestLimitsOfAPooler runs kortopi through a pool whose limits end a query,
+// and the wait of a client for a server connection, as the statement of a
+// run, as the start of its transaction, and as the start of its session.
+// The error of each says that it did not come from PostgreSQL, and names the
+// two limits; the apply changes nothing.
+func TestLimitsOfAPooler(t *testing.T) {
+	const statusRows = "SELECT string_agg(code || '=' || label, ' ' ORDER BY code) FROM m.status"
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			t.Run("a query longer than the limit", func(t *testing.T) {
+				t.Parallel()
+				db := srv.Database(t)
+				db.Exec(t, statusSchema)
+				// The update waits for the row that another session holds on
+				// the server, until the limit of the pooler ends it.
+				lockHolder(t, db, "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE")
+				p := startPool(t, db, 2, queryLimit(3*time.Second))
+				dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+				code, stdout, stderr := connect(t, db).through(p).command(t, "apply", "--dir", dir)
+				want := lines("kortopi: update table m.status: query timeout: "+fromBetween, "kortopi: nothing was changed")
+				if code != exitError || stdout != statusPlan || stderr != want {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, statusPlan, want)
+				}
+				if got := db.Query(t, statusRows); got[0][0] != "open=Open paid=Paid" {
+					t.Errorf("rows after the apply: %v, want them unchanged", got)
+				}
+			})
+			t.Run("a wait for a server connection longer than the limit", func(t *testing.T) {
+				t.Parallel()
+				db := srv.Database(t)
+				db.Exec(t, statusSchema)
+				p := startPool(t, db, 1, waitLimit(time.Second))
+				p.hold(t)
+				e := connect(t, db).through(p)
+				dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+				// The first statement of an apply reads the settings of its
+				// session, before its transaction.
+				code, stdout, stderr := e.command(t, "apply", "--dir", dir)
+				want := lines("kortopi: read the settings of the session: FATAL: query_wait_timeout (SQLSTATE 08P01): "+fromBetween, "kortopi: nothing was changed")
+				if code != exitError || stdout != "" || stderr != want {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", code, stdout, stderr, exitError, want)
+				}
+				code, stdout, stderr = e.command(t, "plan", "--dir", dir)
+				want = lines("kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 08P01): " + fromBetween)
+				if code != exitError || stdout != "" || stderr != want {
+					t.Errorf("kortopi plan = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", code, stdout, stderr, exitError, want)
+				}
+				if got := db.Query(t, statusRows); got[0][0] != "open=Open paid=Paid" {
+					t.Errorf("rows after the apply: %v, want them unchanged", got)
+				}
+			})
+			t.Run("a start of a session that waits longer than the limit", func(t *testing.T) {
+				t.Parallel()
+				db := srv.Database(t)
+				db.Exec(t, statusSchema)
+				p := startPool(t, db, 1, waitLimit(time.Second), loginWaits)
+				p.hold(t)
+				dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+				code, stdout, stderr := connect(t, db).through(p).command(t, "plan", "--dir", dir)
+				addr := p.address()
+				want := lines(
+					fmt.Sprintf("kortopi: cannot connect to database %q as user %q:", db.Name, db.Config.User),
+					fmt.Sprintf("kortopi:   %s (%s): server error: FATAL: query_wait_timeout (SQLSTATE 08P01): %s", addr, addr.IP, fromBetween),
+				)
+				if code != exitError || stdout != "" || stderr != want {
+					t.Errorf("kortopi plan = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", code, stdout, stderr, exitError, want)
+				}
+			})
+		})
+	}
+}
+
+// TestWaitInAPool runs kortopi through a pool whose one server connection
+// another client holds. A step that has had no answer for 5s, the start of
+// a session, a statement before the transaction of an apply, or the start of
+// the transaction of a plan or an export, says once that it waits, and the
+// run goes on when the server connection comes free; a run that waits less
+// says nothing. An interrupt of an apply that waits, which never reached the
+// server, does not send the operator to end a session of another run, and
+// the cancel request that it sends stays in the pool (ADR-0043, ADR-0070).
+func TestWaitInAPool(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, tt := range []struct {
+				name    string
+				args    []string
+				login   bool
+				what    string
+				stdout  func(dir string) string
+				options []func(*poolStandIn)
+			}{
+				{
+					name: "an apply", args: []string{"apply"}, what: "answer the read of the settings of the session of the apply",
+					stdout: func(string) string { return statusApplied },
+				},
+				{
+					name: "a plan", args: []string{"plan"}, what: "answer the start of the transaction of the plan",
+					stdout: func(string) string { return statusPlan },
+				},
+				{
+					name: "an export", args: []string{"export", "--schema", "m"}, what: "answer the start of the transaction of the export",
+					stdout: func(dir string) string {
+						return lines("wrote "+filepath.Join(dir, "m", "status.csv")+" (2 rows)", "Exported 1 table with 2 rows.")
+					},
+				},
+				{
+					name: "the start of the session of a plan", args: []string{"plan"}, login: true, what: "answer the start of the session of the plan",
+					stdout: func(string) string { return statusPlan }, options: []func(*poolStandIn){loginWaits},
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					t.Parallel()
+					db := srv.Database(t)
+					db.Exec(t, statusSchema)
+					p := startPool(t, db, 1, tt.options...)
+					release := p.hold(t)
+					dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+					if tt.args[0] == "export" {
+						dir = filepath.Join(t.TempDir(), "data")
+					}
+					r, _ := connect(t, db).through(p).start(t, nil, append(tt.args, "--dir", dir)...)
+					want := stillWaiting(db, tt.what, tt.login)
+					start := time.Now()
+					r.stderr.waitFor(t, want)
+					if waited := time.Since(start); waited < 4*time.Second {
+						t.Errorf("the line came %v after the run started, want 5s", waited)
+					}
+					release()
+					code := r.wait(t)
+					if code != exitOK || r.stdout.String() != tt.stdout(dir) || r.stderr.String() != want {
+						t.Errorf("kortopi %s = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s",
+							tt.args[0], code, r.stdout.String(), r.stderr.String(), exitOK, tt.stdout(dir), want)
+					}
+				})
+			}
+			t.Run("a wait shorter than 5s", func(t *testing.T) {
+				t.Parallel()
+				db := srv.Database(t)
+				db.Exec(t, statusSchema)
+				p := startPool(t, db, 1)
+				release := p.hold(t)
+				dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+				r, _ := connect(t, db).through(p).start(t, nil, "apply", "--dir", dir)
+				p.waitForWaiting(t, 1)
+				time.Sleep(2 * time.Second)
+				release()
+				code := r.wait(t)
+				if code != exitOK || r.stdout.String() != statusApplied || r.stderr.String() != "" {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nand no stderr", code, r.stdout.String(), r.stderr.String(), exitOK, statusApplied)
+				}
+			})
+			t.Run("an interrupt of an apply that waits", func(t *testing.T) {
+				t.Parallel()
+				db := srv.Database(t)
+				db.Exec(t, statusSchema)
+				p := startPool(t, db, 1)
+				p.hold(t)
+				dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+				e := connect(t, db).through(p)
+				e.settings["application_name"] = "kortopi-deploy"
+				r, interrupt := e.start(t, nil, "apply", "--dir", dir)
+				waiting := stillWaiting(db, "answer the read of the settings of the session of the apply", false)
+				r.stderr.waitFor(t, waiting)
+				interrupt()
+				code := r.wait(t)
+				want := waiting + lines(
+					"kortopi: interrupted: the apply was stopped",
+					"kortopi: the server did not confirm within 5s that the session of the apply ended: kortopi does not know the process ID of the session, "+
+						"and the apply may never have reached the server, as when it waits in a connection pooler for a server connection: "+
+						"if it did, its statement may still run on the server and hold its locks until the server notices that kortopi has gone, "+
+						"although its transaction can no longer commit: "+
+						`a session in pg_stat_activity where application_name is "kortopi-deploy" may also be of another run: `+
+						"check first that it is of the apply, by its query and by when the query started, "+
+						"and only then end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end",
+					"kortopi: nothing was changed",
+				)
+				if code != exitError || r.stdout.String() != "" || r.stderr.String() != want {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", code, r.stdout.String(), r.stderr.String(), exitError, want)
+				}
+				noCancelPassed(t, p)
+			})
+		})
+	}
+}
+
+// TestSecondConnectionInAPool applies deletions through a pool. The check
+// after the deletions opens a second connection, whose transaction needs a
+// second server connection of the pool while the apply holds one: with one
+// server connection, the limit of the pooler, or else the bound of the
+// opening of kortopi, ends its wait, with an error that says so; an
+// interrupt ends it as it ends any wait. With two server connections and a
+// second apply that waits for the first, the first waits for the server
+// connection that the second holds, until the lock timeout of the second
+// ends its wait, whose error says so (ADR-0048, ADR-0070).
+func TestSecondConnectionInAPool(t *testing.T) {
+	const notStarted = "the check after the deletions could not start the transaction of its second connection, so the apply stops before its commit, and nothing was changed: "
+	const twoConnections = "behind a connection pooler, the start of a transaction waits for a server connection of the pool, " +
+		"and an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: " +
+		"give the pool enough server connections, or apply without deleting rows"
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			setUp := func(t *testing.T, size int, options ...func(*poolStandIn)) (*pgtest.DB, *poolStandIn, *e2e, string) {
+				t.Helper()
+				db := srv.Database(t)
+				db.Exec(t, deletingSchema)
+				p := startPool(t, db, size, options...)
+				return db, p, connect(t, db).through(p), writeFiles(t, deletingFiles)
+			}
+			unchanged := func(t *testing.T, db *pgtest.DB) {
+				t.Helper()
+				if got := db.Query(t, plansRows); got[0][0] != "kept old" {
+					t.Errorf("rows after the apply: %v, want them unchanged", got)
+				}
+			}
+			t.Run("the limit of the wait", func(t *testing.T) {
+				t.Parallel()
+				db, _, e, dir := setUp(t, 1, waitLimit(2*time.Second))
+				code, stdout, stderr := e.command(t, "apply", "--dir", dir, "--allow-delete")
+				want := lines("kortopi: "+notStarted+twoConnections+": begin the transaction of the check: FATAL: query_wait_timeout (SQLSTATE 08P01): "+fromBetween,
+					"kortopi: nothing was changed")
+				if code != exitError || stdout != deletingPlan || stderr != want {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, deletingPlan, want)
+				}
+				unchanged(t, db)
+			})
+			t.Run("the bound of the opening", func(t *testing.T) {
+				t.Parallel()
+				db, p, e, dir := setUp(t, 1)
+				r, _ := e.start(t, nil, "apply", "--dir", dir, "--allow-delete")
+				p.waitForWaiting(t, 1)
+				start := time.Now()
+				code := r.wait(t)
+				elapsed := time.Since(start)
+				want := stillWaiting(db, "answer the start of the transaction of the check after the deletions", false) + lines(
+					"kortopi: the check after the deletions could not open its second connection within 10s, the most that the check waits, "+
+						"so the apply stops before its commit, and nothing was changed: the connection was made, but the start of its transaction got no answer: "+
+						twoConnections+": begin the transaction of the check: timeout: context deadline exceeded",
+					"kortopi: nothing was changed")
+				if code != exitError || r.stdout.String() != deletingPlan || r.stderr.String() != want {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, r.stdout.String(), r.stderr.String(), exitError, deletingPlan, want)
+				}
+				if elapsed < 9*time.Second || elapsed > 15*time.Second {
+					t.Errorf("the apply ended %v after its second connection began to wait, want about 10s", elapsed)
+				}
+				if n := p.passed.Load(); n != 0 {
+					t.Errorf("%d cancel requests reached a server connection, want none", n)
+				}
+				unchanged(t, db)
+			})
+			t.Run("an interrupt during the opening", func(t *testing.T) {
+				t.Parallel()
+				db, p, e, dir := setUp(t, 1)
+				r, interrupt := e.start(t, nil, "apply", "--dir", dir, "--allow-delete")
+				p.waitForWaiting(t, 1)
+				interrupt()
+				code := r.wait(t)
+				want := lines(
+					"kortopi: interrupted: the apply was stopped",
+					"kortopi: the server did not confirm within 5s that the read-only session of the check after the deletions ended: "+
+						"kortopi does not know the process ID of the session, "+
+						"and the check after the deletions may never have reached the server, as when it waits in a connection pooler for a server connection: "+
+						"if it did, its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: "+
+						`a session in pg_stat_activity where application_name is "kortopi" may also be of another run: `+
+						"check first that it is of the check after the deletions, by its query and by when the query started, "+
+						"and only then end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end",
+					"kortopi: nothing was changed")
+				if code != exitError || r.stdout.String() != deletingPlan || r.stderr.String() != want {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, r.stdout.String(), r.stderr.String(), exitError, deletingPlan, want)
+				}
+				noCancelPassed(t, p)
+				unchanged(t, db)
+			})
+			t.Run("a second apply that waits for the first", func(t *testing.T) {
+				t.Parallel()
+				db, p, e, dir := setUp(t, 2)
+				// The first apply waits in its deletion for the row that
+				// another session holds on the server, after it took the lock
+				// of kortopi.
+				holder := lockHolder(t, db, "SELECT 1 FROM app.plans WHERE code = 'old' FOR UPDATE")
+				first, _ := e.start(t, nil, "apply", "--dir", dir, "--allow-delete")
+				waitForSession(t, db, "wait_event_type = 'Lock' AND query LIKE 'DELETE%'")
+				second, _ := e.start(t, nil, "apply", "--dir", dir, "--allow-delete", "--lock-timeout", "4s")
+				waiting := fmt.Sprintf("kortopi: waiting for another apply on database %q to finish\n", db.Name)
+				second.stderr.waitFor(t, waiting)
+				waitForSession(t, db, "wait_event = 'advisory'")
+				// The second connection of the first apply waits for the
+				// server connection that the second apply holds.
+				if err := holder.Rollback(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				code := second.wait(t)
+				want := waiting + lines(
+					fmt.Sprintf("kortopi: wait for another apply on database %q: ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): ", db.Name)+
+						"the other apply held the lock of kortopi longer than --lock-timeout 4s allows, "+
+						"and behind a connection pooler, the other apply may have waited all that time for a server connection of the pool that this apply held: "+
+						"run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, "+
+						"as an apply that was stopped may leave it, and end it with pg_terminate_backend; "+
+						"ending a session in its commit does not undo a commit that the server has made, as for a session that waits for a synchronous standby: "+
+						"the commit stays on that server, and a synchronous standby may lack it, so run kortopi plan after you end the session, before you apply again",
+					"kortopi: nothing was changed")
+				if code != exitError || second.stdout.String() != "" || second.stderr.String() != want {
+					t.Errorf("the second kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", code, second.stdout.String(), second.stderr.String(), exitError, want)
+				}
+				code = first.wait(t)
+				if code != exitOK || first.stdout.String() != deletingApplied || first.stderr.String() != "" {
+					t.Errorf("the first kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nand no stderr",
+						code, first.stdout.String(), first.stderr.String(), exitOK, deletingApplied)
+				}
+				if n := p.waited.Load(); n != 1 {
+					t.Errorf("%d waits for a server connection, want the one of the second connection of the first apply", n)
+				}
+				if got := db.Query(t, plansRows); got[0][0] != "kept new" {
+					t.Errorf("rows after the applies: %v, want the declared rows", got)
+				}
+			})
+		})
+	}
+}
+
+// noCancelPassed checks that the cancel request of an interrupt of a client
+// that waited for a server connection reached the stand-in, which did not
+// pass it on. The driver may send another as it drops the connection.
+func noCancelPassed(t *testing.T, p *poolStandIn) {
+	t.Helper()
+	if n := p.ignored.Load(); n < 1 {
+		t.Errorf("%d cancel requests of a client that waited reached the stand-in, want the one of the interrupt", n)
+	}
+	if n := p.passed.Load(); n != 0 {
+		t.Errorf("%d cancel requests reached a server connection, want none", n)
+	}
+}
+
+// waitForSession waits until a session of the database is in the state that
+// cond says, as a condition on pg_stat_activity, and fails the test after a
+// minute.
+func waitForSession(t *testing.T, db *pgtest.DB, cond string) {
+	t.Helper()
+	query := "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND " + cond
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if rows := db.Query(t, query); len(rows) == 1 {
+			return
+		}
+	}
+	t.Fatalf("no session with %s", cond)
+}

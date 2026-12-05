@@ -478,7 +478,7 @@ func TestDeferredError(t *testing.T) {
 		},
 	} {
 		t.Run(tt.code, func(t *testing.T) {
-			pgErr := &pgconn.PgError{Code: tt.code, Message: "m"}
+			pgErr := &pgconn.PgError{Routine: serverRoutine, Code: tt.code, Message: "m"}
 			err := deferredError(deferredWhat, pgErr)
 			if want := deferredWhat + ": m: " + tt.want; err.Error() != want {
 				t.Errorf("error:\n%s\nwant:\n%s", err, want)
@@ -492,7 +492,7 @@ func TestDeferredError(t *testing.T) {
 	// A statement of the batch other than SET CONSTRAINTS gets no advice of
 	// a constraint.
 	other := "set the settings of the session to " + deferredWhat
-	if err := deferredError(other, &pgconn.PgError{Code: "23505", Message: "m"}); err.Error() != other+": m" {
+	if err := deferredError(other, &pgconn.PgError{Routine: serverRoutine, Code: "23505", Message: "m"}); err.Error() != other+": m" {
 		t.Errorf("error of another statement = %s", err)
 	}
 }

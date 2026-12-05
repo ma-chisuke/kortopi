@@ -60,7 +60,11 @@ type Options struct {
 	// Export opens a session that only reads, for an export. Apply and Export
 	// exclude each other.
 	Export bool
-	// Wait gets one line when an apply waits for another apply to finish. It
+	// Wait gets one line when an apply waits for another apply to finish,
+	// and one for each step of the opening of the session that waits a while
+	// for an answer of the database, as behind a connection pooler whose pool
+	// has no free server connection. Each line starts with "kortopi:" and is
+	// no error, and none comes after the session has opened or failed to. It
 	// may be nil.
 	Wait io.Writer
 	// Notes gets a line, "note: ...", for the warnings that the server sends

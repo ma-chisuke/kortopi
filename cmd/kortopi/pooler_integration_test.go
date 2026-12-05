@@ -125,16 +125,29 @@ func startHoldingProxy(t *testing.T, db *pgtest.DB, answer commitAnswer, hold st
 	return p
 }
 
-// through returns a copy of e whose command connects through the proxy.
-func (e *e2e) through(p *commitProxy) *e2e {
+// standIn is something that the tests put between kortopi and the server,
+// which listens on a TCP address: the proxy of this file, or the stand-in
+// for a connection pooler (poolStandIn).
+type standIn interface {
+	address() *net.TCPAddr
+}
+
+// through returns a copy of e whose command connects through b.
+func (e *e2e) through(b standIn) *e2e {
 	c := *e
 	c.settings = maps.Clone(e.settings)
+	addr := b.address()
+	c.conn = []string{"--host", addr.IP.String(), "--port", strconv.Itoa(addr.Port), "--user", e.db.Config.User, "--dbname", e.db.Name}
+	return &c
+}
+
+// address returns the address where the proxy listens.
+func (p *commitProxy) address() *net.TCPAddr {
 	addr, ok := p.ln.Addr().(*net.TCPAddr)
 	if !ok {
 		p.t.Fatalf("the proxy listens on %v, not on TCP", p.ln.Addr())
 	}
-	c.conn = []string{"--host", addr.IP.String(), "--port", strconv.Itoa(addr.Port), "--user", e.db.Config.User, "--dbname", e.db.Name}
-	return &c
+	return addr
 }
 
 // keep records a connection that the proxy closes when the test ends.
@@ -206,9 +219,14 @@ func (p *commitProxy) serve(client net.Conn) {
 
 // cancel sends a cancel request to the server.
 func (p *commitProxy) cancel(m *pgproto3.CancelRequest) {
+	sendCancel(p.db, m)
+}
+
+// sendCancel sends the cancel request m to the server of db.
+func sendCancel(db *pgtest.DB, m *pgproto3.CancelRequest) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(p.db.Config.Host, strconv.Itoa(int(p.db.Config.Port))))
+	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(db.Config.Host, strconv.Itoa(int(db.Config.Port))))
 	if err != nil {
 		return
 	}
@@ -250,11 +268,23 @@ type proxySession struct {
 // connect connects to the server as the client asked, with the password of
 // the role of the test, and takes the connection from the driver.
 func (s *proxySession) connect() (*pgconn.HijackedConn, error) {
-	cfg := s.p.db.Config.Config.Copy()
-	cfg.User = s.params["user"]
-	cfg.Database = s.params["database"]
+	up, err := serverConn(s.p.db, s.params)
+	if err != nil {
+		return nil, err
+	}
+	s.p.keep(up.Conn)
+	return up, nil
+}
+
+// serverConn connects to the server of db with the parameters of the startup
+// message of a client, as the role of the test, and takes the connection
+// from the driver.
+func serverConn(db *pgtest.DB, params map[string]string) (*pgconn.HijackedConn, error) {
+	cfg := db.Config.Config.Copy()
+	cfg.User = params["user"]
+	cfg.Database = params["database"]
 	cfg.RuntimeParams = make(map[string]string)
-	for name, value := range s.params {
+	for name, value := range params {
 		if name != "user" && name != "database" {
 			cfg.RuntimeParams[name] = value
 		}
@@ -268,12 +298,7 @@ func (s *proxySession) connect() (*pgconn.HijackedConn, error) {
 	if err := conn.SyncConn(ctx); err != nil {
 		return nil, err
 	}
-	up, err := conn.Hijack()
-	if err != nil {
-		return nil, err
-	}
-	s.p.keep(up.Conn)
-	return up, nil
+	return conn.Hijack()
 }
 
 // use makes up the connection of the client, and relays what the server
@@ -454,6 +479,10 @@ func (s *proxySession) commit(q *pgproto3.Query) error {
 	return errors.New("no such answer")
 }
 
+// causeFromBetween is what the cause of a commit whose outcome is not known
+// says after an error message that did not come from PostgreSQL (ADR-0070).
+const causeFromBetween = ", which did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler"
+
 // unknownLine is the line of a commit whose outcome is not known, which names
 // the session pid and the transaction xid, with its cause.
 func unknownLine(pid, xid, cause string) string {
@@ -511,7 +540,7 @@ func TestCommitAnsweredByAPooler(t *testing.T) {
 				e := connect(t, db).through(startProxy(t, db, refuseCommit))
 				dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 				code, stdout, stderr := e.command(t, "apply", "--dir", dir)
-				want := lines("kortopi: commit: query timeout", "kortopi: nothing was changed")
+				want := lines("kortopi: commit: query timeout: "+fromBetween, "kortopi: nothing was changed")
 				if code != exitError || stdout != planned || stderr != want {
 					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, planned, want)
 				}
@@ -550,7 +579,7 @@ func TestCommitAnsweredByAPooler(t *testing.T) {
 				case <-time.After(time.Minute):
 					t.Fatal("the apply did not end")
 				}
-				want := unknownLine(pid, xid, "ERROR: query timeout (SQLSTATE 08P01), and then the server said that the transaction was still in progress")
+				want := unknownLine(pid, xid, "ERROR: query timeout (SQLSTATE 08P01)"+causeFromBetween+", and then the server said that the transaction was still in progress")
 				if r.code != exitError || r.stdout != planned || r.stderr != want {
 					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", r.code, r.stdout, r.stderr, exitError, planned, want)
 				}
@@ -667,7 +696,7 @@ func TestCommitQuestionThroughAPooler(t *testing.T) {
 				code := r.wait(t)
 				elapsed := time.Since(start)
 				pid, xid := named(t, db, p)
-				want := unknownLine(pid, xid, timeout+", and then the server did not answer the question of what became of the transaction within 2s")
+				want := unknownLine(pid, xid, timeout+causeFromBetween+", and then the server did not answer the question of what became of the transaction within 2s")
 				if code != exitError || r.stdout.String() != planned || r.stderr.String() != want {
 					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, r.stdout.String(), r.stderr.String(), exitError, planned, want)
 				}
@@ -695,7 +724,7 @@ func TestCommitQuestionThroughAPooler(t *testing.T) {
 				start := time.Now()
 				code := r.wait(t)
 				pid, xid := named(t, db, p)
-				want := notice + unknownLine(pid, xid, timeout+", and then, as the session asked the server what became of the transaction, "+
+				want := notice + unknownLine(pid, xid, timeout+causeFromBetween+", and then, as the session asked the server what became of the transaction, "+
 					"a second interrupt gave up the wait for the answer")
 				if code != exitError || r.stderr.String() != want {
 					t.Errorf("kortopi apply = %d, stderr\n%s\nwant %d, stderr\n%s", code, r.stderr.String(), exitError, want)
@@ -757,7 +786,7 @@ func TestCommitQuestionThroughAPooler(t *testing.T) {
 				code, stdout, stderr := e.command(t, "apply", "--dir", dir)
 				pid, xid := named(t, db, p)
 				// The driver closes the connection after such an answer.
-				want := unknownLine(pid, xid, timeout+", and then the connection had closed, so the session could not ask the server what became of the transaction")
+				want := unknownLine(pid, xid, timeout+causeFromBetween+", and then the connection had closed, so the session could not ask the server what became of the transaction")
 				if code != exitError || stdout != planned || stderr != want {
 					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, planned, want)
 				}
@@ -770,7 +799,7 @@ func TestCommitQuestionThroughAPooler(t *testing.T) {
 				// The driver reads the answer of the commit as the answer
 				// of the question, which then fails: no answer is taken
 				// for another.
-				want := unknownLine(pid, xid, timeout+", and then the question of what became of the transaction failed: expected 0 arguments, got 1")
+				want := unknownLine(pid, xid, timeout+causeFromBetween+", and then the question of what became of the transaction failed: expected 0 arguments, got 1")
 				if code != exitError || stdout != planned || stderr != want {
 					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, planned, want)
 				}

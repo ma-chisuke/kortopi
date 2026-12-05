@@ -131,7 +131,7 @@ func makePlan(ctx context.Context, o planOptions, e env, sql *bytes.Buffer) (p *
 	if err != nil {
 		return nil, err
 	}
-	db, err := o.open(ctx, d, dialect.Options{Dir: decl.Dir, Notes: e.stderr}, e)
+	db, err := o.open(ctx, d, dialect.Options{Dir: decl.Dir, Wait: e.stderr, Notes: e.stderr}, e)
 	if err != nil {
 		return nil, err
 	}

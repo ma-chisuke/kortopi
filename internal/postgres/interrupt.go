@@ -88,6 +88,10 @@ type guard struct {
 	// goroutines of its own, as for a cancel request, so each recovers its
 	// panics with it (ADR-0068).
 	crash dialect.Crash
+	// dialed, when it is set, is called after each connection that the
+	// dialer makes: it starts the clock of the line of a start of the
+	// session that waits (waitLine).
+	dialed func()
 }
 
 // giveUp ends every wait of the connection conn for the server, at once and
@@ -138,6 +142,9 @@ func (g *guard) dial(timeout time.Duration) pgconn.DialFunc {
 		}
 		if tcp, ok := conn.(*net.TCPConn); ok {
 			tuneKeepAlive(tcp, g.keepAlive)
+		}
+		if g.dialed != nil {
+			g.dialed()
 		}
 		return conn, nil
 	}
@@ -192,17 +199,25 @@ type watcher struct {
 
 // HandleCancel ends the wait of a statement whose context is done: with a
 // cancel request and a deadline guard.wait away, or, when the guard says so,
-// with a deadline that has passed. The driver calls it in a goroutine of
-// context.AfterFunc.
+// with a deadline that has passed, as it does when the bound of the opening
+// of the second session of an apply ended the wait for the start of its
+// transaction, which has no work to cancel (errOpeningBound). The driver
+// calls it in a goroutine of context.AfterFunc.
 func (w *watcher) HandleCancel(ctx context.Context) {
 	defer dialect.Recover(w.guard.crash)
 	w.guard.mu.Lock()
 	defer w.guard.mu.Unlock()
-	w.active = w.cancel
-	if w.guard.gaveUp || w.guard.noCancel.Load() {
-		w.active = w.deadline
-	}
+	w.active = w.choose(ctx)
 	w.active.HandleCancel(ctx)
+}
+
+// choose returns the handler that ends the wait of a statement whose context
+// ctx is done, as HandleCancel says. The guard is locked.
+func (w *watcher) choose(ctx context.Context) ctxwatch.Handler {
+	if w.guard.gaveUp || w.guard.noCancel.Load() || errors.Is(context.Cause(ctx), errOpeningBound) {
+		return w.deadline
+	}
+	return w.cancel
 }
 
 // HandleUnwatchAfterCancel clears the deadline of HandleCancel once the
@@ -338,6 +353,12 @@ func (s *Session) gaveUp() bool {
 // before the second interrupt. It names the session as pg_stat_activity
 // shows it, by its application_name and, when kortopi read it in the
 // transaction, its process ID.
+//
+// Without the process ID, the session may never have reached the server, as
+// when it waits in a connection pooler for a server connection of the pool,
+// and a session of the server with the same application_name may be of
+// another run, as of the same command in another job: the error says what to
+// check before ending one, and names none to end (ADR-0070).
 func (s *Session) notEnded() error {
 	session := "the session of the " + s.work()
 	still := "its statement may still run on the server and hold its locks until the server notices that kortopi has gone, " +
@@ -352,13 +373,16 @@ func (s *Session) notEnded() error {
 	if s.gaveUp() {
 		why = fmt.Sprintf("kortopi stopped waiting for the server to end %s", session)
 	}
-	where := fmt.Sprintf("application_name is %q", s.application)
-	end := "pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end"
-	if s.pid != 0 {
-		where += fmt.Sprintf(" and pid is %d", s.pid)
-		end = fmt.Sprintf("pg_cancel_backend(%d), or with pg_terminate_backend(%d) if it does not end", s.pid, s.pid)
+	if s.pid == 0 {
+		return &dialect.NotEndedError{Message: fmt.Sprintf("%s: kortopi does not know the process ID of the session, and %s may never have reached the server, "+
+			"as when it waits in a connection pooler for a server connection: if it did, %s: "+
+			"a session in pg_stat_activity where application_name is %q may also be of another run: "+
+			"check first that it is of %s, by its query and by when the query started, "+
+			"and only then end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end",
+			why, s.of(), still, s.application, s.of())}
 	}
-	return &dialect.NotEndedError{Message: why + ": " + still + ": find the session in pg_stat_activity, where " + where + ", and end it with " + end}
+	return &dialect.NotEndedError{Message: fmt.Sprintf("%s: %s: find the session in pg_stat_activity, where application_name is %q and pid is %d, "+
+		"and end it with pg_cancel_backend(%d), or with pg_terminate_backend(%d) if it does not end", why, still, s.application, s.pid, s.pid, s.pid)}
 }
 
 // joinNotEnded returns the error of the close of the session of an apply,

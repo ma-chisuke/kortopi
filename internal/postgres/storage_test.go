@@ -164,7 +164,7 @@ func TestPendingError(t *testing.T) {
 // name and the newest catalogs do not is found as the run reads them
 // (ADR-0047).
 func TestStorageErrorOfAFailedStep(t *testing.T) {
-	step := &pgconn.PgError{Severity: "ERROR", Code: "42P01", Message: `relation "geo.postal_codes" does not exist`}
+	step := &pgconn.PgError{Routine: serverRoutine, Severity: "ERROR", Code: "42P01", Message: `relation "geo.postal_codes" does not exist`}
 	failed := &storageError{cause: "dropped, renamed, or replaced table geo.postal_codes", work: "plan", failed: fmt.Errorf("read the table: %w", step)}
 	want := `read the table: ERROR: relation "geo.postal_codes" does not exist (SQLSTATE 42P01), ` +
 		"and another session dropped, renamed, or replaced table geo.postal_codes after the plan began, so the failure may come from that change: " +
@@ -188,7 +188,7 @@ func TestStorageErrorOfAFailedStep(t *testing.T) {
 // referenced table names the change first, and the error of PostgreSQL
 // after it, without the advice to declare the referenced row (ADR-0047).
 func TestReferenceError(t *testing.T) {
-	pgErr := &pgconn.PgError{
+	pgErr := &pgconn.PgError{Routine: serverRoutine,
 		Code: "23503", Message: `insert or update on table "city" violates foreign key constraint "city_country_fkey"`,
 		Detail: `Key (country)=(FR) is not present in table "country".`, ConstraintName: "city_country_fkey",
 	}
@@ -216,7 +216,7 @@ func TestReferenceError(t *testing.T) {
 // that it references when there is one, and the error of PostgreSQL after
 // them, without the advice to declare the referenced row (ADR-0049).
 func TestEnforcedError(t *testing.T) {
-	pgErr := &pgconn.PgError{
+	pgErr := &pgconn.PgError{Routine: serverRoutine,
 		Code: "23503", Message: `insert or update on table "city" violates foreign key constraint "city_country_fkey"`,
 		Detail: `Key (country)=(FR) is not present in table "country".`, ConstraintName: "city_country_fkey",
 	}

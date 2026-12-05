@@ -545,8 +545,8 @@ func TestRunPlanConnection(t *testing.T) {
 	if _, ok := got.Notes.(*crashWriter); got.Crash == nil || !ok {
 		t.Error("kortopi plan connected without the reporter of a panic (Options.Crash), or with notes that do not go through it")
 	}
-	got.Crash, got.Notes = nil, gated(got.Notes)
-	want := dialect.Options{Host: "h", Port: "6543", User: "u", Database: "d", Dir: dir, Notes: &stderr}
+	got.Crash, got.Notes, got.Wait = nil, gated(got.Notes), gated(got.Wait)
+	want := dialect.Options{Host: "h", Port: "6543", User: "u", Database: "d", Dir: dir, Wait: &stderr, Notes: &stderr}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("kortopi plan connected with %+v, want %+v", got, want)
 	}
