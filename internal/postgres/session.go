@@ -390,7 +390,7 @@ func (o Options) readConnection(p platform) (*pgx.ConnConfig, *hostPasswords, er
 	if err := ssl.checkCRL(usesTLS(cfg)); err != nil {
 		return nil, nil, err
 	}
-	ssl.applyToDriver(cfg)
+	ssl.applyToDriver(cfg, o.Crash)
 	if o.adjustDriver != nil {
 		o.adjustDriver(cfg)
 	}
@@ -728,7 +728,7 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 	if _, ok := cfg.RuntimeParams["application_name"]; !ok {
 		cfg.RuntimeParams["application_name"] = applicationName
 	}
-	g := &guard{wait: cmp.Or(opts.cancelWait, cancelWait), pinned: opts.pinned}
+	g := &guard{wait: cmp.Or(opts.cancelWait, cancelWait), pinned: opts.pinned, crash: opts.Crash}
 	var err error
 	if g.keepAlive, err = keepAliveConfig(cfg.RuntimeParams); err != nil {
 		return nil, err
