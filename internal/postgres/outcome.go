@@ -227,13 +227,16 @@ type commitStatus struct {
 // askable reports whether err, the error of COMMIT, is an error message
 // that the server may not have sent, whose outcome the session can ask
 // about: an error that is neither FATAL nor PANIC, which ends the session,
-// nor the error of a transaction that had failed before the commit. The
-// session asks only with the ID of the transaction and the run of the server
-// that ran it, which it believes alone. After the second interrupt, kortopi
-// waits for the server no more, and asks nothing.
+// nor the error of PostgreSQL of a transaction that had failed before the
+// commit: the SQLSTATE of an error message that did not come from PostgreSQL
+// tells nothing of the transaction (ADR-0070, ADR-0071). The session asks
+// only with the ID of the transaction and the run of the server that ran it,
+// which it believes alone. After the second interrupt, kortopi waits for the
+// server no more, and asks nothing.
 func (s *Session) askable(id commitIdentity, err error) bool {
 	var pgErr *pgconn.PgError
-	return id.xid != "" && id.knowsServer() && errors.As(err, &pgErr) && !fatal(pgErr) && pgErr.Code != inFailedTransaction && !s.gaveUp()
+	return id.xid != "" && id.knowsServer() && errors.As(err, &pgErr) && !fatal(pgErr) &&
+		(pgErr.Code != inFailedTransaction || !fromPostgreSQL(pgErr)) && !s.gaveUp()
 }
 
 // askCommit asks the server what became of the transaction of a commit

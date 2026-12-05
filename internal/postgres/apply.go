@@ -630,8 +630,10 @@ func (s *Session) commitError(id commitIdentity, err error, standby bool, status
 			err = lost.err
 		}
 		return &standbyError{cause: status.cause(causeFromBetween(err)), pid: s.commitPID(id), xid: id.xid}
-	case errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
-		// PostgreSQL answered with ROLLBACK: the transaction had failed.
+	case errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction && fromPostgreSQL(pgErr):
+		// PostgreSQL answered with ROLLBACK: the transaction had failed. The
+		// SQLSTATE of an error message that did not come from PostgreSQL
+		// tells nothing of the transaction (ADR-0070, ADR-0071).
 		return fmt.Errorf("commit the apply: PostgreSQL rolled the transaction back, so nothing was changed: %w", err)
 	case status.aborted && errors.As(err, &pgErr):
 		return &writeError{statement: "commit", err: pgErr, advice: adviceFor(pgErr, "commit", declaration.TableName{})}

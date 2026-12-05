@@ -921,6 +921,15 @@ func TestCommitOutcome(t *testing.T) {
 			want: "commit the apply: PostgreSQL rolled the transaction back, so nothing was changed",
 		},
 		{
+			// The SQLSTATE of an error message that did not come from
+			// PostgreSQL tells nothing of the transaction (ADR-0070,
+			// ADR-0071).
+			name: "an error message of something between with the SQLSTATE of a transaction that had failed",
+			err:  &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "25P02", Message: "current transaction is aborted"}, status: "in progress", ask: true, unknown: true,
+			want: unknown + " (cause: ERROR: current transaction is aborted (SQLSTATE 25P02), which did not come from PostgreSQL but from something between kortopi and the server, " +
+				"such as a connection pooler, and then the server said that the transaction was still in progress)",
+		},
+		{
 			name:    "connection broken",
 			err:     cause,
 			unknown: true,
