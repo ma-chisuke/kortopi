@@ -40,7 +40,7 @@ func (e *e2e) crashed(t *testing.T, how string, args ...string) *crashProcess {
 		t.Fatal(err)
 	}
 	env := []string{crashSettings + "=" + string(settings), crashHome + "=" + t.TempDir(), crashHold + "=1"}
-	return startCrashProcess(t, how, env, append(args, e.conn...)...)
+	return startCrashProcess(t, how, env, nil, append(args, e.conn...)...)
 }
 
 // sessionsOfKortopi is the query of the sessions of kortopi on the database.

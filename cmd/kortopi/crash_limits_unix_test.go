@@ -17,3 +17,14 @@ func crashLimits() string {
 	}
 	return fmt.Sprintf("core %d %d", core.Cur, core.Max) + dumpable()
 }
+
+// raiseCoreLimit raises the soft limit of a core file to the hard limit, as
+// a process may.
+func raiseCoreLimit() {
+	var core syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_CORE, &core); err != nil {
+		return
+	}
+	core.Cur = core.Max
+	_ = syscall.Setrlimit(syscall.RLIMIT_CORE, &core)
+}

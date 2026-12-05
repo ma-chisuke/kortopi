@@ -7,3 +7,6 @@ package main
 func crashLimits() string {
 	return ""
 }
+
+// raiseCoreLimit does nothing: Windows has no limit of a core file.
+func raiseCoreLimit() {}

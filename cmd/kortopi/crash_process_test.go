@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -44,6 +45,8 @@ const stagedPanic = "a panic that a test staged"
 //   - input: before the call, a goroutine that the session starts waits for
 //     a line on standard input, and then panics; the call runs meanwhile,
 //     so that a test can end the run while the call waits for the server.
+//
+// Any other mode, such as none, ends nothing.
 type panicking struct {
 	dialect.Dialect
 	mode, at string
@@ -148,6 +151,10 @@ const (
 	// "exiting" on standard output, and exits once it reads a line on
 	// standard input, so that a test can look at the server meanwhile.
 	crashHold = "KORTOPI_TEST_HOLD"
+	// abortCases, when it is set, runs on macOS the cases of a crash that
+	// end the process with SIGABRT, which macOS then reports in a file of
+	// ~/Library/Logs/DiagnosticReports. Linux runs them always.
+	abortCases = "KORTOPI_TEST_SIGABRT"
 )
 
 // runCrashProcess runs the test binary as kortopi, when the environment
@@ -170,14 +177,19 @@ func runCrashProcess(source func() (dialect.Dialect, error)) {
 		}
 	}
 	if how == "limits" {
-		endCrashesWithSignal()
+		// The limits before start, which raises nothing: a core file as
+		// large as the hard limit allows, as after ulimit -c unlimited.
+		raiseCoreLimit()
 		_, _ = fmt.Fprintln(os.Stdout, crashLimits())
-		os.Exit(0)
 	}
 	mode, at, _ := strings.Cut(how, " ")
 	registry := func() (*dialect.Registry, error) {
-		if how == "panic registry" {
+		switch how {
+		case "panic registry":
 			panic(stagedPanic)
+		case "limits":
+			// The limits that start has set, before the run.
+			_, _ = fmt.Fprintln(os.Stdout, crashLimits())
 		}
 		var d dialect.Dialect = &fakeDialect{session: &fakeSession{diffs: newPlan}}
 		if source != nil && os.Getenv(crashSettings) != "" {
@@ -203,8 +215,8 @@ type crashProcess struct {
 // startCrashProcess starts the test binary as kortopi with args, whose
 // session ends the run as how says (crashCase), with the variables of env
 // added to the environment, but those of libpq, which the process does
-// not take from this machine.
-func startCrashProcess(t *testing.T, how string, env []string, args ...string) *crashProcess {
+// not take from this machine, and files as its descriptors from 3 on.
+func startCrashProcess(t *testing.T, how string, env []string, files []*os.File, args ...string) *crashProcess {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -213,7 +225,7 @@ func startCrashProcess(t *testing.T, how string, env []string, args ...string) *
 	p := &crashProcess{done: make(chan struct{})}
 	// The test binary runs itself, as the tests of os/exec do: the command
 	// and its arguments come from the test alone.
-	p.cmd = &exec.Cmd{Path: exe, Args: append([]string{exe}, args...)}
+	p.cmd = &exec.Cmd{Path: exe, Args: append([]string{exe}, args...), ExtraFiles: files}
 	for _, v := range os.Environ() {
 		if !strings.HasPrefix(v, "PG") {
 			p.cmd.Env = append(p.cmd.Env, v)
@@ -300,7 +312,8 @@ const internalError = "kortopi: internal error: " + stagedPanic + ": kortopi sto
 // with status 2; a panic before the run has no outcome to say. A crash that
 // kortopi cannot recover, and SIGQUIT, end it with SIGABRT, and the runtime
 // prints the error and the stacks, but on Windows, where it still ends with
-// status 2.
+// status 2. macOS reports each process that ends with SIGABRT in a file, so
+// there these cases run only with KORTOPI_TEST_SIGABRT set (abortCases).
 func TestCrashOfTheProcess(t *testing.T) {
 	t.Parallel()
 
@@ -329,7 +342,10 @@ func TestCrashOfTheProcess(t *testing.T) {
 			if tt.signal != nil && runtime.GOOS == "windows" {
 				t.Skip("Windows sends no SIGQUIT")
 			}
-			p := startCrashProcess(t, tt.how, nil, "plan", "--exit-code", "--dir", dir)
+			if tt.want == "signal SIGABRT" && runtime.GOOS == "darwin" && os.Getenv(abortCases) == "" {
+				t.Skip("macOS writes a crash report to ~/Library/Logs/DiagnosticReports for a process that ends with SIGABRT: set " + abortCases + "=1 to run this case")
+			}
+			p := startCrashProcess(t, tt.how, nil, nil, "plan", "--exit-code", "--dir", dir)
 			if tt.signal != nil {
 				p.stdout.waitFor(t, "ready\n")
 				if err := p.cmd.Process.Signal(tt.signal); err != nil {
@@ -358,24 +374,63 @@ func TestCrashOfTheProcess(t *testing.T) {
 	}
 }
 
-// TestCoreFileOfACrash checks that the binary allows no core file before it
-// lets a crash end it with SIGABRT, and, on Linux, is not dumpable, which
-// keeps the kernel from piping a core to a program too (ADR-0068).
+// TestCoreFileOfACrash runs kortopi as the binary runs, in a process that
+// allows a core file as large as the hard limit lets it, and checks that
+// kortopi allows none, and, on Linux, is not dumpable, which keeps the
+// kernel from piping a core to a program too, before it runs a command, and
+// so before a crash can end it with SIGABRT (ADR-0068).
 func TestCoreFileOfACrash(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("kortopi leaves the crashes to the runtime on Windows")
 	}
 
-	p := startCrashProcess(t, "limits", nil)
+	p := startCrashProcess(t, "limits", nil, nil, "version")
 	if got := ended(p.wait(t)); got != "status 0" {
 		t.Fatalf("the process ended with %s; stderr:\n%s", got, p.stderr.String())
 	}
-	want := "core 0 0\n"
+	want := "core 0 0"
 	if runtime.GOOS == "linux" {
-		want = "core 0 0 dumpable 0\n"
+		want += " dumpable 0"
 	}
-	if got := p.stdout.String(); got != want {
-		t.Errorf("the limits of the process: %q, want %q", got, want)
+	before, rest, _ := strings.Cut(p.stdout.String(), "\n")
+	after, _, _ := strings.Cut(rest, "\n")
+	if before == want {
+		t.Skipf("the process starts with the limits %q, which kortopi sets, so the test cannot tell whether it sets them", before)
+	}
+	if after != want {
+		t.Errorf("the limits of the process before the run: %q, want %q; before start: %q", after, want, before)
+	}
+}
+
+// TestDescriptorOfAProcessThatIsNotDumpable runs kortopi plan as the binary
+// runs, on a data directory that it gets as a descriptor, as /dev/fd/3. On
+// Linux, kortopi is not dumpable before it reads a file (ADR-0068), and the
+// kernel then gives its entries under /proc, to which /dev/fd leads, to
+// root: the process still reads its own descriptors, as it reads a password
+// file that a pipeline hands it as /dev/fd/3, also when it does not run as
+// root.
+func TestDescriptorOfAProcessThatIsNotDumpable(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux has the attribute dumpable, which gives the entries of the process under /proc to root")
+	}
+
+	dir := writeFiles(t, twoTables)
+	f, err := os.Open(filepath.Clean(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	want := startCrashProcess(t, "none none", nil, nil, "plan", "--dir", dir)
+	got := startCrashProcess(t, "none none", nil, []*os.File{f}, "plan", "--dir", "/dev/fd/3")
+	for _, p := range []*crashProcess{want, got} {
+		if ended := ended(p.wait(t)); ended != "status 0" {
+			t.Fatalf("the process ended with %s; stdout:\n%s\nstderr:\n%s", ended, p.stdout.String(), p.stderr.String())
+		}
+	}
+	if got.stdout.String() != want.stdout.String() || got.stderr.String() != want.stderr.String() || !strings.Contains(got.stdout.String(), "Plan: ") {
+		t.Errorf("through /dev/fd/3: stdout\n%s\nstderr\n%s\nwant stdout\n%s\nstderr\n%s",
+			got.stdout.String(), got.stderr.String(), want.stdout.String(), want.stderr.String())
 	}
 }
