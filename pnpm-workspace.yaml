@@ -15,9 +15,11 @@ strictDepBuilds: true
 # entry when the dependency itself requires a fixed version.
 overrides:
   # textlint 15.8.0 requires glob 13, which has CVE-2026-118773; glob 13 in
-  # turn requires minimatch 10, which has CVE-2026-118764.
+  # turn requires minimatch 10, which has CVE-2026-118764. glob 14.0.6
+  # requires minimatch 11, whose releases 11.0.6 to 11.0.9 have
+  # GHSA-3924-r96c-gp9w.
   glob: 14.0.6
-  minimatch@10: 11.0.10
+  minimatch: 11.0.10
   # markdownlint-cli2 0.24.1 reaches katex 0.16 through micromark-extension-math
   # 3.1.0; katex before 0.18.2 has GHSA-238p-pmpm-9mq7.
   katex: 0.18.2
