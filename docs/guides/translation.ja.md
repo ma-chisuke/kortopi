@@ -314,5 +314,10 @@
 | alert, notification（失敗した実行を運用者に知らせる） | アラート、通知 |
 | tap, formula（Homebrew の）、prefix（Homebrew がフォーミュラを入れるディレクトリ） | タップ、フォーミュラ、プレフィックス |
 | upgrade（パッケージマネージャーが入れたプログラムを） | アップグレードする |
+| crash（プログラムの）, crash report（macOS が書く） | クラッシュ、クラッシュレポート |
+| runtime（Go の）, fatal error（ランタイムの） | ランタイム、致命的エラー |
+| panic, recover（Go でパニックを） | パニック、回復する |
+| goroutine, stack（ゴルーチンの） | ゴルーチン、スタック |
+| core file, dumpable（Linux のプロセスが） | コアファイル、ダンプ可能 |
 
-<!-- i18n-source: translation.md sha256:8f02529e3d737c6b4b33ca74ecc26ab0d5a6d0140201bebf5e418917dcf268f3 -->
+<!-- i18n-source: translation.md sha256:3fed520745649e0b061b4bcdc5044b25571483ebf02a8885d13797bd3b072831 -->

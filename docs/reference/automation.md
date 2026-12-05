@@ -6,7 +6,7 @@ The commands are those of [kortopi plan](plan.md), [kortopi apply](apply.md), an
 
 ## What a script can rely on
 
-- Standard output gets the plan, of `kortopi plan` and of `kortopi apply`, and the lines of what an apply wrote. Standard error gets the errors, one line each as `kortopi: <message>`, except a failed connection, which adds a line for each attempt to connect ([kortopi plan](plan.md#connect-to-the-database)). It also gets the notes as `note: <message>`, among them each warning that the server sends during the run, and two lines that start with `kortopi:` and are no errors: the line of an apply that waits for another apply, and the line of an interrupt that comes after the commit has started.
+- Standard output gets the plan, of `kortopi plan` and of `kortopi apply`, and the lines of what an apply wrote. Standard error gets the errors, one line each as `kortopi: <message>`, except a failed connection, which adds a line for each attempt to connect ([kortopi plan](plan.md#connect-to-the-database)), and a crash, whose stack follows its error ([A crash of kortopi](#a-crash-of-kortopi)). It also gets the notes as `note: <message>`, among them each warning that the server sends during the run, and two lines that start with `kortopi:` and are no errors: the line of an apply that waits for another apply, and the line of an interrupt that comes after the commit has started.
 - A plan never changes the database, so it can run as often as needed.
 - An apply of a declaration that is applied already changes nothing, and prints the empty plan. A failed apply changed nothing, unless its error says that the outcome of the commit is not known: run `kortopi plan` to see the state then, once the session of the apply has ended its commit ([kortopi apply](apply.md#read-the-output)). After an error in the database or in the files, the last line of standard error is `kortopi: nothing was changed`, which goes on with `but the sequences that the apply had moved before its commit, ...` when a commit failed after the apply moved sequences, which a rollback does not move back ([kortopi apply](apply.md#sequences)); after a mistake in the flags, the usage of the command ends the output instead. An apply can therefore run again after any failure.
 - The settings of the connection come from the environment variables of libpq ([kortopi plan](plan.md#connect-to-the-database)). There is no flag for the password: give it in `PGPASSWORD` from the secrets of the pipeline, or in a password file.
@@ -18,19 +18,24 @@ The commands are those of [kortopi plan](plan.md), [kortopi apply](apply.md), an
 | `kortopi apply` | the apply committed, or there was nothing to change | the apply failed | never |
 | `kortopi export` | every file was written | the export failed | never |
 
+These are the statuses that kortopi gives.
+A crash that kortopi cannot report ends it with a status of the runtime of Go instead: 134 on Linux and macOS, and 2 on Windows ([A crash of kortopi](#a-crash-of-kortopi)).
+
 A pipeline tells the outcomes apart by the status and the last line of standard error, and a commit whose outcome is not known by a line of its own:
 
-- 2, from `kortopi plan --exit-code`: the plan is not empty. Show it for a review, or report the drift.
+- 2, from `kortopi plan --exit-code`: the plan is not empty. Show it for a review, or report the drift. On Windows, a crash ends kortopi with 2 too: a plan that is not empty prints its summary line, which starts with `Plan:`, on standard output, and a crash never does ([A scheduled drift check](#a-scheduled-drift-check)).
 - 1, with `kortopi: nothing was changed` last, or that line with the sequences that it names: fix what the error names, and run again.
+- 1, with a line that starts with `kortopi: internal error:`: kortopi stopped on a bug of its own. The last line still says the outcome, as after any failure: `kortopi: nothing was changed` for an apply before its commit, and the message of the unknown outcome below for one whose commit had started ([A crash of kortopi](#a-crash-of-kortopi)). Report the bug with all of standard error.
 - 1, with a line that starts with `kortopi: commit the apply: the commit got no answer from the database`: the outcome of the commit is not known. Lines on the sequences can follow that line, the last of them a `note:`, so look for it among all the lines of standard error, not in the last one. Once the session of the apply has ended its commit, run `kortopi plan` to see whether the commit was made, and apply again if it was not ([kortopi apply](apply.md#read-the-output)). When the message adds that the server warned that the transaction had committed on it, a plan shows whether the changes are on that server, but not what a standby holds: check the standbys as the message says.
 - 1, with the usage of the command last: correct the flags.
 - 1, from `kortopi export`: the error names the files that the export wrote, or says that it wrote none, or is a mistake that the export found before it wrote anything. An error of the rollback alone, `roll back the transaction of the export: ...`, comes after every file was written ([kortopi export](export.md#output-and-errors)).
-- A status above 128, as 137 for SIGKILL: a signal ended kortopi before it could end its session, which can stay on the server and hold its locks ([A run that breaks off](#a-run-that-breaks-off)). kortopi catches SIGINT and SIGTERM, and exits with 1 after them, but for an apply whose commit had started and was then made, which exits with 0 ([kortopi apply](apply.md#interrupt-an-apply)). After a second signal, it no longer catches them, and a third one ends it with such a status.
+- A status above 128, as 137 for SIGKILL, or 134 for SIGABRT, which ends a crash that kortopi cannot report: a signal ended kortopi before it could end its session, which can stay on the server and hold its locks ([A run that breaks off](#a-run-that-breaks-off)). An apply that had sent its commit may have committed: run `kortopi plan` to see the state, once its session has ended. kortopi catches SIGINT and SIGTERM, and exits with 1 after them, but for an apply whose commit had started and was then made, which exits with 0 ([kortopi apply](apply.md#interrupt-an-apply)). After a second signal, it no longer catches them, and a third one ends it with such a status.
 
 ### The cause of a failure
 
 The last line of standard error says the outcome of a run, not its cause.
 The cause is the error, which kortopi prints when the run has stopped, after every warning of the server and the lines of a wait and of an interrupt during the commit: right before `kortopi: nothing was changed` in a failed apply, and last in a failed plan or export.
+A crash that kortopi reports is the exception: the stack of the crash follows its error, and a line of the outcome ends a plan and an export too ([A crash of kortopi](#a-crash-of-kortopi)).
 It can take several lines: a failed connection takes a line for each attempt, and an apply that lacks several privileges a line for each.
 Every line of an error starts with `kortopi:`, also after a mistake in the flags, where the usage follows the error, and after a commit whose outcome is not known, where lines on the sequences can follow it ([kortopi apply](apply.md#read-the-output)).
 
@@ -44,6 +49,42 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): dial error: dial tcp 127.0.0.1:5432: conn
 kortopi:   127.0.0.1:5433 (127.0.0.1): dial error: dial tcp 127.0.0.1:5433: connect: connection refused
 kortopi: nothing was changed
 ```
+
+### A crash of kortopi
+
+A bug of kortopi can make it crash.
+kortopi reports a panic of its own code, the way that most bugs of a program in Go end, and the runtime of Go ends the run on every other crash:
+
+| Crash | Linux, macOS | Windows |
+|---|---|---|
+| a panic of kortopi, in any goroutine that kortopi starts | 1, with the lines of kortopi | 1, with the lines of kortopi |
+| a panic in a goroutine of a library, a fatal error of the runtime, or SIGQUIT, which Windows does not have | 134, for SIGABRT, with the report of the runtime | 2, with the report of the runtime |
+| a crash before kortopi starts, as the runtime and the packages of the binary set themselves up | 2, with the report of the runtime | 2, with the report of the runtime |
+
+A plan with `--exit-code` whose session a test made panic, as a bug would, exited with 1 and printed this on standard error, here with the stack cut short:
+
+```text
+kortopi: internal error: a panic that a test staged: kortopi stopped on a bug of its own: report it, with the stack that follows
+goroutine 1 [running]:
+runtime/debug.Stack()
+...
+kortopi: the plan was stopped, and the database is as it was
+```
+
+- The first line is the error, with the value of the panic. The stack of the goroutine that panicked follows, and its lines do not start with `kortopi:`: an alert that takes those lines shows the error and the outcome, and the report of the bug needs all of standard error ([The cause of a failure](#the-cause-of-a-failure)).
+- The last line says the outcome:
+  - A plan: `kortopi: the plan was stopped, and the database is as it was`.
+  - An apply before its commit: `kortopi: nothing was changed`, or that line with the sequences that the apply had moved or may have moved, which a rollback does not move back ([kortopi apply](apply.md#read-the-output)).
+  - An apply once its commit has started: the message of a commit without an answer, with the cause `kortopi stopped on an internal error after the commit had started`, also when the answer had come. Run `kortopi plan` to see whether the commit was made, once the session of the apply has ended its commit.
+  - An export: `kortopi: the export was stopped: ...`, which says that it may have written files, and left temporary files whose names start with a dot and end with `.tmp` ([kortopi export](export.md#output-and-errors)).
+- A panic of the goroutine that runs the command ends the session of the run first, as an error does. A panic of another goroutine of kortopi ends the process at once, since the run may wait for the server, and leaves the session to the server, as SIGKILL does ([A run that breaks off](#a-run-that-breaks-off)). Either way, a transaction that had not committed rolls back.
+
+On the other crashes, the runtime prints its report on standard error: the error, as `panic: ...`, `fatal error: ...`, or `SIGQUIT: quit`, and the stack of every goroutine. kortopi prints no line then, so no line of the outcome either, and the session of the run is left to the server.
+On Linux and macOS, kortopi has the runtime end such a crash with SIGABRT, so that its status never reads as a drift. It first keeps the system from writing a core file, which would hold the memory of the process, the password and the rows among them, also where the system pipes core files to a program. macOS still writes a crash report to `~/Library/Logs/DiagnosticReports`, with the stacks of the threads and the registers of the thread that aborted, but not the memory of the process.
+On Windows, the runtime ends such a crash with status 2, as `kortopi plan --exit-code` ends a plan that is not empty; so does a crash in the start of the runtime, on every platform.
+
+A script stays right on every platform when it reads 2 as a drift only with the summary line of the plan on standard output, as the [drift check](#a-scheduled-drift-check) does, and any other status but 0 as a failure.
+After a status above 128 from an apply, run `kortopi plan` to see what the apply changed.
 
 ## At deploy time
 
@@ -140,7 +181,13 @@ kortopi plan --dir data --exit-code > plan.txt || status=$?
 cat plan.txt
 case "$status" in
   0) echo "there is nothing to apply" ;;
-  2) echo "the database has drifted from the declaration" ;;
+  2)
+    if grep -q '^Plan: ' plan.txt; then
+      echo "the database has drifted from the declaration"
+    else
+      echo "the check failed"
+    fi
+    ;;
   *) echo "the check failed" ;;
 esac
 if grep -q '^Not declared:' plan.txt; then
@@ -149,11 +196,12 @@ fi
 ```
 
 - Status 2 counts every row to insert, to update, or to delete, and every table or column that waits for a schema change: the plan is not empty.
+- A plan that is not empty prints its summary line, which starts with `Plan:`, and a crash of kortopi never does. The job reads status 2 as a drift only with that line, because on Windows, and in the start of the runtime of Go everywhere, a crash that kortopi cannot report ends it with 2 too ([A crash of kortopi](#a-crash-of-kortopi)). On Linux and macOS, such a crash ends it with 134, and a bug that kortopi reports with 1: the check failed. The job reads the plan as text, the default format.
 - A schema change that another team commits while the plan runs, and that rewrites, truncates, or replaces a declared table, or attaches or detaches one of its partitions, makes the plan fail with status 1, not report a drift: the plan cannot read the table as its snapshot holds it, and a rewritten table would look empty to it. The check failed, and passes on its next run ([kortopi plan](plan.md#a-schema-change-during-a-run)).
 - A table of mode `insert` is compared by its keys only, so a changed value of one of its rows is no drift.
 - The stored rows that a table of mode `upsert` or `insert` holds and the declaration lacks are no drift either: their mode deletes none of them, so they are no change of the plan. The plan counts them, in the line of each table and in a line that starts with `Not declared:`, which the job looks for, as above ([kortopi plan](plan.md#stored-rows-that-the-declaration-lacks)). To fail the check on them, give the table mode `sync`, whose rows to delete give status 2.
 - The role needs [what the session of a plan needs](plan.md#what-the-session-needs), on the primary.
-- `|| status=$?` keeps a shell with `set -e` from stopping on status 2, and a `grep` that finds no line does not stop it either, because it is the condition of the `if`.
+- `|| status=$?` keeps a shell with `set -e` from stopping on status 2, and a `grep` that finds no line does not stop it either, because it is the condition of an `if`.
 - A plan that fails prints its error on standard error, which the job prints to its log as it comes.
 
 ## The plan as SQL for reviewed scripts
@@ -221,14 +269,15 @@ A plan of each declaration below ran in a container with the memory limit of the
 
 ### A run that breaks off
 
-A run that kortopi stops itself, on an error or on an interrupt, rolls its transaction back and ends its session on the server ([kortopi apply](apply.md#interrupt-an-apply)).
-A run that stops otherwise leaves its session to the server: a job that is killed with SIGKILL, a machine that stops, or a network that is cut.
+A run that kortopi stops itself, on an error, on an interrupt, or on a panic of the goroutine that runs the command, rolls its transaction back and ends its session on the server ([kortopi apply](apply.md#interrupt-an-apply)).
+A run that stops otherwise leaves its session to the server: a job that is killed with SIGKILL, a crash of kortopi in another goroutine or one that kortopi cannot report ([A crash of kortopi](#a-crash-of-kortopi)), a machine that stops, or a network that is cut.
 The session keeps its transaction, and with it the lock of kortopi that keeps two applies apart and the locks on the tables and the rows that the run read and wrote, until the server ends it.
 A second apply waits for that lock, and stops at its lock timeout, with an error that says how to find and end the session ([Two applies at once](apply.md#two-applies-at-once)).
 
 In a test against PostgreSQL 18.7 on Linux, with the settings of the server as they come, an apply waited for a row that another session held, and its client went away while it waited:
 
 - When kortopi was killed with SIGKILL, on a machine that stayed up, the session went on waiting for the row, and ended once the other session committed and its statement had ended.
+- When kortopi crashed on a panic in another goroutine than the one of the command, in a test against PostgreSQL 15 to 18, its session behaved the same: it went on waiting for the row, and ended without a commit once the other session let the row go. A session that waited for kortopi inside its transaction ended at once, and its transaction rolled back.
 - When the network of the client was cut, the session finished its statement once the row was free, and then waited for its client, `idle in transaction`, with the lock of kortopi, for as long as the test watched, over a minute. A second apply waited for it, and stopped at its `--lock-timeout`.
 
 These settings of the server end such a session sooner. The test set the first two for the role of the apply, with `ALTER ROLE ... IN DATABASE ... SET`, and the others for the server, with `ALTER SYSTEM`:
