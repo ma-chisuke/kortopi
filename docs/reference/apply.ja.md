@@ -601,7 +601,7 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
 
   続けて、apply が手前に残した各シーケンスについて、コミットされた場合に要る進め方を注記で伝える。`note: if the commit was made, sequence ...` の形である。
 
-- kortopi が自身の不具合でクラッシュしたときは、エラーが `kortopi: internal error:` で始まり、不具合の報告のために、クラッシュのスタックがそのあとに続く。最後の行は、それでも結果を伝える。コミットの前なら `kortopi: nothing was changed` であり、apply が進めたシーケンスや進めたかもしれないシーケンスを挙げる。コミットが始まったあとなら、応答のないコミットのメッセージであり、原因は `kortopi stopped on an internal error after the commit had started` である。apply がシーケンスを進めていれば、進めたままのシーケンスの行が続く。kortopi が報告できないクラッシュは、Go のランタイムの報告だけを出す（[スクリプトから kortopi を実行する](automation.ja.md#kortopi-のクラッシュ)）。
+- kortopi が自身の不具合でクラッシュしたときは、エラーが `kortopi: internal error:` で始まり、不具合の報告のために、クラッシュのスタックがそのあとに続く。最後の行は、それでも結果を伝える。コミットの前なら `kortopi: nothing was changed` であり、apply が進めたシーケンスや進めたかもしれないシーケンスを挙げる。コミットが始まったあとなら、応答のないコミットのメッセージであり、原因は `kortopi stopped on an internal error after the commit had started` である。そのあとに、上と同じくシーケンスの行が続く。apply がシーケンスを進めていれば進めたままのシーケンスの行が、進めずに残したシーケンスがあればそれぞれの注記が出る。報告のあと、apply はコミットもシーケンスの進めもしない。kortopi が報告できないクラッシュは、Go のランタイムの報告だけを出す（[スクリプトから kortopi を実行する](automation.ja.md#kortopi-のクラッシュ)）。
 
 - コミットのあと、apply が列の値より手前に残したシーケンスと、位置の分からないシーケンスごとに、標準出力の行のあとで標準エラー出力に注記を出す。`note: sequence ...` の形で、シーケンスの位置・理由・すべきことを伝える（[シーケンス](#シーケンス)）。
 - 実行中にサーバーが送る警告は、届くたびに標準エラー出力への注記になる。トリガーが `RAISE WARNING` で送るものなどであり、`note: the server warned: ...` の形で、その詳細とヒントも示す。
@@ -692,7 +692,7 @@ kortopi はコミットをキャンセルしないので、サーバーはコミ
 | 0 | apply が変更をコミットしたか、変えるものがなかった。`--allow-delete` がなくて見送った削除は、終了コードを変えない。 |
 | 1 | apply が失敗し、何も変わっていない。ただし、コミットの結果が不明だとエラーが伝える場合は除く。 |
 
-kortopi 自身が apply を 2 で終えることはない。2 で終わるのは、Windows で kortopi が報告できないクラッシュが起きたときだけであり、そうしたクラッシュは Linux と macOS では apply を 134 で終える（[スクリプトから kortopi を実行する](automation.ja.md#kortopi-のクラッシュ)）。コミットした apply は、省いた削除を除いて、宣言したテーブルが宣言のとおりであることをコミットの前に確かめている（[コミット前の比較](#コミット前の比較)）。省いた削除も含めて何も残っていないことを確かめるには、apply のあとで `kortopi plan --exit-code` を実行する。削除のない apply のあとでは、コミットまで遅らせた制約トリガーが変えたものもこれで見る（[kortopi plan](plan.ja.md#終了コードとずれ)）。
+kortopi 自身が apply を 2 で終えることはない。2 で終わるのは、kortopi が報告できないクラッシュだけであり、それも Windows・kortopi が始まる前・そうしたクラッシュのために kortopi がする準備をシステムが拒むときに限る。それ以外の場合、そうしたクラッシュは Linux と macOS では apply を 134 で終える（[スクリプトから kortopi を実行する](automation.ja.md#kortopi-のクラッシュ)）。コミットした apply は、省いた削除を除いて、宣言したテーブルが宣言のとおりであることをコミットの前に確かめている（[コミット前の比較](#コミット前の比較)）。省いた削除も含めて何も残っていないことを確かめるには、apply のあとで `kortopi plan --exit-code` を実行する。削除のない apply のあとでは、コミットまで遅らせた制約トリガーが変えたものもこれで見る（[kortopi plan](plan.ja.md#終了コードとずれ)）。
 
 ## 2つの apply を同時に動かす
 
@@ -1467,4 +1467,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:d482805496453e021f606c371c89a5f951dfc58f81f9d267bea84f896f042891 -->
+<!-- i18n-source: apply.md sha256:840da582e0d4b15150ece9c1b1ba41f994cb324d9fd6859e00943b2bec6b395b -->
