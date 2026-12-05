@@ -312,7 +312,13 @@ func TestSecondConnectionInAPool(t *testing.T) {
 				if code != exitError || r.stdout.String() != deletingPlan || r.stderr.String() != want {
 					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, r.stdout.String(), r.stderr.String(), exitError, deletingPlan, want)
 				}
-				if elapsed < 9*time.Second || elapsed > 15*time.Second {
+				// The bound runs from the start of the connection, a little
+				// before the wait, so the apply ends a little under 10s after
+				// the wait began. Had the bound sent a cancel request and
+				// waited for it as an interrupt does, the apply would end 5s
+				// later, at 15s: the limit of 12.5s lies halfway, so that a
+				// slow machine has room, and such a run fails clearly.
+				if elapsed < 9*time.Second || elapsed > 12500*time.Millisecond {
 					t.Errorf("the apply ended %v after its second connection began to wait, want about 10s", elapsed)
 				}
 				if n := p.passed.Load(); n != 0 {
