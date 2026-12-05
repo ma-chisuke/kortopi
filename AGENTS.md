@@ -43,6 +43,6 @@ The reason for a rule is in the decision record that the rule cites ([docs/adr/]
 - **Tests of the command.** They run in parallel, and give the command its connection settings through their `e2e` (`connect`, `connectAs`, `withOptions`), not with `t.Setenv`. Only a test of the reading of the environment sets it, and stays serial. (ADR-0052)
 - **The database stays clean.** kortopi creates temporary tables of the session and nothing else: no table, schema, function, or extension of its own. (ADR-0010)
 - **Commits.** Conventional Commits, one purpose per commit. Do not skip hooks.
-- **GitHub Actions.** After checkout and the setup of mise, a workflow step calls `make` and nothing else. Actions are pinned to a commit SHA. (ADR-0004, ADR-0005)
+- **GitHub Actions.** After checkout and the setup of mise, a workflow step calls `make` and nothing else. Actions are pinned to a commit SHA. When `fast` fails on its time budget alone, with every check passed, as it can on a pull request that changes a lockfile, run the failed job again once `full` has passed. (ADR-0004, ADR-0005, ADR-0061)
 - **Issues.** An issue follows the form of its kind and the [guide](docs/guides/issues.md) (skill `write-issue`). Creating one publishes it, so create one only when the user or the task asks for it. (ADR-0041)
 - **Never** read `.env` files, force push, or push to `main`.
