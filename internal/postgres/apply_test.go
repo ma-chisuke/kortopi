@@ -1050,6 +1050,7 @@ func TestAskCommit(t *testing.T) {
 		asked   int
 	}{
 		{name: "no ID of the transaction", id: commitIdentity{pid: 567}, err: timeout},
+		{name: "no run of the server", id: commitIdentity{xid: "1234", pid: 567}, err: timeout},
 		{name: "FATAL", id: testIdentity, err: &pgconn.PgError{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "57P01"}},
 		{name: "PANIC", id: testIdentity, err: &pgconn.PgError{Severity: "PANIC", SeverityUnlocalized: "PANIC", Code: "XX000"}},
 		{name: "a transaction that had failed", id: testIdentity, err: &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: inFailedTransaction}},
@@ -1400,7 +1401,9 @@ func TestCommitErrorAfterAStandbyWarning(t *testing.T) {
 
 // A commit goes on with what PrepareCommit could read of its identity:
 // without it, its error of an outcome not known names the process of the
-// session as it began (ADR-0069).
+// session as it began; without the run of the server, it names the session
+// and the transaction, and the session does not ask what became of the
+// transaction, as it could not believe the answer (ADR-0069).
 func TestCommitWithoutTheIdentity(t *testing.T) {
 	timeout := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
 	s := commitSession(t, timeout, "", false)
@@ -1411,6 +1414,15 @@ func TestCommitWithoutTheIdentity(t *testing.T) {
 		apply.UnknownOutcomeAdvice + ": the session is pid 890 in pg_stat_activity (cause: ERROR: query timeout (SQLSTATE 08P01))"
 	if err == nil || err.Error() != want {
 		t.Errorf("Commit without the identity = %v, want %s", err, want)
+	}
+
+	s = commitSession(t, timeout, "", false)
+	s.commitID = commitIdentity{xid: testIdentity.xid, pid: testIdentity.pid}
+	err = s.Commit(t.Context())
+	want = "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
+		testAdvice + " (cause: ERROR: query timeout (SQLSTATE 08P01))"
+	if err == nil || err.Error() != want || !errors.Is(err, apply.ErrUnknownOutcome) {
+		t.Errorf("Commit without the run of the server = %v, want %s", err, want)
 	}
 }
 

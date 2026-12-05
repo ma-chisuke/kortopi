@@ -20,10 +20,14 @@ import (
 // in the error of a commit whose outcome is not known (ADR-0069).
 
 // identitySQL reads, in the transaction of an apply, last before its commit,
-// the ID of the transaction, in text, or NULL when the transaction has none,
-// as when it wrote nothing; the process ID of the server that runs it; and
-// the start of the server (serverStartSQL).
-const identitySQL = `SELECT pg_catalog.pg_current_xact_id_if_assigned()::pg_catalog.text, pg_catalog.pg_backend_pid(), ` + serverStartSQL
+// the transaction and the session (transactionSQL), and the start of the
+// server (serverStartSQL).
+const identitySQL = transactionSQL + `, ` + serverStartSQL
+
+// transactionSQL reads the ID of the transaction, in text, or NULL when the
+// transaction has none, as when it wrote nothing, and the process ID of the
+// server that runs it.
+const transactionSQL = `SELECT pg_catalog.pg_current_xact_id_if_assigned()::pg_catalog.text, pg_catalog.pg_backend_pid()`
 
 // statusSQL asks, after the commit, what became of the transaction $1, as
 // pg_xact_status tells it: committed, aborted, in progress, or NULL for a
@@ -60,8 +64,15 @@ type commitIdentity struct {
 	xid string
 	// pid is the process ID of the server that runs the transaction, or 0.
 	pid int32
-	// server is the run of the server that runs the transaction.
+	// server is the run of the server that runs the transaction, or zero
+	// when the session could not read it.
 	server serverStart
+}
+
+// knowsServer reports whether the session read the run of the server, without
+// which it cannot believe what a server answers of the transaction.
+func (id commitIdentity) knowsServer() bool {
+	return !id.server.postmaster.IsZero()
 }
 
 // serverStart tells a run of a server from another. The start of its
@@ -108,36 +119,77 @@ func (s *Session) PrepareCommit(ctx context.Context) error {
 
 // readIdentity reads the identity of the commit of the apply, in a savepoint.
 // A transaction that had failed before refuses every statement, and its
-// commit rolls back: the commit then goes on without the identity, as it
-// does when the read alone fails, as for a role that lacks EXECUTE on one of
-// its functions, once the savepoint has kept the transaction from that
-// failure. Any other error, as of a connection that broke or of an
-// interrupt, is the error of the read, which stops the apply before the
-// commit.
+// commit rolls back: the commit then goes on without the identity. A read
+// that fails with an error message that the savepoint contains, as for a role
+// that lacks EXECUTE on one of its functions, is read again without the run
+// of the server: the commit then goes on with the transaction and the session
+// alone, or without them when that read fails too. Any other error, as of a
+// connection that broke or of an interrupt, is the error of the read, which
+// stops the apply before the commit.
 func (s *Session) readIdentity(ctx context.Context) (commitIdentity, error) {
 	if s.identityHook != nil {
 		return s.identityHook(ctx)
 	}
 	var id commitIdentity
 	var xid pgtype.Text
-	var readErr error
-	err := s.savepoint(ctx, true, func(tx pgx.Tx) error {
-		readErr = tx.QueryRow(ctx, identitySQL).Scan(&xid, &id.pid, &id.server.postmaster, &id.server.reset)
-		return readErr
-	})
-	var pgErr *pgconn.PgError
+	err := s.readInSavepoint(ctx, identitySQL, &xid, &id.pid, &id.server.postmaster, &id.server.reset)
+	var refused *refusedReadError
+	if errors.As(err, &refused) {
+		// The second read costs its round trips only after the first one
+		// failed.
+		id, xid = commitIdentity{}, pgtype.Text{}
+		err = s.readInSavepoint(ctx, transactionSQL, &xid, &id.pid)
+	}
 	switch {
 	case err == nil:
 		id.xid = xid.String
 		return id, nil
-	case ctx.Err() != nil:
-		// The interrupt stops the apply.
-	case errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
-		return commitIdentity{}, nil
-	case readErr != nil && errors.As(readErr, &pgErr) && !fatal(pgErr) && s.conn.PgConn().TxStatus() == 'T':
+	case errors.Is(err, errFailedTransaction), errors.As(err, &refused):
 		return commitIdentity{}, nil
 	}
 	return commitIdentity{}, fmt.Errorf("commit the apply: read the ID of the transaction before the commit: %w", err)
+}
+
+// errFailedTransaction is the error of a read in a transaction that had
+// failed before it, which refuses every statement until it ends.
+var errFailedTransaction = errors.New("the transaction had failed before the read")
+
+// refusedReadError is the error of a read that failed with an error message
+// that its savepoint contained: the transaction can still commit.
+type refusedReadError struct {
+	err error
+}
+
+func (e *refusedReadError) Error() string {
+	return e.err.Error()
+}
+
+func (e *refusedReadError) Unwrap() error {
+	return e.err
+}
+
+// readInSavepoint runs the query sql, which returns one row, in a savepoint,
+// and scans the row into dest. It returns errFailedTransaction for a
+// transaction that had failed before, and a *refusedReadError for a query
+// that failed with an error message that is not FATAL, once the savepoint has
+// rolled the transaction back to where it was. Any other error, as of a
+// connection that broke, or after an interrupt, is returned as it is.
+func (s *Session) readInSavepoint(ctx context.Context, sql string, dest ...any) error {
+	var readErr error
+	err := s.savepoint(ctx, true, func(tx pgx.Tx) error {
+		readErr = tx.QueryRow(ctx, sql).Scan(dest...)
+		return readErr
+	})
+	var pgErr *pgconn.PgError
+	switch {
+	case err == nil || ctx.Err() != nil:
+		return err
+	case errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
+		return errFailedTransaction
+	case readErr != nil && errors.As(readErr, &pgErr) && !fatal(pgErr) && s.conn.PgConn().TxStatus() == 'T':
+		return &refusedReadError{err: err}
+	}
+	return err
 }
 
 // fatal reports whether err is an error message that ends the session:
@@ -170,12 +222,13 @@ type commitStatus struct {
 // askable reports whether err, the error of COMMIT, is an error message
 // that the server may not have sent, whose outcome the session can ask
 // about: an error that is neither FATAL nor PANIC, which ends the session,
-// nor the error of a transaction that had failed before the commit. After
-// the second interrupt, kortopi waits for the server no more, and asks
-// nothing.
+// nor the error of a transaction that had failed before the commit. The
+// session asks only with the ID of the transaction and the run of the server
+// that ran it, which it believes alone. After the second interrupt, kortopi
+// waits for the server no more, and asks nothing.
 func (s *Session) askable(id commitIdentity, err error) bool {
 	var pgErr *pgconn.PgError
-	return id.xid != "" && errors.As(err, &pgErr) && !fatal(pgErr) && pgErr.Code != inFailedTransaction && !s.gaveUp()
+	return id.xid != "" && id.knowsServer() && errors.As(err, &pgErr) && !fatal(pgErr) && pgErr.Code != inFailedTransaction && !s.gaveUp()
 }
 
 // askCommit asks the server what became of the transaction of a commit

@@ -1821,37 +1821,60 @@ func TestCommitWithoutAnAnswer(t *testing.T) {
 
 // A role that lacks EXECUTE on a function of the read of the identity of the
 // commit still commits: the read fails in a savepoint, which keeps the
-// transaction, and the commit goes on without the identity (ADR-0069). The
-// privileges of the functions of pg_catalog are those of each database.
+// transaction. A second read, in a savepoint too, gets the transaction and
+// the session without the run of the server, and the commit goes on with
+// them, or without them when that read fails too (ADR-0069). The privileges
+// of the functions of pg_catalog are those of each database.
 func TestCommitWhoseIdentityCannotBeRead(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
-			db := database(t, srv)
-			db.Exec(t, `CREATE SCHEMA app; CREATE TABLE app.t (id integer PRIMARY KEY);
-				REVOKE EXECUTE ON FUNCTION pg_catalog.pg_stat_get_archiver() FROM PUBLIC`)
-			cfg := db.Role(t, "applier")
-			db.Exec(t, `GRANT USAGE ON SCHEMA app TO `+quoteIdent(cfg.User)+`; GRANT SELECT, INSERT, UPDATE, DELETE ON app.t TO `+quoteIdent(cfg.User))
-			dir := writeFiles(t, map[string]string{"app/t.csv": "id\n1\n"})
-			s, err := ConnectConfig(runContext(t), cfg, Options{Dir: dir, Apply: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = s.Close(context.Background()) })
-			req := request(t, s, csvTable("app", "t", "id"), nil, config.ModeSync)
-			if _, err := s.Diff(t.Context(), req); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.Insert(t.Context(), req); err != nil {
-				t.Fatal(err)
-			}
-			if id, err := s.readIdentity(t.Context()); err != nil || id != (commitIdentity{}) {
-				t.Errorf("readIdentity = %+v, %v, want no identity and no error", id, err)
-			}
-			if err := s.Commit(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			if got := dump(t, db, "app.t"); len(got) != 1 {
-				t.Errorf("rows after the commit: %v, want the declared row", got)
+			t.Parallel()
+			for _, tt := range []struct {
+				revoked string
+				// named is true when the session reads the transaction and
+				// the session all the same.
+				named bool
+			}{
+				{revoked: "pg_stat_get_archiver()", named: true},
+				{revoked: "pg_current_xact_id_if_assigned()"},
+			} {
+				t.Run(tt.revoked, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, `CREATE SCHEMA app; CREATE TABLE app.t (id integer PRIMARY KEY);
+						REVOKE EXECUTE ON FUNCTION pg_catalog.`+tt.revoked+` FROM PUBLIC`)
+					cfg := db.Role(t, "applier")
+					db.Exec(t, `GRANT USAGE ON SCHEMA app TO `+quoteIdent(cfg.User)+`; GRANT SELECT, INSERT, UPDATE, DELETE ON app.t TO `+quoteIdent(cfg.User))
+					dir := writeFiles(t, map[string]string{"app/t.csv": "id\n1\n"})
+					s, err := ConnectConfig(runContext(t), cfg, Options{Dir: dir, Apply: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = s.Close(context.Background()) })
+					req := request(t, s, csvTable("app", "t", "id"), nil, config.ModeSync)
+					if _, err := s.Diff(t.Context(), req); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := s.Insert(t.Context(), req); err != nil {
+						t.Fatal(err)
+					}
+					var pid int32
+					if err := s.tx.QueryRow(t.Context(), "SELECT pg_catalog.pg_backend_pid()").Scan(&pid); err != nil {
+						t.Fatal(err)
+					}
+					if err := s.PrepareCommit(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					id := s.commitID
+					if tt.named && (id.xid == "" || id.pid != pid || id.knowsServer()) || !tt.named && id != (commitIdentity{}) {
+						t.Errorf("PrepareCommit read %+v, want the transaction and pid %d alone %v", id, pid, tt.named)
+					}
+					if err := s.Commit(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if got := dump(t, db, "app.t"); len(got) != 1 {
+						t.Errorf("rows after the commit: %v, want the declared row", got)
+					}
+				})
 			}
 		})
 	}
