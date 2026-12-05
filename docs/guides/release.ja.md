@@ -50,7 +50,7 @@ kortopi のリリースは、`main` 上のタグ `vX.Y.Z` と、GitHub のリリ
 
 ## Homebrew のタップを更新する
 
-タップのフォーミュラは、macOS と Linux 向けにリリースのアーカイブを入れる。各アーカイブのチェックサムは、リリースのチェックサムのファイルから取ったものを持つ。
+タップのフォーミュラは、macOS と Linux 向けにリリースのアーカイブを入れる。フォーミュラは、各アーカイブのチェックサムとして、リリースのチェックサムのファイルにある値を持つ。
 このフォーミュラを書くのは `make release-formula` である。公開したリリースを `make release-verify` と同じように検証してから、検証したチェックサムのファイルをもとに、フォーミュラを `dist/kortopi.rb` に書く。
 プレリリースの部分を持つバージョンは拒む。
 タップのフォーミュラは手で編集しない。次のリリースのフォーミュラが、丸ごと置き換えるからである。
@@ -61,7 +61,7 @@ kortopi のリリースは、`main` 上のタグ `vX.Y.Z` と、GitHub のリリ
 make release-formula VERSION=v0.1.0
 cp dist/kortopi.rb ../homebrew-kortopi/Formula/kortopi.rb
 cd ../homebrew-kortopi
-git diff        # 変わるのは、コメントと URL の中のバージョン、チェックサムだけ
+git diff        # 変わるのはバージョン（コメントと URL の中）とチェックサムだけ
 git commit --all --message "kortopi v0.1.0"
 git push origin main
 ```
