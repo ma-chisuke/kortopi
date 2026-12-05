@@ -72,7 +72,7 @@ Automation from the release workflow is not chosen now, because it would need a 
 
 - The unit tests of `tools/internal/release` and `tools/cmd/release` compare the formula of a fixed checksum file with the expected formula in `tools/internal/release/testdata/formula.golden`. They check that the generator refuses a version with a pre-release part, a version or a repository of another form, a checksum file that lacks an archive of the formula, and a line of a checksum file in another format. They take less than a second and need no network, so `test-go` runs them in `make check`; `make test-release`, which builds six binaries twice, stays in `make check-all`.
 - `make release-formula` verifies the release with the code of `make release-verify` before it writes the formula.
-- After each update of the tap, the maintainer installs or upgrades kortopi from it and runs `brew test`, as `docs/guides/release.md` shows. Before the tap was published, `brew style`, `brew audit --strict --online` (also with `--os all --arch all`), `brew install`, and `brew test` passed on the formula of v0.3.0, in containers of Linux on arm64 and on amd64.
+- After each update of the tap, the maintainer installs or upgrades kortopi from it and runs `brew test`, as `docs/guides/release.md` shows. Before the tap was published, `brew style`, `brew audit --strict --online` (also with `--os all --arch all`), `brew install`, and `brew test` passed on the formula of v0.3.0, in containers of Linux on arm64 and on amd64. After it was published, `brew install` and `brew test` passed from the tap on macOS on arm64.
 - Review confirms that the tap has no workflow, and that no workflow of this repository holds a credential that can write to it.
 
 ## Pros and Cons of the Options

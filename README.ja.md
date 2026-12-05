@@ -41,7 +41,7 @@ brew install ma-chisuke/kortopi/kortopi
 ```
 
 以後は、`brew upgrade` で新しいリリースが入る。
-タップ `ma-chisuke/homebrew-kortopi` にあるフォーミュラは、下で説明するリリースのアーカイブのうち使っているプラットフォームのものから、バイナリを入れる。その前に Homebrew は、アーカイブを、チェックサムのファイルのうちそのアーカイブの行と照らし合わせる。
+タップ [`ma-chisuke/homebrew-kortopi`](https://github.com/ma-chisuke/homebrew-kortopi) にあるフォーミュラは、下で説明するリリースのアーカイブのうち使っているプラットフォームのものから、バイナリを入れる。その前に Homebrew は、アーカイブを、チェックサムのファイルのうちそのアーカイブの行と照らし合わせる。
 来歴も確かめるには、まず `brew fetch ma-chisuke/kortopi/kortopi` を実行する。そのあと、`brew --cache ma-chisuke/kortopi/kortopi` が出力するファイルに、下の `gh attestation verify` を実行する。
 
 Homebrew を使わないときと Windows では、アーカイブからインストールする。
@@ -213,4 +213,4 @@ make build    # bin/kortopi をビルドする
 
 [MIT](LICENSE)
 
-<!-- i18n-source: README.md sha256:92cf990a7ef7fc991a2ae20258a665bebbea355e1079da7e8454beca87370451 -->
+<!-- i18n-source: README.md sha256:9eea7a0e41ec71adf0c5daf772f2255041b8a6fed0a1e88123fdcb6cf838fbfe -->

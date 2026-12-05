@@ -41,7 +41,7 @@ brew install ma-chisuke/kortopi/kortopi
 ```
 
 `brew upgrade` then installs each new release.
-The formula, in the tap `ma-chisuke/homebrew-kortopi`, installs the binary from the archive of the release for your platform, described below, after Homebrew has checked the archive against its line of the checksum file.
+The formula, in the tap [`ma-chisuke/homebrew-kortopi`](https://github.com/ma-chisuke/homebrew-kortopi), installs the binary from the archive of the release for your platform, described below, after Homebrew has checked the archive against its line of the checksum file.
 To check its provenance as well, run `brew fetch ma-chisuke/kortopi/kortopi`, then the `gh attestation verify` below on the file that `brew --cache ma-chisuke/kortopi/kortopi` prints.
 
 Without Homebrew, and on Windows, install from an archive.

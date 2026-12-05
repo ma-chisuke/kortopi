@@ -72,7 +72,7 @@ kortopi v0.3.0 はリリース済みである。メンテナーは、メンテ�
 
 - `tools/internal/release` と `tools/cmd/release` の単体テストは、固定したチェックサムのファイルからフォーミュラを作る。それを、期待するフォーミュラ `tools/internal/release/testdata/formula.golden` と比べる。また、生成器が拒むものを確かめる。拒むのは、プレリリースの部分を持つバージョンと、ほかの形のバージョンやリポジトリ名である。フォーミュラのアーカイブが欠けたチェックサムのファイルと、ほかの形式の行を含むチェックサムのファイルも拒む。これらのテストは1秒もかからず、ネットワークも要らないので、`make check` の `test-go` で動く。6つのバイナリを2回ずつビルドする `make test-release` は、`make check-all` に残る。
 - `make release-formula` は、フォーミュラを書く前に、`make release-verify` と同じコードでリリースを検証する。
-- タップを更新するたびに、メンテナーはタップから kortopi を入れるかアップグレードし、`brew test` を実行する。手順は `docs/guides/release.md` にある。タップを公開する前には、v0.3.0 のフォーミュラを Linux の arm64 と amd64 のコンテナで試した。`brew style`・`brew audit --strict --online`（`--os all --arch all` を付けた場合も含む）・`brew install`・`brew test` は、どれも成功した。
+- タップを更新するたびに、メンテナーはタップから kortopi を入れるかアップグレードし、`brew test` を実行する。手順は `docs/guides/release.md` にある。タップを公開する前には、v0.3.0 のフォーミュラを Linux の arm64 と amd64 のコンテナで試した。`brew style`・`brew audit --strict --online`（`--os all --arch all` を付けた場合も含む）・`brew install`・`brew test` は、どれも成功した。公開したあとには、arm64 の macOS で、タップからの `brew install` と `brew test` が成功した。
 - タップにワークフローがないこと、タップに書き込める資格情報をこのリポジトリのどのワークフローも持たないことは、レビューで確かめる。
 
 ## 選択肢の長所と短所
@@ -110,4 +110,4 @@ kortopi v0.3.0 はリリース済みである。メンテナーは、メンテ�
 - Homebrew の文書の [How to Create and Maintain a Tap](https://docs.brew.sh/How-to-Create-and-Maintain-a-Tap)、[Formula Cookbook](https://docs.brew.sh/Formula-Cookbook)、[Acceptable Formulae](https://docs.brew.sh/Acceptable-Formulae)、[Package Acceptance Policy](https://docs.brew.sh/Package-Acceptance-Policy)
 - メンテナーの手順は、`docs/guides/release.md` の節「[Homebrew のタップを更新する](../guides/release.ja.md#homebrew-のタップを更新する)」にある。
 
-<!-- i18n-source: ADR-0067-distribute-kortopi-through-a-homebrew-tap-whose-formula-installs-the-release-archives.md sha256:221ee87148df601810a5f8ed6fe44d736b051f77e73b24662c4ca54ac161ff2c -->
+<!-- i18n-source: ADR-0067-distribute-kortopi-through-a-homebrew-tap-whose-formula-installs-the-release-archives.md sha256:a5891e407203f5887a37523053b8e07a900d9fc0474f80384588be0381581dbb -->
