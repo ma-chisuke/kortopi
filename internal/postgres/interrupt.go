@@ -77,9 +77,12 @@ type guard struct {
 	// the server to its end.
 	committing atomic.Bool
 	// mu orders the deadlines that the watcher and giveUp set on the
-	// connection, and gaveUp is true after giveUp, whose deadline stays.
-	mu     sync.Mutex
-	gaveUp bool
+	// connection, and gaveUp is true after giveUp, whose deadline stays. It
+	// also guards messages, which watches the messages of the server on the
+	// connection (frontend).
+	mu       sync.Mutex
+	gaveUp   bool
+	messages *messageWatch
 	// pinned, when it is not empty, is the address of TCP that every dial
 	// of the connection reaches, whatever host it names: that of the
 	// connection of the apply, for its second session (ADR-0048).

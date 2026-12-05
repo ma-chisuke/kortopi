@@ -54,6 +54,13 @@ const (
 	// later, right before what the client sends next, as a pooler that
 	// gives the answer of the server to a client that it had answered.
 	lateCommit
+	// lostCommit passes the commit to the server, drops its answer, and
+	// answers with an error message, and then closes the connection of the
+	// client, with no ReadyForQuery (ADR-0071).
+	lostCommit
+	// silentCommit passes the commit to the server, drops its answer, and
+	// closes the connection of the client without a message.
+	silentCommit
 )
 
 // poolerError is the error message that the proxy sends instead of the
@@ -336,6 +343,10 @@ func (s *proxySession) use(up *pgconn.HijackedConn) {
 			case !current, late:
 				// The answer of a commit that the client has left, or that
 				// the proxy relays later.
+			case swallow && (s.p.answer == lostCommit || s.p.answer == silentCommit):
+				if ready {
+					s.answerLost()
+				}
 			case swallow:
 				if ready {
 					status := byte('I')
@@ -394,6 +405,19 @@ func (s *proxySession) answerError(status byte) {
 	_ = s.client.Flush()
 }
 
+// answerLost answers the commit with the error message of the proxy in mode
+// lostCommit, and with nothing in mode silentCommit, and closes the
+// connection of the client, with no ReadyForQuery.
+func (s *proxySession) answerLost() {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.p.answer == lostCommit {
+		s.client.Send(poolerError)
+		_ = s.client.Flush()
+	}
+	_ = s.conn.Close()
+}
+
 // relay passes what the client sends to the server, and answers the first
 // commit as the proxy says. It holds the first Parse that commitProxy.hold
 // names, until the test releases it.
@@ -441,7 +465,7 @@ func (s *proxySession) toServer(msg pgproto3.FrontendMessage) error {
 // commit answers the commit q as the proxy says.
 func (s *proxySession) commit(q *pgproto3.Query) error {
 	switch s.p.answer {
-	case passCommit, notIdleCommit:
+	case passCommit, notIdleCommit, lostCommit, silentCommit:
 		s.mu.Lock()
 		s.swallow = true
 		s.mu.Unlock()
@@ -641,7 +665,9 @@ func TestCommitAnsweredByAPooler(t *testing.T) {
 // question does not end it, as it does not end the commit; during the read
 // before the commit, it stops the apply, which changed nothing. An answer
 // that PostgreSQL never sends leaves the outcome not known, and never makes
-// kortopi say what the server did not say (ADR-0043, ADR-0069).
+// kortopi say what the server did not say. A connection that is lost after
+// the error message, or without one, leaves no connection to ask on, and
+// the outcome not known (ADR-0043, ADR-0069, ADR-0071).
 func TestCommitQuestionThroughAPooler(t *testing.T) {
 	planned := lines(
 		"m.status (upsert, key: code)",
@@ -686,6 +712,33 @@ func TestCommitQuestionThroughAPooler(t *testing.T) {
 			named := func(t *testing.T, db *pgtest.DB, p *commitProxy) (pid, xid string) {
 				t.Helper()
 				return fmt.Sprint(p.pid.Load()), db.Query(t, "SELECT xmin FROM m.status WHERE code = 'paid'")[0][0]
+			}
+			for _, tt := range []struct {
+				name   string
+				answer commitAnswer
+				cause  string
+			}{
+				{
+					name: "a connection lost after the error message", answer: lostCommit,
+					cause: timeout + causeFromBetween + ", and then the connection had closed, so the session could not ask the server what became of the transaction",
+				},
+				{name: "a connection lost without a message", answer: silentCommit, cause: lostWithout + ": conn closed"},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					t.Parallel()
+					db, p, e, dir := setUp(t, tt.answer, "")
+					code, stdout, stderr := e.command(t, "apply", "--dir", dir)
+					pid, xid := named(t, db, p)
+					want := unknownLine(pid, xid, tt.cause)
+					if code != exitError || stdout != planned || stderr != want {
+						t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, planned, want)
+					}
+					// The server made the commit, which the error does not
+					// deny.
+					if got := db.Query(t, rows); got[0][0] != changed {
+						t.Errorf("rows after the apply: %v, want the commit that the server made", got)
+					}
+				})
 			}
 			t.Run("no answer to the question", func(t *testing.T) {
 				t.Parallel()

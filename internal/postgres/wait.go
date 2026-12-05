@@ -80,8 +80,10 @@ func (s *Session) explainRead(ctx context.Context, err *error) {
 // also when its cause is such an error message: the advice to run the apply
 // again is not true of it (ADR-0069). An error message that did not come
 // from PostgreSQL gets betweenAdvice alone, whatever its SQLSTATE says
-// (ADR-0070).
+// (ADR-0070), and a connection that was lost before the answer came says so
+// (ADR-0071).
 func (s *Session) explain(ctx context.Context, err *error, waits bool) {
+	*err = s.lost(ctx, *err)
 	var pgErr *pgconn.PgError
 	var explained *waitError
 	var check *checkError

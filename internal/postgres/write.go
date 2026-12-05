@@ -141,7 +141,7 @@ type batchStatement struct {
 // before the answer came. The server may hold the results of the statements
 // before the one that ran until the batch ends, so they may not have come.
 // Its failed is what write did, for the whole batch, and isWrite is false
-// (ADR-0070).
+// (ADR-0070, ADR-0071).
 func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write batchStatement) (pick, wrote pgconn.CommandTag, failed string, isWrite bool, _ error) {
 	b := &pgconn.Batch{}
 	whats := make([]string, 0, len(prepare)+3)

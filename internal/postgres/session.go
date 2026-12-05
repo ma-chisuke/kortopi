@@ -768,6 +768,9 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 	// connect_timeout; guard.dial dials as it does.
 	cfg.DialFunc = g.dial(cfg.ConnectTimeout)
 	cfg.BuildContextWatcherHandler = g.handler
+	// The session keeps the error message that came last before its
+	// connection was lost, which the driver does not return (ADR-0071).
+	cfg.BuildFrontend = g.frontend()
 	notes, ownNotes := opts.notes, opts.notes == nil
 	if ownNotes {
 		notes = &serverNotes{w: opts.Notes}
@@ -820,9 +823,10 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 		err = s.begin(ctx, opts.Wait)
 	}
 	if err != nil {
-		// An error message that did not come from PostgreSQL says so, before
-		// the line of a session whose end the server did not confirm.
-		err = fromBetween(err)
+		// A connection that was lost says so, and an error message that did
+		// not come from PostgreSQL says so, before the line of a session
+		// whose end the server did not confirm.
+		err = fromBetween(s.lost(ctx, err))
 		// Close rolls back what began, with a context of its own, also after
 		// an interrupt, and says when the server did not confirm the end of
 		// the session.
@@ -1181,9 +1185,10 @@ func (s *Session) closeOwn(ctx context.Context) error {
 		default:
 			// An error message that did not come from PostgreSQL, as of a
 			// connection pooler, does not say that the work of the server
-			// ended (ADR-0070).
+			// ended (ADR-0070), nor does a connection that was lost
+			// (ADR-0071).
 			answered = false
-			errs = append(errs, fromBetween(fmt.Errorf("roll back the transaction of the %s: %w", s.work(), err)))
+			errs = append(errs, fromBetween(s.lost(ctx, fmt.Errorf("roll back the transaction of the %s: %w", s.work(), err))))
 		}
 	}
 	if err := s.conn.Close(ctx); err != nil {

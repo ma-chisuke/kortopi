@@ -112,9 +112,9 @@ func (s *Session) PrepareCommit(ctx context.Context) error {
 	id, err := s.readIdentity(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			// An error message that did not come from PostgreSQL says so
-			// (ADR-0070).
-			return fromBetween(err)
+			// A connection that was lost says so (ADR-0071), and an error
+			// message that did not come from PostgreSQL says so (ADR-0070).
+			return fromBetween(s.lost(ctx, err))
 		}
 		return err
 	}

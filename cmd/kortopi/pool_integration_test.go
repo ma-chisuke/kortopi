@@ -33,11 +33,12 @@ import (
 // of a query.
 
 // The error messages of the limits of the stand-in. Both close the
-// connection of the client, so both are FATAL: the reader of the driver for
-// a statement of the simple protocol, or for a batch, loses an ERROR that
-// the close follows, and prints "unexpected EOF" in its place, and the
-// issue that recorded the message of the limit on a query recorded it with
-// such a statement (ADR-0070).
+// connection of the client, so both are FATAL, as the issue that recorded
+// the message of the limit on a query recorded it. The limit on a query can
+// also end it with an ERROR before the close, or with the close alone
+// (queryEndsWith): the reader of the driver for a statement of the simple
+// protocol, or for a batch, loses an ERROR that the close follows, and
+// kortopi says what it lost (ADR-0070, ADR-0071).
 var (
 	poolWaitEnded = &pgproto3.ErrorResponse{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "08P01", Message: "query_wait_timeout"}
 	queryTimedOut = &pgproto3.ErrorResponse{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "08P01", Message: "query timeout"}
@@ -57,6 +58,10 @@ type poolStandIn struct {
 	// queryLimit a statement, from the message that ends it, as a Sync, to
 	// its answer. Zero is no limit.
 	waitLimit, queryLimit time.Duration
+	// queryEnd is the error message with which queryLimit ends a
+	// statement, before it closes the connection of the client, or nil for
+	// none.
+	queryEnd *pgproto3.ErrorResponse
 	// login makes the start of each session wait for a server connection
 	// too, as a pooler that checks the password with one.
 	login bool
@@ -137,7 +142,7 @@ func startPool(t *testing.T, db *pgtest.DB, size int, options ...func(*poolStand
 	_ = template.Conn.Close()
 	p := &poolStandIn{
 		t: t, db: db, ln: ln, slots: make(chan struct{}, size), statuses: maps.Clone(template.ParameterStatuses),
-		stop: make(chan struct{}), clients: make(map[uint32]*poolClient), nextPID: 1 << 22,
+		stop: make(chan struct{}), clients: make(map[uint32]*poolClient), nextPID: 1 << 22, queryEnd: queryTimedOut,
 	}
 	for range size {
 		p.slots <- struct{}{}
@@ -158,13 +163,18 @@ func startPool(t *testing.T, db *pgtest.DB, size int, options ...func(*poolStand
 	return p
 }
 
-// waitLimit, queryLimit, and loginWaits are the options of startPool.
+// waitLimit, queryLimit, queryEndsWith, and loginWaits are the options of
+// startPool.
 func waitLimit(d time.Duration) func(*poolStandIn) {
 	return func(p *poolStandIn) { p.waitLimit = d }
 }
 
 func queryLimit(d time.Duration) func(*poolStandIn) {
 	return func(p *poolStandIn) { p.queryLimit = d }
+}
+
+func queryEndsWith(m *pgproto3.ErrorResponse) func(*poolStandIn) {
+	return func(p *poolStandIn) { p.queryEnd = m }
 }
 
 func loginWaits(p *poolStandIn) {
@@ -567,8 +577,8 @@ func (c *poolClient) fromServer(srv *pgconn.HijackedConn) {
 
 // timedOut ends the statement of the client on the server connection srv
 // that ran longer than the limit: it cancels the statement on the server,
-// closes that connection, answers with the error message of the limit, and
-// closes the connection of the client.
+// closes that connection, answers with the error message of the limit, if
+// it has one, and closes the connection of the client.
 func (c *poolClient) timedOut(srv *pgconn.HijackedConn) {
 	c.mu.Lock()
 	if c.server != srv || c.pending == 0 {
@@ -579,7 +589,9 @@ func (c *poolClient) timedOut(srv *pgconn.HijackedConn) {
 	c.mu.Unlock()
 	sendCancel(c.p.db, &pgproto3.CancelRequest{ProcessID: srv.PID, SecretKey: srv.SecretKey})
 	c.p.discard(srv)
-	c.send(queryTimedOut)
+	if c.p.queryEnd != nil {
+		c.send(c.p.queryEnd)
+	}
 	_ = c.conn.Close()
 }
 

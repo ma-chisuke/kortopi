@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -13,11 +14,18 @@ import (
 
 // This file holds a fake server for the tests of a session, which speaks the
 // protocol with the packages of the driver, and ends the connection where a
-// test says, with or without an error message before.
+// test says, with or without an error message before (ADR-0071).
 
 // poolerTimeout is an error message of something between kortopi and the
-// server, which names no place in the source of PostgreSQL (ADR-0070).
-var poolerTimeout = &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
+// server, which names no place in the source of PostgreSQL (ADR-0070), and
+// serverTimeout one of PostgreSQL, which does.
+var (
+	poolerTimeout = &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
+	serverTimeout = &pgproto3.ErrorResponse{
+		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "57014", Message: "canceling statement due to statement timeout",
+		File: "postgres.c", Line: 3370, Routine: "ProcessInterrupts",
+	}
+)
 
 // fakeAnswer answers a message of the client on be, and reports whether the
 // fake server goes on, or closes the connection.
@@ -42,6 +50,14 @@ func endAt(at func(m pgproto3.FrontendMessage) bool, end *pgproto3.ErrorResponse
 			_ = be.Flush()
 		}
 		return true
+	}
+}
+
+// isQuery reports whether m is the simple query sql.
+func isQuery(sql string) func(m pgproto3.FrontendMessage) bool {
+	return func(m pgproto3.FrontendMessage) bool {
+		q, ok := m.(*pgproto3.Query)
+		return ok && q.String == sql
 	}
 }
 
@@ -102,7 +118,8 @@ func serveFake(conn net.Conn, answer fakeAnswer) {
 }
 
 // fakeSession connects a session of an apply to the fake server at addr,
-// as Connect does, and begins its transaction.
+// as Connect does, with the notes of the warnings of the server, which it
+// drops, and begins its transaction.
 func fakeSession(t *testing.T, addr string) *Session {
 	t.Helper()
 	cfg, err := pgx.ParseConfig("postgres://kortopi@" + addr + "/app?sslmode=disable&connect_timeout=10")
@@ -110,12 +127,15 @@ func fakeSession(t *testing.T, addr string) *Session {
 		t.Fatal(err)
 	}
 	g := &guard{wait: time.Second}
+	cfg.BuildFrontend = g.frontend()
+	notes := &serverNotes{w: io.Discard}
+	cfg.OnNotice = notes.receive
 	conn, err := pgx.ConnectConfig(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
-	s := &Session{conn: conn, guard: g, apply: true}
+	s := &Session{conn: conn, guard: g, apply: true, notes: notes}
 	if s.tx, err = conn.BeginTx(t.Context(), pgx.TxOptions{BeginQuery: "BEGIN", CommitQuery: "COMMIT"}); err != nil {
 		t.Fatal(err)
 	}

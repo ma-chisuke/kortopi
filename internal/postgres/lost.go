@@ -1,0 +1,252 @@
+package postgres
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"os"
+	"reflect"
+	"strings"
+	"sync"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
+
+	"github.com/ma-chisuke/kortopi/internal/apply"
+	"github.com/ma-chisuke/kortopi/internal/dialect"
+)
+
+// This file holds how a session says that its connection to the server was
+// lost before the answer of a statement came, with the error message that
+// came last before, which the driver does not return (ADR-0071).
+//
+// The driver closes its connection when a read fails, and returns the error
+// of the read, such as "unexpected EOF", or "conn closed". An error message
+// of severity ERROR that came right before is lost then: the driver reads on
+// after it, for the ReadyForQuery that ends every answer, and the error of
+// that read takes its place. Something between kortopi and the server, such
+// as a connection pooler, can send such a message and close the connection,
+// and so can PostgreSQL itself, when the connection breaks after its message.
+
+// maxErrorBody is the most bytes of an error message that a messageWatch
+// keeps. An error message of PostgreSQL holds a few hundred; one that is
+// longer is not kept, and the connection is then lost without a message.
+const maxErrorBody = 64 << 10
+
+// messageWatch reads the messages of the server on a connection, for the
+// driver, which builds its frontend on it (guard.frontend), and keeps the
+// last one when it is an error message, until a byte of another message
+// comes. PostgreSQL ends each answer with a ReadyForQuery, so an error
+// message that is the last message when the connection is lost is part of
+// the answer that was in progress, and none that came before it is: each of
+// those answers had ended, and the driver returned its error message.
+//
+// The driver reads the connection in the goroutine of the statement, and
+// during COPY FROM in a goroutine of its own, so Read recovers its panics
+// (ADR-0068), and the watch is locked.
+type messageWatch struct {
+	r     io.Reader
+	crash dialect.Crash
+
+	mu sync.Mutex
+	// header holds the header of the message that comes, its kind and its
+	// length, and got counts its bytes that came.
+	header [5]byte
+	got    int
+	// left counts the bytes of the body of that message that have not come
+	// yet. body holds those that came, for an error message, and long is
+	// true once it has more than maxErrorBody.
+	left int
+	body []byte
+	long bool
+	// last is the error message that came last, while no byte of another
+	// message has come after it, and nil otherwise.
+	last *pgconn.PgError
+}
+
+// Read reads the bytes of the connection for the driver, as they came, and
+// watches them.
+func (w *messageWatch) Read(p []byte) (int, error) {
+	defer dialect.Recover(w.crash)
+	n, err := w.r.Read(p)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.watch(p[:n])
+	return n, err
+}
+
+// watch takes the bytes p of the messages of the server, as the driver read
+// them.
+func (w *messageWatch) watch(p []byte) {
+	for len(p) > 0 {
+		if w.got < len(w.header) {
+			if w.got == 0 {
+				// Another message begins.
+				w.last = nil
+			}
+			n := copy(w.header[w.got:], p)
+			w.got += n
+			p = p[n:]
+			if w.got < len(w.header) {
+				return
+			}
+			// The length counts itself. The driver refuses a message whose
+			// length is shorter, and closes the connection.
+			w.left = max(int(binary.BigEndian.Uint32(w.header[1:]))-4, 0)
+			w.body, w.long = w.body[:0], false
+		} else {
+			n := min(w.left, len(p))
+			if w.header[0] == 'E' && !w.long {
+				w.long = len(w.body)+n > maxErrorBody
+				if !w.long {
+					w.body = append(w.body, p[:n]...)
+				}
+			}
+			w.left -= n
+			p = p[n:]
+		}
+		if w.left == 0 {
+			w.end()
+		}
+	}
+}
+
+// end takes the end of a message.
+func (w *messageWatch) end() {
+	w.got = 0
+	if w.header[0] != 'E' || w.long {
+		return
+	}
+	var msg pgproto3.ErrorResponse
+	if msg.Decode(w.body) == nil {
+		w.last = pgconn.ErrorResponseToPgError(&msg)
+	}
+}
+
+// frontend returns the builder of the frontend of the driver for the
+// connection, which reads the messages of the server through a messageWatch
+// (pgconn.Config.BuildFrontend). The driver builds one for each attempt of
+// the connection, one after another, so the last one is the watch of the
+// connection that it made.
+func (g *guard) frontend() pgconn.BuildFrontendFunc {
+	return func(r io.Reader, w io.Writer) *pgproto3.Frontend {
+		watch := &messageWatch{r: r, crash: g.crash}
+		g.mu.Lock()
+		g.messages = watch
+		g.mu.Unlock()
+		return pgproto3.NewFrontend(watch, w)
+	}
+}
+
+// lastMessage returns the error message that came last on the connection
+// (messageWatch.take).
+func (g *guard) lastMessage() *pgconn.PgError {
+	g.mu.Lock()
+	watch := g.messages
+	g.mu.Unlock()
+	return watch.take()
+}
+
+// take returns the error message that came last on the connection, when no
+// byte of another message came after it, and forgets it, so that it goes
+// with one error alone; or nil.
+func (w *messageWatch) take() *pgconn.PgError {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	last := w.last
+	w.last = nil
+	return last
+}
+
+// lostError is the error of a statement whose connection to the server was
+// lost before its answer came. err is the error of the step, whose text ends
+// with the error that the driver returned, and message is the error message
+// that came last before the connection was lost, or nil.
+type lostError struct {
+	err     error
+	message *pgconn.PgError
+}
+
+// lostWithout says that the connection was lost without an error message,
+// and where to look for the cause, which kortopi does not know.
+const lostWithout = "the connection to the server was lost before the answer came, and no error message said why: " +
+	"look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler"
+
+// lostAfter says that the connection was lost after an error message.
+const lostAfter = "the connection to the server was lost after this error message, before the end of the answer"
+
+// Error returns the error of the step, with what happened before the error
+// that the driver returned: no error message, or the error message, with
+// betweenAdvice when it did not come from PostgreSQL (ADR-0070).
+func (e *lostError) Error() string {
+	said := lostWithout
+	if e.message != nil {
+		said = e.message.Error()
+		if !fromPostgreSQL(e.message) {
+			said += ": " + betweenAdvice
+		}
+		said += ": " + lostAfter
+	}
+	text := e.err.Error()
+	driver := driverError(e.err).Error()
+	if before, ok := strings.CutSuffix(text, driver); ok {
+		return before + said + ": " + driver
+	}
+	return text + ": " + said
+}
+
+// Unwrap returns the error of the step. The error message is not part of
+// it: kortopi did not get it as the answer of a statement, so no rule of an
+// answer applies to it.
+func (e *lostError) Unwrap() error {
+	return e.err
+}
+
+// driverError returns the error that the driver returned in err: the first
+// one of its chain that neither fmt nor kortopi made.
+func driverError(err error) error {
+	for {
+		next := errors.Unwrap(err)
+		if next == nil || !kortopiWraps(err) {
+			return err
+		}
+		err = next
+	}
+}
+
+// kortopiWraps reports whether err is an error that fmt or kortopi made.
+func kortopiWraps(err error) bool {
+	t := reflect.TypeOf(err)
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	pkg := t.PkgPath()
+	return pkg == "fmt" || strings.HasPrefix(pkg, "github.com/ma-chisuke/kortopi/")
+}
+
+// lost returns err, the error of a step of the session under ctx, as a
+// *lostError when the connection to the server was lost before the answer of
+// its statement came: err is no error message, nor the error of a bound of
+// kortopi, of an interrupt, or of a statement that was not sent, as on a
+// connection that had closed before, and the driver has closed the
+// connection. Any other err is returned as it is.
+func (s *Session) lost(ctx context.Context, err error) error {
+	var pgErr *pgconn.PgError
+	var said *lostError
+	switch {
+	case err == nil, s.conn == nil, !s.conn.IsClosed(), ctx.Err() != nil,
+		errors.As(err, &pgErr), errors.As(err, &said), errors.Is(err, apply.ErrUnknownOutcome), errors.Is(err, errGaveUp),
+		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, os.ErrDeadlineExceeded),
+		pgconn.SafeToRetry(err):
+		return err
+	}
+	var message *pgconn.PgError
+	if s.guard != nil {
+		message = s.guard.lastMessage()
+	}
+	return &lostError{err: err, message: message}
+}

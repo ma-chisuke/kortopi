@@ -524,6 +524,14 @@ func (s *Session) Commit(ctx context.Context) (err error) {
 	if s.gaveUp() && !errors.As(err, &pgErr) && !errors.Is(err, pgx.ErrTxCommitRollback) {
 		err = errGaveUp
 	}
+	// The connection was lost before the answer of the commit came. An error
+	// message that came last before is the answer of the commit, as one that
+	// the driver returned is, and goes through the same judgment; without
+	// one, the cause says that the connection was lost (ADR-0071).
+	err = s.lost(ctx, err)
+	if lost := (*lostError)(nil); errors.As(err, &lost) && lost.message != nil {
+		err = lost.message
+	}
 	status := s.askCommit(ctx, id, err)
 	standby := s.notes.endCommit(status.committed)
 	if status.committed {
@@ -614,6 +622,13 @@ func (s *Session) commitError(id commitIdentity, err error, standby bool, status
 	var pgErr *pgconn.PgError
 	switch {
 	case standby:
+		// The warning says why the connection closed, as the end of the
+		// session or a shutdown of the server closes it with no error
+		// message, so the cause is the error of the driver alone, without
+		// where to look for the cause of a lost connection (ADR-0071).
+		if lost := (*lostError)(nil); errors.As(err, &lost) {
+			err = lost.err
+		}
 		return &standbyError{cause: status.cause(causeFromBetween(err)), pid: s.commitPID(id), xid: id.xid}
 	case errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
 		// PostgreSQL answered with ROLLBACK: the transaction had failed.
