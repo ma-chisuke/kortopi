@@ -85,13 +85,35 @@ func (s serverStart) equal(o serverStart) bool {
 	return !s.reset.Valid || s.reset.Time.Equal(o.reset.Time)
 }
 
-// readIdentity reads the identity of the commit of the apply, in a savepoint,
-// last before the commit. A transaction that had failed before refuses every
-// statement, and its commit rolls back: the commit then goes on without the
-// identity, as it does when the read alone fails, as for a role that lacks
-// EXECUTE on one of its functions, once the savepoint has kept the
-// transaction from that failure. Any other error, as of a connection that
-// broke, is an error of the commit, which then does not start.
+// PrepareCommit reads the identity of the commit of the apply
+// (readIdentity), last before the commit, for Commit. The apply calls it
+// under the context of its run, so an interrupt during the read stops the
+// apply before the commit, with a cancel request, as it stops any statement
+// before the commit: the commit, which no cancel request may reach, has not
+// started (ADR-0043, ADR-0069).
+func (s *Session) PrepareCommit(ctx context.Context) error {
+	switch {
+	case !s.apply:
+		return errNotApply
+	case s.closed || s.committed:
+		return errors.New("the session has ended: there is nothing to commit")
+	}
+	id, err := s.readIdentity(ctx)
+	if err != nil {
+		return err
+	}
+	s.commitID = id
+	return nil
+}
+
+// readIdentity reads the identity of the commit of the apply, in a savepoint.
+// A transaction that had failed before refuses every statement, and its
+// commit rolls back: the commit then goes on without the identity, as it
+// does when the read alone fails, as for a role that lacks EXECUTE on one of
+// its functions, once the savepoint has kept the transaction from that
+// failure. Any other error, as of a connection that broke or of an
+// interrupt, is the error of the read, which stops the apply before the
+// commit.
 func (s *Session) readIdentity(ctx context.Context) (commitIdentity, error) {
 	if s.identityHook != nil {
 		return s.identityHook(ctx)
@@ -108,6 +130,8 @@ func (s *Session) readIdentity(ctx context.Context) (commitIdentity, error) {
 	case err == nil:
 		id.xid = xid.String
 		return id, nil
+	case ctx.Err() != nil:
+		// The interrupt stops the apply.
 	case errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
 		return commitIdentity{}, nil
 	case readErr != nil && errors.As(readErr, &pgErr) && !fatal(pgErr) && s.conn.PgConn().TxStatus() == 'T':

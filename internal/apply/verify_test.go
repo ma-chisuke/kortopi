@@ -98,11 +98,11 @@ func TestRunChecksTheResult(t *testing.T) {
 		{
 			name: "as declared, with the deletions done",
 			opts: all,
-			want: slices.Concat(planned, deletes, again, []string{"Commit"}),
+			want: slices.Concat(planned, deletes, again, []string{"PrepareCommit", "Commit"}),
 		},
 		{
 			name: "as declared, with the deletions left out",
-			want: slices.Concat(planned, writes, again, []string{"CountLeftOut", "Commit"}),
+			want: slices.Concat(planned, writes, again, []string{"CountLeftOut", "PrepareCommit", "Commit"}),
 		},
 		{
 			// A row that the declaration lacks deleted, and another added:
@@ -122,7 +122,7 @@ func TestRunChecksTheResult(t *testing.T) {
 			name:  "rows to insert into a table whose deletions the run left out, as the plan shows",
 			diffs: inserting,
 			want: slices.Concat([]string{"Describe a.child z.parent", "Diff a.child", "Diff z.parent", "PrepareLeftOut z.parent", "ForeignKeys a.child z.parent",
-				"Insert z.parent"}, again, []string{"CountLeftOut", "Commit"}),
+				"Insert z.parent"}, again, []string{"CountLeftOut", "PrepareCommit", "Commit"}),
 		},
 		{
 			name:    "a row inserted beside those of the insert where the run left the deletions out",
@@ -137,7 +137,7 @@ func TestRunChecksTheResult(t *testing.T) {
 			// partitions.
 			name:    "a table that the database does not count",
 			counted: map[declaration.TableName]Written{},
-			want:    slices.Concat(planned, writes, again, []string{"CountLeftOut", "Commit"}),
+			want:    slices.Concat(planned, writes, again, []string{"CountLeftOut", "PrepareCommit", "Commit"}),
 		},
 		{
 			// track_counts off, in PostgreSQL.
@@ -188,7 +188,7 @@ func TestRunChecksTheResult(t *testing.T) {
 			// declaration lacks leaves one row to delete, with another key.
 			name: "a row to delete that the run left out, with another key after the writes",
 			left: map[declaration.TableName]plan.TableDiff{parent: {Deletes: []plan.Row{keyRow("7")}}},
-			want: slices.Concat(planned, writes, again, []string{"CountLeftOut", "Commit"}),
+			want: slices.Concat(planned, writes, again, []string{"CountLeftOut", "PrepareCommit", "Commit"}),
 		},
 		{
 			name: "more rows to delete than the run left out, without --allow-delete",

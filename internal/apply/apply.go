@@ -119,9 +119,9 @@ type Database interface {
 	// those that the plan shows an apply to move, or could not read
 	// (plan.Sequence.Tries), each until its next value lies beyond the
 	// values of its column as the transaction sees them after its writes,
-	// and never back (ADR-0045). The apply calls it last before Commit,
-	// after the comparison before the commit, because a move is not rolled
-	// back with the transaction, for each table that has a sequence to move
+	// and never back (ADR-0045). The apply calls it after the comparison
+	// before the commit, and before PrepareCommit, because a move is not
+	// rolled back with the transaction, for each table that has a sequence to move
 	// or one that stays with a goal. Before its first move, it runs the
 	// constraints that wait for the commit, as the commit would, so that
 	// one that fails stops the apply before any sequence moves, with the
@@ -137,6 +137,15 @@ type Database interface {
 	// returns with it moved before the error, or may have moved
 	// (plan.Sequence.Unknown).
 	MoveSequences(ctx context.Context, table declaration.TableName, sequences []plan.Sequence) ([]plan.Sequence, error)
+
+	// PrepareCommit reads, last before Commit, what the session needs to
+	// learn the outcome of a commit whose answer may not come from the
+	// database, and to name its session and its transaction when the outcome
+	// is not known (ADR-0069). It is a step before the commit: the apply
+	// calls it under the context of the run, which an interrupt ends as it
+	// ends any step before the commit, and its error stops the apply as an
+	// error before the commit does.
+	PrepareCommit(ctx context.Context) error
 
 	// Commit makes the changes lasting. Without it, closing the session
 	// leaves the database as it was. When the database rejects the commit,

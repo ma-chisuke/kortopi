@@ -817,14 +817,14 @@ const testAdvice = "run kortopi plan to see the state of the database once the s
 	"and SELECT pg_xact_status('1234') on that server tells what became of its transaction: committed, aborted, or in progress"
 
 // commitSession returns a session of an apply whose commit returns err, with
-// the identity testIdentity, and whose server answers the question of what
-// became of the transaction with status from the run testStart; it fails
-// the test when the session asks while ask is false.
+// the identity testIdentity, as PrepareCommit reads it, and whose server
+// answers the question of what became of the transaction with status from
+// the run testStart; it fails the test when the session asks while ask is
+// false.
 func commitSession(t *testing.T, err error, status string, ask bool) *Session {
 	t.Helper()
 	return &Session{
-		apply: true, tx: commitTx{err: err}, guard: &guard{},
-		identityHook: func(context.Context) (commitIdentity, error) { return testIdentity, nil },
+		apply: true, tx: commitTx{err: err}, guard: &guard{}, commitID: testIdentity,
 		statusHook: func(_ context.Context, xid string) (askedStatus, error) {
 			if !ask || xid != testIdentity.xid {
 				t.Errorf("the session asked what became of transaction %q, want no question", xid)
@@ -1323,32 +1323,41 @@ func TestCommitErrorAfterAStandbyWarning(t *testing.T) {
 	}
 }
 
-// The read of the identity of the commit stops the commit only when the
-// transaction can no longer commit: a commit after a read that failed goes
-// on without the identity, and its error of an outcome not known names the
-// process of the session as it began; a read that broke the connection is
-// the error of the commit, which then did not start (ADR-0069).
+// A commit goes on with what PrepareCommit could read of its identity:
+// without it, its error of an outcome not known names the process of the
+// session as it began (ADR-0069).
 func TestCommitWithoutTheIdentity(t *testing.T) {
 	timeout := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
 	s := commitSession(t, timeout, "", false)
 	s.pid = 890
-	s.identityHook = func(context.Context) (commitIdentity, error) { return commitIdentity{}, nil }
+	s.commitID = commitIdentity{}
 	err := s.Commit(t.Context())
 	want := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
 		apply.UnknownOutcomeAdvice + ": the session is pid 890 in pg_stat_activity (cause: ERROR: query timeout (SQLSTATE 08P01))"
 	if err == nil || err.Error() != want {
 		t.Errorf("Commit without the identity = %v, want %s", err, want)
 	}
+}
+
+// PrepareCommit reads the identity of the commit for Commit, and its error,
+// as of a connection that broke or of an interrupt, is that of a step before
+// the commit: nothing starts the commit, which the apply does not call then
+// (ADR-0069).
+func TestPrepareCommit(t *testing.T) {
+	s := &Session{apply: true, guard: &guard{}, identityHook: func(context.Context) (commitIdentity, error) { return testIdentity, nil }}
+	ctx := dialect.WithCommitStarting(t.Context(), func(string) { t.Error("the commit started in PrepareCommit") })
+	if err := s.PrepareCommit(ctx); err != nil || s.commitID != testIdentity || s.commitSent {
+		t.Errorf("PrepareCommit = %v, identity %+v, sent %v, want the identity %+v and nothing sent", err, s.commitID, s.commitSent, testIdentity)
+	}
 
 	broken := errors.New("commit the apply: read the ID of the transaction before the commit: conn closed")
-	s = commitSession(t, nil, "", false)
-	s.identityHook = func(context.Context) (commitIdentity, error) { return commitIdentity{}, broken }
-	answered := false
-	ctx := dialect.WithCommitAnswered(t.Context(), func() { answered = true })
-	ctx = dialect.WithCommitStarting(ctx, func(string) { t.Error("the commit started after a read that failed") })
-	if err := s.Commit(ctx); !errors.Is(err, broken) || errors.Is(err, apply.ErrUnknownOutcome) || s.commitSent || !answered {
-		t.Errorf("Commit after a read that failed = %v, sent %v, answered %v, want the error of the read, nothing sent, and no answer outstanding",
-			err, s.commitSent, answered)
+	s = &Session{apply: true, guard: &guard{}, identityHook: func(context.Context) (commitIdentity, error) { return commitIdentity{}, broken }}
+	if err := s.PrepareCommit(ctx); !errors.Is(err, broken) || errors.Is(err, apply.ErrUnknownOutcome) || s.commitSent || s.guard.committing.Load() {
+		t.Errorf("PrepareCommit whose read failed = %v, sent %v, committing %v, want the error of the read, and no commit started",
+			err, s.commitSent, s.guard.committing.Load())
+	}
+	if err := (&Session{}).PrepareCommit(ctx); !errors.Is(err, errNotApply) {
+		t.Errorf("PrepareCommit of a session of a plan = %v, want %v", err, errNotApply)
 	}
 }
 

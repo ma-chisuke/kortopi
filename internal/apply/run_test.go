@@ -78,10 +78,12 @@ type fakeDB struct {
 	// mismatch records a write whose request differs from that of Diff.
 	mismatch []string
 	// commitErr, checkErr, and againErr are the errors of the contexts of
-	// Commit, CheckEffect, and the last DiffAgain.
-	commitErr error
-	checkErr  error
-	againErr  error
+	// Commit, CheckEffect, and the last DiffAgain, and prepareCtx is the
+	// context of PrepareCommit.
+	commitErr  error
+	prepareCtx context.Context
+	checkErr   error
+	againErr   error
 }
 
 func (f *fakeDB) record(call string) error {
@@ -294,6 +296,11 @@ func (f *fakeDB) DiffAgain(ctx context.Context, req plan.DiffRequest) (plan.Tabl
 	return d, nil
 }
 
+func (f *fakeDB) PrepareCommit(ctx context.Context) error {
+	f.prepareCtx = ctx
+	return f.record("PrepareCommit")
+}
+
 func (f *fakeDB) Commit(ctx context.Context) error {
 	f.commitErr = ctx.Err()
 	return f.record("Commit")
@@ -445,7 +452,7 @@ func TestRun(t *testing.T) {
 			settings:   nil,
 			db:         &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}},
 			opts:       all,
-			want:       append(diffs, "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "DiffAgain a.child", "DiffAgain z.parent", "Commit"),
+			want:       append(diffs, "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1},
 		},
 		{
@@ -453,7 +460,7 @@ func TestRun(t *testing.T) {
 			settings:   sync,
 			db:         &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}},
 			opts:       all,
-			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "Commit"),
+			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, Deleted: 3},
 		},
 		{
@@ -462,7 +469,7 @@ func TestRun(t *testing.T) {
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}},
 			opts:     Options{MaxDelete: 1},
 			want: append(diffs, "PrepareLeftOut a.child z.parent", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child",
-				"DiffAgain a.child", "DiffAgain z.parent", "CountLeftOut", "Commit"),
+				"DiffAgain a.child", "DiffAgain z.parent", "CountLeftOut", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, SkippedDeletes: 3},
 		},
 		{
@@ -478,7 +485,7 @@ func TestRun(t *testing.T) {
 			settings:   sync,
 			db:         &fakeDB{diffs: full},
 			opts:       Options{AllowDelete: true, MaxDelete: 3},
-			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert a.child", "Insert z.parent", "Update z.parent", "Delete z.parent", "Delete a.child", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "Commit"),
+			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert a.child", "Insert z.parent", "Update z.parent", "Delete z.parent", "Delete a.child", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, Deleted: 3},
 		},
 		{
@@ -517,7 +524,7 @@ func TestRun(t *testing.T) {
 			settings:   sync,
 			db:         &fakeDB{diffs: cascading, effects: cascadingEffects},
 			opts:       Options{AllowDelete: true, MaxDelete: 25},
-			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Delete z.parent", "Delete a.child", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "Commit"),
+			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Delete z.parent", "Delete a.child", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Deleted: 3},
 		},
 		{
@@ -591,7 +598,7 @@ func TestRun(t *testing.T) {
 				parent: {Steps: []plan.Step{unknownStep(1, "b.orders", "orders_parent", "CASCADE", plan.NoTableSelect)}},
 			}},
 			opts:       Options{MaxDelete: 0},
-			want:       append(diffs, "PrepareLeftOut z.parent", "ForeignKeys a.child z.parent", "Insert z.parent", "DiffAgain a.child", "DiffAgain z.parent", "CountLeftOut", "Commit"),
+			want:       append(diffs, "PrepareLeftOut z.parent", "ForeignKeys a.child z.parent", "Insert z.parent", "DiffAgain a.child", "DiffAgain z.parent", "CountLeftOut", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 1, SkippedDeletes: 1},
 		},
 		{
@@ -599,7 +606,7 @@ func TestRun(t *testing.T) {
 			settings:   sync,
 			db:         &fakeDB{diffs: full, keys: []ForeignKey{deferrable(fk("self", "a.child", "a.child")), childOfParent}},
 			opts:       all,
-			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "Commit"),
+			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, Deleted: 3},
 		},
 		{
@@ -651,7 +658,7 @@ func TestRun(t *testing.T) {
 			}},
 			opts: all,
 			want: append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Defer child_parent",
-				"Insert a.child", "Insert z.parent", "Update z.parent", "Delete z.parent", "Delete a.child", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "Commit"),
+				"Insert a.child", "Insert z.parent", "Update z.parent", "Delete z.parent", "Delete a.child", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, Deleted: 3},
 		},
 		{
@@ -670,7 +677,7 @@ func TestRun(t *testing.T) {
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent, notEnforced(deferrable(fk("parent_child", "z.parent", "a.child")))}},
 			opts:     all,
 			want: append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent",
-				"Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "Commit"),
+				"Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, Deleted: 3},
 		},
 		{
@@ -734,7 +741,7 @@ func TestRun(t *testing.T) {
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Update z.parent": 0}},
 			opts:     all,
 			want: append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child",
-				"Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "Commit"),
+				"Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 0, Deleted: 3, Uneven: []Uneven{{Table: parent, Wrote: 0, Planned: 1}}},
 		},
 		{
@@ -854,7 +861,7 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: map[declaration.TableName]plan.TableDiff{child: {Inserts: rowsOf(1)}}, fail: map[string]error{"Commit": errDB}},
 			opts:     all,
-			want:     append(diffs, "ForeignKeys a.child z.parent", "Insert a.child", "DiffAgain a.child", "DiffAgain z.parent", "Commit"),
+			want:     append(diffs, "ForeignKeys a.child z.parent", "Insert a.child", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantErr:  errDB.Error(),
 		},
 		{
@@ -941,7 +948,7 @@ func TestRunPlanned(t *testing.T) {
 			tables: []string{"a.child"},
 			opts:   Options{AllowDelete: true, MaxDelete: 2},
 			want: []string{"Describe a.child", "Diff a.child", "Planned", "PrepareDeletes", "ForeignKeys a.child", "Insert a.child", "Delete a.child", "CheckEffect",
-				"DiffAgain a.child", "Commit"},
+				"DiffAgain a.child", "PrepareCommit", "Commit"},
 		},
 		{
 			name:    "before the limit",
@@ -1078,5 +1085,38 @@ func TestRunInterrupted(t *testing.T) {
 	}
 	if db.commitErr != nil {
 		t.Errorf("Commit got a context with the error %v, want one that an interrupt does not cancel", db.commitErr)
+	}
+}
+
+// The read before the commit (PrepareCommit) is a step before the commit: it
+// runs under the context of the run, after the writes and the checks, and an
+// interrupt during it, or its error, stops the apply before the commit
+// (ADR-0069).
+func TestRunPrepareCommit(t *testing.T) {
+	t.Parallel()
+
+	diffs := map[declaration.TableName]plan.TableDiff{child: {Inserts: rowsOf(1)}}
+	decl := &declaration.Declaration{Tables: []declaration.Table{csv("a.child")}}
+	before := []string{"Describe a.child", "Diff a.child", "ForeignKeys a.child", "Insert a.child", "DiffAgain a.child", "PrepareCommit"}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	db := &fakeDB{diffs: diffs, cancel: cancel, cancelCall: "PrepareCommit"}
+	if r, err := Run(ctx, decl, nil, db, Options{}); !errors.Is(err, context.Canceled) || r != nil {
+		t.Errorf("Run() interrupted during the read before the commit = %+v, %v, want %v", r, err, context.Canceled)
+	}
+	if db.prepareCtx == nil || !errors.Is(db.prepareCtx.Err(), context.Canceled) {
+		t.Error("PrepareCommit got a context that the interrupt does not cancel")
+	}
+	if !reflect.DeepEqual(db.calls, before) {
+		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(db.calls, "\n"), strings.Join(before, "\n"))
+	}
+
+	errDB := errors.New("connection reset")
+	db = &fakeDB{diffs: diffs, fail: map[string]error{"PrepareCommit": errDB}}
+	if r, err := Run(t.Context(), decl, nil, db, Options{}); !errors.Is(err, errDB) || errors.Is(err, ErrUnknownOutcome) || r != nil {
+		t.Errorf("Run() whose read before the commit failed = %+v, %v, want %v", r, err, errDB)
+	}
+	if !reflect.DeepEqual(db.calls, before) {
+		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(db.calls, "\n"), strings.Join(before, "\n"))
 	}
 }

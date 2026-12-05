@@ -271,6 +271,10 @@ func (s *fakeSession) CountLeftOut(context.Context) (map[declaration.TableName]a
 	return counts, nil
 }
 
+func (s *fakeSession) PrepareCommit(context.Context) error {
+	return s.record("PrepareCommit")
+}
+
 func (s *fakeSession) Commit(ctx context.Context) error {
 	if s.starting != "" {
 		dialect.CommitStarting(ctx, s.starting)

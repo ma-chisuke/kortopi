@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -212,6 +213,31 @@ func TestInterruptedSessionNotEnded(t *testing.T) {
 				t.Errorf("kortopi %s = %d, stderr\n%s\nwant %d, stderr\n%s", tt.name, code, stderr.String(), exitError, tt.wantStderr(dir))
 			}
 		})
+	}
+}
+
+// An interrupt that comes while the session reads what it needs to learn the
+// outcome of the commit, before the commit, stops the apply as an interrupt
+// before the commit does: nothing was changed, and kortopi does not say that
+// the commit started, as it did not (ADR-0069).
+func TestInterruptBeforeTheCommit(t *testing.T) {
+	t.Parallel()
+
+	dir := writeFiles(t, twoTables)
+	ctx, cancel := context.WithCancel(t.Context())
+	var stdout, stderr lockedBuffer
+	s := &fakeSession{diffs: newPlan, fail: map[string]error{"PrepareCommit": context.Canceled}, after: func(call string) {
+		if call == "PrepareCommit" {
+			cancel()
+		}
+	}}
+	fd := &fakeDialect{session: s}
+	code := run(ctx, []string{"apply", "--dir", dir}, env{stdout: &stdout, stderr: &stderr, dialects: fd.registry(t)})
+
+	want := "kortopi: interrupted: the apply was stopped\nkortopi: nothing was changed\n"
+	if code != exitError || stderr.String() != want || stdout.String() != planOfGold || slices.Contains(s.calls, "Commit") {
+		t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\ncalls %v\nwant %d, the plan, stderr\n%s\nand no commit",
+			code, stdout.String(), stderr.String(), s.calls, exitError, want)
 	}
 }
 

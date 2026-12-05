@@ -52,11 +52,13 @@ import (
 // its work already: the comparison decides, and the result names such
 // updates in Result.Uneven.
 //
-// After every check, and last before the commit, Run lets the database move
-// the sequences of the columns that the apply wrote explicit values into,
-// beyond those values (ADR-0045). A move is not rolled back with the
-// transaction, so an interrupt before it leaves every sequence where it was,
-// and an apply that fails after it returns a SequencesMovedError.
+// After every check, Run lets the database move the sequences of the columns
+// that the apply wrote explicit values into, beyond those values (ADR-0045).
+// A move is not rolled back with the transaction, so an interrupt before it
+// leaves every sequence where it was, and an apply that fails after it
+// returns a SequencesMovedError. Last before the commit, Run lets the database
+// read what it needs to learn the outcome of the commit (PrepareCommit,
+// ADR-0069), still under ctx.
 //
 // On any error before the commit, Run returns without committing, so the
 // transaction is rolled back when the session closes, and the database is
@@ -199,6 +201,13 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 	var moved []SequenceMove
 	r.Sequences, moved, err = moveSequences(ctx, db, p)
 	if err != nil {
+		return nil, afterMoves(err, moved)
+	}
+	// What the session reads to learn the outcome of the commit is read
+	// before the commit starts, under the context of the run: an interrupt
+	// during the read stops the apply as before any step of the commit
+	// (ADR-0069).
+	if err := db.PrepareCommit(ctx); err != nil {
 		return nil, afterMoves(err, moved)
 	}
 

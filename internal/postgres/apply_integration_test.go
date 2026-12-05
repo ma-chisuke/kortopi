@@ -1669,6 +1669,9 @@ func TestApplyCommitWhoseStandbyWaitEnds(t *testing.T) {
 					if _, err := s.Update(t.Context(), req); err != nil {
 						t.Fatal(err)
 					}
+					if err := s.PrepareCommit(t.Context()); err != nil {
+						t.Fatal(err)
+					}
 					committed := make(chan error, 1)
 					go func() { committed <- s.Commit(context.Background()) }()
 					pid := waitForBackend(t, db, "wait_event = 'SyncRep'")
@@ -1704,15 +1707,20 @@ func TestApplyCommitWhoseStandbyWaitEnds(t *testing.T) {
 // outcome is not known, and names the session and the transaction, with no
 // question to the server. Here the outcome is in fact "not committed": the
 // server ended the session while a deferred trigger waited for a lock, before
-// it made the commit. A session that the server ended before the commit
-// fails on the read of the identity of the commit, last before it, and the
-// commit does not start (ADR-0069).
+// it made the commit. So it is for a commit sent on a connection that the
+// server had ended after the read of the identity, which kortopi cannot tell
+// from one that the server ended during the commit. A session that the
+// server ended before the read of the identity fails on that read, which is
+// a step before the commit, and the commit does not start (ADR-0069).
 func TestCommitWithoutAnAnswer(t *testing.T) {
+	unknown := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
+		"run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: " +
+		"the session is pid %d in pg_stat_activity, and SELECT pg_xact_status('%s') on that server tells what became of its transaction: committed, aborted, or in progress (cause: "
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			t.Parallel()
-			for _, during := range []bool{true, false} {
-				t.Run(fmt.Sprintf("during the commit %v", during), func(t *testing.T) {
+			for _, end := range []string{"during the commit", "after the read", "before the read"} {
+				t.Run(end, func(t *testing.T) {
 					db := database(t, srv)
 					db.Exec(t, `CREATE SCHEMA app; CREATE TABLE app.t (id integer PRIMARY KEY);
 						CREATE FUNCTION app.at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(4242); RETURN NULL; END $$;
@@ -1731,51 +1739,73 @@ func TestCommitWithoutAnAnswer(t *testing.T) {
 					if _, err := s.Insert(t.Context(), req); err != nil {
 						t.Fatal(err)
 					}
-					answered := false
-					ctx := dialect.WithCommitAnswered(t.Context(), func() { answered = true })
-					if !during {
-						var pid int32
-						if err := s.tx.QueryRow(t.Context(), "SELECT pg_catalog.pg_backend_pid()").Scan(&pid); err != nil {
-							t.Fatal(err)
-						}
-						// Wait until the backend has gone, so that the read
-						// meets a closed connection every time.
+					var pid int32
+					if err := s.tx.QueryRow(t.Context(), "SELECT pg_catalog.pg_backend_pid()").Scan(&pid); err != nil {
+						t.Fatal(err)
+					}
+					// terminate ends the session, and waits until the backend
+					// has gone, so that the session meets a closed connection
+					// every time.
+					terminate := func() {
+						t.Helper()
 						if got := db.Query(t, fmt.Sprintf("SELECT pg_terminate_backend(%d, 30000)", pid)); fmt.Sprint(got) != "[[t]]" {
 							t.Fatalf("pg_terminate_backend = %v", got)
 						}
-						err := s.Commit(ctx)
-						if err == nil || errors.Is(err, apply.ErrUnknownOutcome) || !answered || s.commitSent {
-							t.Errorf("Commit = %v, answered %v, sent %v, want the error of the read, and no commit sent", err, answered, s.commitSent)
+					}
+					if end == "before the read" {
+						terminate()
+						err := s.PrepareCommit(t.Context())
+						if err == nil || errors.Is(err, apply.ErrUnknownOutcome) || s.commitSent || s.guard.committing.Load() {
+							t.Errorf("PrepareCommit = %v, sent %v, want the error of the read, and no commit started", err, s.commitSent)
 						}
 						wantError(t, err, "commit the apply: read the ID of the transaction before the commit: ")
 						if got := dump(t, db, "app.t"); len(got) != 0 {
-							t.Errorf("rows after the commit: %v, want none", got)
+							t.Errorf("rows after the read: %v, want none", got)
 						}
 						return
 					}
-					lock := holder(t, db, "SELECT pg_advisory_xact_lock(4242)")
-					committed := make(chan error, 1)
-					go func() { committed <- s.Commit(ctx) }()
-					pid := waitForBackend(t, db, "wait_event = 'advisory'")
-					xid := db.Query(t, fmt.Sprintf("SELECT backend_xid FROM pg_stat_activity WHERE pid = %d", pid))[0][0]
-					db.Exec(t, fmt.Sprintf("SELECT pg_terminate_backend(%d)", pid))
-					select {
-					case err = <-committed:
-					case <-time.After(time.Minute):
-						t.Fatal("the commit did not end")
-					}
-					want := fmt.Sprintf("commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: "+
-						"run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: "+
-						"the session is pid %d in pg_stat_activity, and SELECT pg_xact_status('%s') on that server tells what became of its transaction: committed, aborted, or in progress "+
-						"(cause: FATAL: terminating connection due to administrator command (SQLSTATE 57P01))", pid, xid)
-					if err == nil || err.Error() != want || !errors.Is(err, apply.ErrUnknownOutcome) {
-						t.Errorf("Commit =\n%v\nwant\n%s", err, want)
-					}
-					if answered {
-						t.Error("the session said that PostgreSQL answered a commit that got no answer")
-					}
-					if err := lock.Rollback(t.Context()); err != nil {
+					if err := s.PrepareCommit(t.Context()); err != nil {
 						t.Fatal(err)
+					}
+					xid := s.commitID.xid
+					if s.commitID.pid != pid || xid == "" {
+						t.Fatalf("PrepareCommit read pid %d and transaction %q, want pid %d and an ID", s.commitID.pid, xid, pid)
+					}
+					answered := false
+					ctx := dialect.WithCommitAnswered(t.Context(), func() { answered = true })
+					var lock pgx.Tx
+					if end == "after the read" {
+						terminate()
+						err = s.Commit(ctx)
+					} else {
+						lock = holder(t, db, "SELECT pg_advisory_xact_lock(4242)")
+						committed := make(chan error, 1)
+						go func() { committed <- s.Commit(ctx) }()
+						waitForBackend(t, db, fmt.Sprintf("pid = %d AND wait_event = 'advisory'", pid))
+						db.Exec(t, fmt.Sprintf("SELECT pg_terminate_backend(%d)", pid))
+						select {
+						case err = <-committed:
+						case <-time.After(time.Minute):
+							t.Fatal("the commit did not end")
+						}
+					}
+					// A connection that the server closed before the commit
+					// gives the error of the end of the session, or the error
+					// of the socket, by what the session reads first.
+					want := fmt.Sprintf(unknown, pid, xid)
+					if err == nil || !strings.HasPrefix(err.Error(), want) || !errors.Is(err, apply.ErrUnknownOutcome) {
+						t.Errorf("Commit =\n%v\nwant\n%s...)", err, want)
+					}
+					if end == "during the commit" && err != nil && err.Error() != want+"FATAL: terminating connection due to administrator command (SQLSTATE 57P01))" {
+						t.Errorf("Commit during the commit =\n%v\nwant the cause FATAL", err)
+					}
+					if answered || !s.commitSent {
+						t.Errorf("Commit answered %v, sent %v, want a commit sent, and no answer", answered, s.commitSent)
+					}
+					if lock != nil {
+						if err := lock.Rollback(t.Context()); err != nil {
+							t.Fatal(err)
+						}
 					}
 					if got := dump(t, db, "app.t"); len(got) != 0 {
 						t.Errorf("rows after the broken commit: %v, want none", got)

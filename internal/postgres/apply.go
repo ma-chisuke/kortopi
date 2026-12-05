@@ -478,10 +478,9 @@ func sortedNames(loaded map[declaration.TableName]*loadedTable) []declaration.Ta
 
 // Commit makes the changes of the apply lasting.
 //
-// Last before the commit, it reads the identity of the commit in the
-// transaction: the transaction and the session as the server knows them
-// (readIdentity). It hands the advice of a commit whose outcome is not
-// known, which names them, to dialect.CommitStarting, and sends the commit.
+// It hands the advice of a commit whose outcome is not known, which names
+// the transaction and the session as PrepareCommit read them, to
+// dialect.CommitStarting, and sends the commit.
 //
 // Once the commit has started, no cancel request leaves kortopi, also when
 // ctx is done: the commit runs on the server to its end. The second
@@ -499,13 +498,9 @@ func (s *Session) Commit(ctx context.Context) (err error) {
 	case s.closed || s.committed:
 		return errors.New("the session has ended: there is nothing to commit")
 	}
-	id, err := s.readIdentity(ctx)
-	if err != nil {
-		// The commit did not start, and the transaction rolls back when
-		// the session closes.
-		dialect.CommitAnswered(ctx)
-		return err
-	}
+	// PrepareCommit read the identity before the commit, if the apply called
+	// it: without it, the commit goes on all the same.
+	id := s.commitID
 	if s.guard != nil {
 		s.guard.noCancel.Store(true)
 		s.guard.committing.Store(true)

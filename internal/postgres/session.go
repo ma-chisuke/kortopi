@@ -281,6 +281,9 @@ type Session struct {
 	pid         int32
 	// commitSent is true once the commit has gone to the server.
 	commitSent bool
+	// commitID is the identity of the commit, which PrepareCommit reads
+	// before the commit: zero until then.
+	commitID commitIdentity
 	// csvStamps holds the stamp of each CSV file that the session loaded, by
 	// the path of the file in the data directory (stampCSV).
 	csvStamps map[string]fileStamp

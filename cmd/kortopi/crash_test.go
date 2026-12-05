@@ -81,6 +81,14 @@ func TestCrashOfARun(t *testing.T) {
 				"so they only skip values: app.plans_id_seq, which may have moved forward\n",
 		},
 		{
+			// The read before the commit is a step before it (ADR-0069).
+			name: "an apply, while it reads before its commit", args: []string{"apply"}, at: "PrepareCommit",
+			session:    &fakeSession{diffs: newPlan, sequences: sequenceOfPlans()},
+			wantStdout: planWithSequence,
+			wantTail: "kortopi: nothing was changed but the sequences that the apply had moved before its commit, which a rollback does not move back, " +
+				"so they only skip values: app.plans_id_seq to next value 3\n",
+		},
+		{
 			name: "an apply, once its commit has started", args: []string{"apply"}, at: "Commit",
 			session:    &fakeSession{diffs: newPlan},
 			wantStdout: planOfGold,
