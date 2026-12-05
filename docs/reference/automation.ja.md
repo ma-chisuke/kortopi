@@ -209,7 +209,7 @@ SQL ファイルを読む実行は SQL のパーサを起動し、パーサは�
 
 - `PGCONNECT_TIMEOUT` を 10 秒などに設定する。ないときは、何も応答しないホストへの試みがオペレーティングシステムの許すだけ待つ。ある試験では約 150 秒だった（[接続の設定](plan.ja.md#接続の設定)）。
 - `PGHOST` にホストの一覧を書くときは、計画と apply に `PGTARGETSESSIONATTRS=read-write` を設定する。どちらもプライマリを要するからである（[接続の設定](plan.ja.md#接続の設定)）。
-- 削除をする apply は、削除のあとに2つ目の接続を開く。そのため、`max_connections`、ロールの接続数の上限、コネクションプーラーのプールのそれぞれで、その apply に2つの接続枠を見込む（[kortopi apply](apply.ja.md#apply-に要るもの)）。
+- 削除をする apply は、削除のあとに2つ目の接続を開く。そのため、`max_connections` とロールの接続数の上限のそれぞれで、その apply に2つの接続枠を見込む。トランザクションモードのコネクションプーラーのプールでは、動いている apply に2つのサーバー接続を、それを待つ apply にそれぞれ1つを見込む。2つ目の接続は、kortopi の上限なしに空いたサーバー接続を待つからである（[kortopi apply](apply.ja.md#apply-に要るもの)）。
 
 ### 時間の制限
 
@@ -242,4 +242,4 @@ Linux の PostgreSQL 18.7 に対する試験で、サーバーの設定を既定
 - そうしたセッションは、手で終わらせることもできる。`pg_stat_activity` で `application_name` が `kortopi` のセッションを見つけ、`pg_terminate_backend` で終わらせる。`PGAPPNAME` がほかの名前を挙げていれば、その名前で探す。
 - 応答しなくなったサーバーには、kortopi 自身が自分のプローブで気付く（[接続の設定](plan.ja.md#接続の設定)）。
 
-<!-- i18n-source: automation.md sha256:62311e22854f48716ec120b9cdf55f814be30adc1ab001291e7c88cb5296d8f7 -->
+<!-- i18n-source: automation.md sha256:57469945885ba44f8f4d363cef656d8de1748f6743d054a70adc4634d9b9432e -->

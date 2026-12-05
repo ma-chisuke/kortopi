@@ -209,7 +209,7 @@ A plan of each declaration below ran in a container with the memory limit of the
 
 - Set `PGCONNECT_TIMEOUT`, such as to 10 seconds. Without it, an attempt to a host that answers nothing waits as long as the operating system lets it, about 150 seconds in a test ([Connection settings](plan.md#connection-settings)).
 - With a list of hosts in `PGHOST`, set `PGTARGETSESSIONATTRS=read-write` for a plan and an apply, which need the primary ([Connection settings](plan.md#connection-settings)).
-- An apply that deletes opens a second connection after its deletions, so count two connection slots for it, within `max_connections`, the connection limit of its role, and the pool of a connection pooler ([kortopi apply](apply.md#what-an-apply-needs)).
+- An apply that deletes opens a second connection after its deletions, so count two connection slots for it, within `max_connections` and the connection limit of its role. In the pool of a connection pooler in transaction mode, count two server connections for the apply that runs, and one for each apply that waits for it: the second connection waits for a free one with no bound of kortopi ([kortopi apply](apply.md#what-an-apply-needs)).
 
 ### Time limits
 

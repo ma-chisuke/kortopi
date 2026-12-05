@@ -83,7 +83,9 @@ An apply checks it before the first write, and stops without it.
 An apply with `--allow-delete` that has rows to delete opens a second connection to the database after its deletions, to the address that its own connection reached and with the same settings, to compare the schema of the tables that the deletions reach with what it is now ([The guards on deletions](#the-guards-on-deletions)).
 It needs a free connection slot for it, within `max_connections`, the connection limit of the role, and the pool of a connection pooler, and the connection must reach the same server and database.
 The second connection waits 10 seconds at most to connect, or `connect_timeout` when that is shorter, and 5 seconds at most for a lock on a system catalog, or `--lock-timeout` when that is shorter, whatever the settings of the session say.
-A connection that cannot be made, a wait that reaches its bound, and another server stop the apply before its commit, and nothing is changed.
+Behind a connection pooler in transaction mode, the second connection reaches the pooler at once, and waits for a server connection of the pool as it begins its transaction, a wait that neither bound covers: it lasts until a server connection is free, or until a limit of the pooler or of the server ends it, such as `idle_in_transaction_session_timeout` for the session of the apply, which waits meanwhile.
+In the pool, an apply holds a server connection while it runs, and so does each apply that waits for it, and the second connection needs one more: with a pool of one server connection, every apply that deletes waits until such a limit ends the wait.
+A connection that cannot be made, a wait that reaches its bound or that such a limit ends, and another server stop the apply before its commit, and nothing is changed.
 
 ```sql
 GRANT CONNECT, TEMPORARY ON DATABASE app TO deployer;

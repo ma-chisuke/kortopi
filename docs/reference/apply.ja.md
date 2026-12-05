@@ -84,7 +84,9 @@ apply は最初の書き込みの前にそれを確かめ、なければ止ま�
 削除する行を持つ `--allow-delete` 付きの apply は、削除のあとに、データベースへの2つ目の接続を開く。接続先は自分の接続が届いたアドレスであり、設定も同じである。削除が着くテーブルのスキーマを、今のものと比べるためである（[削除の安全策](#削除の安全策)）。
 そのため、`max_connections`・ロールの接続数の上限・コネクションプーラーのプールの範囲で、空いた接続枠が要る。しかも、その接続は同じサーバーとデータベースに届かなければならない。
 2つ目の接続は、セッションの設定によらず、接続を最大 10 秒待ち、システムカタログのロックを最大 5 秒待つ。`connect_timeout` や `--lock-timeout` のほうが短ければ、そちらに従う。
-接続できないとき、待ちが上限に達したとき、別のサーバーに届いたときは、apply はコミットの前に止まり、何も変わらない。
+トランザクションモードのコネクションプーラーの後ろでは、2つ目の接続はすぐにプーラーへ届き、トランザクションを始めるときにプールのサーバー接続を待つ。この待ちには、どちらの上限も及ばない。待ちは、サーバー接続が空くか、プーラーやサーバーの制限が終わらせるまで続く。その間待っている apply のセッションへの `idle_in_transaction_session_timeout` が、そうした制限の例である。
+プールでは、apply は動いている間サーバー接続を1つ持ち、それを待つ apply もそれぞれ1つ持つ。2つ目の接続には、さらに1つが要る。サーバー接続が1つのプールでは、削除をする apply はどれも、そうした制限が待ちを終わらせるまで待つ。
+接続できないとき、待ちが上限に達したかそうした制限で終わったとき、別のサーバーに届いたときは、apply はコミットの前に止まり、何も変わらない。
 
 ```sql
 GRANT CONNECT, TEMPORARY ON DATABASE app TO deployer;
@@ -1449,4 +1451,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:3f517827a237e645a2b64af0d0a68c95409767ac0a55ddc1ff12d44ed1c4156c -->
+<!-- i18n-source: apply.md sha256:b593f2466074f5932d6ab8f4d8bc286b9f896323a73456ce0ce59265f4605190 -->

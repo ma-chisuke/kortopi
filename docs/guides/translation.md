@@ -205,6 +205,7 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | advisory lock | アドバイザリロック |
 | serialization failure, deadlock | 直列化の失敗、デッドロック |
 | connection pooler, transaction mode (of a pooler) | コネクションプーラー、トランザクションモード |
+| pool, server connection (of a connection pooler) | プール、サーバー接続 |
 | defer (a constraint) | 遅らせる |
 | cascade (of a foreign key) | カスケード |
 | level (of a cascade) | 段 |
