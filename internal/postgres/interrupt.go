@@ -355,7 +355,18 @@ func (s *Session) gaveUp() bool {
 // the server did not confirm that its work ended: within guard.wait, or
 // before the second interrupt. It names the session as pg_stat_activity
 // shows it, by its application_name and, when kortopi read it in the
-// transaction, its process ID.
+// transaction, its process ID, and the start of the transaction, xact_start.
+//
+// The session holds the locks of its transaction, or runs a statement of
+// it, only while pg_stat_activity shows that start: PostgreSQL clears
+// xact_start once the transaction has ended, and when an error or a cancel
+// ends a statement outside a savepoint, which leaves the transaction failed
+// without a lock, as the experiments of ADR-0071 found on PostgreSQL 15 and
+// 18. A statement that ends in a savepoint leaves the start and the locks.
+// After the transaction, the process ID can name another session, or, behind
+// a connection pooler in transaction mode, the same server connection in a
+// transaction of another client, which begins later, so its xact_start is
+// another.
 //
 // Without the process ID, the session may never have reached the server, as
 // when it waits in a connection pooler for a server connection of the pool,
@@ -389,7 +400,17 @@ func (s *Session) notEnded() error {
 			why, s.of(), still, s.application, s.of())}
 	}
 	return &dialect.NotEndedError{Message: fmt.Sprintf("%s: %s: find the session in pg_stat_activity, where application_name is %q and pid is %d, "+
-		"and end it with pg_cancel_backend(%d), or with pg_terminate_backend(%d) if it does not end", why, still, s.application, s.pid, s.pid, s.pid)}
+		"and end it with pg_cancel_backend(%d), or with pg_terminate_backend(%d) if it does not end, only while its xact_start is %s, when its transaction began: "+
+		"with another xact_start, or none, the session holds no lock of that transaction and runs none of its statements",
+		why, still, s.application, s.pid, s.pid, s.pid, serverTime(s.xactStart))}
+}
+
+// serverTime returns t as PostgreSQL prints a timestamp with time zone in
+// the ISO style, in UTC, to the microsecond, such as 2026-12-05
+// 23:05:10.604455+00: a condition on xact_start takes it whatever the time
+// zone of the session that reads pg_stat_activity.
+func serverTime(t time.Time) string {
+	return t.UTC().Format("2006-01-02 15:04:05.999999") + "+00"
 }
 
 // joinNotEnded returns the error of the close of the session of an apply,
