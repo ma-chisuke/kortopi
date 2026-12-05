@@ -43,6 +43,10 @@ type fakeSession struct {
 	fail map[string]error
 	// after is called after each call, with the call.
 	after func(call string)
+	// answer makes Commit say that the database answered the commit
+	// (dialect.CommitAnswered) before after runs, as a session does before
+	// it reads after a refused commit.
+	answer bool
 	// exportable are the tables that Tables returns.
 	exportable []declaration.TableName
 	// sequences holds what Sequences returns for the tables that it names,
@@ -263,7 +267,10 @@ func (s *fakeSession) CountLeftOut(context.Context) (map[declaration.TableName]a
 	return counts, nil
 }
 
-func (s *fakeSession) Commit(context.Context) error {
+func (s *fakeSession) Commit(ctx context.Context) error {
+	if s.answer {
+		dialect.CommitAnswered(ctx)
+	}
 	return s.record("Commit")
 }
 

@@ -526,6 +526,13 @@ kortopi: table facility.events_2026 is a partition of table facility.events, and
 
 The same holds for a partition whose partitioned table the data directory declares already, and for a partitioned table, named with `--table` or through `--schema`, whose partition the data directory declares already.
 
+A partitioned table with a partition pending detach, which a `DETACH PARTITION ... CONCURRENTLY` that did not finish leaves, and which PostgreSQL leaves out of the table ([A schema change during a run](plan.md#a-schema-change-during-a-run)):
+
+```text
+kortopi: export table app.regions into data/app/regions.csv: partition app.regions_us of table app.regions is pending detach: a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, and PostgreSQL leaves the rows of the partition out of table app.regions, while the catalogs still hold it as a partition: nothing was changed: finish the detach with ALTER TABLE "app"."regions" DETACH PARTITION "app"."regions_us" FINALIZE, unless it still runs, and run the export again
+kortopi: no file was written
+```
+
 A relation that is not a table:
 
 ```text

@@ -19,6 +19,7 @@ import (
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
@@ -1721,9 +1722,13 @@ func TestCommitWithoutAnAnswer(t *testing.T) {
 			if got := db.Query(t, fmt.Sprintf("SELECT pg_terminate_backend(%d, 30000)", pid)); fmt.Sprint(got) != "[[t]]" {
 				t.Fatalf("pg_terminate_backend = %v", got)
 			}
-			err = s.Commit(t.Context())
+			answered := false
+			err = s.Commit(dialect.WithCommitAnswered(t.Context(), func() { answered = true }))
 			if !errors.Is(err, apply.ErrUnknownOutcome) {
 				t.Fatalf("Commit = %v, want ErrUnknownOutcome", err)
+			}
+			if answered {
+				t.Error("the session said that PostgreSQL answered a commit that got no answer")
 			}
 			wantError(t, err, "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made")
 			if got := dump(t, db, "app.t"); len(got) != 0 {

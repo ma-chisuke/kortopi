@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
 
 // postalSchema and postalFiles are the reproduction of issue 45: the
@@ -150,6 +152,52 @@ func TestReferencedTableRewrittenDuringAnApplyCommand(t *testing.T) {
 			code, _, stderr := e.command(t, "apply", "--dir", dir)
 			if code != exitOK {
 				t.Errorf("kortopi apply again = %d, stderr\n%s", code, stderr)
+			}
+		})
+	}
+}
+
+// TestReferencedPartitionLockedDuringAFailedApplyCommand runs an apply whose
+// insert a foreign key refuses, while another session holds ACCESS
+// EXCLUSIVE on a partition of the referenced table, as a long schema change
+// or VACUUM FULL of it does. The check of the key locks no partition, so the
+// insert fails at once. The read of the referenced table after the failure
+// runs after the rollback, without the lock_timeout of --lock-timeout: it
+// reads the partitions by pg_inherits, takes no lock on them, and so does
+// not wait for that session, and the apply ends with the error of the insert
+// (ADR-0055, ADR-0064). The session has a lock_timeout of its own, longer
+// than the limit of the watch, so that a read that waits ends.
+func TestReferencedPartitionLockedDuringAFailedApplyCommand(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, `
+				CREATE SCHEMA app;
+				CREATE TABLE app.regions (code text PRIMARY KEY) PARTITION BY LIST (code);
+				CREATE TABLE app.regions_us PARTITION OF app.regions FOR VALUES IN ('us');
+				CREATE TABLE app.shops (id integer PRIMARY KEY, region_code text NOT NULL REFERENCES app.regions (code));
+			`)
+			e := connect(t, db).withOptions("-c lock_timeout=20s")
+			dir := writeFiles(t, map[string]string{"app/shops.csv": "id,region_code\n1,eu\n"})
+			holder := lockHolder(t, db, "LOCK TABLE app.regions_us IN ACCESS EXCLUSIVE MODE")
+			waits := db.WatchLockWaits(t)
+			code, _, stderr := e.command(t, "apply", "--dir", dir, "--lock-timeout", "2s")
+			longest := waits()
+			if err := holder.Rollback(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if longest.Took > pgtest.LockWaitLimit {
+				t.Errorf("kortopi apply waited %v for a lock (%s), want no wait for the lock on the partition", longest.Took, longest.Lock)
+			}
+			want := `kortopi: insert into table app.shops: insert or update on table "shops" violates foreign key constraint "shops_region_code_fkey" ` +
+				`(detail: Key (region_code)=(eu) is not present in table "regions".) (constraint: shops_region_code_fkey): ` +
+				"a row refers to a row that does not exist: declare the referenced row too, or correct the reference\nkortopi: nothing was changed\n"
+			if code != exitError || stderr != want {
+				t.Errorf("kortopi apply = %d, stderr\n%s\nwant %d, stderr\n%s", code, stderr, exitError, want)
+			}
+			if got := db.Query(t, "SELECT count(*) FROM app.shops"); got[0][0] != "0" {
+				t.Errorf("rows after the apply: %v, want 0", got)
 			}
 		})
 	}

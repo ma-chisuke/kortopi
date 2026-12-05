@@ -575,9 +575,11 @@ func (s *Session) checkDeferred(ctx context.Context) error {
 		var pgErr *pgconn.PgError
 		if ctx.Err() == nil && errors.As(err, &pgErr) && pgErr.SeverityUnlocalized != "FATAL" && pgErr.SeverityUnlocalized != "PANIC" {
 			// A foreign key that fails is held to what another session
-			// changed after the snapshot, as at the commit.
-			return s.referencedChange(ctx, &writeError{statement: "check the deferred constraints before the moves of the sequences", err: pgErr,
-				advice: adviceFor(pgErr, checkDeferredVerb, declaration.TableName{}), conflict: conflict(pgErr)}, false)
+			// changed after the snapshot, as at the commit, and its error
+			// stays the error of the apply when an interrupt comes during
+			// that read.
+			return failedBefore(ctx, true, s.referencedChange(ctx, &writeError{statement: "check the deferred constraints before the moves of the sequences", err: pgErr,
+				advice: adviceFor(pgErr, checkDeferredVerb, declaration.TableName{}), conflict: conflict(pgErr)}, false))
 		}
 		return fmt.Errorf("check the deferred constraints before the moves of the sequences: %w", err)
 	}

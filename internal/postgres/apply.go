@@ -475,7 +475,9 @@ func sortedNames(loaded map[declaration.TableName]*loadedTable) []declaration.Ta
 // ctx is done: the commit runs on the server to its end. The second
 // interrupt (Options.GiveUp) ends the wait for its answer, and so does a
 // connection whose keepalive finds the server gone; the outcome is then not
-// known (ADR-0043).
+// known (ADR-0043). Once PostgreSQL has answered, whether it committed or
+// refused, Commit says so through dialect.CommitAnswered, before it reads
+// anything after a refused commit.
 func (s *Session) Commit(ctx context.Context) (err error) {
 	switch {
 	case !s.apply:
@@ -501,12 +503,49 @@ func (s *Session) Commit(ctx context.Context) (err error) {
 		if s.gaveUp() && !errors.As(err, &pgErr) && !errors.Is(err, pgx.ErrTxCommitRollback) {
 			err = errGaveUp
 		}
+		err = commitError(err, standby)
+		if !errors.Is(err, apply.ErrUnknownOutcome) {
+			// PostgreSQL answered: it refused the commit.
+			dialect.CommitAnswered(ctx)
+		}
 		// A deferred foreign key that the commit refused ended the
 		// transaction.
-		return s.referencedChange(ctx, commitError(err, standby), true)
+		readCtx, cancel := s.refusedCommitContext(ctx, err)
+		defer cancel()
+		return s.referencedChange(readCtx, err, true)
 	}
+	dialect.CommitAnswered(ctx)
 	s.committed = true
 	return nil
+}
+
+// refusedCommitContext returns the context of the read after a commit that
+// PostgreSQL refused with err (referencedChange). The commit runs under a
+// context that no interrupt cancels, and no cancel request leaves kortopi
+// while it runs (ADR-0043). Once PostgreSQL has answered that it refused the
+// commit, no commit runs, so the read ends at the interrupt of the run, with
+// a cancel request, as the reads after a failed write do (ADR-0055,
+// ADR-0064); without an answer, the commit may still run, and nothing reads
+// after it.
+func (s *Session) refusedCommitContext(ctx context.Context, err error) (context.Context, context.CancelFunc) {
+	var we *writeError
+	if !errors.As(err, &we) || s.run == nil {
+		return ctx, func() {}
+	}
+	readCtx, cancel := context.WithCancel(ctx)
+	if s.run.Err() != nil {
+		cancel()
+		return readCtx, cancel
+	}
+	if s.guard != nil {
+		s.guard.noCancel.Store(false)
+		s.guard.committing.Store(false)
+	}
+	stop := context.AfterFunc(s.run, cancel)
+	return readCtx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // inFailedTransaction is the SQLSTATE of PostgreSQL for a statement in a
@@ -628,29 +667,36 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 	}
 	pick, wrote, failed, isWrite, err := s.execWrite(ctx, prepare, batchStatement{what: verb + " table " + lt.meta.name.String(), sql: sql})
 	if err != nil {
-		// The reads that tell the cause of the error run under the context
-		// of the apply, so an interrupt ends them at once, and within
-		// failureReadWait. When an interrupt came after the failure, the
-		// error of the write is the error of the apply, with the advice of
-		// the facts that the reads gave, or of facts not known
-		// (dialect.FailedBeforeInterruptError).
+		// The reads that tell the cause of the error, and the read of the
+		// table that a foreign key that refused the write references, run
+		// under the context of the apply, so an interrupt ends them at once,
+		// and within failureReadWait. When an interrupt came after the
+		// failure, the error of the write is the error of the apply, with the
+		// advice of the facts that the reads gave, or of facts not known
+		// (ADR-0055, ADR-0064).
 		first := ctx.Err() == nil
 		if s.afterFailedWrite != nil {
 			s.afterFailedWrite()
 		}
-		readCtx, cancel := context.WithTimeout(ctx, failureReadWait)
+		readCtx, cancel := context.WithTimeout(ctx, s.readWait())
 		defer cancel()
 		facts := s.failureFacts(readCtx, lt, verb, isWrite, err)
 		err = s.referencedChange(ctx, lt.writeFailure(failed, isWrite, verb, err, facts), false)
-		// The check of the referenced table after a refused reference
-		// stops at an interrupt, as on main, and its advice depends on it,
-		// so such an error stays one of the interrupt.
-		if first && ctx.Err() != nil && !s.checksReference(err) {
-			err = &dialect.FailedBeforeInterruptError{Err: err}
-		}
-		return apply.Count{}, err
+		return apply.Count{}, failedBefore(ctx, first, err)
 	}
 	return apply.Count{Picked: int(pick.RowsAffected()), Wrote: int(wrote.RowsAffected())}, nil
+}
+
+// failedBefore returns err, the error of a step of an apply that failed
+// while ctx, the context of the run, was not done yet, as first says, as a
+// dialect.FailedBeforeInterruptError when an interrupt came since, while the
+// session read the cause of the failure: the interrupt did not stop the
+// step, so the run reports its error, and not the interrupt (ADR-0055).
+func failedBefore(ctx context.Context, first bool, err error) error {
+	if first && ctx.Err() != nil {
+		return &dialect.FailedBeforeInterruptError{Err: err}
+	}
+	return err
 }
 
 // writeFailure returns the error of a statement of the batch of a write
@@ -752,10 +798,20 @@ func (s *Session) endFailed(ctx context.Context) bool {
 }
 
 // failureReadWait is the longest time that the reads of the cause of a
-// failed write take (failureFacts), well under the wait of a close after an
-// interrupt (ADR-0043): what they cannot read in it, the advice names as not
-// known.
+// failed write take (failureFacts), and so does the read of the table that a
+// foreign key that refused a write references (referencedChange), each with
+// the rollback before it, well under the wait of a close after an interrupt
+// (ADR-0043): what they cannot read in it, the advice names as not known.
 const failureReadWait = 2 * time.Second
+
+// readWait returns how long a read after a failure may take:
+// failureReadWait, unless a test set Session.failureWait.
+func (s *Session) readWait() time.Duration {
+	if s.failureWait > 0 {
+		return s.failureWait
+	}
+	return failureReadWait
+}
 
 // The bits of pg_trigger.tgtype for a trigger of each statement of a write.
 var triggerTypes = map[string]int{"insert into": 4, "delete from": 8, "update": 16}

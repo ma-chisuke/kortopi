@@ -324,3 +324,32 @@ func TestCommitRejectedAfterAnInterrupt(t *testing.T) {
 		t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, the plan, stderr\n%s", code, stdout.String(), stderr.String(), exitError, want)
 	}
 }
+
+// An interrupt that comes once the database has refused the commit, while
+// the session reads the cause of the refusal, ends that read (ADR-0064), and
+// kortopi does not say that the commit waits for its answer, which has come:
+// the apply ends with the error of the commit.
+func TestInterruptAfterTheAnswerOfTheCommit(t *testing.T) {
+	t.Parallel()
+
+	dir := writeFiles(t, twoTables)
+	ctx, cancel := context.WithCancel(t.Context())
+	refused := errors.New(`commit: insert or update on table "shops" violates foreign key constraint "shops_region_code_fkey": ` +
+		"a deferred foreign key failed at the commit: a row refers to a row that does not exist, or a deleted row is still referenced")
+	var stdout, stderr lockedBuffer
+	s := &fakeSession{diffs: newPlan, answer: true, fail: map[string]error{"Commit": refused}, after: func(call string) {
+		if call == "Commit" {
+			cancel()
+			// The line of an interrupt during the commit comes at once
+			// (TestCommitRejectedAfterAnInterrupt), and none must come here.
+			time.Sleep(200 * time.Millisecond)
+		}
+	}}
+	fd := &fakeDialect{session: s}
+	code := run(ctx, []string{"apply", "--dir", dir}, env{stdout: &stdout, stderr: &stderr, dialects: fd.registry(t)})
+
+	want := "kortopi: " + refused.Error() + "\nkortopi: nothing was changed\n"
+	if code != exitError || stderr.String() != want || stdout.String() != planOfGold {
+		t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, the plan, stderr\n%s", code, stdout.String(), stderr.String(), exitError, want)
+	}
+}

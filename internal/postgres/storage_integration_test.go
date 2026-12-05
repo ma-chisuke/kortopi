@@ -8,6 +8,9 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/config"
@@ -218,6 +221,56 @@ func TestPlanOfATableChangedAfterTheSnapshot(t *testing.T) {
 						t.Errorf("plan = %v\nwant %s", err, tt.wantErr)
 					}
 				})
+			}
+		})
+	}
+}
+
+// A DETACH PARTITION ... CONCURRENTLY that begins after the snapshot of a
+// plan, before the plan takes its first lock on the table, does not wait for
+// the plan: its second transaction waits only for the transactions that hold
+// a lock on the partitioned table or on the partition, and the plan takes
+// one only as it reads the catalogs. The detach removes the partition, and the plan
+// reads the table without it, so the check stops the plan with the error of a
+// partition detached after the plan began, as for a detach without
+// CONCURRENTLY (ADR-0047, ADR-0064). Once a run holds a lock on the table,
+// the detach waits for it instead (TestDetachBegunDuringARunCommand in
+// cmd/kortopi).
+func TestDetachConcurrentlyBeforeTheFirstLock(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, storageSchema)
+			dir := writeFiles(t, storageFiles)
+			decl, err := declaration.Load(dir, Parser{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			settings, err := config.Load(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The session takes its snapshot as it begins, and holds no lock
+			// on a declared table until the plan reads it.
+			s := db.session(t, dir)
+			conn, err := pgx.ConnectConfig(t.Context(), db.Config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close(context.Background()) })
+			// The detach ends in milliseconds; one that waited for the session,
+			// which stays open until the test ends, would wait until this
+			// deadline.
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			if _, err := conn.Exec(ctx, "ALTER TABLE geo.regions DETACH PARTITION geo.regions_2 CONCURRENTLY"); err != nil {
+				t.Fatalf("the detach, which must not wait for the session: %v", err)
+			}
+			_, err = plan.Build(t.Context(), decl, settings, s, plan.Options{})
+			want := "another session detached or dropped a partition of table geo.regions after the plan began, so what the plan read from the table may not be what it holds: " +
+				"nothing was changed: run the plan again, and make schema changes before a run of kortopi, not during one"
+			if err == nil || err.Error() != want {
+				t.Errorf("plan = %v\nwant %s", err, want)
 			}
 		})
 	}

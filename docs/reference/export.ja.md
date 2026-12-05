@@ -526,6 +526,13 @@ kortopi: table facility.events_2026 is a partition of table facility.events, and
 
 データのディレクトリがすでにパーティションテーブルを宣言しているパーティションも、同じである。`--table` で、または `--schema` を通じて指定したパーティションテーブルのパーティションを、データのディレクトリがすでに宣言している場合も、同じである。
 
+デタッチ待ちのパーティションを持つパーティションテーブル。`DETACH PARTITION ... CONCURRENTLY` が終わらなかったときにこのパーティションが残り、PostgreSQL はそれをテーブルから外す（[実行中のスキーマの変更](plan.ja.md#実行中のスキーマの変更)）。
+
+```text
+kortopi: export table app.regions into data/app/regions.csv: partition app.regions_us of table app.regions is pending detach: a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, and PostgreSQL leaves the rows of the partition out of table app.regions, while the catalogs still hold it as a partition: nothing was changed: finish the detach with ALTER TABLE "app"."regions" DETACH PARTITION "app"."regions_us" FINALIZE, unless it still runs, and run the export again
+kortopi: no file was written
+```
+
 テーブルでないリレーション。
 
 ```text
@@ -577,4 +584,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:9512ce094374aeeda78808dff8d0a7932b724ef6434f4954a3cf5362d4c1098c -->
+<!-- i18n-source: export.md sha256:afb9873616e7ef4a539b2081dfcd41697d89492598ba9bd4536a6f66cdfaf22d -->

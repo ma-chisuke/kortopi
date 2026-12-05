@@ -176,6 +176,7 @@
 | generated column | 生成列 |
 | partitioned table | パーティションテーブル |
 | partition, attach and detach（パーティションを） | パーティション、アタッチする、デタッチする |
+| pending detach（`DETACH PARTITION ... CONCURRENTLY` がデタッチし終えなかったパーティション） | デタッチ待ち |
 | storage（テーブルの）、rewrite（新しいストレージを与えるスキーマの変更がテーブルを） | ストレージ、書き換える |
 | MVCC-safe（PostgreSQL のコマンドが） | MVCC に対して安全 |
 | inherit（テーブルを） | 継承する |
@@ -308,4 +309,4 @@
 | certificate revocation list, intermediate certificate（TLS の） | 証明書失効リスト、中間証明書 |
 | output format, date order（`DateStyle` の二つの部分） | 出力形式、日付の順序 |
 
-<!-- i18n-source: translation.md sha256:8a3c9ef0662fa9a8b4389ff395f7d97fb1561f520387c5879fb90d5c224ca726 -->
+<!-- i18n-source: translation.md sha256:3d4475d813c1259664a8708cd880bc1b6e5396f3e52b0681ad7adfdad415ce06 -->

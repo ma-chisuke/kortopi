@@ -68,6 +68,7 @@
 | [ADR-0060](ADR-0060-give-each-host-of-a-list-the-password-of-its-own-line-of-the-password-file.ja.md) | 一覧の各ホストに、パスワードファイルの自分の行のパスワードを渡す | accepted | 2026-11-29 |
 | [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-every-day-and-for-new-lockfiles.ja.md) | CI のキャッシュは、`main` の実行ごとと毎日の実行で新しく保存し、プルリクエストでは `main` にキャッシュのないロックファイルのときだけ保存する | accepted | 2026-11-29 |
 | [ADR-0062](ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.ja.md) | sslmode と sslrootcert を libpq と同じに読み、ルート証明書なしにはサーバーを検証しない | accepted | 2026-12-01 |
+| [ADR-0064](ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.ja.md) | 失敗のあとに参照されるテーブルをロックなしで読み、デタッチ待ちのパーティションでは止める | accepted | 2026-12-04 |
 | [ADR-0066](ADR-0066-read-a-set-of-datestyle-by-its-parts-and-say-when-a-sql-declaration-means-to-psql-what-a-plan-shows.ja.md) | DateStyle の SET を出力形式と日付の順序で読み、SQL の宣言が psql にとって計画の示すものを意味するときを述べる | accepted | 2026-12-04 |
 
-<!-- i18n-source: README.md sha256:752371d39088f7c062078ae0d9ff0cab49abf857ea544edf632847aee8a273c5 -->
+<!-- i18n-source: README.md sha256:9da501d33f5b737d284b1df7d7c7165de4bab4e91e79c4f4f3a68034b775164b -->
