@@ -561,6 +561,9 @@ It changes no exit status.
   ```
 
   Run `kortopi plan` against the database to see which state it is in, and apply again if needed: an apply of a declaration that is already applied changes nothing.
+  A plan tells only once the session of the apply has ended its commit on the server: until then, a plan does not see the changes, and another apply waits for that session.
+  Find it in `pg_stat_activity`, where `application_name` is `kortopi`, unless `PGAPPNAME` names another, and `query` ends with `COMMIT`: its `state` is `active` while the server runs the commit, and its `wait_event` is `SyncRep` while the commit waits for a synchronous standby.
+  Ending it with `pg_terminate_backend` during that wait does not undo the commit: the transaction stays committed on that server, although the standby may not have it.
   When the apply had moved sequences before the commit, a line after the error names them, since they stay moved whether or not the commit was made:
 
   ```text
@@ -642,7 +645,7 @@ A second interrupt gives up the wait for the answer, and kortopi exits with stat
 kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: run kortopi plan to see the state of the database (cause: a second interrupt gave up the wait for the answer)
 ```
 
-kortopi does not cancel a commit, so the server finishes it, or rolls it back when a deferred constraint fails: run `kortopi plan` to see which.
+kortopi does not cancel a commit, so the server finishes it, or rolls it back when a deferred constraint fails: run `kortopi plan` to see which, once the session of the apply has ended its commit ([Read the output](#read-the-output)).
 After the second interrupt, kortopi no longer catches the signals, and a third one ends it at once.
 
 A connection that no longer reaches the server ends every wait of kortopi, the wait for the answer of the commit among them: kortopi probes an idle connection after 10 seconds, every 5 seconds, and gives up after 4 probes without an answer, so after about 30 seconds of silence ([Connection settings](plan.md#connection-settings)).

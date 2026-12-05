@@ -590,6 +590,9 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
   ```
 
   データベースに対して `kortopi plan` を実行して、どちらの状態かを確かめ、必要ならもう一度 apply する。すでに適用した宣言の apply は、何も変えない。
+  計画が結果を示すのは、apply のセッションがサーバーでコミットを終えてからである。それまで、計画に変更は見えない。別の apply は、そのセッションを待つ。
+  そのセッションは、`pg_stat_activity` で探す。`application_name` は `kortopi` であり、`PGAPPNAME` が別の名前を挙げていれば、その名前である。`query` は `COMMIT` で終わる。サーバーがコミットを実行している間、その `state` は `active` である。同期スタンバイを待つコミットでは、`wait_event` が `SyncRep` になる。
+  その待ちの間に `pg_terminate_backend` でセッションを終わらせても、コミットは取り消されない。トランザクションは、そのサーバーでコミットされたままになる。ただし、スタンバイにはまだ届いていないことがある。
   apply がコミットの前にシーケンスを進めていたときは、エラーのあとの行がそれを挙げる。コミットされたかどうかによらず、シーケンスは進んだままだからである。
 
   ```text
@@ -672,7 +675,7 @@ kortopi: the commit has started, so the interrupt does not stop it: waiting for 
 kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: run kortopi plan to see the state of the database (cause: a second interrupt gave up the wait for the answer)
 ```
 
-kortopi はコミットをキャンセルしないので、サーバーはコミットを済ませるか、遅らせた制約が失敗すればロールバックする。どちらだったかは `kortopi plan` を実行して確かめる。
+kortopi はコミットをキャンセルしないので、サーバーはコミットを済ませるか、遅らせた制約が失敗すればロールバックする。どちらだったかは、apply のセッションがコミットを終えてから、`kortopi plan` を実行して確かめる（[出力の読み方](#出力の読み方)）。
 2度目の割り込みのあと、kortopi はシグナルを受け取らなくなり、3度目の割り込みを受けるとすぐに終わる。
 
 サーバーに届かなくなった接続は、コミットの応答を待つことも含め、kortopi の待ちをすべて終わらせる。kortopi は、通信のない接続に 10 秒後からプローブを送り、5 秒おきに送り、応答のないプローブが4回で待つのをやめる。つまり、約 30 秒の沈黙のあとである（[接続の設定](plan.ja.md#接続の設定)）。
@@ -1452,4 +1455,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:b5949802dc07c7139104b83f540d622244abc3dfa2096ec9e77a651ac006572a -->
+<!-- i18n-source: apply.md sha256:4910c6905942234f1ffcae58af58d216180ea63fd7cb9ba1bb55cfe4bf26a92e -->
