@@ -779,6 +779,7 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 - コミット前の比較は、実行の宣言したすべてのテーブルを、変更のないテーブルも含めてもう一度読む。宣言した行を読み込んで確かめる手間がない分、計画の比較より費用は小さい。[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md) に測った値がある。
 - 更新の行数の確認が見るのは、行の数だけである。計画どおりの数の行を書く更新でも、計画した1行には書き込みが要らなくなり、別の宣言した1行には要るようになっていることがある。apply のほかの書き込みがその行を変えたときである。そのとき kortopi は、計画が示していなくても、その別の行を宣言した値に書き戻す。それでも、データベースが宣言のとおりであることは、コミット前の比較が確かめる。
 - apply のほかの書き込みが仕事を済ませていても、削除は計画が示す数だけ行を選ばなければならない。`--allow-delete` があるとき、計画が削除する行を挿入や更新のトリガーが消すと、結果が宣言のとおりであっても apply は止まる。計画があとで別のテーブルから削除する行を、削除のトリガーが消すときも同じである。apply は、参照するテーブルから参照されるテーブルへの順に削除し、別のテーブルからのカスケードが着くテーブルは、そのテーブルより先にする。そのどちらでも順番の決まらないテーブルの間では、スキーマと名前の逆の順に従う。そのため、同じトリガーでも、テーブルの名前によって apply を止めたり止めなかったりする。その行は、先に別の apply で削除する。
+- 挿入も同じく、計画が示す数だけ行を選ばなければならない。apply の挿入の前に宣言した行をトリガーやルールが挿入すると、宣言が持つ値と同じであっても apply は止まる（[計画と違う行を見つける挿入](#計画と違う行を見つける挿入)）。apply は、参照されるテーブルから参照するテーブルへの順に挿入し、そのどちらでも順番の決まらないテーブルの間では、スキーマと名前の順に従う。そのため、参照されるテーブルの挿入のトリガーは、それを参照するテーブルの挿入より必ず先に書き、ほかのテーブルの間では名前が決める。
 - apply が列のシーケンスを進めるのは、その実行で列に明示的な値を書くときだけであり、列が所有するシーケンスだけである（[シーケンス](#シーケンス)）。以前の apply が遅れたままにしたシーケンス、複数のテーブルが共有するシーケンス、宣言が持たないテーブルのシーケンスは、そのままである。
 - 進めたことはロールバックされない。進めたあとでコミットが失敗した apply は、シーケンスを進めたまま残し、その値は飛ぶ。値を順に取る作業を `statement_timeout` が終えた場合のように、PostgreSQL が途中で終えた進め方も同じである。
 - 100,000 個を超えて進めるときは `setval` でシーケンスを設定する。その1つの文の中で、ほかのセッションが 100,000 個を超える値を取れば、シーケンスは戻る。書き込みから進めるまでの間にほかのセッションが取った値と、`CACHE` が 1 を超えるシーケンスでほかのセッションがキャッシュに持つ値は、やはり apply が書いた値でありうる。`CACHE` が 1 を超えるシーケンスを値を順に取って進めると、目標より最大でひとまとまり分だけ多く値を飛ばす。
@@ -1169,7 +1170,8 @@ kortopi: nothing was changed
 `m.currency` の更新が `sales.price` の照合キーの列 `currency_iso` にカスケードしたので、計画が挿入すると示す行は、挿入の前からあった。
 テーブルは2つのスキーマにあるので、`kortopi apply --schema m` でスキーマ `m` を先に適用し、それから全体を適用する。
 両方のテーブルが1つのスキーマにあるなら、`UPDATE m.currency SET iso = 'JPN' WHERE id = 1` のような自分の `UPDATE` でキーを先に変えてから適用する（[コミット前の比較](#コミット前の比較)）。
-別のテーブルのトリガーやルールが挿入する行でも、同じエラーになる。その値は、計画が示したものではないからである。トリガーかルールを変えるか、テーブルを宣言から外す。
+別のテーブルのトリガーやルールが挿入する行でも、同じエラーになる。その値が宣言の持つ値と同じでも変わらない。挿入が選ぶのは、照合キーがその時点のテーブルにない宣言した行である。そのため、トリガーが書いた行は選ばれない。計画が示すより少ない行を選んだ挿入は、値にかかわらず apply を止める。
+トリガーかルールを変えるか、テーブルを宣言から外す。または、モード `upsert` のテーブルなら、トリガーがその行を書いたあとの apply でその行を宣言する。
 計画が示すより多くの行を見つけた挿入は、計画のあとでほかの書き込みが消した宣言した行を見つけたのである。
 
 ```text
@@ -1463,4 +1465,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:acbd83c1f59989401d888db11ccbfe51401dfe7d46871059973bd20e8564e187 -->
+<!-- i18n-source: apply.md sha256:1ad50940214073f1768d025cb34a32bf7a2646326f18e65d4a6ae4f7b9a2fcba -->
