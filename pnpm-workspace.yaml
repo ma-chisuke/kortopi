@@ -18,3 +18,6 @@ overrides:
   # turn requires minimatch 10, which has CVE-2026-118764.
   glob: 14.0.6
   minimatch@10: 11.0.9
+  # markdownlint-cli2 0.24.1 reaches katex 0.16 through micromark-extension-math
+  # 3.1.0; katex before 0.18.2 has GHSA-238p-pmpm-9mq7.
+  katex: 0.18.2
