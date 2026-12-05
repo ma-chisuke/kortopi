@@ -199,11 +199,11 @@ kortopi: still waiting for database "app" to answer the start of the transaction
 ```
 
 - 対象の手順は、セッションの開始（ホストに届いた最初の接続から数える）と、計画・書き出し・apply のトランザクションの開始である。apply にはさらに2つある。セッションの設定の読み取り（トランザクションの前に実行する最初の文）と、ほかの apply を待つトランザクションの開始である（[kortopi apply](apply.ja.md#2つの-apply-を同時に動かす)）。削除をする apply の2つ目の接続にも、それ自身の手順がある（[kortopi apply](apply.ja.md#apply-に要るもの)）。
-- トランザクションモードのコネクションプーラーの後ろでは、プールのサーバー接続がすべて使われている間、これらの手順はサーバー接続を待つ。プーラーはそのことを kortopi に伝えないので、行がそこでの待ちが何であるかを伝える。セッションの開始の行は `this can be the wait` と言う。この手順は認証も待つからである。答えの遅いサーバーでも、この行は出る。
+- トランザクションモードのコネクションプーラーの後ろでは、プールのサーバー接続がすべて使われている間、これらの手順はサーバー接続を待つ。プーラーはそのことを kortopi に伝えないので、そこでの待ちが何であるかは、行が伝える。セッションの開始の行は `this can be the wait` と言う。この手順は認証も待つからである。答えの遅いサーバーでも、この行は出る。
 - この行はエラーではない。実行は続き、行は終了コードも標準エラー出力の最後の行も変えない。手順が答えを得たあとや失敗したあと、割り込みのあとには、行は来ない（[スクリプトから kortopi を実行する](automation.ja.md#スクリプトが頼れること)）。
 
 コネクションプーラーなど、kortopi とサーバーの間にあるものは、自分のエラーメッセージで実行を終わらせることがある。問い合わせの時間に対する制限や、サーバー接続の待ちに対する制限がそうである。
-PostgreSQL は、送るエラーメッセージのそれぞれに、発生箇所としてソースのファイル・行・ルーチンを書く。そうしたメッセージは、そのどれも書かない（[ADR-0070](../adr/ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.ja.md)）。
+PostgreSQL は、送るエラーメッセージのそれぞれに、発生箇所のファイル・行・ルーチンを書く。そうしたメッセージは、そのどれも書かない（[ADR-0070](../adr/ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.ja.md)）。
 kortopi はこれでそうしたメッセージを見分け、その SQLSTATE の助言の代わりに次の助言を付ける。接続の試みの行でも同じである。
 
 ```text

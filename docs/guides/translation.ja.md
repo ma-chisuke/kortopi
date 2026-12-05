@@ -326,5 +326,6 @@
 | stand-in（テストの、コネクションプーラーの） | 代役 |
 | source（エラーメッセージの。それを出した PostgreSQL のファイル・行・ルーチン） | 発生箇所 |
 | line of a wait（手順がしばらくデータベースから答えを得ないときに kortopi が出す行） | 待ちの行 |
+| step（実行の、データベースの答えを待つもの） | 手順 |
 
-<!-- i18n-source: translation.md sha256:463159576763d5d33494be7560c96f91fa7a437f63fa7885eb1972a5abea993f -->
+<!-- i18n-source: translation.md sha256:7ae7784b85744e403ef3cac221ebbd4cf77d07d7146cd18329279fad762e131f -->

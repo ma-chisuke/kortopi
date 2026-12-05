@@ -326,3 +326,4 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | stand-in (for a connection pooler, in the tests) | 代役 |
 | source (of an error message: the file, the line, and the routine of PostgreSQL that raised it) | 発生箇所 |
 | line of a wait (that kortopi prints when a step has had no answer from the database for a while) | 待ちの行 |
+| step (of a run, that waits for an answer of the database) | 手順 |
