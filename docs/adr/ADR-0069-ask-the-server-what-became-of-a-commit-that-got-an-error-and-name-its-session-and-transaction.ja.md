@@ -44,16 +44,27 @@ apply は、PostgreSQL が拒んだコミットと、PostgreSQL から来なか�
 
 コミットの識別情報：
 
-- apply のセッションは、コミットの直前にトランザクションの中で次のものを読む。トランザクション ID（`pg_current_xact_id_if_assigned()`）、セッションのプロセス ID（`pg_backend_pid()`）、そしてサーバーの稼働である。稼働を示すのは、postmaster の起動時刻（`pg_postmaster_start_time()`）と、アーカイバの統計情報を最後にリセットした時刻（`pg_stat_get_archiver()` の `stats_reset`）である。どのロールもこれらの関数を呼べる。
-- この読み取りは、セーブポイントの中で行う。それより前に失敗したトランザクションは、読み取りを拒む。そのときコミットはこれまでどおり進み、PostgreSQL はトランザクションをロールバックする。読み取りが `FATAL` でないエラーメッセージで失敗したときは、セーブポイントがトランザクションを保ち、コミットは識別情報なしに進む。関数の1つに対する `EXECUTE` を持たないロールがそうである。ほかのエラーでは、apply はコミットを送る前に止まる。接続が切れたときなどである。エラーは `commit the apply: read the ID of the transaction before the commit: ...` で、何も変わっていない。
+- apply のセッションは、apply のほかのどの手順よりもあと、コミットが始まる前に、トランザクションの中で次のものを読む。トランザクション ID（`pg_current_xact_id_if_assigned()`）、セッションのプロセス ID（`pg_backend_pid()`）、そしてサーバーの稼働である。稼働を示すのは、postmaster の起動時刻（`pg_postmaster_start_time()`）と、アーカイバの統計情報を最後にリセットした時刻（`pg_stat_get_archiver()` の `stats_reset`）である。どのロールもこれらの関数を呼べる。
+- この読み取りはコミットの前の手順の1つであり、ほかの手順と同じく割り込みで止まる。その間の割り込みは、コミットのどの手順よりも前の割り込みと同じく、キャンセル要求を出して apply を止める。kortopi は `kortopi: interrupted: the apply was stopped` と `kortopi: nothing was changed` を出す。コミットが始まったという行は、コミットが始まってから出る。読み取りの間のクラッシュは、コミットの前のクラッシュである（ADR-0068）。
+- この読み取りは、セーブポイントの中で行う。それより前に失敗したトランザクションは、読み取りを拒む。そのときコミットはこれまでどおり進み、PostgreSQL はトランザクションをロールバックする。読み取りが `FATAL` でないエラーメッセージで失敗したときは、トランザクションはセーブポイントまで戻る。関数の1つに対する `EXECUTE` を持たないロールがそうである。そのときセッションは、トランザクション ID とプロセス ID だけを、別のセーブポイントの中で読み直す。コミットはそれらを持って進み、その読み取りも失敗すれば識別情報なしに進む。ほかのエラーでは、apply はコミットを送る前に止まる。接続が切れたときなどである。エラーは `commit the apply: read the ID of the transaction before the commit: ...` で、何も変わっていない。
 - postmaster の起動時刻は、別のサーバーと、再起動したあとの同じサーバーを見分ける。しかし、プロセスの1つがクラッシュしたあとの再起動は見分けない。その再起動では postmaster が残るからである。そうしたクラッシュのあと、リカバリは、記録が失われたトランザクションの ID を新しいトランザクションに与えることがある。下の実験は、PostgreSQL 18 でそれを見つけた。そのときサーバーは、別のトランザクションについて答えることになる。クラッシュのあとの再起動は、サーバーの統計情報をリセットする。そこで、アーカイバの統計情報を最後にリセットした時刻も変わる。通常の再起動は、その時刻を保つ。postmaster の起動時刻と合わせれば、サーバーの稼働を見分けられる。
 
 問い合わせ：
 
-- セッションが尋ねるのは、次のときに限る。コミットの答えが、`FATAL` でも `PANIC` でもなく、それより前に失敗したトランザクションのエラー（`25P02`）でもないエラーメッセージであること。トランザクション ID を読んでいたこと。そして、2度目の割り込みが来ていないことである。
+- セッションが尋ねるのは、次のときに限る。コミットの答えが、`FATAL` でも `PANIC` でもなく、それより前に失敗したトランザクションのエラー（`25P02`）でもないエラーメッセージであること。トランザクション ID とサーバーの稼働を読んでいたこと。そして、2度目の割り込みが来ていないことである。
 - コミットの接続で、トランザクションの外で、1つの問い合わせで尋ねる。ID の `pg_xact_status`、`pg_is_in_recovery()`、サーバーの稼働である。答えを信じるのは、稼働がコミットの前に読んだものと同じで、しかもサーバーがリカバリ中でないとき（スタンバイはリカバリ中である）に限る。
 - トランザクションが進行中だとサーバーが言う間は、100 ミリ秒ごとに尋ね直す。コミットの答えから 2 秒までである。問い合わせを終わらせるコネクションプーラーは、サーバーでそれをキャンセルすることがある。実験が示したとおり、キャンセルはコミットを数ミリ秒で決着させる。スタンバイの待ちの間ならコミットされ、遅らせたトリガーの間なら中止される。スタンバイやロックを待つコミットはいくらでも時間がかかりうるので、kortopi はそれを待たない。2 秒は失敗のあとの読み取りの上限であり（ADR-0055）、割り込みの 5 秒（ADR-0043）よりずっと短い。
-- 問い合わせの間も、コミットの間と同じく、キャンセル要求を kortopi から出さない。上限と2度目の割り込みは、過ぎた期限を接続に設けて答えの待ちを終わらせ、それで接続は閉じる。そのときは最後の答えを使う。1度目の割り込みは待ちを終わらせない。その割り込みの行が、結果が分かるようにデータベースの答えを待つと伝えたからである。
+- 問い合わせの間も、コミットの間と同じく、キャンセル要求を kortopi から出さない。上限と2度目の割り込みは、過ぎた期限を接続に設けて答えの待ちを終わらせ、それで接続は閉じる。そのときは最後の答えを使う。どちらが待ちを終わらせたかは、原因が伝える。
+
+  ```text
+  and then the server did not answer the question of what became of the transaction within 2s
+  and then, as the session asked the server what became of the transaction, a second interrupt gave up the wait for the answer
+  and then the server said that the transaction was still in progress, until a second interrupt gave up the wait for the answer
+  ```
+
+- 1度目の割り込みは問い合わせを終わらせない。その割り込みの行が、結果が分かるようにデータベースの答えを待つと伝えたからである。
+- エラーメッセージのあとの `ReadyForQuery` が、トランザクションが開いていないことを示さないとき、ドライバーは自分で接続を閉じる。PostgreSQL は、`COMMIT` のあとにそうした `ReadyForQuery` を送らない。そのときセッションは尋ねられない。原因は `and then the connection had closed, so the session could not ask the server what became of the transaction` となる。
+- 自身のエラーメッセージのあとに、コミットに対するサーバーの遅れた答えを流すプーラーでは、その答えが問い合わせの答えより前に来る。ドライバーはそれを問い合わせの列と引数の説明として読むので、問い合わせは失敗し、結果は分からない。状態は問い合わせへの答えからしか来ないので、サーバーが送っていない状態を kortopi が読むことはない。
 - トランザクションが中止されたとサーバーが言えば、コミットは拒まれた。これまでどおりである。エラーはそのエラーメッセージとその助言であり、最後の行は何も変わらなかったと伝える。
 - トランザクションがコミットされたとサーバーが言えば、コミットはなされた。apply はどのコミットのあととも同じく進み、0 で終わる。答えの代わりに来たものは、注記が伝える。
 
@@ -68,18 +79,19 @@ apply は、PostgreSQL が拒んだコミットと、PostgreSQL から来なか�
   ```
 
 - 同期スタンバイの待ちが終わったという警告（ADR-0056）のあとでも、サーバーがコミットを確かめたなら、コミットはなされた。警告の注記と上の注記が出る。そうでなければ、エラーは ADR-0056 のものであり、下と同じくセッションとトランザクションを挙げる。
-- `FATAL` や `PANIC` のエラー、切れた接続、タイムアウト、2度目の割り込みでは、結果は分からない。問い合わせも、新しい接続もしない。
+- `FATAL` や `PANIC` のエラー、切れた接続、タイムアウト、2度目の割り込みでは、結果は分からない。問い合わせも、新しい接続もしない。セッションがサーバーの稼働を読めなかったときのエラーメッセージも同じである。答えるサーバーがトランザクションを実行したかどうかを見分けられないからである。
 
 結果が分からないときのエラー：
 
 - エラーは最初の言葉を保ち、計画がいつ結果を示せるか、どのセッションがコミットを実行しているか、サーバーにどう尋ねるかを伝える。
 
   ```text
-  kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: the session is pid 567 in pg_stat_activity, and SELECT pg_xact_status('1234') on that server tells what became of its transaction: committed, aborted, or in progress (cause: a second interrupt gave up the wait for the answer)
+  kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: the session is pid 567 in pg_stat_activity, and SELECT pg_xact_status('1234') on that server tells what became of its transaction: committed, aborted, or in progress, unless the server has restarted or failed over since: the pid and the ID can then name another session and another transaction, and only a plan tells (cause: a second interrupt gave up the wait for the answer)
   ```
 
+- これらの名前が正しいのは、トランザクションを実行したサーバーの稼働の間に限る。クラッシュに続く再起動やフェイルオーバーのあと、サーバーはその ID を別のトランザクションに、そのプロセス ID を別のプロセスに与えることがあり、問い合わせはそれらについて答える。kortopi はエラーを書くときにそうした再起動を見られない。そこで助言がそれを伝え、そのときは計画だけが示すことも伝える。別のトランザクションがその ID を得る前は、問い合わせが `transaction ID ... is in the future` で失敗することもある。
 - そうしたエラーは、どれもこれを伝える。切れた接続、`FATAL` のエラー、2度目の割り込み、問い合わせで位置づけられなかったエラーメッセージ、そしてコミットが始まったあとのクラッシュ（ADR-0068）である。クラッシュのために、セッションはコミットを送る直前にその言葉をコマンドに渡す。スタンバイの待ちの警告のあとのエラー（ADR-0056）も、それ独自の最初の言葉のあとで同じことを伝える。
-- 識別情報がなければ、セッションがトランザクションを始めたときに読んだ自身のプロセス ID を挙げる。同じトランザクションの中なので、それは同じ値である。どちらもなければ、最初の部分だけを伝える。
+- サーバーの稼働がなくても、エラーはセッションとトランザクションを挙げる。トランザクション ID とプロセス ID がなければ、セッションがトランザクションを始めたときに読んだ自身のプロセス ID を挙げる。同じトランザクションの中なので、それは同じ値である。どちらもなければ、最初の部分だけを伝える。
 
 ほかの apply の待ち：
 
@@ -88,7 +100,7 @@ apply は、PostgreSQL が拒んだコミットと、PostgreSQL から来なか�
 この決定は、3つの記録を細かくする。
 
 - ADR-0026：「PostgreSQL がコミットを拒んだとき（たとえば遅らせた外部キーが失敗したとき）も、何も変わっていない」。kortopi は、トランザクションが中止されたとサーバーが言うときに限って、エラーメッセージを拒否とみなすようになる。「apply はそう伝え、何も変えなかったとは言わず、状態を見るために `kortopi plan` を実行するよう伝える」。エラーは、セッションがコミットを終えてから実行するよう伝え、セッションと、サーバーへの問い合わせを挙げるようになる。
-- ADR-0043：その記録が引く2度目の割り込みのメッセージは、セッションとトランザクションを挙げるようになる。コミットの答えの待ちには問い合わせが含まれ、2度目の割り込みはそれも終わらせる。キャンセル要求は出さない。
+- ADR-0043：その記録が引く2度目の割り込みのメッセージは、セッションとトランザクションを挙げるようになる。コミットの答えの待ちには問い合わせが含まれ、2度目の割り込みはそれも終わらせる。キャンセル要求は出さない。コミットの前の読み取りはコミットの前の手順であり、割り込みはキャンセル要求を出してそれを止める。
 - ADR-0056：「そうした警告のあとのコミットのエラーは、どれも答えがないものとみなす」。そうしなければ、kortopi とサーバーの間にあるものが送る ERROR が、拒まれたコミットと読めるからである。警告がなくても、そうしたエラーはもう拒まれたコミットとは読まない。トランザクションが中止されたとサーバーが言うときは別である。警告のあとでも、サーバーが確かめたコミットは、なされたコミットである。
 
 ### 結果
@@ -97,17 +109,20 @@ apply は、PostgreSQL が拒んだコミットと、PostgreSQL から来なか�
 - 良い点：コミットのエラーメッセージのあとの `kortopi: nothing was changed` は正しい。トランザクションを実行したサーバーが、中止されたと言ったからである。
 - 良い点：結果が分からないときのエラーは、セッションとトランザクションを挙げる。運用者はサーバーに尋ねられ、計画が結果を示すのはセッションがコミットを終えてからだと分かる。
 - 良い点：パイプラインが探す言葉と終了コードは変わらない。
-- 悪い点：どのコミットも、その前にセーブポイントと読み取りのための往復が3回増える。PostgreSQL が拒むコミットは、そのあとにもう1回増える。
-- 悪い点：コミットを拒む PostgreSQL のエラーメッセージでも、問い合わせができなければ結果は分からないことになる。2度目の割り込みのあと、メッセージのあとに接続が切れたとき、コミットの前の読み取りが失敗したときである。そのときエラーは確かめるよう伝え、それは正しい。
+- 良い点：コミットの前の読み取りの間の割り込みは、コミットの前のほかの手順の間と同じく apply を止め、何も変わっていない。
+- 悪い点：どのコミットも、その前に往復が4回増える。セーブポイント、読み取りの2回、そしてセーブポイントの解放である。読み取りが2回なのは、セッションが問い合わせのたびに、まず列と引数の説明を求めるからである。コミットのエラーメッセージのあとの問い合わせは、1回ごとに往復が2回増える。そのため PostgreSQL が拒むコミットは、そのあとに2回増える。関数の1つに対する `EXECUTE` を持たないロールでは、2度目の読み取りのためにさらに4回増える。
+- 悪い点：コミットを拒む PostgreSQL のエラーメッセージでも、問い合わせができなければ結果は分からないことになる。2度目の割り込みのあと、メッセージのあとに接続が切れたとき、コミットの前の読み取りが失敗したとき、セッションがサーバーの稼働を読めなかったときである。そのときエラーは確かめるよう伝え、それは正しい。
+- 悪い点：エラーの中の名前が正しいのは、サーバーが再起動するかフェイルオーバーするまでである。そのあとは、エラーが伝えるとおり、計画だけが示す。
 - 悪い点：コミットと問い合わせの間に `pg_stat_reset_shared` でアーカイバの統計情報をリセットすると、サーバーが知っているコミットでも結果は分からないことになる。
-- 悪い点：PostgreSQL の後の版がクラッシュのあとの再起動で統計情報を保つようになれば、稼働の検査はその再起動を見逃す。実験は PostgreSQL 15 と 18 で行った。そのクラッシュを起こせるテストはない。
+- 悪い点：PostgreSQL の後のバージョンがクラッシュのあとの再起動で統計情報を保つようになれば、稼働の検査はその再起動を見逃す。実験は PostgreSQL 15 と 18 で行った。そのクラッシュを起こせるテストはない。
 - 悪い点：2 秒たっても進行中のコミットは、結果が分からない。スタンバイを待つコミットがそうである。
 
 ### 確認の方法
 
-- `internal/apply` の `TestUnknownOutcomeError` は、結果が分からないときのエラーと、その最初の言葉と原因を固定する。
-- `internal/postgres` では、`TestCommitOutcome` が、コミットの答えごと、サーバーの答えごとの結果を固定する。`TestCommitIdentityJudge` はサーバーの稼働の検査を固定し、クラッシュのあとの再起動もその中にある。`TestAskCommit` は、いつ、どれだけの間隔で尋ねるかを固定する。`TestIdentityAdvice` は助言の中の名前を、`TestCommitWithoutTheIdentity` は読み取りが失敗したあとのコミットを固定する。`TestCommitStartingAdvice` は、セッションがコマンドに渡す言葉を固定する。`TestCommitGivenUp` は2度目の割り込みを、`TestCommitErrorAfterAStandbyWarning` はスタンバイの警告のあとのエラーと注記を固定する。`TestCommitWithoutAnAnswer` は、コミットの間とその前にセッションを終わらせる。`TestCommitWhoseIdentityCannotBeRead` は、関数の1つに対する `EXECUTE` を持たないロールでコミットする。`TestApplyCommitWhoseStandbyWaitEnds` は、セッションとトランザクションを挙げるエラーを、各バージョンで `make check-all` の中で固定する。`TestExplainWait` は、ほかの apply の待ちの助言を固定する。
-- `cmd/kortopi` では、`TestCommitAnsweredByAPooler` が、PostgreSQL のプロトコルを話すプロキシを kortopi と各バージョンの間に置き、出力の全体、終了コード、行を固定する。プロキシがコミットを通してエラーメッセージで答える場合、代わりにロールバックする場合、そして同期スタンバイを待つコミットの場合である。最後の場合、プロキシは答えてから、トランザクションモードのプーラーと同じく、クライアントに新しい接続を渡す。プロキシなしに遅らせた外部キーがコミットを拒む場合も固定し、その出力はこれまでと同じである。問い合わせを外すと、最初の場合は `kortopi: commit: query timeout` と `kortopi: nothing was changed` を出して 1 で終わり、行はコミットされていた。`TestInterruptedCommitCommand` は、2度目の割り込みのあとのセッションとトランザクションを挙げるエラーを固定する。そのときセッションがコミットを実行していてトランザクションが進行中であること、計画がまだ変更を示すこと、次の apply の助言も固定する。`TestApplyWhoseSessionEndsDuringTheWaitForAStandby` と `TestCrashCommand` は、スタンバイとクラッシュのエラーがセッションとトランザクションを挙げることを固定する。`TestCrashOfARun` は、セッションがクラッシュの報告に渡す言葉を固定する。
+- `internal/apply` の `TestUnknownOutcomeError` は、結果が分からないときのエラーと、その最初の言葉と原因を固定する。`TestRunPrepareCommit` は、コミットの前の読み取りがシーケンスの移動のあとに動くこと、割り込みがそれに届くこと、その割り込みや読み取りのエラーがコミットの前に apply を止めることを固定する。
+- `internal/postgres` では、`TestCommitOutcome` が、コミットの答えごと、サーバーの答えごとの結果を固定する。`TestCommitIdentityJudge` はサーバーの稼働の検査を固定し、クラッシュのあとの再起動もその中にある。`TestAskCommit` は、いつ、どれだけの間隔で尋ねるかを固定する。`TestAskCommitEnded` は、上限や2度目の割り込みが問い合わせを終わらせたときに原因が伝えることを固定する。`TestIdentityAdvice` は助言の中の名前とその条件を、`TestCommitWithoutTheIdentity` は識別情報なしのコミットとサーバーの稼働なしのコミットを固定する。`TestPrepareCommit` はコミットの前の読み取りを固定する。`TestCommitStartingAdvice` は、セッションがコマンドに渡す言葉を固定する。`TestCommitGivenUp` は2度目の割り込みを、`TestCommitErrorAfterAStandbyWarning` はスタンバイの警告のあとのエラーと注記を固定する。次の3つは、各バージョンで `make check-all` の中で動く。`TestCommitWithoutAnAnswer` は、コミットの間、読み取りとコミットの間、読み取りの前にセッションを終わらせる。`TestCommitWhoseIdentityCannotBeRead` は、関数に対する `EXECUTE` を持たないロールでコミットする。アーカイバの関数ならトランザクションとセッションだけを読み、`pg_current_xact_id_if_assigned()` なら何も読まない。`TestApplyCommitWhoseStandbyWaitEnds` は、セッションとトランザクションを挙げるエラーを固定する。`TestExplainWait` は、ほかの apply の待ちの助言を固定する。
+- `cmd/kortopi` では、`TestCommitAnsweredByAPooler` が、PostgreSQL のプロトコルを話すプロキシを kortopi と各バージョンの間に置き、出力の全体、終了コード、行を固定する。プロキシがコミットを通してエラーメッセージで答える場合、代わりにロールバックする場合、そして同期スタンバイを待つコミットの場合である。最後の場合、プロキシは答えてから、トランザクションモードのプーラーと同じく、クライアントに新しい接続を渡す。プロキシなしに遅らせた外部キーがコミットを拒む場合も固定し、その出力はこれまでと同じである。問い合わせを外すと、最初の場合は `kortopi: commit: query timeout` と `kortopi: nothing was changed` を出して 1 で終わり、行はコミットされていた。`TestInterruptedCommitCommand` は、2度目の割り込みのあとのセッションとトランザクションを挙げるエラーを固定する。そのときセッションがコミットを実行していてトランザクションが進行中であること、計画がまだ変更を示すこと、次の apply の助言も固定する。`TestApplyWhoseSessionEndsDuringTheWaitForAStandby` と `TestCrashCommand` は、スタンバイとクラッシュのエラーがセッションとトランザクションを挙げることを固定する。`TestCrashOfARun` は、セッションがクラッシュの報告に渡す言葉と、コミットの前の読み取りの間のクラッシュを固定する。
+- `cmd/kortopi` の `TestCommitQuestionThroughAPooler` も、各バージョンの前にプロキシを置く。そして、プロキシが問い合わせを上限まで留めたとき、問い合わせの間に2度目の割り込みが来たとき、問い合わせの間に1度目の割り込みが来たときに kortopi が伝えることを固定する。2度目の割り込みは問い合わせをすぐに終わらせ、1度目のあとはサーバーが答える。これらの場合、キャンセル要求はプロキシに届かない。コミットの前の読み取りの間の割り込みも固定する。プロキシはその読み取りをキャンセル要求が届くまで留め、apply は止まり、`COMMIT` は来ない。アイドルを示さない `ReadyForQuery` のエラーと、プロキシのエラーのあとに来るコミットの遅れた答えも固定し、どちらも結果は分からない。`TestInterruptBeforeTheCommit` は、読み取りの間の割り込みの行を固定する。
 
 ## 選択肢の長所と短所
 
@@ -115,7 +130,7 @@ apply は、PostgreSQL が拒んだコミットと、PostgreSQL から来なか�
 
 - 良い点：トランザクションを実行したサーバーが答え、PostgreSQL が拒んだコミットの答えは、拒まれたコミットのままである。
 - 良い点：接続はコミットを通したので、新しい接続もパスワードもプールの空きも要らずにサーバーへ届く。
-- 悪い点：エラーメッセージのあとに接続を閉じるプーラーや、メッセージのあとにサーバーの遅れた答えをその接続に流すプーラーでは、問い合わせに答えがなく、結果は分からない。
+- 悪い点：プーラーによっては問い合わせに答えがなく、結果は分からない。エラーメッセージのあとに接続を閉じるプーラー、メッセージのあとの `ReadyForQuery` がアイドルを示さずドライバーに接続を閉じさせるプーラー、メッセージのあとにサーバーの遅れた答えをその接続に流すプーラーである。
 
 ### 接続の例外の区分（08）のエラーメッセージを、結果が分からないものとみなす
 
@@ -144,12 +159,14 @@ apply は、PostgreSQL が拒んだコミットと、PostgreSQL から来なか�
 - 権限を持たないロールは、`pg_xact_status`・`pg_postmaster_start_time`・`pg_is_in_recovery` を呼べる。`pg_current_xact_id_if_assigned` と `pg_stat_get_archiver` も呼べる。
 - バックエンドのクラッシュ（`kill -9`）のあと、サーバーはすべてのプロセスを終わらせてリカバリする。そのとき `pg_postmaster_start_time()` は変わらない。PostgreSQL 18 では、行を書いて待っていたトランザクションの記録がフラッシュされておらず、その ID は 776 だった。リカバリのあと、`pg_xact_status('776')` はその ID が未来のものだと伝え、次のトランザクションが 776 を得た。記録がフラッシュされていた PostgreSQL 15 では、その ID は `aborted` で、次のトランザクションは次の ID を得た。リカバリのあとの WAL の挿入位置は、クラッシュの前の位置より先にあったので、それではクラッシュを見分けられない。
 - そのクラッシュのあとの再起動は、`pg_stat_archiver` の `stats_reset` と `pg_stat_get_bgwriter_stat_reset_time()` を、リカバリの時刻にした。通常の再起動はどちらも保ち、postmaster の起動時刻を変えた。
+- この記録のレビューは、助言が示す問い合わせの誤りを、PostgreSQL 18.7 で手で再現した。セッションのプロセス ID は 823、トランザクション ID は 803 だった。クラッシュとリカバリのあと、`SELECT pg_xact_status('803')` はその ID が未来のものだと伝えた。そのあと `INSERT` が 803 を得て、問い合わせは `committed` と答えた。しかし計画はまだ変更を示していた。
 
 なお見逃すもの：
 
+- 再起動やフェイルオーバーが別のプロセスと別のトランザクションに与えたプロセス ID とトランザクション ID。運用者が助言の問い合わせを流すと、問い合わせはそれらについて答える。助言はそのことを伝える。
 - プーラーが問い合わせを別のサーバーへ送り、そのサーバーの postmaster が同じマイクロ秒に起動していて、最後のリセットの時刻も同じ場合。
-- 上に述べたとおり、PostgreSQL の版がクラッシュのあとの再起動で統計情報を保つサーバー。
+- 上に述べたとおり、クラッシュのあとの再起動で統計情報を保つバージョンの PostgreSQL のサーバー。
 - 何も書かず ID を持たないトランザクション。セッションは尋ねられず、そのコミットのエラーメッセージでは結果は分からない。apply はコミットの前に一時テーブルを書くので、そのトランザクションは ID を持つ。
 - サーバーがもう知らないほど古いトランザクション。`pg_xact_status` は NULL を返し、結果は分からない。
 
-<!-- i18n-source: ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.md sha256:fcb28c32d45d58ed2b178c8a05af0a59b61a3bacaeeef446b05374ac572ef22f -->
+<!-- i18n-source: ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.md sha256:749ef69abffac47d3a177b7177bc4b89896ea534ff968f16ffa3268f2c59282a -->
