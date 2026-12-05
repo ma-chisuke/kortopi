@@ -45,6 +45,15 @@ const (
 	// client a new connection to the server, as a pooler in transaction mode
 	// does, while the commit goes on in the first one.
 	leaveCommit
+	// notIdleCommit passes the commit to the server, drops its answer, and
+	// answers with an error message whose ReadyForQuery says that a
+	// transaction is open, which PostgreSQL never says after COMMIT.
+	notIdleCommit
+	// lateCommit passes the commit to the server, and answers with an error
+	// message at once. It relays the answer of the server to the commit
+	// later, right before what the client sends next, as a pooler that
+	// gives the answer of the server to a client that it had answered.
+	lateCommit
 )
 
 // poolerError is the error message that the proxy sends instead of the
@@ -57,13 +66,28 @@ type commitProxy struct {
 	t      *testing.T
 	db     *pgtest.DB
 	answer commitAnswer
-	// release, in mode leaveCommit, is closed by the test when the proxy may
-	// answer the commit.
+	// hold, when it is not empty, makes the proxy hold the first Parse whose
+	// query holds it, until the test closes release: it closes held then.
+	hold    string
+	held    chan struct{}
+	holding atomic.Bool
+	// release, in mode leaveCommit, and for what the proxy holds, is closed
+	// by the test when the proxy may go on.
 	release chan struct{}
+	// stop is closed when the test ends.
+	stop chan struct{}
 	// answered is true once the proxy has answered a commit: it answers the
 	// first one alone.
 	answered atomic.Bool
-	ln       net.Listener
+	// cancels counts the cancel requests that reached the proxy, and
+	// cancelled is closed at the first one.
+	cancels    atomic.Int32
+	cancelled  chan struct{}
+	cancelOnce sync.Once
+	// pid is the process ID of the first connection of the proxy to the
+	// server.
+	pid atomic.Uint32
+	ln  net.Listener
 
 	mu    sync.Mutex
 	conns []net.Conn
@@ -73,13 +97,24 @@ type commitProxy struct {
 // apply as answer says, and stops it when the test ends.
 func startProxy(t *testing.T, db *pgtest.DB, answer commitAnswer) *commitProxy {
 	t.Helper()
+	return startHoldingProxy(t, db, answer, "")
+}
+
+// startHoldingProxy starts a proxy as startProxy does, which also holds the
+// first Parse whose query holds hold (commitProxy.hold).
+func startHoldingProxy(t *testing.T, db *pgtest.DB, answer commitAnswer, hold string) *commitProxy {
+	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &commitProxy{t: t, db: db, answer: answer, release: make(chan struct{}), ln: ln}
+	p := &commitProxy{
+		t: t, db: db, answer: answer, hold: hold, held: make(chan struct{}),
+		release: make(chan struct{}), stop: make(chan struct{}), cancelled: make(chan struct{}), ln: ln,
+	}
 	go p.accept()
 	t.Cleanup(func() {
+		close(p.stop)
 		_ = ln.Close()
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -138,6 +173,8 @@ func (p *commitProxy) serve(client net.Conn) {
 				return
 			}
 		case *pgproto3.CancelRequest:
+			p.cancels.Add(1)
+			p.cancelOnce.Do(func() { close(p.cancelled) })
 			p.cancel(m)
 			return
 		case *pgproto3.StartupMessage:
@@ -146,13 +183,14 @@ func (p *commitProxy) serve(client net.Conn) {
 			return
 		}
 	}
-	s := &proxySession{p: p, params: params, client: be}
+	s := &proxySession{p: p, params: params, client: be, conn: client}
 	up, err := s.connect()
 	if err != nil {
 		be.Send(&pgproto3.ErrorResponse{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "08006", Message: "the proxy cannot reach the server: " + err.Error()})
 		_ = be.Flush()
 		return
 	}
+	p.pid.CompareAndSwap(0, up.PID)
 	be.Send(&pgproto3.AuthenticationOk{})
 	for name, value := range up.ParameterStatuses {
 		be.Send(&pgproto3.ParameterStatus{Name: name, Value: value})
@@ -188,18 +226,25 @@ type proxySession struct {
 	p      *commitProxy
 	params map[string]string
 	client *pgproto3.Backend
+	// conn is the connection of the client.
+	conn net.Conn
 
 	// sendMu orders what the proxy sends to the client.
 	sendMu sync.Mutex
 	// mu guards up, the connection to the server that the client uses;
 	// swallow, which is true while the proxy drops the answer of the server
-	// to the commit, until its ReadyForQuery; and left, the connection whose
+	// to the commit, until its ReadyForQuery; left, the connection whose
 	// commit the client leaves, whose messages the proxy drops from the
-	// moment the commit goes to the server.
-	mu      sync.Mutex
-	up      *pgconn.HijackedConn
-	swallow bool
-	left    *pgconn.HijackedConn
+	// moment the commit goes to the server; and, in mode lateCommit, late,
+	// which holds the answer of the server to the commit, and lateDone,
+	// which is closed once late holds all of it.
+	mu       sync.Mutex
+	up       *pgconn.HijackedConn
+	swallow  bool
+	left     *pgconn.HijackedConn
+	late     []byte
+	lateDone chan struct{}
+	lateOpen bool
 }
 
 // connect connects to the server as the client asked, with the password of
@@ -243,26 +288,66 @@ func (s *proxySession) use(up *pgconn.HijackedConn) {
 			if err != nil {
 				return
 			}
+			_, ready := msg.(*pgproto3.ReadyForQuery)
 			s.mu.Lock()
-			current, swallow := s.up == up && s.left != up, s.swallow
-			if swallow && current {
-				if _, ok := msg.(*pgproto3.ReadyForQuery); ok {
-					s.swallow = false
+			current, swallow, late := s.up == up && s.left != up, s.swallow, s.lateOpen
+			if swallow && current && ready {
+				s.swallow = false
+			}
+			if late && current {
+				// The message is the proxy's to keep: the next Receive
+				// reuses it.
+				s.late, err = msg.Encode(s.late)
+				if err != nil {
+					s.p.t.Error(err)
+				}
+				if ready {
+					s.lateOpen = false
+					close(s.lateDone)
 				}
 			}
 			s.mu.Unlock()
 			switch {
-			case !current:
-				// The answer of a commit that the client has left.
+			case !current, late:
+				// The answer of a commit that the client has left, or that
+				// the proxy relays later.
 			case swallow:
-				if _, ok := msg.(*pgproto3.ReadyForQuery); ok {
-					s.answerError()
+				if ready {
+					status := byte('I')
+					if s.p.answer == notIdleCommit {
+						status = 'T'
+					}
+					s.answerError(status)
 				}
 			default:
 				s.send(msg)
 			}
 		}
 	}()
+}
+
+// relayLate sends the client the answer of the server to the commit, in mode
+// lateCommit, once it has come whole.
+func (s *proxySession) relayLate() error {
+	s.mu.Lock()
+	done := s.lateDone
+	s.mu.Unlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+	case <-s.p.stop:
+		return errors.New("the test ended")
+	}
+	s.mu.Lock()
+	late := s.late
+	s.late, s.lateDone = nil, nil
+	s.mu.Unlock()
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	_, err := s.conn.Write(late)
+	return err
 }
 
 // send sends msg to the client.
@@ -273,22 +358,27 @@ func (s *proxySession) send(msg pgproto3.BackendMessage) {
 	_ = s.client.Flush()
 }
 
-// answerError answers the commit with the error message of the proxy, and
-// says that no transaction is open, as a pooler does.
-func (s *proxySession) answerError() {
+// answerError answers the commit with the error message of the proxy, and a
+// ReadyForQuery whose status of the transaction is status: 'I' says that no
+// transaction is open, as a pooler does.
+func (s *proxySession) answerError(status byte) {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	s.client.Send(poolerError)
-	s.client.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+	s.client.Send(&pgproto3.ReadyForQuery{TxStatus: status})
 	_ = s.client.Flush()
 }
 
 // relay passes what the client sends to the server, and answers the first
-// commit as the proxy says.
+// commit as the proxy says. It holds the first Parse that commitProxy.hold
+// names, until the test releases it.
 func (s *proxySession) relay() {
 	for {
 		msg, err := s.client.Receive()
 		if err != nil {
+			return
+		}
+		if err := s.relayLate(); err != nil {
 			return
 		}
 		if q, ok := msg.(*pgproto3.Query); ok && strings.HasSuffix(q.String, "; COMMIT") && !s.p.answered.Swap(true) {
@@ -296,6 +386,14 @@ func (s *proxySession) relay() {
 				return
 			}
 			continue
+		}
+		if m, ok := msg.(*pgproto3.Parse); ok && s.p.hold != "" && strings.Contains(m.Query, s.p.hold) && !s.p.holding.Swap(true) {
+			close(s.p.held)
+			select {
+			case <-s.p.release:
+			case <-s.p.stop:
+				return
+			}
 		}
 		if err := s.toServer(msg); err != nil {
 			return
@@ -318,11 +416,20 @@ func (s *proxySession) toServer(msg pgproto3.FrontendMessage) error {
 // commit answers the commit q as the proxy says.
 func (s *proxySession) commit(q *pgproto3.Query) error {
 	switch s.p.answer {
-	case passCommit:
+	case passCommit, notIdleCommit:
 		s.mu.Lock()
 		s.swallow = true
 		s.mu.Unlock()
 		return s.toServer(q)
+	case lateCommit:
+		s.mu.Lock()
+		s.lateOpen, s.lateDone = true, make(chan struct{})
+		s.mu.Unlock()
+		if err := s.toServer(q); err != nil {
+			return err
+		}
+		s.answerError('I')
+		return nil
 	case refuseCommit:
 		s.mu.Lock()
 		s.swallow = true
@@ -341,7 +448,7 @@ func (s *proxySession) commit(q *pgproto3.Query) error {
 			return err
 		}
 		s.use(up)
-		s.answerError()
+		s.answerError('I')
 		return nil
 	}
 	return errors.New("no such answer")
@@ -489,6 +596,186 @@ func TestCommitAnsweredByAPooler(t *testing.T) {
 				}
 				if got := db.Query(t, "SELECT string_agg(id || '=' || parent_id, ' ' ORDER BY id) FROM m.child"); got[0][0] != "1=1" {
 					t.Errorf("rows after the apply: %v, want them unchanged", got)
+				}
+			})
+		})
+	}
+}
+
+// TestCommitQuestionThroughAPooler applies through something between kortopi
+// and the server that answers the commit with an error message, while the
+// server makes the commit, and that holds the question of what became of
+// the transaction, or the read before the commit, or answers as PostgreSQL
+// never does. kortopi says why the question ended: the bound of the wait, or
+// the second interrupt, which ends it at once; and no cancel request leaves
+// kortopi once the commit has started. The first interrupt during the
+// question does not end it, as it does not end the commit; during the read
+// before the commit, it stops the apply, which changed nothing. An answer
+// that PostgreSQL never sends leaves the outcome not known, and never makes
+// kortopi say what the server did not say (ADR-0043, ADR-0069).
+func TestCommitQuestionThroughAPooler(t *testing.T) {
+	planned := lines(
+		"m.status (upsert, key: code)",
+		`  ~ code=paid  label: Paid -> "Paid in full"`,
+		"  0 to insert, 1 to update",
+		"",
+		"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
+	)
+	applied := planned + lines("", "Applied: 0 inserted, 1 updated, 0 deleted.")
+	notice := "kortopi: " + errCommitStarted.Error() + "\n"
+	const (
+		rows      = "SELECT string_agg(code || '=' || label, ' ' ORDER BY code) FROM m.status"
+		changed   = "open=Open paid=Paid in full"
+		unchanged = "open=Open paid=Paid"
+		timeout   = "ERROR: query timeout (SQLSTATE 08P01)"
+	)
+	// within fails the test unless ch is closed within a minute.
+	within := func(t *testing.T, ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(time.Minute):
+			t.Fatalf("%s did not come", what)
+		}
+	}
+	for _, base := range eachServer(t) {
+		t.Run(base.Name, func(t *testing.T) {
+			t.Parallel()
+			// setUp returns a database with the table of the tests, a proxy
+			// in front of it, and the directory of the declaration.
+			setUp := func(t *testing.T, answer commitAnswer, hold string) (*pgtest.DB, *commitProxy, *e2e, string) {
+				t.Helper()
+				db := base.Database(t)
+				db.Exec(t, statusSchema)
+				p := startHoldingProxy(t, db, answer, hold)
+				dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+				return db, p, connect(t, db).through(p), dir
+			}
+			// named returns the session and the transaction of the apply: the
+			// process of the first connection of the proxy, and the
+			// transaction that wrote the changed row.
+			named := func(t *testing.T, db *pgtest.DB, p *commitProxy) (pid, xid string) {
+				t.Helper()
+				return fmt.Sprint(p.pid.Load()), db.Query(t, "SELECT xmin FROM m.status WHERE code = 'paid'")[0][0]
+			}
+			t.Run("no answer to the question", func(t *testing.T) {
+				t.Parallel()
+				db, p, e, dir := setUp(t, passCommit, "pg_xact_status(")
+				r, _ := e.start(t, nil, "apply", "--dir", dir)
+				within(t, p.held, "the question")
+				start := time.Now()
+				code := r.wait(t)
+				elapsed := time.Since(start)
+				pid, xid := named(t, db, p)
+				want := unknownLine(pid, xid, timeout+", and then the server did not answer the question of what became of the transaction within 2s")
+				if code != exitError || r.stdout.String() != planned || r.stderr.String() != want {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, r.stdout.String(), r.stderr.String(), exitError, planned, want)
+				}
+				// The bound started as the session asked, right before the
+				// proxy held the question.
+				if elapsed < 1500*time.Millisecond || elapsed > 10*time.Second {
+					t.Errorf("the question ended %v after it reached the proxy, want about 2s", elapsed)
+				}
+				if n := p.cancels.Load(); n != 0 {
+					t.Errorf("%d cancel requests reached the proxy, want none", n)
+				}
+				if got := db.Query(t, rows); got[0][0] != changed {
+					t.Errorf("rows after the apply: %v, want the commit that the server made", got)
+				}
+			})
+			t.Run("a second interrupt during the question", func(t *testing.T) {
+				t.Parallel()
+				db, p, e, dir := setUp(t, passCommit, "pg_xact_status(")
+				again := make(chan struct{})
+				r, interrupt := e.start(t, again, "apply", "--dir", dir)
+				within(t, p.held, "the question")
+				interrupt()
+				r.stderr.waitFor(t, notice)
+				close(again)
+				start := time.Now()
+				code := r.wait(t)
+				pid, xid := named(t, db, p)
+				want := notice + unknownLine(pid, xid, timeout+", and then, as the session asked the server what became of the transaction, "+
+					"a second interrupt gave up the wait for the answer")
+				if code != exitError || r.stderr.String() != want {
+					t.Errorf("kortopi apply = %d, stderr\n%s\nwant %d, stderr\n%s", code, r.stderr.String(), exitError, want)
+				}
+				if elapsed := time.Since(start); elapsed > time.Second {
+					t.Errorf("kortopi exited %v after the second interrupt, want at once", elapsed)
+				}
+				if n := p.cancels.Load(); n != 0 {
+					t.Errorf("%d cancel requests reached the proxy, want none", n)
+				}
+			})
+			t.Run("a first interrupt during the question", func(t *testing.T) {
+				t.Parallel()
+				db, p, e, dir := setUp(t, passCommit, "pg_xact_status(")
+				r, interrupt := e.start(t, nil, "apply", "--dir", dir)
+				within(t, p.held, "the question")
+				interrupt()
+				r.stderr.waitFor(t, notice)
+				close(p.release)
+				code := r.wait(t)
+				want := notice + "note: the commit was made, although its answer was an error that did not come from the commit of PostgreSQL, " +
+					"such as one of a connection pooler between kortopi and the server: " + timeout + ": the server confirms that the transaction committed\n"
+				if code != exitOK || r.stdout.String() != applied || r.stderr.String() != want {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, r.stdout.String(), r.stderr.String(), exitOK, applied, want)
+				}
+				if n := p.cancels.Load(); n != 0 {
+					t.Errorf("%d cancel requests reached the proxy, want none", n)
+				}
+				if got := db.Query(t, rows); got[0][0] != changed {
+					t.Errorf("rows after the apply: %v, want the declared rows", got)
+				}
+			})
+			t.Run("an interrupt during the read before the commit", func(t *testing.T) {
+				t.Parallel()
+				db, p, e, dir := setUp(t, passCommit, "pg_current_xact_id_if_assigned(")
+				r, interrupt := e.start(t, nil, "apply", "--dir", dir)
+				within(t, p.held, "the read before the commit")
+				interrupt()
+				// The read is a statement before the commit, which the
+				// interrupt cancels; the proxy lets it reach the server once
+				// the cancel request has come.
+				within(t, p.cancelled, "the cancel request")
+				close(p.release)
+				code := r.wait(t)
+				want := "kortopi: interrupted: the apply was stopped\nkortopi: nothing was changed\n"
+				if code != exitError || r.stdout.String() != planned || r.stderr.String() != want {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, r.stdout.String(), r.stderr.String(), exitError, planned, want)
+				}
+				if p.answered.Load() {
+					t.Error("the commit reached the proxy after the interrupt")
+				}
+				if got := db.Query(t, rows); got[0][0] != unchanged {
+					t.Errorf("rows after the apply: %v, want them unchanged", got)
+				}
+			})
+			t.Run("an error whose ReadyForQuery is not idle", func(t *testing.T) {
+				t.Parallel()
+				db, p, e, dir := setUp(t, notIdleCommit, "")
+				code, stdout, stderr := e.command(t, "apply", "--dir", dir)
+				pid, xid := named(t, db, p)
+				// The driver closes the connection after such an answer.
+				want := unknownLine(pid, xid, timeout+", and then the connection had closed, so the session could not ask the server what became of the transaction")
+				if code != exitError || stdout != planned || stderr != want {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, planned, want)
+				}
+			})
+			t.Run("the answer of the commit after the error", func(t *testing.T) {
+				t.Parallel()
+				db, p, e, dir := setUp(t, lateCommit, "")
+				code, stdout, stderr := e.command(t, "apply", "--dir", dir)
+				pid, xid := named(t, db, p)
+				// The driver reads the answer of the commit as the answer
+				// of the question, which then fails: no answer is taken
+				// for another.
+				want := unknownLine(pid, xid, timeout+", and then the question of what became of the transaction failed: expected 0 arguments, got 1")
+				if code != exitError || stdout != planned || stderr != want {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, planned, want)
+				}
+				if got := db.Query(t, rows); got[0][0] != changed {
+					t.Errorf("rows after the apply: %v, want the commit that the server made", got)
 				}
 			})
 		})
