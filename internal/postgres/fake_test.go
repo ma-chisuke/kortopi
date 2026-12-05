@@ -1,0 +1,123 @@
+package postgres
+
+import (
+	"context"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
+)
+
+// This file holds a fake server for the tests of a session, which speaks the
+// protocol with the packages of the driver, and ends the connection where a
+// test says, with or without an error message before.
+
+// poolerTimeout is an error message of something between kortopi and the
+// server, which names no place in the source of PostgreSQL (ADR-0070).
+var poolerTimeout = &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
+
+// fakeAnswer answers a message of the client on be, and reports whether the
+// fake server goes on, or closes the connection.
+type fakeAnswer func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool
+
+// endAt returns the answer that ends the connection at the first message of
+// the client for which at is true: with the error message end before, when
+// it is not nil. Before, it answers a simple query with its command tag,
+// and the status of a transaction that is open.
+func endAt(at func(m pgproto3.FrontendMessage) bool, end *pgproto3.ErrorResponse) fakeAnswer {
+	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		if at(m) {
+			if end != nil {
+				be.Send(end)
+				_ = be.Flush()
+			}
+			return false
+		}
+		if q, ok := m.(*pgproto3.Query); ok {
+			be.Send(&pgproto3.CommandComplete{CommandTag: []byte(strings.ToUpper(strings.Fields(q.String)[0]))})
+			be.Send(&pgproto3.ReadyForQuery{TxStatus: 'T'})
+			_ = be.Flush()
+		}
+		return true
+	}
+}
+
+// isSync reports whether m is a Sync, which ends a batch.
+func isSync(m pgproto3.FrontendMessage) bool {
+	_, ok := m.(*pgproto3.Sync)
+	return ok
+}
+
+// startFake starts a fake server, which serves each client: it starts the
+// session, and hands each message to answer. It stops when the test ends.
+func startFake(t *testing.T, answer fakeAnswer) string {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveFake(conn, answer)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func serveFake(conn net.Conn, answer fakeAnswer) {
+	defer func() { _ = conn.Close() }()
+	be := pgproto3.NewBackend(conn, conn)
+	for {
+		m, err := be.ReceiveStartupMessage()
+		if err != nil {
+			return
+		}
+		if _, ok := m.(*pgproto3.StartupMessage); ok {
+			break
+		}
+		if _, err := conn.Write([]byte("N")); err != nil {
+			return
+		}
+	}
+	be.Send(&pgproto3.AuthenticationOk{})
+	be.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}})
+	be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+	if be.Flush() != nil {
+		return
+	}
+	for {
+		m, err := be.Receive()
+		if err != nil || !answer(be, m) {
+			return
+		}
+	}
+}
+
+// fakeSession connects a session of an apply to the fake server at addr,
+// as Connect does, and begins its transaction.
+func fakeSession(t *testing.T, addr string) *Session {
+	t.Helper()
+	cfg, err := pgx.ParseConfig("postgres://kortopi@" + addr + "/app?sslmode=disable&connect_timeout=10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &guard{wait: time.Second}
+	conn, err := pgx.ConnectConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	s := &Session{conn: conn, guard: g, apply: true}
+	if s.tx, err = conn.BeginTx(t.Context(), pgx.TxOptions{BeginQuery: "BEGIN", CommitQuery: "COMMIT"}); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
