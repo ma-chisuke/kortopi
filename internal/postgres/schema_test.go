@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"os"
@@ -412,6 +413,53 @@ func TestNewestBounds(t *testing.T) {
 		}
 		if got := boundText(connect, checkConnectWait, "connect_timeout"); got != tt.connectText {
 			t.Errorf("connect bound = %q, want %q", got, tt.connectText)
+		}
+	}
+}
+
+// The error of an opening of the second session that failed says what
+// failed: a start of its transaction that the bound ended says whether the
+// start was sent, and says what a pool needs only when it was; an error
+// message that did not come from PostgreSQL says it only as a condition, as
+// the message may be any error of a connection pooler (ADR-0070).
+func TestNewestOpenFailure(t *testing.T) {
+	t.Parallel()
+
+	const opened = "the check after the deletions could not open its second connection within 10s, the most that the check waits, " +
+		"so the apply stops before its commit, and nothing was changed: "
+	const needs = "an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: " +
+		"give the pool enough server connections, or apply without deleting rows"
+	begin := func(err error) error { return fmt.Errorf("begin the transaction of the check: %w", err) }
+	poolError := &pgconn.PgError{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "08P01", Message: "query_wait_timeout"}
+	for _, tt := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "a start that the bound ended",
+			err:  begin(&openingError{err: context.DeadlineExceeded, bound: checkConnectWait}),
+			want: opened + "the connection was made, but the start of its transaction got no answer: " +
+				"behind a connection pooler, the start of a transaction waits for a server connection of the pool, and " + needs +
+				": begin the transaction of the check: context deadline exceeded",
+		},
+		{
+			name: "a connection that took the whole bound",
+			err:  begin(&openingError{err: context.DeadlineExceeded, bound: checkConnectWait, unsent: true}),
+			want: opened + "the connection took the whole bound, so the start of its transaction was not sent: " +
+				"the server, or a connection pooler in front of it, was slow to accept a new connection, as a pooler whose pool is full can be: " +
+				"run the apply again when the server accepts a connection in time, or apply without deleting rows: begin the transaction of the check: context deadline exceeded",
+		},
+		{
+			name: "an error message of a pooler in answer to the start",
+			err:  begin(&openingError{err: poolError}),
+			want: "the check after the deletions could not start the transaction of its second connection, so the apply stops before its commit, and nothing was changed: " +
+				"if the error that follows ended a wait for a server connection of a connection pooler, " + needs +
+				": begin the transaction of the check: FATAL: query_wait_timeout (SQLSTATE 08P01)",
+		},
+	} {
+		if got := newestOpenFailure(tt.err, checkConnectWait); got.Error() != tt.want || !errors.Is(got, tt.err) {
+			t.Errorf("%s:\n%v\nwant\n%s", tt.name, got, tt.want)
 		}
 	}
 }

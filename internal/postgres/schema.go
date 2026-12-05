@@ -425,23 +425,7 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 			}
 			return schemaReading{}, &checkError{message: "the check after the deletions could not open its second connection", err: ctx.Err()}
 		}
-		var opening *openingError
-		var pgErr *pgconn.PgError
-		switch {
-		case errors.As(err, &opening) && opening.bound > 0:
-			return schemaReading{}, &checkError{message: fmt.Sprintf("the check after the deletions could not open its second connection within %s, so the apply stops before its commit, "+
-				"and nothing was changed: the connection was made, but the start of its transaction got no answer: %s", boundText(opening.bound, checkConnectWait, "connect_timeout"), twoServerConnections), err: err}
-		case errors.As(err, &opening) && errors.As(err, &pgErr) && !fromPostgreSQL(pgErr):
-			return schemaReading{}, &checkError{message: "the check after the deletions could not start the transaction of its second connection, so the apply stops before its commit, " +
-				"and nothing was changed: " + ifTwoServerConnections, err: err}
-		}
-		if pgconn.Timeout(err) || errors.Is(err, context.DeadlineExceeded) {
-			return schemaReading{}, &checkError{message: fmt.Sprintf("the check after the deletions could not open its second connection within %s, so the apply stops before its commit, "+
-				"and nothing was changed: the server, or a connection pooler in front of it, did not accept a new connection in time, as a pooler whose pool is full holds one back: "+
-				"run the apply again when the server accepts a connection, or apply without deleting rows", boundText(connect, checkConnectWait, "connect_timeout")), err: err}
-		}
-		return schemaReading{}, &checkError{message: "the check after the deletions, which reads the schema of the tables that they reach through a second connection, " +
-			"could not open it, so the apply stops, and nothing was changed", err: err}
+		return schemaReading{}, newestOpenFailure(err, connect)
 	}
 	reading := make(chan newestRead, 1)
 	go func() {
@@ -496,6 +480,43 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 	return schemaReading{}, &checkError{message: "the check after the deletions, which reads the schema of the tables that they reach through a second connection, failed, " +
 		"so the apply stops, and nothing was changed: read the foreign keys, the triggers, the rules, and the partitions of the tables as they are now", err: fromBetween(err)}
 }
+
+// newestOpenFailure returns the error of the check after the deletions when
+// the opening of its second session failed with err, which no interrupt
+// caused, and whose connection had the bound connect.
+//
+// When the bound of the opening ended the start of the transaction, the
+// error tells whether the start was sent: a connection that used the whole
+// bound left no time to send it, and a start that was sent got no answer,
+// as behind a connection pooler that has no free server connection
+// (ADR-0070).
+func newestOpenFailure(err error, connect time.Duration) error {
+	var opening *openingError
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.As(err, &opening) && opening.bound > 0:
+		what := "the connection was made, but the start of its transaction got no answer: " + twoServerConnections
+		if opening.unsent {
+			what = "the connection took the whole bound, so the start of its transaction was not sent: " + slowConnection
+		}
+		return &checkError{message: fmt.Sprintf("the check after the deletions could not open its second connection within %s, so the apply stops before its commit, "+
+			"and nothing was changed: %s", boundText(opening.bound, checkConnectWait, "connect_timeout"), what), err: err}
+	case errors.As(err, &opening) && errors.As(err, &pgErr) && !fromPostgreSQL(pgErr):
+		return &checkError{message: "the check after the deletions could not start the transaction of its second connection, so the apply stops before its commit, " +
+			"and nothing was changed: " + ifTwoServerConnections, err: err}
+	case pgconn.Timeout(err) || errors.Is(err, context.DeadlineExceeded):
+		return &checkError{message: fmt.Sprintf("the check after the deletions could not open its second connection within %s, so the apply stops before its commit, "+
+			"and nothing was changed: the server, or a connection pooler in front of it, did not accept a new connection in time, as a pooler whose pool is full holds one back: "+
+			"run the apply again when the server accepts a connection, or apply without deleting rows", boundText(connect, checkConnectWait, "connect_timeout")), err: err}
+	}
+	return &checkError{message: "the check after the deletions, which reads the schema of the tables that they reach through a second connection, " +
+		"could not open it, so the apply stops, and nothing was changed", err: err}
+}
+
+// slowConnection says why the connection of the second session of an apply
+// can use the whole bound of its opening, and what to do.
+const slowConnection = "the server, or a connection pooler in front of it, was slow to accept a new connection, as a pooler whose pool is full can be: " +
+	"run the apply again when the server accepts a connection in time, or apply without deleting rows"
 
 // poolNeeds says what an apply that deletes rows needs of the pool of a
 // connection pooler in transaction mode, and what to do: the apply holds a

@@ -136,6 +136,9 @@ func TestOpeningBound(t *testing.T) {
 	if !errors.As(err, &opening) || opening.bound != 10*time.Second || !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("beginWaiting after the bound = %v, want the error of the bound of 10s", err)
 	}
+	if opening != nil && !opening.unsent {
+		t.Error("a start after the bound counts as sent, want it unsent: the connection used the whole bound")
+	}
 	if !s.openBy.IsZero() {
 		t.Errorf("after the first start, the bound is still %v", s.openBy)
 	}

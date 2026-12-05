@@ -954,10 +954,12 @@ var errOpeningBound = errors.New("the opening of the second session of the check
 
 // openingError is the error of the start of the first transaction of the
 // second session of an apply: bound is the bound of its opening when that
-// ended the wait for the answer, and zero when the start failed otherwise.
+// ended the start, and zero when the start failed otherwise. unsent is true
+// when the start was not sent, as when the connection used the whole bound.
 type openingError struct {
-	err   error
-	bound time.Duration
+	err    error
+	bound  time.Duration
+	unsent bool
 }
 
 func (e *openingError) Error() string {
@@ -990,9 +992,13 @@ func (s *Session) beginWaiting(ctx context.Context, what, begin, commit string) 
 	bounded, cancel := context.WithDeadlineCause(ctx, s.openBy, errOpeningBound)
 	defer cancel()
 	s.openBy = time.Time{}
+	// The connection can use the whole bound. The start is then not sent:
+	// beginTx returns the error of the context, or the driver an error that
+	// says that it sent nothing, which is safe to retry.
+	late := bounded.Err() != nil
 	tx, err := s.beginTx(bounded, begin, commit)
 	if err != nil && ctx.Err() == nil {
-		opening := &openingError{err: err}
+		opening := &openingError{err: err, unsent: late || pgconn.SafeToRetry(err)}
 		if errors.Is(context.Cause(bounded), errOpeningBound) {
 			opening.bound = s.opening
 		}
