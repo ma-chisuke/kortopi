@@ -647,7 +647,8 @@ After the second interrupt, kortopi no longer catches the signals, and a third o
 
 A connection that no longer reaches the server ends every wait of kortopi, the wait for the answer of the commit among them: kortopi probes an idle connection after 10 seconds, every 5 seconds, and gives up after 4 probes without an answer, so after about 30 seconds of silence ([Connection settings](plan.md#connection-settings)).
 The probes go only on a connection with no data that waits for the server to acknowledge it: when the cut comes just after kortopi sent a statement or `COMMIT`, before the server acknowledged it, the wait is left to the retransmissions of TCP, which can take many minutes. The second interrupt ends that wait too.
-A commit that is slow on a connection that answers, as when it waits for a synchronous standby, has no limit: the second interrupt is the way out.
+The host of the server answers the probes, so a server or a connection pooler whose process hangs while its host runs keeps the connection answering.
+A commit that is slow on a connection that answers, as when it waits for a synchronous standby, or on such a process, has no limit: the second interrupt is the way out.
 
 ## Exit status
 

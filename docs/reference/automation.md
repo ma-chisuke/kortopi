@@ -240,4 +240,4 @@ These settings of the server end such a session sooner. The test set the first t
 
 - `idle_in_transaction_session_timeout` ends the session of a client that went away in any of these ways once its statement has ended. It needs a margin over the pauses of a run between its own statements: the longest pause measured was 2.3 seconds in a plan and in an apply of 100,000 changed rows, 3.1 seconds in a plan and 5.0 seconds in an apply of 1,000,000 changed rows, on a machine that other work loaded. Give it a margin over the largest runs, for the role of the deployment.
 - To end such a session by hand, find it in `pg_stat_activity`, where `application_name` is `kortopi` unless `PGAPPNAME` names another, and end it with `pg_terminate_backend`.
-- kortopi itself notices a server that no longer answers, with probes of its own ([Connection settings](plan.md#connection-settings)).
+- kortopi itself notices a host that no longer answers, or a cut network, with probes of its own, but not a server or a connection pooler whose process hangs while its host answers the probes: a time limit of the job ends such a run ([Connection settings](plan.md#connection-settings)).
