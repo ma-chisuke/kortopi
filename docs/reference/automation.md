@@ -18,14 +18,14 @@ The commands are those of [kortopi plan](plan.md), [kortopi apply](apply.md), an
 | `kortopi apply` | the apply committed, or there was nothing to change | the apply failed | never |
 | `kortopi export` | every file was written | the export failed | never |
 
-A pipeline tells the outcomes apart by the status and the last line of standard error:
+A pipeline tells the outcomes apart by the status and the last line of standard error, and a commit whose outcome is not known by a line of its own:
 
 - 2, from `kortopi plan --exit-code`: the plan is not empty. Show it for a review, or report the drift.
 - 1, with `kortopi: nothing was changed` last, or that line with the sequences that it names: fix what the error names, and run again.
-- 1, with the message that the outcome of the commit is not known: run `kortopi plan` to see whether the commit was made, and apply again if it was not ([kortopi apply](apply.md#read-the-output)). When the message adds that the server warned that the transaction had committed on it, a plan shows whether the changes are on that server, but not what a standby holds: check the standbys as the message says.
+- 1, with a line that starts with `kortopi: commit the apply: the commit got no answer from the database`: the outcome of the commit is not known. Lines on the sequences can follow that line, the last of them a `note:`, so look for it among all the lines of standard error, not in the last one. Run `kortopi plan` to see whether the commit was made, and apply again if it was not ([kortopi apply](apply.md#read-the-output)). When the message adds that the server warned that the transaction had committed on it, a plan shows whether the changes are on that server, but not what a standby holds: check the standbys as the message says.
 - 1, with the usage of the command last: correct the flags.
 - 1, from `kortopi export`: the error names the files that the export wrote, or says that it wrote none, or is a mistake that the export found before it wrote anything. An error of the rollback alone, `roll back the transaction of the export: ...`, comes after every file was written ([kortopi export](export.md#output-and-errors)).
-- A status above 128, as 137 for SIGKILL: a signal ended kortopi before it could end its session, which can stay on the server and hold its locks ([A run that breaks off](#a-run-that-breaks-off)). kortopi catches SIGINT and SIGTERM, and exits with 1 after them.
+- A status above 128, as 137 for SIGKILL: a signal ended kortopi before it could end its session, which can stay on the server and hold its locks ([A run that breaks off](#a-run-that-breaks-off)). kortopi catches SIGINT and SIGTERM, and exits with 1 after them, but for an apply whose commit had started and was then made, which exits with 0 ([kortopi apply](apply.md#interrupt-an-apply)). After a second signal, it no longer catches them, and a third one ends it with such a status.
 
 ### The cause of a failure
 
