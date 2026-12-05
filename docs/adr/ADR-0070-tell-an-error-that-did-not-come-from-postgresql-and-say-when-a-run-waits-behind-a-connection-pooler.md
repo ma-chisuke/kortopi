@@ -107,7 +107,7 @@ The line of a wait:
 
 The advice after an interrupt:
 
-- When the server did not confirm the end of a session whose process ID kortopi had not read, which it reads once the transaction has begun, the line says that kortopi does not know the process ID, that the run may never have reached the server, as when it waits in a connection pooler for a server connection, and that a session in `pg_stat_activity` with its `application_name` may be of another run. It says to check first, by its query and by when the query started, that such a session is of this run, and only then to end it. With the process ID, the line stays as ADR-0043 decided.
+- When the server did not confirm the end of a session whose process ID kortopi had not read, which it reads once the transaction has begun, the line says that kortopi does not know the process ID, that the run may never have reached the server, as when it waits in a connection pooler for a server connection, and that a session in `pg_stat_activity` with its `application_name` may be of another run. It says to check first that such a session is `active`, `idle in transaction`, or `idle in transaction (aborted)`, as an `idle` server connection of a pool can keep the `application_name` of its last client, and, by its query and by when the query started, that it is of this run, and only then to end it. With the process ID, the line stays as ADR-0043 decided.
 
 This refines four records:
 

@@ -137,7 +137,8 @@ PostgreSQL から来なかったエラーメッセージを見分ける方法：
   - kortopi はプロセス ID を知らない。
   - コネクションプーラーでサーバー接続を待つときのように、実行はサーバーに届いていないかもしれない。
   - その `application_name` を持つ `pg_stat_activity` のセッションは、別の実行のものかもしれない。
-  - そうしたセッションがこの実行のものであることを、その問い合わせと問い合わせが始まった時刻で先に確かめ、それから終わらせる。
+  - そうしたセッションは、`state` が `active`・`idle in transaction`・`idle in transaction (aborted)` のいずれかであることを先に確かめる。プールの `idle` のサーバー接続は、最後のクライアントの `application_name` を保つことがあるからである。
+  - 次に、そのセッションがこの実行のものであることを、その問い合わせと問い合わせが始まった時刻で確かめ、それから終わらせる。
 
   プロセス ID があるときの行は、ADR-0043 が決めたとおりのままである。
 
@@ -210,4 +211,4 @@ PostgreSQL から来なかったエラーメッセージを見分ける方法：
 - ADR-0019、ADR-0043、ADR-0048、ADR-0056、ADR-0065、ADR-0068、ADR-0069。
 - PostgreSQL のプロトコルの「Error and Notice Message Fields」：欄 `F`・`L`・`R`。
 
-<!-- i18n-source: ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.md sha256:5d88e1d79523e9a273e4977543cf57ae283c0a63e3ea5600849ee8d7eb410a77 -->
+<!-- i18n-source: ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.md sha256:8578bdb37232ad57324a69e40b4d75e8f16fe98a558e1195fbd2684644c14b12 -->

@@ -377,7 +377,7 @@ func (s *Session) notEnded() error {
 		return &dialect.NotEndedError{Message: fmt.Sprintf("%s: kortopi does not know the process ID of the session, and %s may never have reached the server, "+
 			"as when it waits in a connection pooler for a server connection: if it did, %s: "+
 			"a session in pg_stat_activity where application_name is %q may also be of another run: "+
-			"check first that it is of %s, by its query and by when the query started, "+
+			"check first that its state is active, idle in transaction, or idle in transaction (aborted), and that it is of %s, by its query and by when the query started, "+
 			"and only then end it with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end",
 			why, s.of(), still, s.application, s.of())}
 	}
