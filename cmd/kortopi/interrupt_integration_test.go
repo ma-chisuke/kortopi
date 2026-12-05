@@ -11,7 +11,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
 
@@ -191,7 +190,12 @@ func TestInterruptedApplyCommand(t *testing.T) {
 // TestInterruptedCommitCommand interrupts `kortopi apply` while its commit
 // waits. kortopi says at once that the commit goes on. Then either the commit
 // gets its answer, and the apply succeeds, or the second interrupt gives up
-// the wait, and the apply says that the outcome is not known; the server
+// the wait, and the apply says that the outcome is not known, and how to learn
+// it: by the session of the apply in pg_stat_activity, which still runs the
+// commit, and by the question of what became of its transaction, which
+// answers in progress then (ADR-0069). The next apply waits for that session,
+// which holds the lock of kortopi, and its error says that ending a session
+// in its commit does not undo a commit that the server has made. The server
 // finishes the commit all the same (ADR-0043).
 func TestInterruptedCommitCommand(t *testing.T) {
 	notice := "kortopi: " + errCommitStarted.Error() + "\n"
@@ -208,15 +212,39 @@ func TestInterruptedCommitCommand(t *testing.T) {
 					lock := lockHolder(t, db, "SELECT pg_advisory_xact_lock(4242)")
 					again := make(chan struct{})
 					r, interrupt := e.start(t, again, "apply", "--dir", dir)
-					waitForKortopi(t, db, "wait_event = 'advisory'")
+					pid := waitForKortopi(t, db, "wait_event = 'advisory'")
+					xid := db.Query(t, "SELECT backend_xid FROM pg_stat_activity WHERE pid = "+pid)[0][0]
 					interrupt()
 					r.stderr.waitFor(t, notice)
 					if gaveUp {
 						close(again)
 						code := r.wait(t)
-						want := notice + "kortopi: commit the apply: " + apply.ErrUnknownOutcome.Error() + " (cause: a second interrupt gave up the wait for the answer)\n"
+						want := notice + unknownLine(pid, xid, "a second interrupt gave up the wait for the answer")
 						if code != exitError || r.stderr.String() != want {
 							t.Errorf("kortopi apply = %d, stderr\n%s\nwant %d, stderr\n%s", code, r.stderr.String(), exitError, want)
+						}
+						// What the error says is true: the session runs its
+						// commit, which is in progress, and a plan does not see
+						// the changes.
+						if got := db.Query(t, "SELECT state, pg_xact_status('"+xid+"') FROM pg_stat_activity WHERE pid = "+pid); fmt.Sprint(got) != "[[active in progress]]" {
+							t.Errorf("the session of the apply and its transaction: %v, want the session active and the transaction in progress", got)
+						}
+						if code, stdout, _ := e.command(t, "plan", "--dir", dir, "--exit-code"); code != exitChanges || !strings.Contains(stdout, `~ code=paid  label: Paid -> "Paid in full"`) {
+							t.Errorf("kortopi plan during the commit = %d, stdout\n%s\nwant the change still to make", code, stdout)
+						}
+						// The next apply waits for the session, which holds the
+						// lock of kortopi, and says what ending it does.
+						code, _, stderr := e.command(t, "apply", "--dir", dir, "--lock-timeout", "200ms")
+						wantNext := fmt.Sprintf("kortopi: waiting for another apply on database %q to finish\n", db.Name) +
+							fmt.Sprintf("kortopi: wait for another apply on database %q: ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): ", db.Name) +
+							"the other apply held the lock of kortopi longer than --lock-timeout 200ms allows: run the apply again once the other apply has ended, " +
+							"or, when no other apply runs, find the session that holds the lock in pg_stat_activity, as an apply that was stopped may leave it, " +
+							"and end it with pg_terminate_backend; ending a session in its commit does not undo a commit that the server has made, " +
+							"as for a session that waits for a synchronous standby: the commit stays on that server, and a synchronous standby may lack it, " +
+							"so run kortopi plan after you end the session, before you apply again\n" +
+							"kortopi: nothing was changed\n"
+						if code != exitError || stderr != wantNext {
+							t.Errorf("the next kortopi apply = %d, stderr\n%s\nwant %d, stderr\n%s", code, stderr, exitError, wantNext)
 						}
 					}
 					if err := lock.Rollback(t.Context()); err != nil {
@@ -229,13 +257,14 @@ func TestInterruptedCommitCommand(t *testing.T) {
 								code, r.stdout.String(), r.stderr.String(), exitOK)
 						}
 					}
-					// The commit ran to its end on the server.
+					// The commit ran to its end on the server, and the question
+					// that the error names says so.
 					for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-						if got := db.Query(t, "SELECT label FROM m.status WHERE code = 'paid'"); got[0][0] == "Paid in full" {
+						if got := db.Query(t, "SELECT label, pg_xact_status('"+xid+"') FROM m.status WHERE code = 'paid'"); fmt.Sprint(got) == "[[Paid in full committed]]" {
 							return
 						}
 					}
-					t.Errorf("the commit did not change the row: %v", db.Query(t, "SELECT * FROM m.status"))
+					t.Errorf("the commit did not change the row: %v", db.Query(t, "SELECT *, pg_xact_status('"+xid+"') FROM m.status"))
 				})
 			}
 		})

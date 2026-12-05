@@ -468,6 +468,11 @@ func TestCommitWithTheSettingsOfTheSession(t *testing.T) {
 			if _, err := s.tx.Exec(t.Context(), "SELECT 1 / 0"); err == nil {
 				t.Fatal("SELECT 1 / 0 succeeded")
 			}
+			// The read before the commit leaves a failed transaction to
+			// the commit, as apply.Run makes it.
+			if err := s.PrepareCommit(t.Context()); err != nil {
+				t.Fatalf("PrepareCommit of a failed transaction: %v", err)
+			}
 			err := s.Commit(t.Context())
 			if err == nil || !strings.HasPrefix(err.Error(), "commit the apply: PostgreSQL rolled the transaction back, so nothing was changed") ||
 				errors.Is(err, apply.ErrUnknownOutcome) {

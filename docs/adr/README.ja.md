@@ -74,5 +74,6 @@
 | [ADR-0066](ADR-0066-read-a-set-of-datestyle-by-its-parts-and-say-when-a-sql-declaration-means-to-psql-what-a-plan-shows.ja.md) | DateStyle の SET を出力形式と日付の順序で読み、SQL の宣言が psql にとって計画の示すものを意味するときを述べる | accepted | 2026-12-04 |
 | [ADR-0067](ADR-0067-distribute-kortopi-through-a-homebrew-tap-whose-formula-installs-the-release-archives.ja.md) | リリースのアーカイブを入れるフォーミュラを置いた Homebrew のタップで kortopi を配る | accepted | 2026-12-05 |
 | [ADR-0068](ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) | クラッシュを終了コード 1 とその結果の行で報告し、kortopi が報告できないクラッシュは SIGABRT で、コアファイルなしに終える | accepted | 2026-12-05 |
+| [ADR-0069](ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) | エラーメッセージを受けたコミットがどうなったかをサーバーに尋ね、結果が分からないときはそのセッションとトランザクションを挙げる | accepted | 2026-12-05 |
 
-<!-- i18n-source: README.md sha256:7b0ac0c630ff00fb36505ba303e398d1385eed76c84b580f3318732c54f65f34 -->
+<!-- i18n-source: README.md sha256:c4a0931d6147743df5e68279d9dcdd7ed64d2b3470f1e1a9bccadb33fe884deb -->

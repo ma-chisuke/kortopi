@@ -619,6 +619,9 @@ func TestLockTimeoutInEachPhase(t *testing.T) {
 				if _, err := s.Update(t.Context(), req); err != nil {
 					t.Fatal(err)
 				}
+				if err := s.PrepareCommit(t.Context()); err != nil {
+					t.Fatal(err)
+				}
 				waits := db.WatchLockWaits(t)
 				start := time.Now()
 				err = s.Commit(t.Context())

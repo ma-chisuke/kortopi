@@ -38,6 +38,7 @@ func TestApplyWhoseSessionEndsDuringTheWaitForAStandby(t *testing.T) {
 				done <- result{code, stdout, stderr}
 			}()
 			pid := waitForKortopi(t, db, "wait_event = 'SyncRep'")
+			xid := db.Query(t, "SELECT backend_xid FROM pg_stat_activity WHERE pid = "+pid)[0][0]
 			db.Exec(t, "SELECT pg_terminate_backend("+pid+")")
 			var r result
 			select {
@@ -50,7 +51,11 @@ func TestApplyWhoseSessionEndsDuringTheWaitForAStandby(t *testing.T) {
 					"(detail: The transaction has already committed locally, but might not have been replicated to the standby.)",
 				"kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, "+
 					"although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: "+
-					"run kortopi plan to see whether the changes are on that server, and check the standbys that synchronous_standby_names names, "+
+					"run kortopi plan to see whether the changes are on that server once the session of the apply has ended its commit there, as a plan does not see the changes before: "+
+					"the session is pid "+pid+" in pg_stat_activity, and SELECT pg_xact_status('"+xid+"') on that server tells what became of its transaction: "+
+					"committed, aborted, or in progress, unless the server has restarted or failed over since: "+
+					"the pid and the ID can then name another session and another transaction, and only a plan tells; "+
+					"and check the standbys that synchronous_standby_names names, "+
 					"as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: conn closed)",
 				"kortopi: whether or not the commit was made, the sequences that the apply had moved before it stay moved, which only skips values: "+
 					"billing.fees_id_seq to next value 4",
@@ -58,9 +63,13 @@ func TestApplyWhoseSessionEndsDuringTheWaitForAStandby(t *testing.T) {
 			if r.code != exitError || r.stderr != want {
 				t.Errorf("kortopi apply = %d, stderr\n%s\nwant %d, stderr\n%s", r.code, r.stderr, exitError, want)
 			}
-			// The server made the commit.
+			// The server made the commit, as the question that the error
+			// names says.
 			if got := db.Query(t, "SELECT name FROM billing.fees WHERE id = 3"); len(got) != 1 || got[0][0] != "express" {
 				t.Errorf("rows after the apply: %v, want the declared row", got)
+			}
+			if got := db.Query(t, "SELECT pg_xact_status('"+xid+"')"); got[0][0] != "committed" {
+				t.Errorf("pg_xact_status of the transaction = %v, want committed", got)
 			}
 		})
 	}

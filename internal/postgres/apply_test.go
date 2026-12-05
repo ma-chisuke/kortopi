@@ -4,14 +4,18 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 )
 
@@ -797,14 +801,56 @@ func (tx commitTx) Commit(context.Context) error {
 	return tx.err
 }
 
+// testStart is the run of the server of the tests of a commit without a
+// server.
+var testStart = serverStart{
+	postmaster: time.Date(2026, 12, 5, 9, 59, 11, 839829000, time.UTC),
+	reset:      pgtype.Timestamptz{Time: time.Date(2026, 12, 5, 9, 59, 8, 461840000, time.UTC), Valid: true},
+}
+
+// testIdentity is the identity of a commit in the tests without a server.
+var testIdentity = commitIdentity{xid: "1234", pid: 567, server: testStart}
+
+// testAdvice is the advice of the error of a commit of testIdentity whose
+// outcome is not known.
+const testAdvice = "run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, " +
+	"as a plan does not see the changes before: the session is pid 567 in pg_stat_activity, " +
+	"and SELECT pg_xact_status('1234') on that server tells what became of its transaction: committed, aborted, or in progress" + testUnless
+
+// testUnless is the condition of the advice of testIdentity: the names hold
+// only on the run of the server that ran the transaction.
+const testUnless = ", unless the server has restarted or failed over since: " +
+	"the pid and the ID can then name another session and another transaction, and only a plan tells"
+
+// commitSession returns a session of an apply whose commit returns err, with
+// the identity testIdentity, as PrepareCommit reads it, and whose server
+// answers the question of what became of the transaction with status from
+// the run testStart; it fails the test when the session asks while ask is
+// false.
+func commitSession(t *testing.T, err error, status string, ask bool) *Session {
+	t.Helper()
+	return &Session{
+		apply: true, tx: commitTx{err: err}, guard: &guard{}, commitID: testIdentity,
+		statusHook: func(_ context.Context, xid string) (askedStatus, error) {
+			if !ask || xid != testIdentity.xid {
+				t.Errorf("the session asked what became of transaction %q, want no question", xid)
+			}
+			return askedStatus{status: pgtype.Text{String: status, Valid: status != ""}, server: testStart}, nil
+		},
+	}
+}
+
 // After the second interrupt, a commit without an answer is one whose answer
 // kortopi stopped waiting for, and its error says so; an answer that came is
-// still the answer (ADR-0043).
+// still the answer when PostgreSQL sends only it, ROLLBACK, and an error
+// message is not known, since kortopi does not ask the server any more
+// (ADR-0043, ADR-0069).
 func TestCommitGivenUp(t *testing.T) {
-	s := &Session{apply: true, tx: commitTx{err: io.ErrUnexpectedEOF}, guard: &guard{}}
+	s := commitSession(t, io.ErrUnexpectedEOF, "", false)
 	s.interrupt.gaveUp = true
 	err := s.Commit(t.Context())
-	want := "commit the apply: " + apply.ErrUnknownOutcome.Error() + " (cause: a second interrupt gave up the wait for the answer)"
+	want := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " + testAdvice +
+		" (cause: a second interrupt gave up the wait for the answer)"
 	if err == nil || err.Error() != want || !errors.Is(err, apply.ErrUnknownOutcome) {
 		t.Errorf("Commit after the second interrupt = %v, want %s", err, want)
 	}
@@ -812,32 +858,57 @@ func TestCommitGivenUp(t *testing.T) {
 		t.Error("Commit did not mark the commit as started, so a cancel request could stop it")
 	}
 
-	rejected := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "23503", Message: "m"}
-	s = &Session{apply: true, tx: commitTx{err: rejected}}
+	s = commitSession(t, pgx.ErrTxCommitRollback, "", false)
 	s.interrupt.gaveUp = true
-	if err := s.Commit(t.Context()); err == nil || errors.Is(err, apply.ErrUnknownOutcome) || !errors.Is(err, rejected) {
-		t.Errorf("Commit rejected after the second interrupt = %v, want the error of PostgreSQL", err)
+	if err := s.Commit(t.Context()); err == nil || errors.Is(err, apply.ErrUnknownOutcome) || !errors.Is(err, pgx.ErrTxCommitRollback) {
+		t.Errorf("Commit rolled back after the second interrupt = %v, want the answer of PostgreSQL", err)
+	}
+
+	rejected := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "23503", Message: "m"}
+	s = commitSession(t, rejected, "", false)
+	s.interrupt.gaveUp = true
+	if err := s.Commit(t.Context()); err == nil || !errors.Is(err, apply.ErrUnknownOutcome) || !errors.Is(err, rejected) {
+		t.Errorf("Commit with an error message after the second interrupt = %v, want an outcome not known, caused by the message", err)
 	}
 }
 
+// The outcome of a commit, by the answer of COMMIT and by what the server
+// says then of the transaction, when kortopi asks it (ADR-0069).
 func TestCommitOutcome(t *testing.T) {
 	cause := io.ErrUnexpectedEOF
+	timeout := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
+	unknown := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " + testAdvice
 	tests := []struct {
-		name    string
-		err     error
+		name string
+		err  error
+		// status is what the server says of the transaction, when the
+		// session asks.
+		status  string
+		ask     bool
 		unknown bool
 		want    string
 	}{
 		{name: "committed"},
 		{
 			name: "rejected by a deferred foreign key",
-			err:  &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "23503", Message: "m"},
+			err:  &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "23503", Message: "m"}, status: "aborted", ask: true,
 			want: "commit: m: a deferred foreign key failed at the commit",
 		},
 		{
 			name: "rejected by a serialization failure",
-			err:  &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "40001", Message: "m"},
+			err:  &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "40001", Message: "m"}, status: "aborted", ask: true,
 			want: "commit: m: another transaction changed the rows",
+		},
+		{
+			name: "an error message of a commit that the server made", err: timeout, status: "committed", ask: true,
+		},
+		{
+			name: "an error message of a commit that is in progress", err: timeout, status: "in progress", ask: true, unknown: true,
+			want: unknown + " (cause: ERROR: query timeout (SQLSTATE 08P01), and then the server said that the transaction was still in progress)",
+		},
+		{
+			name: "an error message of a transaction that the server no longer knows", err: timeout, ask: true, unknown: true,
+			want: unknown + " (cause: ERROR: query timeout (SQLSTATE 08P01), and then the server no longer knew what became of the transaction)",
 		},
 		{
 			name: "rolled back by PostgreSQL",
@@ -853,23 +924,35 @@ func TestCommitOutcome(t *testing.T) {
 			name:    "connection broken",
 			err:     cause,
 			unknown: true,
-			want:    "commit the apply: " + apply.ErrUnknownOutcome.Error() + " (cause: unexpected EOF)",
+			want:    unknown + " (cause: unexpected EOF)",
 		},
 		{
 			name:    "session ended by the server",
 			err:     &pgconn.PgError{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "57P01", Message: "terminating connection"},
 			unknown: true,
-			want:    "(cause: FATAL: terminating connection (SQLSTATE 57P01))",
+			want:    unknown + " (cause: FATAL: terminating connection (SQLSTATE 57P01))",
 		},
-		{name: "timeout", err: context.DeadlineExceeded, unknown: true, want: "(cause: context deadline exceeded)"},
+		{name: "timeout", err: context.DeadlineExceeded, unknown: true, want: unknown + " (cause: context deadline exceeded)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := &Session{apply: true, tx: commitTx{err: tt.err}}
+			s := commitSession(t, tt.err, tt.status, tt.ask)
+			s.statusWait = 50 * time.Millisecond
+			var notes strings.Builder
+			s.notes = &serverNotes{w: &notes}
 			err := s.Commit(t.Context())
-			if tt.err == nil {
+			if tt.want == "" {
 				if err != nil || !s.committed {
 					t.Fatalf("Commit = %v, committed %v", err, s.committed)
+				}
+				want := ""
+				if tt.err != nil {
+					want = "note: the commit was made, although its answer was an error that did not come from the commit of PostgreSQL, " +
+						"such as one of a connection pooler between kortopi and the server: ERROR: query timeout (SQLSTATE 08P01): " +
+						"the server confirms that the transaction committed\n"
+				}
+				if notes.String() != want {
+					t.Errorf("notes:\n%s\nwant:\n%s", notes.String(), want)
 				}
 				return
 			}
@@ -885,7 +968,260 @@ func TestCommitOutcome(t *testing.T) {
 			if s.committed {
 				t.Error("a failed Commit marked the session committed")
 			}
+			if notes.Len() > 0 {
+				t.Errorf("a failed Commit wrote notes:\n%s", notes.String())
+			}
 		})
+	}
+}
+
+// The server tells what became of the transaction of a commit only when it
+// is the run of the server that ran the transaction, and not in recovery: a
+// restart after a crash keeps the start of the postmaster, and changes the
+// time of the reset of the statistics, which a NULL matches only as a NULL
+// (ADR-0069).
+func TestCommitIdentityJudge(t *testing.T) {
+	t.Parallel()
+	committed := pgtype.Text{String: "committed", Valid: true}
+	restarted := testStart
+	restarted.postmaster = restarted.postmaster.Add(time.Minute)
+	crashed := testStart
+	crashed.reset.Time = crashed.reset.Time.Add(time.Minute)
+	neverReset := testStart
+	neverReset.reset = pgtype.Timestamptz{}
+	for _, tt := range []struct {
+		name   string
+		id     serverStart
+		answer askedStatus
+		want   commitStatus
+	}{
+		{name: "the same run", id: testStart, answer: askedStatus{status: committed, server: testStart}, want: commitStatus{committed: true}},
+		{
+			name: "the same run, aborted", id: testStart,
+			answer: askedStatus{status: pgtype.Text{String: "aborted", Valid: true}, server: testStart}, want: commitStatus{aborted: true},
+		},
+		{
+			name: "the same time of the reset in another zone", id: testStart,
+			answer: askedStatus{status: committed, server: serverStart{
+				postmaster: testStart.postmaster.In(time.FixedZone("JST", 9*3600)),
+				reset:      pgtype.Timestamptz{Time: testStart.reset.Time.In(time.FixedZone("JST", 9*3600)), Valid: true},
+			}},
+			want: commitStatus{committed: true},
+		},
+		{name: "no reset on either", id: neverReset, answer: askedStatus{status: committed, server: neverReset}, want: commitStatus{committed: true}},
+		{
+			name: "in recovery", id: testStart, answer: askedStatus{status: committed, recovery: true, server: testStart},
+			want: commitStatus{found: "and then the server that answered the question of what became of the transaction was in recovery, as a standby is"},
+		},
+		{name: "another start", id: testStart, answer: askedStatus{status: committed, server: restarted}, want: commitStatus{found: anotherRun}},
+		{name: "a restart after a crash", id: testStart, answer: askedStatus{status: committed, server: crashed}, want: commitStatus{found: anotherRun}},
+		{name: "a reset where there was none", id: neverReset, answer: askedStatus{status: committed, server: testStart}, want: commitStatus{found: anotherRun}},
+		{name: "no reset where there was one", id: testStart, answer: askedStatus{status: committed, server: neverReset}, want: commitStatus{found: anotherRun}},
+		{
+			name: "in progress", id: testStart, answer: askedStatus{status: pgtype.Text{String: "in progress", Valid: true}, server: testStart},
+			want: commitStatus{pending: true, found: "and then the server said that the transaction was still in progress"},
+		},
+		{
+			name: "too old", id: testStart, answer: askedStatus{server: testStart},
+			want: commitStatus{found: "and then the server no longer knew what became of the transaction"},
+		},
+	} {
+		if got := (commitIdentity{xid: "1234", pid: 567, server: tt.id}).judge(tt.answer); got != tt.want {
+			t.Errorf("%s: judge = %+v, want %+v", tt.name, got, tt.want)
+		}
+	}
+}
+
+// anotherRun is what the question finds when the server that answers is not
+// the run of the server that ran the transaction.
+const anotherRun = "and then the server that answered the question of what became of the transaction was not the run of the server " +
+	"that ran it, as after a restart or behind a connection pooler that reaches another server"
+
+// The session asks what became of a commit only after an error message that
+// may not come from PostgreSQL, with the ID of the transaction, and asks
+// again while the transaction is in progress, until it ends or the wait
+// ends; a question that fails leaves the outcome not known (ADR-0069).
+func TestAskCommit(t *testing.T) {
+	timeout := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
+	for _, tt := range []struct {
+		name string
+		id   commitIdentity
+		err  error
+		// answers are the statuses that the server gives, one for each
+		// question, the last one again for the questions after.
+		answers []string
+		failed  error
+		want    commitStatus
+		asked   int
+	}{
+		{name: "no ID of the transaction", id: commitIdentity{pid: 567}, err: timeout},
+		{name: "no run of the server", id: commitIdentity{xid: "1234", pid: 567}, err: timeout},
+		{name: "FATAL", id: testIdentity, err: &pgconn.PgError{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "57P01"}},
+		{name: "PANIC", id: testIdentity, err: &pgconn.PgError{Severity: "PANIC", SeverityUnlocalized: "PANIC", Code: "XX000"}},
+		{name: "a transaction that had failed", id: testIdentity, err: &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: inFailedTransaction}},
+		{name: "a broken connection", id: testIdentity, err: io.ErrUnexpectedEOF},
+		{name: "committed at once", id: testIdentity, err: timeout, answers: []string{"committed"}, want: commitStatus{committed: true}, asked: 1},
+		{
+			name: "aborted after a while", id: testIdentity, err: timeout, answers: []string{"in progress", "in progress", "aborted"},
+			want: commitStatus{aborted: true}, asked: 3,
+		},
+		{
+			name: "the question fails", id: testIdentity, err: timeout, failed: errors.New("conn closed"),
+			want:  commitStatus{found: "and then the question of what became of the transaction failed: conn closed"},
+			asked: 1,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			asked := 0
+			s := &Session{statusHook: func(_ context.Context, xid string) (askedStatus, error) {
+				asked++
+				if xid != tt.id.xid {
+					t.Errorf("the session asked of transaction %q, want %q", xid, tt.id.xid)
+				}
+				if tt.failed != nil {
+					return askedStatus{}, tt.failed
+				}
+				status := tt.answers[min(asked, len(tt.answers))-1]
+				return askedStatus{status: pgtype.Text{String: status, Valid: true}, server: testStart}, nil
+			}}
+			if got := s.askCommit(t.Context(), tt.id, tt.err); got != tt.want || asked != tt.asked {
+				t.Errorf("askCommit = %+v after %d questions, want %+v after %d", got, asked, tt.want, tt.asked)
+			}
+		})
+	}
+
+	// A transaction that stays in progress leaves the outcome not known once
+	// the wait has ended.
+	asked := 0
+	s := &Session{statusWait: 250 * time.Millisecond, statusHook: func(context.Context, string) (askedStatus, error) {
+		asked++
+		return askedStatus{status: pgtype.Text{String: "in progress", Valid: true}, server: testStart}, nil
+	}}
+	start := time.Now()
+	got := s.askCommit(t.Context(), testIdentity, timeout)
+	want := commitStatus{pending: true, found: "and then the server said that the transaction was still in progress"}
+	if got != want || asked < 2 || time.Since(start) > 2*time.Second {
+		t.Errorf("askCommit of a transaction in progress = %+v after %d questions in %v, want %+v after several questions within the wait",
+			got, asked, time.Since(start), want)
+	}
+
+	// A question that fails after the server said that the transaction was
+	// in progress, as when the wait ends during it, leaves that answer.
+	asked = 0
+	s = &Session{statusHook: func(context.Context, string) (askedStatus, error) {
+		asked++
+		if asked > 1 {
+			return askedStatus{}, context.DeadlineExceeded
+		}
+		return askedStatus{status: pgtype.Text{String: "in progress", Valid: true}, server: testStart}, nil
+	}}
+	if got := s.askCommit(t.Context(), testIdentity, timeout); got != want || asked != 2 {
+		t.Errorf("askCommit whose second question fails = %+v after %d questions, want %+v after 2", got, asked, want)
+	}
+}
+
+// What the session found says why the question of what became of a commit
+// ended without an answer that tells: the second interrupt gave up the wait,
+// or the server did not answer within the bound; an answer that the
+// transaction was in progress stands (ADR-0069).
+func TestAskCommitEnded(t *testing.T) {
+	timeout := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
+	inProgress := askedStatus{status: pgtype.Text{String: "in progress", Valid: true}, server: testStart}
+	gaveUp := "and then, as the session asked the server what became of the transaction, a second interrupt gave up the wait for the answer"
+	stillGaveUp := "and then the server said that the transaction was still in progress, until a second interrupt gave up the wait for the answer"
+	for _, tt := range []struct {
+		name string
+		// wait, when it is not 0, is the bound of the question, 1s otherwise.
+		wait time.Duration
+		// answer answers question n, from 1, of session s.
+		answer func(ctx context.Context, s *Session, n int) (askedStatus, error)
+		want   commitStatus
+		asked  int
+	}{
+		{
+			name: "the second interrupt during the first question",
+			answer: func(_ context.Context, s *Session, _ int) (askedStatus, error) {
+				s.interrupt.gaveUp = true
+				return askedStatus{}, os.ErrDeadlineExceeded
+			},
+			want: commitStatus{found: gaveUp}, asked: 1,
+		},
+		{
+			name: "the second interrupt during a question after an answer in progress",
+			answer: func(_ context.Context, s *Session, n int) (askedStatus, error) {
+				if n == 1 {
+					return inProgress, nil
+				}
+				s.interrupt.gaveUp = true
+				return askedStatus{}, os.ErrDeadlineExceeded
+			},
+			want: commitStatus{pending: true, found: stillGaveUp}, asked: 2,
+		},
+		{
+			name: "the second interrupt between two questions",
+			answer: func(_ context.Context, s *Session, _ int) (askedStatus, error) {
+				s.interrupt.gaveUp = true
+				return inProgress, nil
+			},
+			want: commitStatus{pending: true, found: stillGaveUp}, asked: 1,
+		},
+		{
+			name: "no answer within the bound",
+			wait: 100 * time.Millisecond,
+			answer: func(ctx context.Context, _ *Session, _ int) (askedStatus, error) {
+				<-ctx.Done()
+				return askedStatus{}, ctx.Err()
+			},
+			want:  commitStatus{found: "and then the server did not answer the question of what became of the transaction within 100ms"},
+			asked: 1,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			asked := 0
+			s := &Session{statusWait: time.Second}
+			if tt.wait != 0 {
+				s.statusWait = tt.wait
+			}
+			s.statusHook = func(ctx context.Context, _ string) (askedStatus, error) {
+				asked++
+				return tt.answer(ctx, s, asked)
+			}
+			start := time.Now()
+			if got := s.askCommit(t.Context(), testIdentity, timeout); got != tt.want || asked != tt.asked || time.Since(start) > 2*time.Second {
+				t.Errorf("askCommit = %+v after %d questions in %v, want %+v after %d", got, asked, time.Since(start), tt.want, tt.asked)
+			}
+		})
+	}
+}
+
+// pidUnless is the condition of the advice that names the session alone.
+const pidUnless = ", unless the server has restarted or failed over since: the pid can then name another session, and only a plan tells"
+
+// The advice of a commit whose outcome is not known names the session and
+// the transaction that the session read, and leaves out what it could not.
+// The names hold only until the server restarts or fails over, and the
+// advice says so (ADR-0069).
+func TestIdentityAdvice(t *testing.T) {
+	t.Parallel()
+	xact := "SELECT pg_xact_status('1234') on that server tells what became of its transaction: committed, aborted, or in progress"
+	for _, tt := range []struct {
+		pid  int32
+		xid  string
+		want string
+	}{
+		{567, "1234", ": the session is pid 567 in pg_stat_activity, and " + xact + testUnless},
+		{567, "", ": the session is pid 567 in pg_stat_activity" + pidUnless},
+		{0, "1234", ": " + xact + ", unless the server has restarted or failed over since: the ID can then name another transaction, and only a plan tells"},
+		{0, "", ""},
+	} {
+		if got := identityAdvice(tt.pid, tt.xid); got != tt.want {
+			t.Errorf("identityAdvice(%d, %q) = %q, want %q", tt.pid, tt.xid, got, tt.want)
+		}
+	}
+	// Without the identity, the session names its process as it began.
+	s := &Session{pid: 890}
+	if got, want := s.unknownAdvice(commitIdentity{}), apply.UnknownOutcomeAdvice+": the session is pid 890 in pg_stat_activity"+pidUnless; got != want {
+		t.Errorf("unknownAdvice without the identity = %q, want %q", got, want)
 	}
 }
 
@@ -993,39 +1329,146 @@ func TestReferencedChangeNotKnown(t *testing.T) {
 	}
 }
 
+// warnedTx is a transaction whose Commit gets the warning notice from the
+// server, and then returns err.
+type warnedTx struct {
+	pgx.Tx
+	notes  *serverNotes
+	notice *pgconn.Notice
+	err    error
+}
+
+func (tx warnedTx) Commit(context.Context) error {
+	tx.notes.receive(nil, tx.notice)
+	return tx.err
+}
+
 // After a warning that the wait of the commit for a synchronous standby
-// ended, which PostgreSQL sends only after it made the commit, any error of
-// the commit is one without an answer: also an ERROR that something between
-// kortopi and the server sends, which would otherwise read as a commit that
-// was refused, and so as nothing changed. The error says what the error of
-// such a commit says, that it is not known whether the changes were made.
+// ended, which PostgreSQL sends only after it made the commit, an error of
+// the commit is one whose outcome is not known, unless the server confirms
+// the commit: also an error message that a connection pooler between kortopi
+// and the server sends, or one that the server says aborted, which
+// contradicts the warning. The error says what the error of such a commit
+// says, that it is not known whether the changes were made, and how to
+// learn it, by the session and the transaction (ADR-0056, ADR-0069).
 func TestCommitErrorAfterAStandbyWarning(t *testing.T) {
-	t.Parallel()
 	want := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, " +
 		"although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: " +
-		"run kortopi plan to see whether the changes are on that server, and check the standbys that synchronous_standby_names names, " +
+		"run kortopi plan to see whether the changes are on that server once the session of the apply has ended its commit there, as a plan does not see the changes before: " +
+		"the session is pid 567 in pg_stat_activity, and SELECT pg_xact_status('1234') on that server tells what became of its transaction: committed, aborted, or in progress" +
+		testUnless + "; " +
+		"and check the standbys that synchronous_standby_names names, " +
 		"as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: "
-	refused := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
+	note := "note: the server warned: canceling the wait for synchronous replication and terminating connection due to administrator command " +
+		"(detail: The transaction has already committed locally, but might not have been replicated to the standby.)\n"
+	timeout := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
 	for _, tt := range []struct {
-		err   error
-		cause string
+		err    error
+		status string
+		cause  string
 	}{
-		{errors.New("conn closed"), "conn closed"},
-		{refused, "ERROR: query timeout (SQLSTATE 08P01)"},
-		{pgx.ErrTxCommitRollback, pgx.ErrTxCommitRollback.Error()},
+		{err: errors.New("conn closed"), cause: "conn closed"},
+		{err: timeout, status: "in progress", cause: "ERROR: query timeout (SQLSTATE 08P01), and then the server said that the transaction was still in progress"},
+		{err: timeout, status: "aborted", cause: "ERROR: query timeout (SQLSTATE 08P01)"},
+		{err: pgx.ErrTxCommitRollback, cause: pgx.ErrTxCommitRollback.Error()},
 	} {
-		err := commitError(tt.err, true)
-		if err.Error() != want+tt.cause+")" || !errors.Is(err, apply.ErrUnknownOutcome) {
-			t.Errorf("commitError(%v) after the warning =\n%v\nwant\n%s%s)", tt.err, err, want, tt.cause)
+		s := commitSession(t, nil, tt.status, tt.status != "")
+		var notes strings.Builder
+		s.notes = &serverNotes{w: &notes}
+		s.tx = warnedTx{notes: s.notes, notice: standbyTerminated, err: tt.err}
+		s.statusWait = 50 * time.Millisecond
+		err := s.Commit(t.Context())
+		if err == nil || err.Error() != want+tt.cause+")" || !errors.Is(err, apply.ErrUnknownOutcome) || !errors.Is(err, tt.err) {
+			t.Errorf("Commit with %v after the warning =\n%v\nwant\n%s%s)", tt.err, err, want, tt.cause)
+		}
+		if notes.String() != note {
+			t.Errorf("notes after %v:\n%s\nwant\n%s", tt.err, notes.String(), note)
 		}
 	}
-	unknown, _, _ := strings.Cut(apply.ErrUnknownOutcome.Error(), ":")
-	if !strings.HasPrefix(want, "commit the apply: "+unknown+",") {
-		t.Errorf("the error after the warning does not say what apply.ErrUnknownOutcome says: %q", unknown)
+	if !strings.HasPrefix(want, "commit the apply: "+apply.UnknownOutcome+",") {
+		t.Errorf("the error after the warning does not say what apply.ErrUnknownOutcome says: %q", apply.UnknownOutcome)
 	}
-	// Without the warning, the ERROR is a commit that PostgreSQL refused.
-	var refusedErr *writeError
-	if err := commitError(refused, false); !errors.As(err, &refusedErr) || errors.Is(err, apply.ErrUnknownOutcome) {
-		t.Errorf("commitError(%v) = %v, want a refused commit", refused, err)
+
+	// The server confirms the commit: the warning is a note of the commit,
+	// and so is the error message that answered it.
+	s := commitSession(t, nil, "committed", true)
+	var notes strings.Builder
+	s.notes = &serverNotes{w: &notes}
+	s.tx = warnedTx{notes: s.notes, notice: standbyCancelled, err: timeout}
+	if err := s.Commit(t.Context()); err != nil || !s.committed {
+		t.Errorf("Commit with an error message that the server confirms = %v, committed %v, want the commit made", err, s.committed)
+	}
+	wantNotes := "note: the commit was made, and the server warned during it: canceling wait for synchronous replication due to user request " +
+		"(detail: The transaction has already committed locally, but might not have been replicated to the standby.): " +
+		"the changes may not be on a synchronous standby yet: " +
+		"check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there\n" +
+		"note: the commit was made, although its answer was an error that did not come from the commit of PostgreSQL, " +
+		"such as one of a connection pooler between kortopi and the server: ERROR: query timeout (SQLSTATE 08P01): " +
+		"the server confirms that the transaction committed\n"
+	if notes.String() != wantNotes {
+		t.Errorf("notes of the confirmed commit:\n%s\nwant\n%s", notes.String(), wantNotes)
+	}
+}
+
+// A commit goes on with what PrepareCommit could read of its identity: without
+// it, its error of an outcome not known names the process of the session as
+// it began; without the run of the server, it names the session and the
+// transaction, and the session does not ask what became of the transaction,
+// as it could not believe the answer (ADR-0069).
+func TestCommitWithoutTheIdentity(t *testing.T) {
+	timeout := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
+	s := commitSession(t, timeout, "", false)
+	s.pid = 890
+	s.commitID = commitIdentity{}
+	err := s.Commit(t.Context())
+	want := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
+		apply.UnknownOutcomeAdvice + ": the session is pid 890 in pg_stat_activity" + pidUnless + " (cause: ERROR: query timeout (SQLSTATE 08P01))"
+	if err == nil || err.Error() != want {
+		t.Errorf("Commit without the identity = %v, want %s", err, want)
+	}
+
+	s = commitSession(t, timeout, "", false)
+	s.commitID = commitIdentity{xid: testIdentity.xid, pid: testIdentity.pid}
+	err = s.Commit(t.Context())
+	want = "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
+		testAdvice + " (cause: ERROR: query timeout (SQLSTATE 08P01))"
+	if err == nil || err.Error() != want || !errors.Is(err, apply.ErrUnknownOutcome) {
+		t.Errorf("Commit without the run of the server = %v, want %s", err, want)
+	}
+}
+
+// PrepareCommit reads the identity of the commit for Commit, and its error,
+// as of a connection that broke or of an interrupt, is that of a step before
+// the commit: nothing starts the commit, which the apply does not call then
+// (ADR-0069).
+func TestPrepareCommit(t *testing.T) {
+	s := &Session{apply: true, guard: &guard{}, identityHook: func(context.Context) (commitIdentity, error) { return testIdentity, nil }}
+	ctx := dialect.WithCommitStarting(t.Context(), func(string) { t.Error("the commit started in PrepareCommit") })
+	if err := s.PrepareCommit(ctx); err != nil || s.commitID != testIdentity || s.commitSent {
+		t.Errorf("PrepareCommit = %v, identity %+v, sent %v, want the identity %+v and nothing sent", err, s.commitID, s.commitSent, testIdentity)
+	}
+
+	broken := errors.New("commit the apply: read the ID of the transaction before the commit: conn closed")
+	s = &Session{apply: true, guard: &guard{}, identityHook: func(context.Context) (commitIdentity, error) { return commitIdentity{}, broken }}
+	if err := s.PrepareCommit(ctx); !errors.Is(err, broken) || errors.Is(err, apply.ErrUnknownOutcome) || s.commitSent || s.guard.committing.Load() {
+		t.Errorf("PrepareCommit whose read failed = %v, sent %v, committing %v, want the error of the read, and no commit started",
+			err, s.commitSent, s.guard.committing.Load())
+	}
+	if err := (&Session{}).PrepareCommit(ctx); !errors.Is(err, errNotApply) {
+		t.Errorf("PrepareCommit of a session of a plan = %v, want %v", err, errNotApply)
+	}
+}
+
+// The session hands the advice of a commit whose outcome is not known to
+// the command right before it sends the commit, so that the report of a
+// crash names the session and the transaction (ADR-0068, ADR-0069).
+func TestCommitStartingAdvice(t *testing.T) {
+	s := commitSession(t, nil, "", false)
+	var advice string
+	if err := s.Commit(dialect.WithCommitStarting(t.Context(), func(a string) { advice = a })); err != nil {
+		t.Fatal(err)
+	}
+	if advice != testAdvice {
+		t.Errorf("CommitStarting got %q, want %q", advice, testAdvice)
 	}
 }

@@ -119,9 +119,9 @@ type Database interface {
 	// those that the plan shows an apply to move, or could not read
 	// (plan.Sequence.Tries), each until its next value lies beyond the
 	// values of its column as the transaction sees them after its writes,
-	// and never back (ADR-0045). The apply calls it last before Commit,
-	// after the comparison before the commit, because a move is not rolled
-	// back with the transaction, for each table that has a sequence to move
+	// and never back (ADR-0045). The apply calls it after the comparison
+	// before the commit, and before PrepareCommit, because a move is not
+	// rolled back with the transaction, for each table that has a sequence to move
 	// or one that stays with a goal. Before its first move, it runs the
 	// constraints that wait for the commit, as the commit would, so that
 	// one that fails stops the apply before any sequence moves, with the
@@ -138,6 +138,15 @@ type Database interface {
 	// (plan.Sequence.Unknown).
 	MoveSequences(ctx context.Context, table declaration.TableName, sequences []plan.Sequence) ([]plan.Sequence, error)
 
+	// PrepareCommit reads, last before Commit, what the session needs to
+	// learn the outcome of a commit whose answer may not come from the
+	// database, and to name its session and its transaction when the outcome
+	// is not known (ADR-0069). It is a step before the commit: the apply
+	// calls it under the context of the run, which an interrupt ends as it
+	// ends any step before the commit, and its error stops the apply as an
+	// error before the commit does.
+	PrepareCommit(ctx context.Context) error
+
 	// Commit makes the changes lasting. Without it, closing the session
 	// leaves the database as it was. When the database rejects the commit,
 	// nothing was changed. When Commit cannot learn the answer of the
@@ -146,9 +155,48 @@ type Database interface {
 	Commit(ctx context.Context) error
 }
 
+// UnknownOutcome is what the error of every commit whose outcome is not
+// known says first, after "commit the apply: ", and what a pipeline looks for
+// in standard error (ADR-0065).
+const UnknownOutcome = "the commit got no answer from the database, so it is not known whether the changes were made"
+
+// UnknownOutcomeAdvice says how to learn the outcome of a commit that is not
+// known: the session of the apply may still run the commit on the server,
+// as while it waits for a synchronous standby, and a plan sees the changes
+// only once it has ended.
+const UnknownOutcomeAdvice = "run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, " +
+	"as a plan does not see the changes before"
+
 // ErrUnknownOutcome is the error of a commit whose result is not known: the
-// changes may have been made or not.
-var ErrUnknownOutcome = errors.New("the commit got no answer from the database, so it is not known whether the changes were made: run kortopi plan to see the state of the database")
+// changes may have been made or not. Its text is UnknownOutcome and
+// UnknownOutcomeAdvice; an UnknownOutcomeError can say more.
+var ErrUnknownOutcome = errors.New(UnknownOutcome + ": " + UnknownOutcomeAdvice)
+
+// UnknownOutcomeError is the error of the commit of an apply whose outcome is
+// not known, with what the database tells of how to learn it (ADR-0069). It
+// matches ErrUnknownOutcome and Cause.
+type UnknownOutcomeError struct {
+	// Advice says how to learn the outcome: UnknownOutcomeAdvice, and the
+	// names of the session and the transaction of the commit, as the
+	// database knows them. Empty, the error gives UnknownOutcomeAdvice.
+	Advice string
+	// Cause is why the answer of the commit is not known, such as a
+	// connection that broke.
+	Cause error
+}
+
+func (e *UnknownOutcomeError) Error() string {
+	advice := e.Advice
+	if advice == "" {
+		advice = UnknownOutcomeAdvice
+	}
+	return "commit the apply: " + UnknownOutcome + ": " + advice + " (cause: " + e.Cause.Error() + ")"
+}
+
+// Unwrap returns ErrUnknownOutcome and the cause.
+func (e *UnknownOutcomeError) Unwrap() []error {
+	return []error{ErrUnknownOutcome, e.Cause}
+}
 
 // ForeignKey is a foreign key between two tables of a run.
 type ForeignKey struct {

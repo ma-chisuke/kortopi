@@ -281,6 +281,9 @@ type Session struct {
 	pid         int32
 	// commitSent is true once the commit has gone to the server.
 	commitSent bool
+	// commitID is the identity of the commit, which PrepareCommit reads
+	// before the commit: zero until then.
+	commitID commitIdentity
 	// csvStamps holds the stamp of each CSV file that the session loaded, by
 	// the path of the file in the data directory (stampCSV).
 	csvStamps map[string]fileStamp
@@ -301,6 +304,13 @@ type Session struct {
 	// (onSequence), for the tests of a statement that PostgreSQL ends or
 	// that an interrupt stops.
 	sequenceHook func(ctx context.Context, step string, tx pgx.Tx) error
+	// identityHook and statusHook, when they are set, stand for the read of
+	// the identity of the commit and for the question of what became of it
+	// (readIdentity, askStatus), for the tests of a commit without a server.
+	// statusWait, when it is not 0, replaces commitStatusWait.
+	identityHook func(ctx context.Context) (commitIdentity, error)
+	statusHook   func(ctx context.Context, xid string) (askedStatus, error)
+	statusWait   time.Duration
 }
 
 var _ plan.Database = (*Session)(nil)

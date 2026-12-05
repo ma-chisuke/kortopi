@@ -583,16 +583,20 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
 - 違いがなければ、apply は空の計画の行だけを出す。その行は、`No changes. The database matches the declaration.` である。次のどれかのテーブルがあるときは、`No changes. There is nothing to apply.` と、そうしたテーブルを挙げる行になる（[kortopi plan](plan.ja.md#出力の読み方)）。モード `insert` のテーブル、宣言にない保存された行を持つテーブル、その行を数えられなかったテーブルである。
 - apply の計画は、計画と同じく、モード `upsert` と `insert` のテーブルが持ち宣言にない保存された行を数える。その行が伝えるのは、テーブルのモードがその行をどれも削除しないことだけである。apply の書き込みは、それでもそうした行を削除したり変えたりしうる（[kortopi plan](plan.ja.md#宣言にない保存された行)）。apply が行を削除するテーブルからの外部キーのカスケードはその例で、計画はそれをそのテーブルの下に示す（[削除がほかの行にすること](plan.ja.md#削除がほかの行にすること)）。apply が参照されるキーを更新する外部キーの `ON UPDATE` の動作や、トリガーもその例である。PostgreSQL が数えるのをエラーで終えたテーブルは数を持たず、apply は先へ進む。
 - 失敗したときは、エラーを標準エラー出力に出し、最後の行は `kortopi: nothing was changed` になる。エラーはその行の直前に来るので、最後の行だけを示すアラートには、エラーがどれも示されない（[スクリプトから kortopi を実行する](automation.ja.md#失敗の原因)）。apply がシーケンスを進めたあとでコミットが失敗したときは、その行に `but the sequences that the apply had moved before its commit, ...` が続く。そこに進めたシーケンスを挙げ、割り込みが進める作業を止めたシーケンスは、前に進んだかもしれないものとして挙げる。
-- コミットの答えが届かないときは、変更がなされたかどうかを apply は知ることができず、何も変えなかったとは言わない。
+- コミットの答えが届かないときは、変更がなされたかどうかを apply は知ることができず、何も変えなかったとは言わない。接続が切れたとき、タイムアウトしたとき、サーバーがセッションを終えたとき、2度目の割り込みが待ちをやめさせたときがそうである。エラーメッセージがコミットに答え、それがどうなったかをサーバーが確かめないときも同じである（後述）。
 
   ```text
-  kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: run kortopi plan to see the state of the database (cause: ...)
+  kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: the session is pid 412 in pg_stat_activity, and SELECT pg_xact_status('1157') on that server tells what became of its transaction: committed, aborted, or in progress, unless the server has restarted or failed over since: the pid and the ID can then name another session and another transaction, and only a plan tells (cause: ...)
   ```
 
+  メッセージは、apply のセッションをそのプロセス ID で、トランザクションをその ID で挙げる。どちらも、セッションがコミットの直前に読む。セッションが ID を読めなかったときは、メッセージはセッションだけを挙げる。そのロールが `pg_current_xact_id_if_assigned()` を呼べないときなどである。
+  これらの名前が正しいのは、トランザクションを実行したサーバーの稼働の間に限る。クラッシュのあとの再起動やフェイルオーバーは、その ID を別のトランザクションに、そのプロセス ID を別のプロセスに与えることがある。そのときメッセージの問い合わせは、それらについて答える。計画がまだ変更を示すのに `committed` と言うことも、別のトランザクションがその ID を得るまで `transaction ID ... is in the future` で失敗することもある。そのため、再起動やフェイルオーバーのあとは、メッセージが伝えるとおり、計画だけが示す。
+  トランザクションモードのコネクションプーラーの向こうでは、プロセス ID が apply のセッションを指すのは、`pg_stat_activity` でのその `query` が apply の `COMMIT` である間に限る。コミットが終われば、プーラーはそのサーバー接続を別のクライアントに渡しうる。
   データベースに対して `kortopi plan` を実行して、どちらの状態かを確かめ、必要ならもう一度 apply する。すでに適用した宣言の apply は、何も変えない。
   計画が結果を示すのは、apply のセッションがサーバーでコミットを終えてからである。それまで、計画に変更は見えない。別の apply は、そのセッションを待つ。
-  そのセッションは、`pg_stat_activity` で探す。`application_name` は `kortopi` であり、`PGAPPNAME` が別の名前を挙げていれば、その名前である。`query` は `COMMIT` で終わる。サーバーがコミットを実行している間、その `state` は `active` である。同期スタンバイを待つコミットでは、`wait_event` が `SyncRep` になる。
-  その待ちの間に `pg_terminate_backend` でセッションを終わらせても、コミットは取り消されない。トランザクションは、そのサーバーでコミットされたままになる。ただし、スタンバイはそれを持たないことがある。
+  そのセッションは、`pg_stat_activity` で、メッセージの pid で探す。あるいは、`application_name` が `kortopi` で（`PGAPPNAME` が別の名前を挙げていれば、その名前）、`query` が `COMMIT` で終わるものを探す。サーバーがコミットを実行している間、その `state` は `active` である。同期スタンバイを待つコミットでは、`wait_event` が `SyncRep` になる。
+  メッセージの問い合わせは、同じサーバーで、セッションがコミットを実行している間は `in progress` を返し、そのあとは `committed` か `aborted` を返す。
+  スタンバイの待ちの間に `pg_terminate_backend` でセッションを終わらせても、コミットは取り消されない。トランザクションは、そのサーバーでコミットされたままになる。ただし、スタンバイはそれを持たないことがある。
   apply がコミットの前にシーケンスを進めていたときは、エラーのあとの行がそれを挙げる。コミットされたかどうかによらず、シーケンスは進んだままだからである。
 
   ```text
@@ -601,7 +605,26 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
 
   続けて、apply が手前に残した各シーケンスについて、コミットされた場合に要る進め方を注記で伝える。`note: if the commit was made, sequence ...` の形である。
 
-- kortopi が自身の不具合でクラッシュしたときは、エラーが `kortopi: internal error:` で始まり、不具合の報告のために、クラッシュのスタックがそのあとに続く。最後の行は、それでも結果を伝える。コミットの前なら `kortopi: nothing was changed` であり、apply が進めたシーケンスや進めたかもしれないシーケンスを挙げる。コミットが始まったあとなら、応答のないコミットのメッセージであり、原因は `kortopi stopped on an internal error after the commit had started` である。そのあとに、上と同じくシーケンスの行が続く。apply がシーケンスを進めていれば進めたままのシーケンスの行が、進めずに残したシーケンスがあればそれぞれの注記が出る。報告のあと、apply はコミットもシーケンスの進めもしない。kortopi が報告できないクラッシュは、Go のランタイムの報告だけを出す（[スクリプトから kortopi を実行する](automation.ja.md#kortopi-のクラッシュ)）。
+- コミットに答えるエラーメッセージは、それだけでは PostgreSQL が送ったとは言えない。kortopi とサーバーの間のコネクションプーラーも、そうしたメッセージを送ることがある。プーラー自身の問い合わせの時間の上限が過ぎたときなどであり、その間もサーバーはコミットを進める。そこで、`FATAL` でも `PANIC` でもないエラーメッセージのあと、apply は同じ接続で、トランザクションがどうなったかをサーバーに尋ねる。答えを信じるのは、トランザクションを実行したサーバーの稼働から来たときに限る。別のサーバー、再起動したあとの同じサーバー、スタンバイの答えは信じない。トランザクションが進行中だとサーバーが言う間は、2 秒まで尋ね直す。
+  - トランザクションが中止されたとサーバーが言えば、PostgreSQL がコミットを拒んだ。遅らせた外部キーや直列化の失敗がそうさせる。エラーはコミットのエラーであり、最後の行は `kortopi: nothing was changed` である。
+  - トランザクションがコミットされたとサーバーが言えば、コミットはなされた。apply は書いたものを出力して 0 で終わり、何がコミットに答えたかを注記が伝える。
+
+    ```text
+    note: the commit was made, although its answer was an error that did not come from the commit of PostgreSQL, such as one of a connection pooler between kortopi and the server: ERROR: query timeout (SQLSTATE 08P01): the server confirms that the transaction committed
+    ```
+
+  - それ以外では、上の応答のないコミットのメッセージになり、その原因が問い合わせで分かったことを伝える。2 秒たっても進行中のトランザクション（同期スタンバイを待つコミットなど）、トランザクションをもう知らないサーバー、サーバーの別の稼働、スタンバイ、2 秒のうちに答えなかったサーバー、2度目の割り込み、失敗した問い合わせである。
+
+    ```text
+    (cause: ERROR: query timeout (SQLSTATE 08P01), and then the server said that the transaction was still in progress)
+    (cause: ERROR: query timeout (SQLSTATE 08P01), and then the server did not answer the question of what became of the transaction within 2s)
+    ```
+
+  - エラーメッセージのあとの `ReadyForQuery` が、トランザクションが開いていないことを示さないプーラーでは、ドライバーが接続を閉じる。PostgreSQL は、`COMMIT` のあとにそうした `ReadyForQuery` を送らない。そのとき apply は尋ねられない。原因は `and then the connection had closed, so the session could not ask the server what became of the transaction` となる。
+
+  セッションは、尋ねるのに使うものを、コミットの直前にセーブポイントの中で読む。トランザクション ID、セッションのプロセス ID、そしてサーバーの稼働を見分けるものである。この読み取りはコミットの前の手順の1つであり、割り込みはそれを止めて `kortopi: interrupted: the apply was stopped` と `kortopi: nothing was changed` を出す。サーバーが読み取りを拒んだときは、別のセーブポイントの中で、トランザクション ID とプロセス ID だけを読み直す。そのロールが読み取りの関数の1つを呼べないときなどである。サーバーの稼働を見分けるものがなければ、apply は尋ねない。コミットにエラーメッセージが答えれば応答のないコミットのメッセージになり、それは読めたセッションとトランザクションを挙げる。読み取りがほかの理由で失敗したとき（接続が切れたときなど）は、apply はコミットの前に止まる。`kortopi: commit the apply: read the ID of the transaction before the commit: ...` と `kortopi: nothing was changed` を出す。
+
+- kortopi が自身の不具合でクラッシュしたときは、エラーが `kortopi: internal error:` で始まり、不具合の報告のために、クラッシュのスタックがそのあとに続く。最後の行は、それでも結果を伝える。コミットの前なら `kortopi: nothing was changed` であり、apply が進めたシーケンスや進めたかもしれないシーケンスを挙げる。コミットが始まったあとなら、応答のないコミットのメッセージであり、原因は `kortopi stopped on an internal error after the commit had started` である。apply がセッションとトランザクションを読んでいれば、メッセージはそれを挙げる。そのあとに、上と同じくシーケンスの行が続く。apply がシーケンスを進めていれば進めたままのシーケンスの行が、進めずに残したシーケンスがあればそれぞれの注記が出る。報告のあと、apply はコミットもシーケンスの進めもしない。kortopi が報告できないクラッシュは、Go のランタイムの報告だけを出す（[スクリプトから kortopi を実行する](automation.ja.md#kortopi-のクラッシュ)）。
 
 - コミットのあと、apply が列の値より手前に残したシーケンスと、位置の分からないシーケンスごとに、標準出力の行のあとで標準エラー出力に注記を出す。`note: sequence ...` の形で、シーケンスの位置・理由・すべきことを伝える（[シーケンス](#シーケンス)）。
 - 実行中にサーバーが送る警告は、届くたびに標準エラー出力への注記になる。トリガーが `RAISE WARNING` で送るものなどであり、`note: the server warned: ...` の形で、その詳細とヒントも示す。
@@ -620,9 +643,11 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
 
   ```text
   note: the server warned: canceling the wait for synchronous replication and terminating connection due to administrator command (detail: The transaction has already committed locally, but might not have been replicated to the standby.)
-  kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: run kortopi plan to see whether the changes are on that server, and check the standbys that synchronous_standby_names names, as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: conn closed)
+  kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: run kortopi plan to see whether the changes are on that server once the session of the apply has ended its commit there, as a plan does not see the changes before: the session is pid 412 in pg_stat_activity, and SELECT pg_xact_status('1157') on that server tells what became of its transaction: committed, aborted, or in progress, unless the server has restarted or failed over since: the pid and the ID can then name another session and another transaction, and only a plan tells; and check the standbys that synchronous_standby_names names, as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: conn closed)
   kortopi: whether or not the commit was made, the sequences that the apply had moved before it stay moved, which only skips values: billing.fees_id_seq to next value 4
   ```
+
+  警告のあとにエラーメッセージがコミットに答えたときは、apply は上と同じくサーバーに尋ねる。サーバーが確かめたコミットはなされたものであり、警告の注記とエラーの注記が出る。そうでなければ、エラーはこのエラーである。
 
 ## apply に割り込む
 
@@ -662,6 +687,7 @@ kortopi: nothing was changed
 この割り込みがあっても、キャンセル要求は送られる。kortopi は終了する前に、ドライバーがそれを送るのを最長1秒待つ。
 apply が別の apply を待っている間も同じである。
 
+コミットの直前の、apply のセッションとトランザクションの読み取り（[出力の読み方](#出力の読み方)）は、まだコミットの前の手順であり、割り込みは同じようにそれを止める。
 コミットが始まったら、割り込みではそれを止めない。結果を知るためであり、kortopi はその場でそう伝える。
 
 ```text
@@ -671,10 +697,17 @@ kortopi: the commit has started, so the interrupt does not stop it: waiting for 
 応答が来れば、apply は割り込みがなかったときと同じように終わる。書いたものを出力して終わるか、データベースがコミットを拒んだときは、コミットのエラーと `kortopi: nothing was changed` を出力して終わる。遅らせた制約や、遅らせたトリガーの中のロック待ちの上限が、コミットを拒ませることがある。
 遅らせた外部キーがコミットを拒んだときは、そのあとの参照されるテーブルの読み取りを割り込みが終わらせる（[存在しない行を参照する行](#存在しない行を参照する行)）。そして助言は、そのテーブルの変更を、kortopi が除けなかった原因として挙げる。
 応答が来たあと、その読み取りの間に来た割り込みには、それ自身の行は出ない。
-2度目の割り込みは応答を待つのをやめ、kortopi は応答のないコミットのメッセージとともに終了コード 1 で終わる。
+応答がエラーメッセージなら、コミットがどうなったかを apply がサーバーに尋ねる間も、応答の待ちは続く（[出力の読み方](#出力の読み方)）。その問い合わせの間の割り込みも、それを止めない。
+2度目の割り込みは応答を待つのをやめ、その問い合わせもやめる。kortopi は応答のないコミットのメッセージとともに終了コード 1 で終わる。
 
 ```text
-kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: run kortopi plan to see the state of the database (cause: a second interrupt gave up the wait for the answer)
+kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: the session is pid 412 in pg_stat_activity, and SELECT pg_xact_status('1157') on that server tells what became of its transaction: committed, aborted, or in progress, unless the server has restarted or failed over since: the pid and the ID can then name another session and another transaction, and only a plan tells (cause: a second interrupt gave up the wait for the answer)
+```
+
+問い合わせの間に2度目の割り込みが来たときは、コミットのエラーメッセージのあとで、原因がそう伝える。
+
+```text
+(cause: ERROR: query timeout (SQLSTATE 08P01), and then, as the session asked the server what became of the transaction, a second interrupt gave up the wait for the answer)
 ```
 
 kortopi はコミットをキャンセルしないので、サーバーはコミットを済ませるか、遅らせた制約が失敗すればロールバックする。どちらだったかは、apply のセッションがコミットを終えてから、`kortopi plan` を実行して確かめる（[出力の読み方](#出力の読み方)）。
@@ -707,7 +740,7 @@ kortopi が強制終了されたときや接続が切れたときは、kortopi �
 別の apply を待つのが `--lock-timeout` かセッションの `lock_timeout` の上限に達すると、apply は止まる。
 
 ```text
-kortopi: wait for another apply on database "app": ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): the other apply held the lock of kortopi longer than --lock-timeout 10s allows: run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, as an apply that was stopped may leave it, and end it with pg_terminate_backend
+kortopi: wait for another apply on database "app": ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): the other apply held the lock of kortopi longer than --lock-timeout 10s allows: run the apply again once the other apply has ended, or, when no other apply runs, find the session that holds the lock in pg_stat_activity, as an apply that was stopped may leave it, and end it with pg_terminate_backend; ending a session in its commit does not undo a commit that the server has made, as for a session that waits for a synchronous standby: the commit stays on that server, and a synchronous standby may lack it, so run kortopi plan after you end the session, before you apply again
 kortopi: nothing was changed
 ```
 
@@ -790,7 +823,9 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 - 更新は、値の変わらない列も含め、比べるすべての列について `UPDATE OF` のトリガーを発火させる。
 - apply は、コミットするまで、宣言の行を読み込んだままにし、変えた行をロックし続ける。書き込みが選んだ行の一時テーブルも、書き込みごとに1つコミットまで残る。`on_insert` の値を持つ挿入では、その値の一時テーブルももう1つ残る。これらのテーブルはどれもコミットまでロックを持つ。そのため、数百のテーブルを書く apply は、`max_locks_per_transaction` の既定値が許すより多いロックを要することがある。このとき apply は `out of shared memory` とその設定を上げるヒントで失敗し、何も変わらない。
 - コミットのあと、PostgreSQL 自身の一時スキーマ `pg_temp_N` と `pg_toast_temp_N` が、空のままカタログに残る。これらは kortopi のオブジェクトではない。
-- テストしていないもの：スタンバイ、Aurora PostgreSQL、本物のコネクションプーラー。プーラーを通しても、`--lock-timeout` は効き、キャンセル要求は転送される設計である。ネットワークを切るテストもない。
+- コミットに答えるエラーメッセージを拒まれたコミットとみなすのは、トランザクションが中止されたとサーバーが言うときに限る。apply が答えを得られないときは、PostgreSQL が拒んだコミットでも、結果は分からない。2度目の割り込みのあと、メッセージのあとに接続が閉じたとき、アイドルを示さない `ReadyForQuery` のあとがそうである。プーラーが自身のメッセージのあとにコミットの遅れた答えを流したときと、トランザクション ID やサーバーの稼働を見分けるものを持たないときも同じである。コミットと問い合わせの間に `pg_stat_reset_shared` でサーバーのアーカイバの統計情報をリセットすると、サーバーはその別の稼働に見え、同じく結果は分からない。
+- 結果が分からないときのメッセージが挙げるプロセス ID とトランザクション ID が正しいのは、トランザクションを実行したサーバーの稼働の間に限る。再起動やフェイルオーバーのあとは、別のセッションと別のトランザクションを指しうる。トランザクションモードのコネクションプーラーの向こうでは、プロセス ID が apply のセッションを指すのは、その `query` が apply の `COMMIT` である間に限る（[出力の読み方](#出力の読み方)）。
+- テストしていないもの：スタンバイ、Aurora PostgreSQL、本物のコネクションプーラー。プーラーを通しても、`--lock-timeout` は効き、キャンセル要求は転送される設計である。テストでは、PostgreSQL のプロトコルを話すプロキシが、プーラーと同じくコミットにエラーメッセージで答え、そこでプーラーの代わりになる。ネットワークを切るテストもない。
 - PostgreSQL 18.7 とそのストリーミングのスタンバイに対して手で試すと、スタンバイでの計画と apply は、サーバーがスタンバイであるというエラーで止まり、書き出しはスタンバイを読んだ（[kortopi export](export.ja.md#スタンバイからの書き出し)）。
 
 ## よくあるエラー
@@ -1465,6 +1500,6 @@ kortopi: nothing was changed
 kortopi: an apply needs session_replication_role = origin, but the session has "replica": the triggers of foreign keys do not fire then, and the apply could commit rows that break them: apply in a session that leaves session_replication_role at origin
 ```
 
-この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
+この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:840da582e0d4b15150ece9c1b1ba41f994cb324d9fd6859e00943b2bec6b395b -->
+<!-- i18n-source: apply.md sha256:53e39e7084c50249fbc324cc561bd6d6a857751b86f550cd25912373ae9fca49 -->

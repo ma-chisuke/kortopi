@@ -126,6 +126,17 @@ func (n *serverNotes) endCommit(committed bool) (standby bool) {
 	return standby
 }
 
+// note writes line, a note of the session itself, such as of a commit that
+// the server confirms although its answer was an error (ADR-0069).
+func (n *serverNotes) note(line string) {
+	if n == nil || n.w == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.write(line)
+}
+
 // standbyWarning reports whether notice is a warning that the wait of a
 // commit for a synchronous standby ended before the standby confirmed the
 // commit: a cancel of the statement, an end of the session, or a fast

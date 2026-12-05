@@ -478,13 +478,19 @@ func sortedNames(loaded map[declaration.TableName]*loadedTable) []declaration.Ta
 
 // Commit makes the changes of the apply lasting.
 //
+// It hands the advice of a commit whose outcome is not known, which names
+// the transaction and the session as PrepareCommit read them, to
+// dialect.CommitStarting, and sends the commit.
+//
 // Once the commit has started, no cancel request leaves kortopi, also when
 // ctx is done: the commit runs on the server to its end. The second
 // interrupt (Options.GiveUp) ends the wait for its answer, and so does a
 // connection whose keepalive finds the server gone; the outcome is then not
-// known (ADR-0043). Once PostgreSQL has answered, whether it committed or
-// refused, Commit says so through dialect.CommitAnswered, before it reads
-// anything after a refused commit.
+// known (ADR-0043). When the answer is an error message that may not come
+// from PostgreSQL, Commit asks the server what became of the transaction
+// (askCommit, ADR-0069). Once the outcome is known, whether PostgreSQL
+// committed or refused, Commit says so through dialect.CommitAnswered,
+// before it reads anything after a refused commit.
 func (s *Session) Commit(ctx context.Context) (err error) {
 	switch {
 	case !s.apply:
@@ -492,6 +498,9 @@ func (s *Session) Commit(ctx context.Context) (err error) {
 	case s.closed || s.committed:
 		return errors.New("the session has ended: there is nothing to commit")
 	}
+	// PrepareCommit read the identity before the commit, if the apply called
+	// it: without it, the commit goes on all the same.
+	id := s.commitID
 	if s.guard != nil {
 		s.guard.noCancel.Store(true)
 		s.guard.committing.Store(true)
@@ -499,31 +508,40 @@ func (s *Session) Commit(ctx context.Context) (err error) {
 	s.commitSent = true
 	// A deferred trigger or constraint can wait for a lock at the commit.
 	defer s.explainWait(ctx, &err)
+	dialect.CommitStarting(ctx, s.unknownAdvice(id))
 	// The transaction commits with commitSQL, which sets the settings of
 	// the session first: the deferred constraints and triggers of the
 	// writes run with them, as the writes do (ADR-0037).
 	s.notes.startCommit()
 	err = s.tx.Commit(ctx)
-	standby := s.notes.endCommit(err == nil)
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if s.gaveUp() && !errors.As(err, &pgErr) && !errors.Is(err, pgx.ErrTxCommitRollback) {
-			err = errGaveUp
-		}
-		err = commitError(err, standby)
-		if !errors.Is(err, apply.ErrUnknownOutcome) {
-			// PostgreSQL answered: it refused the commit.
-			dialect.CommitAnswered(ctx)
-		}
-		// A deferred foreign key that the commit refused ended the
-		// transaction.
-		readCtx, cancel := s.refusedCommitContext(ctx, err)
-		defer cancel()
-		return s.referencedChange(readCtx, err, true)
+	if err == nil {
+		s.notes.endCommit(true)
+		dialect.CommitAnswered(ctx)
+		s.committed = true
+		return nil
 	}
-	dialect.CommitAnswered(ctx)
-	s.committed = true
-	return nil
+	var pgErr *pgconn.PgError
+	if s.gaveUp() && !errors.As(err, &pgErr) && !errors.Is(err, pgx.ErrTxCommitRollback) {
+		err = errGaveUp
+	}
+	status := s.askCommit(ctx, id, err)
+	standby := s.notes.endCommit(status.committed)
+	if status.committed {
+		s.notes.note(committedNote(err))
+		dialect.CommitAnswered(ctx)
+		s.committed = true
+		return nil
+	}
+	err = s.commitError(id, err, standby, status)
+	if !errors.Is(err, apply.ErrUnknownOutcome) {
+		// PostgreSQL answered: it refused the commit.
+		dialect.CommitAnswered(ctx)
+	}
+	// A deferred foreign key that the commit refused ended the
+	// transaction.
+	readCtx, cancel := s.refusedCommitContext(ctx, err)
+	defer cancel()
+	return s.referencedChange(readCtx, err, true)
 }
 
 // refusedCommitContext returns the context of the read after a commit that
@@ -562,13 +580,23 @@ func (s *Session) refusedCommitContext(ctx context.Context, err error) (context.
 // transaction that has failed, which ignores every statement until its end.
 const inFailedTransaction = "25P02"
 
-// commitError turns the error of COMMIT into the error of Commit. An error
-// of PostgreSQL that rejects the commit, such as a deferred foreign key or a
-// serialization failure, leaves the database as it was. Any other error
-// means that no answer came: the connection broke, a timeout passed, or the
-// context ended while kortopi waited, and the commit may have been made or
-// not. A FATAL error is such a case too: the server ended the session, and
-// its message does not say whether the commit came first.
+// commitError turns the error of COMMIT, err, into the error of Commit,
+// with the identity of the commit, id, and what the session learned when it
+// asked the server what became of the transaction, status (askCommit). A
+// commit that PostgreSQL refused, as for a deferred foreign key or a
+// serialization failure, leaves the database as it was. The error message
+// of a refused commit does not say by itself that PostgreSQL sent it: a
+// connection pooler between kortopi and the server can send one while the
+// server goes on with the commit. So an error message is a refused commit
+// only when the server that ran the transaction says that the transaction
+// aborted (ADR-0069).
+//
+// Any other error means that the outcome is not known: no answer came, as
+// when the connection broke, a timeout passed, or the second interrupt gave
+// up the wait; the server ended the session, with a FATAL error, whose
+// message does not say whether the commit came first; or an error message
+// came, and the session could not ask the server, or the server did not
+// say that the transaction aborted.
 //
 // A transaction that had failed before the commit is rolled back. COMMIT
 // alone gets the answer ROLLBACK then; the statement that sets the settings
@@ -580,20 +608,20 @@ const inFailedTransaction = "25P02"
 // only after it made the commit: an end of the session or a fast shutdown of
 // the server then closes the connection with no answer to COMMIT. Whatever
 // error came after the warning, PostgreSQL did not refuse the commit then,
-// so the error is that of a commit without an answer, which also says what
-// the warning tells (standbyError).
-func commitError(err error, standby bool) error {
+// so the error is that of a commit whose outcome is not known, which also
+// says what the warning tells (standbyError).
+func (s *Session) commitError(id commitIdentity, err error, standby bool, status commitStatus) error {
 	var pgErr *pgconn.PgError
 	switch {
 	case standby:
-		return &standbyError{cause: err}
+		return &standbyError{cause: status.cause(err), pid: s.commitPID(id), xid: id.xid}
 	case errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
 		// PostgreSQL answered with ROLLBACK: the transaction had failed.
 		return fmt.Errorf("commit the apply: PostgreSQL rolled the transaction back, so nothing was changed: %w", err)
-	case errors.As(err, &pgErr) && pgErr.SeverityUnlocalized != "FATAL" && pgErr.SeverityUnlocalized != "PANIC":
+	case status.aborted && errors.As(err, &pgErr):
 		return &writeError{statement: "commit", err: pgErr, advice: adviceFor(pgErr, "commit", declaration.TableName{})}
 	}
-	return fmt.Errorf("commit the apply: %w (cause: %w)", apply.ErrUnknownOutcome, err)
+	return s.unknownOutcome(id, status.cause(err))
 }
 
 // standbyError is the error of a commit that got no answer after the server
@@ -601,16 +629,21 @@ func commitError(err error, standby bool) error {
 // commit. kortopi has no answer to the commit, only the word of the warning,
 // so the error is one of a commit whose outcome is not known: it matches
 // apply.ErrUnknownOutcome, and it says what that error says, that it is not
-// known whether the changes were made, and then what the warning tells, and
-// what a plan cannot show.
+// known whether the changes were made, and then what the warning tells, how
+// to learn the outcome on that server, by the process ID of the session and
+// the ID of the transaction when they are known, and what a plan cannot
+// show.
 type standbyError struct {
 	cause error
+	pid   int32
+	xid   string
 }
 
 func (e *standbyError) Error() string {
-	return "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, " +
+	return "commit the apply: " + apply.UnknownOutcome + ", " +
 		"although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: " +
-		"run kortopi plan to see whether the changes are on that server, and check the standbys that synchronous_standby_names names, " +
+		"run kortopi plan to see whether the changes are on that server once the session of the apply has ended its commit there, as a plan does not see the changes before" +
+		identityAdvice(e.pid, e.xid) + "; and check the standbys that synchronous_standby_names names, " +
 		"as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: " + e.cause.Error() + ")"
 }
 

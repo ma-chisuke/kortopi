@@ -142,6 +142,9 @@ func TestApplyEffectAfterConcurrentChanges(t *testing.T) {
 						err = s.checkEffect(t.Context())
 					}
 					if err == nil {
+						err = s.PrepareCommit(t.Context())
+					}
+					if err == nil {
 						err = s.Commit(t.Context())
 					}
 					if tt.wantErr == "" {
@@ -240,6 +243,9 @@ func TestApplyEffectAfterConcurrentChangesOfUpdates(t *testing.T) {
 					_, err = s.Delete(t.Context(), req)
 					if err == nil {
 						err = s.checkEffect(t.Context())
+					}
+					if err == nil {
+						err = s.PrepareCommit(t.Context())
 					}
 					if err == nil {
 						err = s.Commit(t.Context())

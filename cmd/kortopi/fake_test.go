@@ -47,6 +47,10 @@ type fakeSession struct {
 	// (dialect.CommitAnswered) before after runs, as a session does before
 	// it reads after a refused commit.
 	answer bool
+	// starting, when it is not empty, is the advice of an outcome not known
+	// that Commit hands to the command as it starts, as a session does
+	// right before it sends the commit (dialect.CommitStarting).
+	starting string
 	// exportable are the tables that Tables returns.
 	exportable []declaration.TableName
 	// sequences holds what Sequences returns for the tables that it names,
@@ -267,7 +271,14 @@ func (s *fakeSession) CountLeftOut(context.Context) (map[declaration.TableName]a
 	return counts, nil
 }
 
+func (s *fakeSession) PrepareCommit(context.Context) error {
+	return s.record("PrepareCommit")
+}
+
 func (s *fakeSession) Commit(ctx context.Context) error {
+	if s.starting != "" {
+		dialect.CommitStarting(ctx, s.starting)
+	}
 	if s.answer {
 		dialect.CommitAnswered(ctx)
 	}

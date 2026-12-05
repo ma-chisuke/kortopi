@@ -319,3 +319,7 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | panic, recover (a panic, in Go) | パニック、回復する |
 | goroutine, stack (of a goroutine) | ゴルーチン、スタック |
 | core file, dumpable (a process, on Linux) | コアファイル、ダンプ可能 |
+| transaction ID (`xid`, as `pg_xact_status` takes it) | トランザクション ID |
+| run (of a server, from a start to the next restart) | 稼働 |
+| recovery (of PostgreSQL, after a crash or on a standby) | リカバリ |
+| error message (a message of severity ERROR, FATAL, or PANIC on the connection) | エラーメッセージ |

@@ -81,7 +81,7 @@ func TestRunMovesSequences(t *testing.T) {
 			db: &fakeDB{diffs: diffs, sequences: map[declaration.TableName][]plan.Sequence{
 				child: {childSeq}, parent: {parentSeq, unread},
 			}},
-			want: append(before, "MoveSequences a.child", "MoveSequences z.parent", "Commit"),
+			want: append(before, "MoveSequences a.child", "MoveSequences z.parent", "PrepareCommit", "Commit"),
 			wantSequences: []SequenceMove{
 				{Table: child, Sequence: movedTo(childSeq, "4")}, {Table: parent, Sequence: movedTo(parentSeq, "12")}, {Table: parent, Sequence: unread},
 			},
@@ -90,7 +90,7 @@ func TestRunMovesSequences(t *testing.T) {
 			name: "a sequence that the plan could not read",
 			db: &fakeDB{diffs: diffs, sequences: map[declaration.TableName][]plan.Sequence{child: {locked}},
 				moved: map[declaration.TableName][]plan.Sequence{child: {movedTo(childSeq, "4")}}},
-			want:          append(before[:4:4], append(before[5:], "MoveSequences a.child", "Commit")...),
+			want:          append(before[:4:4], append(before[5:], "MoveSequences a.child", "PrepareCommit", "Commit")...),
 			wantSequences: []SequenceMove{{Table: child, Sequence: movedTo(childSeq, "4")}},
 		},
 		{
@@ -98,7 +98,7 @@ func TestRunMovesSequences(t *testing.T) {
 			db: &fakeDB{diffs: diffs, sequences: map[declaration.TableName][]plan.Sequence{
 				child: {staying(childSeq, "the role may not take values from the sequence")}, parent: {unread},
 			}},
-			want: append(before, "MoveSequences a.child", "MoveSequences z.parent", "Commit"),
+			want: append(before, "MoveSequences a.child", "MoveSequences z.parent", "PrepareCommit", "Commit"),
 			wantSequences: []SequenceMove{
 				{Table: child, Sequence: staying(childSeq, "the role may not take values from the sequence")}, {Table: parent, Sequence: unread},
 			},
@@ -108,7 +108,7 @@ func TestRunMovesSequences(t *testing.T) {
 			db: &fakeDB{diffs: diffs, sequences: map[declaration.TableName][]plan.Sequence{
 				child: {cycles},
 			}},
-			want:          append(before[:4:4], append(before[5:], "Commit")...),
+			want:          append(before[:4:4], append(before[5:], "PrepareCommit", "Commit")...),
 			wantSequences: []SequenceMove{{Table: child, Sequence: cycles}},
 		},
 		{
@@ -118,7 +118,7 @@ func TestRunMovesSequences(t *testing.T) {
 				sequences: map[declaration.TableName][]plan.Sequence{parent: {parentSeq}},
 				moved:     map[declaration.TableName][]plan.Sequence{parent: {beyond}},
 			},
-			want:          append(before[:2:2], append(before[3:], "MoveSequences z.parent", "Commit")...),
+			want:          append(before[:2:2], append(before[3:], "MoveSequences z.parent", "PrepareCommit", "Commit")...),
 			wantSequences: []SequenceMove{{Table: parent, Sequence: beyond}},
 		},
 		{
@@ -140,7 +140,7 @@ func TestRunMovesSequences(t *testing.T) {
 				moved:     map[declaration.TableName][]plan.Sequence{child: {{Column: "id", Name: childSeq.Name, Next: "3", Goal: "4", Unknown: true}}},
 				fail:      map[string]error{"Commit": errDB},
 			},
-			want:      append(before[:4:4], append(before[5:], "MoveSequences a.child", "Commit")...),
+			want:      append(before[:4:4], append(before[5:], "MoveSequences a.child", "PrepareCommit", "Commit")...),
 			wantErr:   errDB,
 			wantMoved: []SequenceMove{{Table: child, Sequence: plan.Sequence{Column: "id", Name: childSeq.Name, Next: "3", Goal: "4", Unknown: true}}},
 		},
@@ -151,7 +151,7 @@ func TestRunMovesSequences(t *testing.T) {
 				sequences: map[declaration.TableName][]plan.Sequence{child: {childSeq}},
 				fail:      map[string]error{"Commit": errDB},
 			},
-			want:      append(before[:4:4], append(before[5:], "MoveSequences a.child", "Commit")...),
+			want:      append(before[:4:4], append(before[5:], "MoveSequences a.child", "PrepareCommit", "Commit")...),
 			wantErr:   errDB,
 			wantMoved: []SequenceMove{{Table: child, Sequence: movedTo(childSeq, "4")}},
 		},
@@ -163,7 +163,7 @@ func TestRunMovesSequences(t *testing.T) {
 				moved:     map[declaration.TableName][]plan.Sequence{child: {staying(movedTo(childSeq, "3"), "lock timeout")}},
 				fail:      map[string]error{"Commit": errDB},
 			},
-			want:    append(before[:4:4], append(before[5:], "MoveSequences a.child", "Commit")...),
+			want:    append(before[:4:4], append(before[5:], "MoveSequences a.child", "PrepareCommit", "Commit")...),
 			wantErr: errDB,
 		},
 		{
@@ -173,7 +173,7 @@ func TestRunMovesSequences(t *testing.T) {
 				sequences: map[declaration.TableName][]plan.Sequence{child: {cycles}},
 				fail:      map[string]error{"Commit": errDB},
 			},
-			want:    append(before[:4:4], append(before[5:], "Commit")...),
+			want:    append(before[:4:4], append(before[5:], "PrepareCommit", "Commit")...),
 			wantErr: errDB,
 		},
 		{
@@ -188,7 +188,7 @@ func TestRunMovesSequences(t *testing.T) {
 				},
 				fail: map[string]error{"Commit": ErrUnknownOutcome},
 			},
-			want:      append(before, "MoveSequences a.child", "MoveSequences z.parent", "Commit"),
+			want:      append(before, "MoveSequences a.child", "MoveSequences z.parent", "PrepareCommit", "Commit"),
 			wantErr:   ErrUnknownOutcome,
 			wantMoved: []SequenceMove{{Table: child, Sequence: movedTo(childSeq, "4")}},
 			wantLeft:  []SequenceMove{{Table: parent, Sequence: advised(staying(movedTo(parentSeq, "10"), "lock timeout"), "take 2 values from it")}},

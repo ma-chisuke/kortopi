@@ -316,6 +316,9 @@ func TestEffectsOfNoActionAndRestrict(t *testing.T) {
 						err = s.checkEffect(t.Context())
 					}
 					if err == nil {
+						err = s.PrepareCommit(t.Context())
+					}
+					if err == nil {
 						err = s.Commit(t.Context())
 					}
 					if err == nil || !strings.Contains(err.Error(), "node_parent_id_fkey") {

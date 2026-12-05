@@ -173,10 +173,11 @@ func (e *FailedBeforeInterruptError) Unwrap() error {
 type commitAnsweredKey struct{}
 
 // WithCommitAnswered returns ctx with answered, for the Commit of a session:
-// the session calls it (CommitAnswered) once the database has answered the
-// commit, whether it committed or refused, before it reads anything after a
-// refused commit. A command learns so that an interrupt after that comes
-// while no answer is outstanding (ADR-0043, ADR-0064).
+// the session calls it (CommitAnswered) once the outcome of the commit is
+// known, whether the database committed or refused, before it reads
+// anything after a refused commit, and when the commit failed before it was
+// sent. A command learns so that an interrupt after that comes while no
+// answer is outstanding (ADR-0043, ADR-0064).
 func WithCommitAnswered(ctx context.Context, answered func()) context.Context {
 	return context.WithValue(ctx, commitAnsweredKey{}, answered)
 }
@@ -187,6 +188,28 @@ func WithCommitAnswered(ctx context.Context, answered func()) context.Context {
 func CommitAnswered(ctx context.Context) {
 	if answered, ok := ctx.Value(commitAnsweredKey{}).(func()); ok {
 		answered()
+	}
+}
+
+// commitStartingKey is the key of the function of WithCommitStarting.
+type commitStartingKey struct{}
+
+// WithCommitStarting returns ctx with starting, for the Commit of a session:
+// the session calls it (CommitStarting) right before it sends the commit,
+// with the advice that its error gives when the outcome of the commit is not
+// known, which names the session and the transaction of the commit
+// (apply.UnknownOutcomeError). A command that reports a crash once the commit
+// has started says the same (ADR-0068, ADR-0069).
+func WithCommitStarting(ctx context.Context, starting func(advice string)) context.Context {
+	return context.WithValue(ctx, commitStartingKey{}, starting)
+}
+
+// CommitStarting calls the function that WithCommitStarting gave ctx, if any,
+// with advice. A dialect calls it in the Commit of a session right before it
+// sends the commit.
+func CommitStarting(ctx context.Context, advice string) {
+	if starting, ok := ctx.Value(commitStartingKey{}).(func(string)); ok {
+		starting(advice)
 	}
 }
 

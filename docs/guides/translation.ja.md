@@ -319,5 +319,9 @@
 | panic, recover（Go でパニックを） | パニック、回復する |
 | goroutine, stack（ゴルーチンの） | ゴルーチン、スタック |
 | core file, dumpable（Linux のプロセスが） | コアファイル、ダンプ可能 |
+| transaction ID（`pg_xact_status` が受け取る `xid`） | トランザクション ID |
+| run（サーバーの、起動から次の再起動まで） | 稼働 |
+| recovery（PostgreSQL の、クラッシュのあとやスタンバイでの） | リカバリ |
+| error message（接続に来る、重大度が ERROR・FATAL・PANIC のメッセージ） | エラーメッセージ |
 
-<!-- i18n-source: translation.md sha256:3fed520745649e0b061b4bcdc5044b25571483ebf02a8885d13797bd3b072831 -->
+<!-- i18n-source: translation.md sha256:0005568bc87ec4dbb1b82e5cb03e6262420f204dc3d5316271dacf31175cc840 -->

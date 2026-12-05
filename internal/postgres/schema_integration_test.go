@@ -150,6 +150,9 @@ func TestApplyAfterSchemaChanges(t *testing.T) {
 						waitNoSecondSession(t, db, s)
 					}
 					if err == nil {
+						err = s.PrepareCommit(t.Context())
+					}
+					if err == nil {
 						err = s.Commit(t.Context())
 					}
 					if tt.wantErr == "" {

@@ -129,6 +129,9 @@ func TestApplyAfterADetachConcurrently(t *testing.T) {
 				err = s.checkEffect(t.Context())
 			}
 			if err == nil {
+				err = s.PrepareCommit(t.Context())
+			}
+			if err == nil {
 				err = s.Commit(t.Context())
 			}
 			want := "another session changed the schema while the apply ran: it began to detach partition app.orders_1 of table app.orders after the apply began, " +
