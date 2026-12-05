@@ -72,5 +72,6 @@
 | [ADR-0064](ADR-0064-read-a-referenced-table-after-a-failure-without-a-lock-and-stop-on-a-pending-detach.ja.md) | 失敗のあとに参照されるテーブルをロックなしで読み、デタッチ待ちのパーティションでは止める | accepted | 2026-12-04 |
 | [ADR-0065](ADR-0065-keep-the-outcome-in-the-last-line-of-a-failed-run-and-say-where-the-cause-stands.ja.md) | 失敗した実行の最後の行には結果を置いたままにし、原因のある場所とアラートが含めるべきものを述べる | accepted | 2026-12-05 |
 | [ADR-0066](ADR-0066-read-a-set-of-datestyle-by-its-parts-and-say-when-a-sql-declaration-means-to-psql-what-a-plan-shows.ja.md) | DateStyle の SET を出力形式と日付の順序で読み、SQL の宣言が psql にとって計画の示すものを意味するときを述べる | accepted | 2026-12-04 |
+| [ADR-0067](ADR-0067-distribute-kortopi-through-a-homebrew-tap-whose-formula-installs-the-release-archives.ja.md) | リリースのアーカイブを入れるフォーミュラを置いた Homebrew のタップで kortopi を配る | accepted | 2026-12-05 |
 
-<!-- i18n-source: README.md sha256:54e654e754155b5958ff0fba3bad09554e8b75d376fe2b79210c8e173079b04a -->
+<!-- i18n-source: README.md sha256:1930558dab01ecc76bb97d23aff84bf949ee88e61add94713f59e1454f70705e -->
