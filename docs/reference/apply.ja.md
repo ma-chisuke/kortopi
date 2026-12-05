@@ -513,7 +513,7 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
   計画を超えたもののないテーブルには、行がない。
 - 削除の `SET NULL` か `SET DEFAULT` がパーティションキーの列を設定するテーブルは、それでも計画に合わせる。PostgreSQL は、動作がほかのパーティションへ動かした行を削除と挿入として数え、それはトリガーが削除した行と挿入した別の行と、数からは見分けられないからである。エラーはそれを伝える。
 - 挙げたテーブルの数は、`TRUNCATE` が戻すようには戻ってはならない。挙げたマテリアライズドビューの数も、`CONCURRENTLY` のない `REFRESH MATERIALIZED VIEW` が戻すようには戻ってはならない。
-  そうなると、apply はその数を伝えられないからである（[削除が着くテーブルにトリガーが挿入する行](#削除が着くテーブルにトリガーが挿入する行)）。
+  そうなると、apply はその数を伝えられないからである。そのとき apply は止まる。apply の挿入と更新のトリガーが最初の削除の前にテーブルを書いた場合も同じである（[削除が着くテーブルにトリガーが挿入する行](#削除が着くテーブルにトリガーが挿入する行)）。
   最初の削除の前にトランザクションが書かなかったテーブルの `TRUNCATE` は通る。そのときの数は0だからである。`TRUNCATE` は `ACCESS EXCLUSIVE` モードのロックを取り、削除が着きうるほかのリレーションではそれが apply を止めるが、挙げたテーブルやビューと挙げたテーブルのパーティションでは止めない。
   そのため、`DROP COLUMN` や `ALTER COLUMN ... TYPE` のような、挙げたテーブルの定義の変更も、どの数にも表れずに通り、apply はそれについて何も伝えない（[分かっている制限](#分かっている制限)）。
   挙げたテーブルやビューと挙げたテーブルのパーティションには、トリガーが `DROP`・名前の変更・別のスキーマへの移動・スキーマの名前の変更・パーティションのデタッチ・テーブルのアタッチのどれもしてはならない。それへの書き込みが最初の削除の前にあったかどうかを問わず、apply は止まる（[apply の実行中にスキーマが変わったとき](#apply-の実行中にスキーマが変わったとき)）。
@@ -1412,6 +1412,10 @@ kortopi: after its first deletion, the database counted fewer deletions, updates
 kortopi: nothing was changed
 ```
 
+`allow_unplanned_changes` が挙げるテーブルでも、最初の削除の前にトランザクションがそのテーブルを書いていれば、ここで apply は止まる。宣言したテーブルのトリガーが、文ごとに合計のテーブルを `TRUNCATE` で空にして埋め直すなら、apply の挿入と更新のうちにそのテーブルを書いてしまう。
+そこでテーブルを挙げて役に立つのは、最初の削除の前にトランザクションがそのテーブルを書いていないときだけである。
+抜け出す手段は3つある。削除がそのテーブルに着かず、宣言もしていなければ、テーブルを設定から外す。そこでの `TRUNCATE` も挿入も検査されなくなるからである。2回の apply で書き込みと削除を分け、先に `--allow-delete` なしで、次にそれ付きで実行する。または、テーブルを `TRUNCATE` するのでなく行を削除するようにトリガーを変える。設定はその削除を許す。
+
 `CONCURRENTLY` のない `REFRESH MATERIALIZED VIEW` も、同じようにビューの数を戻す。設定がそのビューを挙げ、その数が最初の削除のときより少なくなれば、apply を止める。
 削除はビューに着かず、そうしたリフレッシュについてデータベースは挿入だけを数えるので、そのためにビューを挙げる必要はない。`CONCURRENTLY` のあるリフレッシュは削除と挿入を数え、apply はそれを読む。
 
@@ -1459,4 +1463,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:5ce8ce9bae353ac3df4167911b07ee1004341b27e16d2e9728b2e7cb2bcc6305 -->
+<!-- i18n-source: apply.md sha256:ab0f7ff31b78b3447e8410572d165a1d69d20fd7432a1ce667a152bdb41ace1e -->
