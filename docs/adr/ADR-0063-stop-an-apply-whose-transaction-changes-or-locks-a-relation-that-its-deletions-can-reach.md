@@ -3,7 +3,7 @@ status: accepted
 date: 2026-12-04
 ---
 
-# ADR-0063: Stop an apply whose deletions drop, rename, or move a relation that they can reach
+# ADR-0063: Stop an apply whose transaction changes or locks a relation that its deletions can reach
 
 ## Context and Problem Statement
 

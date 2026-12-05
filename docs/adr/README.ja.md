@@ -68,6 +68,6 @@
 | [ADR-0060](ADR-0060-give-each-host-of-a-list-the-password-of-its-own-line-of-the-password-file.ja.md) | 一覧の各ホストに、パスワードファイルの自分の行のパスワードを渡す | accepted | 2026-11-29 |
 | [ADR-0061](ADR-0061-save-a-new-cache-of-ci-on-every-run-of-main-every-day-and-for-new-lockfiles.ja.md) | CI のキャッシュは、`main` の実行ごとと毎日の実行で新しく保存し、プルリクエストでは `main` にキャッシュのないロックファイルのときだけ保存する | accepted | 2026-11-29 |
 | [ADR-0062](ADR-0062-read-sslmode-and-sslrootcert-as-libpq-does.ja.md) | sslmode と sslrootcert を libpq と同じに読み、ルート証明書なしにはサーバーを検証しない | accepted | 2026-12-01 |
-| [ADR-0063](ADR-0063-stop-an-apply-whose-deletions-drop-rename-or-move-a-relation-that-they-can-reach.ja.md) | 削除が着きうるリレーションを削除が `DROP` するか、名前を変えるか、別のスキーマへ移す apply を止める | accepted | 2026-12-04 |
+| [ADR-0063](ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md) | 削除が着きうるリレーションをトランザクションが変えるかロックする apply を止める | accepted | 2026-12-04 |
 
-<!-- i18n-source: README.md sha256:87a13658d834f0f9660b417183bce2e6e8250976e488ed62b42f56af54324dbe -->
+<!-- i18n-source: README.md sha256:eac4095f8ca1a27b62023a7fcb70f3f3936b321843f4c77122e115cc3a97645c -->

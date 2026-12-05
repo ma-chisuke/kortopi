@@ -3,7 +3,7 @@ status: accepted
 date: 2026-12-04
 ---
 
-# ADR-0063: 削除が着きうるリレーションを削除が `DROP` するか、名前を変えるか、別のスキーマへ移す apply を止める
+# ADR-0063: 削除が着きうるリレーションをトランザクションが変えるかロックする apply を止める
 
 ## 背景と課題
 
@@ -291,4 +291,4 @@ apply を止めるものを、次の順に挙げる。それぞれのリレー�
 - [Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html)：`REPEATABLE READ` のスナップショットについて
 - 利用者向けのリファレンス：[docs/reference/apply.ja.md](../reference/apply.ja.md#apply-の実行中にスキーマが変わったとき)
 
-<!-- i18n-source: ADR-0063-stop-an-apply-whose-deletions-drop-rename-or-move-a-relation-that-they-can-reach.md sha256:1ebe27c58815c289439aacc3557fe7b6d923434a5fdf1dc060ade8b9ee1f160a -->
+<!-- i18n-source: ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.md sha256:174efc2679c815ee62b4bb638a85ca21a8a9d4a952b5e350d6a68f00a8cc3c45 -->
