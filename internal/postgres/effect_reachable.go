@@ -48,11 +48,18 @@ import (
 // A lock in ACCESS EXCLUSIVE mode on a relation of the set that the
 // transaction did not hold before the first deletion is one that a trigger, a
 // rule, or a constraint trigger deferred to the commit took while the
-// deletions ran, as TRUNCATE, LOCK TABLE in its default mode, and many changes
-// of the definition of a table do: the apply stops on it too, but for the
-// relations of allow_unplanned_changes, which the rules of their counts hold
-// (ADR-0053). pg_locks is no catalog, and the snapshot does not apply to it;
-// a block of a trigger that rolls back gives up the locks that it took.
+// deletions ran, or an event trigger that the temporary table of a deletion
+// fires, as TRUNCATE, LOCK TABLE in its default mode, and many changes of the
+// definition of a table do: the apply stops on it too, but for the relations
+// of allow_unplanned_changes, where a trigger may empty or refresh the
+// relation on purpose. The counts there see the rows that the transaction
+// deletes, updates, and inserts, and a TRUNCATE or a refresh that sets them
+// below those of the first deletion (ADR-0053), but not a change of the
+// definition, which passes. pg_locks is no catalog, and the snapshot does not
+// apply to it; a block of a trigger that rolls back gives up the locks that
+// it took. The locks are those of the backend of the apply alone: work that a
+// trigger hands to another session, which commits with the apply, is not
+// seen.
 
 // rowVersion identifies a version of a row of a catalog, by its ctid and its
 // xmin, as text. No version that the transaction saw is pruned while it runs,

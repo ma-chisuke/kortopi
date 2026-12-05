@@ -284,6 +284,7 @@
 | private vulnerability reporting, security advisory（GitHub の） | 脆弱性の非公開報告、セキュリティアドバイザリ |
 | materialized view | マテリアライズドビュー |
 | refresh（マテリアライズドビューを） | リフレッシュする |
+| foreign table（PostgreSQL の） | 外部テーブル |
 | line break, end of a line | 改行、行の終わり |
 | string constant（SQL の） | 文字列定数 |
 | checkout（Git の）, check out | チェックアウト、チェックアウトする |
@@ -307,4 +308,4 @@
 | home directory, user database（オペレーティングシステムの） | ホームディレクトリ、ユーザーデータベース |
 | certificate revocation list, intermediate certificate（TLS の） | 証明書失効リスト、中間証明書 |
 
-<!-- i18n-source: translation.md sha256:3dd568fd37da096a7da0963b8fdfe55fba7376b7bfc13abc72a22a0c7783f450 -->
+<!-- i18n-source: translation.md sha256:5edae8ee42d734c5f5c918cd5e3259720d740dbd287165874f3a34f9ccb1bad0 -->
