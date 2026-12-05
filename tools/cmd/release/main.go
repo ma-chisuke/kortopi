@@ -9,11 +9,17 @@
 //	    pack files into a .tar.gz or .zip whose bytes depend only on them
 //	release checksums -o file file...
 //	    write the SHA-256 of each file, in the format of sha256sum
+//	release formula -repo owner/name -version v -checksums file -o file
+//	    write the Homebrew formula of a release from its checksum file
 //
 // notices reads the modules from the build information of the binaries, as
 // `go version -m` lists them, and their license files from the module cache.
 // It prints a finding for each module without a license file, with a license
 // that Trivy did not identify, or with a license that trivy.yaml forbids.
+//
+// formula reads a checksum file that tools/release/release.sh has verified
+// with the release (ADR-0067). It refuses a version with a pre-release part,
+// and a checksum file that lacks an archive of the formula.
 //
 // The exit status is 0 on success, 1 with findings, and 2 on a usage or I/O
 // error.
@@ -40,7 +46,8 @@ import (
 const usage = "usage:\n" +
 	"  release notices -root dir -version v -trivy report.json -o file binary...\n" +
 	"  release archive -o file -dir name -mtime seconds name=path...\n" +
-	"  release checksums -o file file...\n"
+	"  release checksums -o file file...\n" +
+	"  release formula -repo owner/name -version v -checksums file -o file\n"
 
 // Exit statuses.
 const (
@@ -72,6 +79,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, env goEnv
 		err = runArchive(args[1:])
 	case "checksums":
 		err = runChecksums(args[1:])
+	case "formula":
+		err = runFormula(args[1:])
 	default:
 		err = fmt.Errorf("unknown command %q\n%s", args[0], usage)
 	}
@@ -212,6 +221,33 @@ func runChecksums(args []string) error {
 	}
 	var buf bytes.Buffer
 	if err := release.WriteChecksums(&buf, fs.Args()); err != nil {
+		return err
+	}
+	return os.WriteFile(*out, buf.Bytes(), 0o600)
+}
+
+func runFormula(args []string) error {
+	fs := newFlags("formula")
+	repo := fs.String("repo", "", "the repository of the release on GitHub, as owner/name")
+	version := fs.String("version", "", "the version of the release")
+	checksums := fs.String("checksums", "", "the checksum file of the release")
+	out := fs.String("o", "", "the formula to write")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *repo == "" || *version == "" || *checksums == "" || *out == "" || fs.NArg() > 0 {
+		return errors.New("-repo, -version, -checksums, and -o are required, and nothing else")
+	}
+	b, err := os.ReadFile(filepath.Clean(*checksums))
+	if err != nil {
+		return err
+	}
+	sums, err := release.ReadChecksums(bytes.NewReader(b))
+	if err != nil {
+		return fmt.Errorf("%s: %w", *checksums, err)
+	}
+	var buf bytes.Buffer
+	if err := release.WriteFormula(&buf, *repo, *version, sums); err != nil {
 		return err
 	}
 	return os.WriteFile(*out, buf.Bytes(), 0o600)

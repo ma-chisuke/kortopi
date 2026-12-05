@@ -312,5 +312,7 @@
 | certificate revocation list, intermediate certificate（TLS の） | 証明書失効リスト、中間証明書 |
 | output format, date order（`DateStyle` の二つの部分） | 出力形式、日付の順序 |
 | alert, notification（失敗した実行を運用者に知らせる） | アラート、通知 |
+| tap, formula（Homebrew の）、prefix（Homebrew がフォーミュラを入れるディレクトリ） | タップ、フォーミュラ、プレフィックス |
+| upgrade（パッケージマネージャーが入れたプログラムを） | アップグレードする |
 
-<!-- i18n-source: translation.md sha256:48adc1afb633f7f6701ac4b83e1cb894b1096bc4b24a26ff6071216640af0a78 -->
+<!-- i18n-source: translation.md sha256:8f02529e3d737c6b4b33ca74ecc26ab0d5a6d0140201bebf5e418917dcf268f3 -->

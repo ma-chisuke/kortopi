@@ -9,7 +9,7 @@ CHECK_TARGETS += fmt-check-go lint-go test-go
 CHECK_ALL_TARGETS += vuln-go test-go-integration
 
 GO_MODULES := . $(patsubst %/go.mod,%,$(wildcard */go.mod))
-GO_GLOBS := "*.go" "*go.mod" "*go.sum" ".golangci.yml"
+GO_GLOBS := "*.go" "*.tmpl" "*go.mod" "*go.sum" ".golangci.yml"
 GOLANGCI := golangci-lint --config $(CURDIR)/.golangci.yml
 
 # Run a command in every Go module that has Go files, when Go files are in scope.

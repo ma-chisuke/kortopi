@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Build, check, publish, and verify a release of kortopi (ADR-0030,
-# docs/guides/release.md). The make targets in make/release.mk call it, and
-# .github/workflows/release.yml calls those targets.
+# Build, check, publish, and verify a release of kortopi, and write its
+# Homebrew formula (ADR-0030, ADR-0067, docs/guides/release.md). The make
+# targets in make/release.mk call it, and .github/workflows/release.yml calls
+# those targets.
 #
 # Usage: release.sh build <version> [<directory>]    make release-build
 #        release.sh gate <version>                   make release-gate
 #        release.sh publish <version> [<directory>]  make release-publish
 #        release.sh verify <version>                 make release-verify
+#        release.sh formula <version> [<directory>]  make release-formula
 #        release.sh test [<directory>]               make test-release
 #
 #   build    Build a static binary of the commit that is checked out for each
@@ -22,12 +24,17 @@
 #            and generated notes.
 #   verify   Download the published release <version>, and check its
 #            checksums, its provenance, and the attestation of the release.
+#   formula  Verify the published release <version> as verify does, and write
+#            the Homebrew formula that installs its archives, with the
+#            checksums of its checksum file, to <directory>/kortopi.rb
+#            (default dist/). The maintainer copies it into the tap. A version
+#            with a pre-release part is refused: the tap holds releases only.
 #   test     Build twice with a test version into <directory> (default
 #            .cache/release-test), and check that the two builds are the same,
 #            that the binary of this machine prints the version, and that the
 #            notices list exactly the modules of the binaries.
 #
-# gate, publish, and verify use gh, logged in, or GH_TOKEN in CI. The
+# gate, publish, verify, and formula use gh, logged in, or GH_TOKEN in CI. The
 # repository is GH_REPO, or the one of the current directory.
 set -euo pipefail
 
@@ -46,7 +53,7 @@ command=${1:-}
 name="release-$command"
 
 usage() {
-  sed -n '6,10p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '7,12p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -260,6 +267,20 @@ cmd_publish() {
   gh release create "$version" "${flags[@]}" "${files[@]}"
 }
 
+# Download the published release into an empty directory, and check its
+# checksums, the provenance of its files, and the attestation of the release.
+verify_release() {
+  local version=$1 dir=$2 repo=$3
+  gh release download "$version" --repo "$repo" --dir "$dir"
+  verify_files "$version" "$dir" "$repo"
+  # The release attestation that GitHub writes for an immutable release.
+  gh release verify "$version" --repo "$repo" > /dev/null || fail "the release $version has no valid attestation; is it immutable?"
+  local f
+  for f in "$dir"/*; do
+    gh release verify-asset "$version" "$f" --repo "$repo" > /dev/null || fail "$(basename "$f") is not an asset of the release $version"
+  done
+}
+
 cmd_verify() {
   local version=$1
   check_version "$version"
@@ -268,15 +289,36 @@ cmd_verify() {
   # Global, not local: the trap runs after the function has returned.
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
-  gh release download "$version" --repo "$repo" --dir "$tmp"
-  verify_files "$version" "$tmp" "$repo"
-  # The release attestation that GitHub writes for an immutable release.
-  gh release verify "$version" --repo "$repo" > /dev/null || fail "the release $version has no valid attestation; is it immutable?"
-  local f
-  for f in "$tmp"/*; do
-    gh release verify-asset "$version" "$f" --repo "$repo" > /dev/null || fail "$(basename "$f") is not an asset of the release $version"
-  done
+  verify_release "$version" "$tmp" "$repo"
   echo "$name: the release $version and its assets are verified"
+}
+
+cmd_formula() {
+  local version=$1 dist=${2:-dist}
+  check_version "$version"
+  if [[ $version == *-* ]]; then
+    fail "VERSION '$version' is a pre-release, and the tap holds releases only (ADR-0067)"
+  fi
+  local root repo
+  root=$(git rev-parse --show-toplevel)
+  cd "$root"
+  case "$dist" in
+    /*) ;;
+    *) dist="$root/$dist" ;;
+  esac
+  repo=$(repository)
+  # Global, not local: the trap runs after the function has returned.
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  # The checksums come from the release as make release-verify verifies it,
+  # never from a download that nothing checked.
+  mkdir "$tmp/release"
+  verify_release "$version" "$tmp/release" "$repo"
+  (cd tools && go build -o "$tmp/bin/release" ./cmd/release)
+  mkdir -p "$dist"
+  "$tmp/bin/release" formula -repo "$repo" -version "$version" \
+    -checksums "$tmp/release/$(checksum_file "$version")" -o "$dist/kortopi.rb"
+  echo "$name: the release $version is verified, and $dist/kortopi.rb is its formula; copy it to Formula/kortopi.rb of the tap"
 }
 
 cmd_test() {
@@ -346,6 +388,10 @@ case "$command" in
   verify)
     [ "$#" -eq 2 ] || usage
     cmd_verify "$2"
+    ;;
+  formula)
+    [ "$#" -ge 2 ] && [ "$#" -le 3 ] || usage
+    cmd_formula "${@:2}"
     ;;
   test)
     [ "$#" -le 2 ] || usage

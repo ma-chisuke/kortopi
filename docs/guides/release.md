@@ -2,8 +2,9 @@
 
 A release of kortopi is a tag `vX.Y.Z` on `main` and a GitHub release with an archive for each platform, a checksum file, and an attestation of where each file came from.
 The workflow `.github/workflows/release.yml` builds and publishes it when the maintainer pushes the tag; every step it runs is a `make` target that also runs on a laptop.
-This guide is for the maintainer: how to prepare the repository, cut a release, try one without publishing it, and recover when one fails halfway.
-ADR-0030 gives the reasons.
+The maintainer then adds the release to the Homebrew tap `ma-chisuke/homebrew-kortopi` by hand.
+This guide is for the maintainer: how to prepare the repository, cut a release, update the tap, try a release without publishing it, and recover when one fails halfway.
+ADR-0030 and ADR-0067 give the reasons.
 
 ## Prepare the repository once
 
@@ -12,6 +13,9 @@ A release needs two settings of the repository on GitHub: the ruleset `release-t
 Apply them before the first release: a release published while immutable releases are off stays mutable, and has no attestation of the release.
 
 The release needs no secret. The workflow uses the token that GitHub gives each job.
+
+The tap is the public repository `ma-chisuke/homebrew-kortopi` under the maintainer's account, with `Formula/kortopi.rb`, a `README.md`, and the `LICENSE` of this repository.
+It has no workflow, and no secret of this repository can write to it.
 
 ## Cut a release
 
@@ -40,7 +44,39 @@ The release needs no secret. The workflow uses the token that GitHub gives each 
    make release-verify VERSION=v0.1.0
    ```
 
-`make release-verify` downloads the assets of the release and checks their checksums, the provenance of each file, and the attestation of the release.
+   `make release-verify` downloads the assets of the release and checks their checksums, the provenance of each file, and the attestation of the release.
+
+6. Update the Homebrew tap, as the next section shows. A version with a pre-release part stays out of the tap.
+
+## Update the Homebrew tap
+
+The formula of the tap installs the archives of a release for macOS and Linux, and holds the checksum of each from the checksum file of the release.
+`make release-formula` writes it: it verifies the published release as `make release-verify` does, then writes the formula to `dist/kortopi.rb` from the verified checksum file.
+It refuses a version with a pre-release part.
+Do not edit the formula in the tap by hand: the formula of the next release replaces it whole.
+
+Start in this repository, with a clone of the tap next to it:
+
+```sh
+make release-formula VERSION=v0.1.0
+cp dist/kortopi.rb ../homebrew-kortopi/Formula/kortopi.rb
+cd ../homebrew-kortopi
+git diff        # only the version, in the comment and the URLs, and the checksums change
+git commit --all --message "kortopi v0.1.0"
+git push origin main
+```
+
+Then install kortopi from the tap as a user does, and run the test of the formula:
+
+```sh
+brew update
+brew upgrade ma-chisuke/kortopi/kortopi    # brew install on a machine without kortopi
+brew test ma-chisuke/kortopi/kortopi
+kortopi version                            # kortopi v0.1.0
+```
+
+`brew test` runs `kortopi version` and compares the version with that of the formula.
+If the formula is wrong, fix the generator in this repository through a pull request, and update the tap again; the archives and the checksums of the release do not change.
 
 ## What the workflow does
 
