@@ -51,8 +51,8 @@ INSERT INTO app.codes VALUES ('a', 'x'), ('a', 'y'), ('b', 'z');
 // deletion writes; an insertion that a block of a trigger rolled back; a
 // constraint trigger deferred to the commit; triggers of tables that SET
 // NULL and SET DEFAULT change; and a trigger that inserts into another
-// partition of a tree that the deletions reach. A table that they reach
-// whose counts go back, as after a TRUNCATE that hides a row put back, and a
+// partition of a tree that the deletions reach. A table that they reach and
+// that a TRUNCATE locks, which would hide a row put back (ADR-0063), and a
 // materialized view or a table of allow_unplanned_changes whose counts go
 // back stop the apply too, and so does a table that they reach and that a
 // trigger drops, or a table of the setting or a partition of either that the
@@ -342,12 +342,31 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 					// puts it back: 3 insertions and 1 deletion, which, taken
 					// from the counts of the first deletion, would show no
 					// insertion and let the apply commit with the order back.
+					// The lock of the TRUNCATE, which the transaction did not
+					// hold at the first deletion, stops the apply before the
+					// counts (ADR-0063).
 					name: "a TRUNCATE of a table that the deletions reach, which hides a row put back",
 					setUp: welcome + keepOrder + `CREATE FUNCTION app.wipe() RETURNS trigger LANGUAGE plpgsql AS $$
 						BEGIN TRUNCATE app.orders; INSERT INTO app.orders VALUES (1, 'basic'), (2, 'legacy'); RETURN NULL; END $$;
 						CREATE TRIGGER wipe BEFORE DELETE ON app.plans FOR EACH STATEMENT EXECUTE FUNCTION app.wipe();`,
-					files:   withPro,
-					wantErr: wentBack("app.orders"),
+					files: withPro,
+					wantErr: "table app.orders, whose schema decides what the deletions do, is locked in ACCESS EXCLUSIVE mode by the transaction of the apply, " +
+						"which did not hold that lock before the first deletion: a trigger, a rule, or a constraint trigger deferred to the commit took it while the apply ran, " +
+						"as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, " +
+						"so the apply cannot tell what the transaction did to the table, and nothing was written: " +
+						"find the trigger, the rule, or the constraint trigger that truncates, changes, or locks table app.orders, on that table or on another, and change it",
+				},
+				{
+					// The setting keeps the rules of the counts, which a TRUNCATE
+					// after the transaction wrote the table sets back (ADR-0053),
+					// whatever its lock.
+					name: "a TRUNCATE of a table that the deletions reach and the setting names, which hides a row put back",
+					setUp: welcome + keepOrder + `CREATE FUNCTION app.wipe() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN TRUNCATE app.orders; INSERT INTO app.orders VALUES (1, 'basic'), (2, 'legacy'); RETURN NULL; END $$;
+						CREATE TRIGGER wipe BEFORE DELETE ON app.plans FOR EACH STATEMENT EXECUTE FUNCTION app.wipe();`,
+					files:     withPro,
+					unplanned: []string{"app.orders"},
+					wantErr:   wentBack("app.orders"),
 				},
 				{
 					// The deletions do not reach the log, whose counts the

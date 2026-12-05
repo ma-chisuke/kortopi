@@ -285,6 +285,7 @@
 | private vulnerability reporting, security advisory（GitHub の） | 脆弱性の非公開報告、セキュリティアドバイザリ |
 | materialized view | マテリアライズドビュー |
 | refresh（マテリアライズドビューを） | リフレッシュする |
+| foreign table（PostgreSQL の） | 外部テーブル |
 | line break, end of a line | 改行、行の終わり |
 | string constant（SQL の） | 文字列定数 |
 | checkout（Git の）, check out | チェックアウト、チェックアウトする |
@@ -310,4 +311,4 @@
 | output format, date order（`DateStyle` の二つの部分） | 出力形式、日付の順序 |
 | alert, notification（失敗した実行を運用者に知らせる） | アラート、通知 |
 
-<!-- i18n-source: translation.md sha256:9b384a4690d97c05e91c1ae8dcc95753f943c82ba91e55c4046a481ac6296f2a -->
+<!-- i18n-source: translation.md sha256:743c4e568f98b9e6c5fc3eb067f529543fe420bd0edb8badaf456fd2456ee840 -->

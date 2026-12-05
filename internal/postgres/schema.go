@@ -262,7 +262,8 @@ var errOtherServer = errors.New("the check after the deletions reads the schema 
 // second session does, is one that the transaction of the apply dropped:
 // the walk found it in that transaction, whose snapshot keeps every table
 // that another session drops after it. The error says so, rather than name
-// the objects of the table as changes of another session.
+// the objects of the table as changes of another session. checkReachable,
+// which runs before, finds such a table already, with the same error.
 func compareSchema(snapshot, now schemaReading) error {
 	if snapshot.server != now.server {
 		return errOtherServer

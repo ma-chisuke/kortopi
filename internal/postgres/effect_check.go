@@ -102,6 +102,15 @@ func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
 // constraint trigger has run when it compares the schema, and none is left
 // for the commit (ADR-0048). Then it checks:
 //
+//   - every relation that the deletions can reach, and every declared table,
+//     is still there in the transaction, under the name, in the schema, and
+//     below the partitioned table that it had before the first deletion,
+//     with no partition that it did not have, and without a lock in ACCESS
+//     EXCLUSIVE mode that the transaction did not hold then: the tables of
+//     the walk, every relation of their partition trees, the tables of
+//     allow_unplanned_changes with their partitions, which the lock alone
+//     does not stop, and the declared tables with their partitions
+//     (checkReachable, ADR-0063);
 //   - the foreign keys, the partitions, the triggers, and the rules of the
 //     tables that the deletions reach are those that the catalogs of the
 //     snapshot show, by the newest catalogs, which a second session reads
@@ -125,13 +134,20 @@ func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
 //     counts than at the first deletion, as a TRUNCATE in the transaction
 //     leaves it, or a REFRESH MATERIALIZED VIEW without CONCURRENTLY (ADR-0053).
 //
-// The first finds a foreign key, a partition, a trigger, or a rule that
-// another session added, removed, or changed after the snapshot, which a
-// query of the catalogs in the snapshot cannot see, and comes first, since
-// such a change explains what the others find. The second finds a row that
+// The first finds a relation that a trigger, a rule, or a constraint trigger
+// deferred to the commit dropped, renamed, moved, detached, attached, or
+// changed in another way that takes such a lock, such as TRUNCATE, while the
+// apply ran, and comes first, so that what such a change takes away from the
+// comparison of the schema is not named as a change of another session, and
+// a detach, which moves the counts of a partition to another partitioned
+// table, is not named as counts that differ from the plan. The second
+// finds a foreign key, a partition, a trigger, or a rule that another
+// session added, removed, or changed after the snapshot, which a query of
+// the catalogs in the snapshot cannot see, and comes before the rest, since
+// such a change explains what the others find. The third finds a row that
 // another transaction deleted, or pointed at another row, after the
 // snapshot, or that a trigger BEFORE DELETE or a rule of a table that the
-// deletions reach kept. The third finds rows that a trigger or a rule of a
+// deletions reach kept. The fourth finds rows that a trigger or a rule of a
 // table that the deletions reach made the deletions delete or change, and
 // rows that one inserted into a table whose rows the deletions delete or
 // change, such as a row that the plan shows as deleted, put back. A plan
@@ -140,13 +156,13 @@ func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
 //
 // A table of unplanned, which the settings name in allow_unplanned_changes,
 // may lose, gain, and change rows beyond what the plan counted, and its
-// partitions with it (ADR-0051): the third check holds it only to the least
+// partitions with it (ADR-0051): the fourth check holds it only to the least
 // that the plan counted, the rows that it deletes and the rows that SET NULL
 // and SET DEFAULT change. CheckEffect returns what the deletions did beyond
-// the plan to each such table, sorted by name. The first two checks hold for
-// it as for any table, and so does the third for a table whose counts cannot
-// tell a row that SET NULL or SET DEFAULT moves to another partition from a
-// row that a trigger deletes and another that it inserts.
+// the plan to each such table, sorted by name. The first three checks hold
+// for it as for any table, and so does the fourth for a table whose counts
+// cannot tell a row that SET NULL or SET DEFAULT moves to another partition
+// from a row that a trigger deletes and another that it inserts.
 func (s *Session) CheckEffect(ctx context.Context, unplanned []declaration.TableName) (_ []apply.Unplanned, err error) {
 	defer s.explainWait(ctx, &err)
 	if !s.apply {
@@ -156,6 +172,9 @@ func (s *Session) CheckEffect(ctx context.Context, unplanned []declaration.Table
 		return nil, nil
 	}
 	if err := s.runDeferred(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.checkReachable(ctx); err != nil {
 		return nil, err
 	}
 	if err := s.checkSchema(ctx); err != nil {
@@ -608,8 +627,12 @@ func (s *Session) checkWrittenRows(ctx context.Context, tops map[uint32]declarat
 // allow_unplanned_changes, the check after the deletions cannot then tell
 // what the deletions did, nor the apply count what they did beyond the plan,
 // so a count below that of the first deletion is an error (ADR-0053), and so
-// is such a relation that the transaction dropped, whose counts are gone. Any
-// other relation is out of sight of the counts there, as ADR-0039 has it for
+// is such a relation that the transaction dropped, whose counts are gone.
+// checkReachable finds first a relation that the transaction dropped, and
+// one that it locked in ACCESS EXCLUSIVE mode while the deletions ran, as a
+// TRUNCATE and a refresh do, but for a relation of allow_unplanned_changes,
+// and one that it held that lock on before the first deletion, which this
+// still holds. Any other relation is out of sight of the counts there, as ADR-0039 has it for
 // a TRUNCATE: its counts are taken from zero, the counts since it went back,
 // and a relation that the transaction dropped is left out.
 func (s *Session) checkCountsGoOn(ctx context.Context, now relationCounts, guarded func(relationCount) bool) (relationCounts, error) {
@@ -625,15 +648,17 @@ func (s *Session) checkCountsGoOn(ctx context.Context, now relationCounts, guard
 			continue
 		}
 		if !counted {
-			// A relation of no counts may be gone. The comparison of the
-			// schema names a dropped table of the walk first; this finds a
-			// relation that it does not compare, such as a table of
-			// allow_unplanned_changes or one of its partitions.
+			// A relation of no counts may be gone. checkReachable, which runs
+			// first, names every relation of the trees and of the setting that
+			// the transaction saw at the first deletion; this holds the
+			// relations that the transaction wrote, by their counts, whatever
+			// it saw.
 			if _, err := s.relationName(ctx, rel); errors.Is(err, pgx.ErrNoRows) {
-				return nil, fmt.Errorf("table %s, whose counts the apply reads after the deletions, is gone from the transaction of the apply: "+
-					"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, "+
-					"so the apply cannot tell what the transaction did there, and nothing was written: "+
-					"find the trigger, the rule, or the constraint trigger that drops table %s, on that table or on another, and change it", b.name, b.name)
+				noun := "table"
+				if b.view {
+					noun = "materialized view"
+				}
+				return nil, goneCountsError(noun, b.name)
 			} else if err != nil {
 				return nil, err
 			}

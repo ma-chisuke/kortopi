@@ -415,6 +415,7 @@ mode = "sync"
 
 An apply that deletes stops before its commit when a table lost or changed rows that its plan did not count, or when a table that its deletions reach gained rows ([kortopi apply](apply.md#the-guards-on-deletions)), so a table whose trigger keeps other tables in step, as one that deletes the labels of a category and counts the categories, could never delete a row.
 For a table of the setting, the apply does not stop on what the database counts beyond the plan, counts the deletions there against `--max-delete`, and says after its commit what the database counted ([Tables that may change beyond the plan](apply.md#tables-that-may-change-beyond-the-plan)).
+Nor does it stop on a lock in `ACCESS EXCLUSIVE` mode that a trigger of the deletions takes on such a table, as a `TRUNCATE` takes it: a change of the definition of the table, such as `DROP COLUMN` or `ALTER COLUMN ... TYPE`, which no count shows, then commits, and the apply says nothing of it ([Known limits](apply.md#known-limits)).
 Every other table stops the apply as before.
 
 - The key stands at the top of the file, before the first section: a key after a section belongs to that section, and is an unknown setting of the table there.
