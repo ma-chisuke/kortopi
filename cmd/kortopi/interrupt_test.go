@@ -56,7 +56,7 @@ func TestWatchInterrupts(t *testing.T) {
 
 	signals := make(chan os.Signal)
 	stopped := make(chan struct{})
-	ctx, again := watchInterrupts(signals, func() { close(stopped) })
+	ctx, again := watchInterrupts(signals, func() { close(stopped) }, nil)
 	if ctx.Err() != nil {
 		t.Fatal("the context was cancelled before an interrupt")
 	}

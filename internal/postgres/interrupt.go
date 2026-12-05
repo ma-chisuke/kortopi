@@ -282,6 +282,7 @@ func (s *Session) watchInterrupt(run context.Context, giveUp <-chan struct{}) {
 	s.run = run
 	s.interrupt.closed = make(chan struct{})
 	s.stopWatch = context.AfterFunc(run, func() {
+		defer dialect.Recover(s.crash)
 		s.interrupt.mu.Lock()
 		s.interrupt.endBy = time.Now().Add(s.guard.wait)
 		s.interrupt.mu.Unlock()

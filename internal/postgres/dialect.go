@@ -68,5 +68,6 @@ func options(o dialect.Options) Options {
 		Notes:       o.Notes,
 		LockTimeout: o.LockTimeout,
 		GiveUp:      o.GiveUp,
+		Crash:       o.Crash,
 	}
 }

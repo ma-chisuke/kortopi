@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
+	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/dialect"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 )
@@ -89,21 +90,8 @@ func runApply(ctx context.Context, args []string, e env) int {
 	switch {
 	case errors.Is(err, apply.ErrUnknownOutcome):
 		// The changes may have been made or not, also after an interrupt:
-		// the error says how to find out, and nothing claims otherwise. The
-		// sequences that moved before the commit stay moved either way.
-		printError(e.stderr, err)
-		if moved := movedSequences(err); moved != "" {
-			printError(e.stderr, fmt.Errorf("whether or not the commit was made, the sequences that the apply had moved before it stay moved, "+
-				"which only skips values: %s", moved))
-		}
-		// If the commit was made, the sequences that the apply left behind
-		// need their moves too.
-		var left *apply.SequencesMovedError
-		if errors.As(err, &left) {
-			for _, note := range apply.NotesOf(left.Left) {
-				_, _ = fmt.Fprintln(e.stderr, "note: if the commit was made, "+strings.TrimPrefix(note, "note: "))
-			}
-		}
+		// the error says how to find out, and nothing claims otherwise.
+		printUnknownOutcome(e.stderr, err)
 		return exitError
 	case err != nil:
 		// An interrupt does not stop a commit that has started, so the error
@@ -136,6 +124,25 @@ func runApply(ctx context.Context, args []string, e env) int {
 		printError(e.stderr, fmt.Errorf("the apply committed its changes, but closing the connection failed: %w", closeErr))
 	}
 	return exitOK
+}
+
+// printUnknownOutcome prints err, the error of an apply whose commit has an
+// outcome that is not known, and then the sequences that the apply had moved
+// before the commit, which stay moved either way, and the notes of the
+// sequences that it left behind, which need their moves if the commit was
+// made.
+func printUnknownOutcome(w io.Writer, err error) {
+	printError(w, err)
+	if moved := movedSequences(err); moved != "" {
+		printError(w, fmt.Errorf("whether or not the commit was made, the sequences that the apply had moved before it stay moved, "+
+			"which only skips values: %s", moved))
+	}
+	var left *apply.SequencesMovedError
+	if errors.As(err, &left) {
+		for _, note := range apply.NotesOf(left.Left) {
+			_, _ = fmt.Fprintln(w, "note: if the commit was made, "+strings.TrimPrefix(note, "note: "))
+		}
+	}
 }
 
 // nothingChanged returns the last line of a failed apply: errNothingChanged,
@@ -221,7 +228,7 @@ func makeApply(ctx context.Context, o applyOptions, e env) (r *apply.Result, clo
 	if err != nil {
 		return nil, nil, err
 	}
-	r, err = apply.Run(ctx, decl, settings, committing{Session: db, run: ctx, stderr: e.stderr, notes: notes}, apply.Options{
+	r, err = apply.Run(ctx, decl, settings, committing{Session: db, run: ctx, stderr: e.stderr, notes: notes, crash: e.crash}, apply.Options{
 		AllowDelete: o.allowDelete,
 		MaxDelete:   o.maxDelete,
 		Planned: func(p *plan.Plan) error {
@@ -244,7 +251,9 @@ func makeApply(ctx context.Context, o applyOptions, e env) (r *apply.Result, clo
 // committing is the session of an apply, whose commit says on standard error
 // when an interrupt comes while it runs. The commit goes on, so that its
 // outcome is known, and the second interrupt gives up the wait for its
-// answer (ADR-0043).
+// answer (ADR-0043). It tells the reporter of a panic when the commit starts
+// and which sequences move, so that the report of a panic says what may
+// have changed (ADR-0068).
 type committing struct {
 	dialect.Session
 	// run is the context of the run, which the first interrupt cancels.
@@ -253,6 +262,16 @@ type committing struct {
 	// notes are the notes of the server, which the session writes, and
 	// which wait during the commit (heldNotes).
 	notes *heldNotes
+	crash *crash
+}
+
+// MoveSequences moves the sequences of table, and tells the reporter of a
+// panic which ones may move, and then which ones moved.
+func (c committing) MoveSequences(ctx context.Context, table declaration.TableName, sequences []plan.Sequence) ([]plan.Sequence, error) {
+	c.crash.startMoves(table, sequences)
+	done, err := c.Session.MoveSequences(ctx, table, sequences)
+	c.crash.endMoves(table, done)
+	return done, err
 }
 
 // Commit commits, and writes errCommitStarted as soon as the first
@@ -270,6 +289,7 @@ func (c committing) Commit(ctx context.Context) error {
 	exited := make(chan struct{})
 	var answered atomic.Bool
 	go func() {
+		defer dialect.Recover(c.crash.goroutine)
 		defer close(exited)
 		select {
 		case <-c.run.Done():
@@ -284,6 +304,8 @@ func (c committing) Commit(ctx context.Context) error {
 		case <-done:
 		}
 	}()
+	// From here on, the commit may have gone to the database.
+	c.crash.startCommit()
 	err := c.Session.Commit(dialect.WithCommitAnswered(ctx, func() { answered.Store(true) }))
 	close(done)
 	// Nothing writes to stderr until the line has been written.

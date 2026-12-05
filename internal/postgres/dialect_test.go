@@ -51,10 +51,20 @@ func TestDialectOptions(t *testing.T) {
 
 	wait, notes := &bytes.Buffer{}, &bytes.Buffer{}
 	giveUp := make(chan struct{})
+	var crashed any
 	got := options(dialect.Options{
 		Host: "db.example.test", Port: "6543", User: "deployer", Database: "shop",
 		Dir: "data", Apply: true, Export: true, Wait: wait, Notes: notes, LockTimeout: 1500 * time.Millisecond, GiveUp: giveUp,
+		Crash: func(value any, _ []byte) { crashed = value },
 	})
+	// Functions are not comparable: the reporter of a crash is the one
+	// passed in when it gets the panic.
+	if got.Crash == nil {
+		t.Error("options() dropped the reporter of a crash")
+	} else if got.Crash("boom", nil); crashed != "boom" {
+		t.Errorf("the reporter of a crash got %v, want boom", crashed)
+	}
+	got.Crash = nil
 	want := Options{
 		Host: "db.example.test", Port: "6543", User: "deployer", Database: "shop",
 		Dir: "data", Apply: true, Export: true, Wait: wait, Notes: notes, LockTimeout: 1500 * time.Millisecond, GiveUp: giveUp,
@@ -63,7 +73,7 @@ func TestDialectOptions(t *testing.T) {
 		t.Errorf("options() = %+v, want %+v", got, want)
 	}
 	// A new field of dialect.Options has to be passed on, and set above.
-	if n := reflect.TypeFor[dialect.Options]().NumField(); n != 11 {
-		t.Errorf("dialect.Options has %d fields, and this test sets 11: pass the new field on in options, and set it here", n)
+	if n := reflect.TypeFor[dialect.Options]().NumField(); n != 12 {
+		t.Errorf("dialect.Options has %d fields, and this test sets 12: pass the new field on in options, and set it here", n)
 	}
 }

@@ -65,17 +65,29 @@ const (
 )
 
 func main() {
-	dialects, err := newRegistry()
+	os.Exit(start(newRegistry, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// start sets up the process and runs the command of args, with the dialects
+// of registry, and returns the exit status. A crash that kortopi does not
+// recover ends the process with a signal where it can, and not with the
+// status 2 of the runtime, which a plan gives to a plan that is not empty;
+// a panic that it recovers ends the run with its report (ADR-0068). SIGINT
+// and SIGTERM interrupt the run (ADR-0043).
+func start(registry func() (*dialect.Registry, error), args []string, stdout, stderr io.Writer) (code int) {
+	endCrashesWithSignal()
+	c := newCrash(stderr, os.Exit)
+	defer c.recoverRun(&code)
+	dialects, err := registry()
 	if err != nil {
-		printError(os.Stderr, err)
-		os.Exit(exitError)
+		printError(stderr, err)
+		return exitError
 	}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	ctx, again := watchInterrupts(signals, func() { signal.Stop(signals) })
-	code := run(ctx, os.Args[1:], env{stdout: os.Stdout, stderr: os.Stderr, dialects: dialects, again: again})
-	signal.Stop(signals)
-	os.Exit(code)
+	defer signal.Stop(signals)
+	ctx, again := watchInterrupts(signals, func() { signal.Stop(signals) }, c.goroutine)
+	return run(ctx, args, env{stdout: stdout, stderr: stderr, dialects: dialects, again: again, crash: c})
 }
 
 // watchInterrupts returns a context that the first interrupt, SIGINT or
@@ -87,11 +99,12 @@ func main() {
 // server, and kortopi says what it does not know. kortopi never dies from
 // these two. After the second, stop is called, which lets a third end the
 // process at once, as the signal does by default, for a run that does not
-// end.
-func watchInterrupts(signals <-chan os.Signal, stop func()) (context.Context, <-chan struct{}) {
+// end. crash reports a panic of the goroutine that watches the signals.
+func watchInterrupts(signals <-chan os.Signal, stop func(), crash dialect.Crash) (context.Context, <-chan struct{}) {
 	ctx, cancel := context.WithCancel(context.Background())
 	again := make(chan struct{})
 	go func() {
+		defer dialect.Recover(crash)
 		<-signals
 		cancel()
 		<-signals
@@ -113,8 +126,8 @@ func newRegistry() (*dialect.Registry, error) {
 }
 
 // env is what a command takes from outside: where it writes, the dialects
-// through which it reaches a database, and the second interrupt. Tests
-// replace dialects.
+// through which it reaches a database, the second interrupt, and the
+// reporter of a panic. Tests replace dialects.
 type env struct {
 	stdout   io.Writer
 	stderr   io.Writer
@@ -122,20 +135,31 @@ type env struct {
 	// again is closed by the second interrupt, after the first cancelled the
 	// context of the run (watchInterrupts). It may be nil.
 	again <-chan struct{}
+	// crash reports a panic of the run (ADR-0068). run makes one when it is
+	// nil, which reports a panic of another goroutine and lets it go on.
+	crash *crash
 }
 
-// run executes one command and returns the exit status.
-func run(ctx context.Context, args []string, e env) int {
+// run executes one command and returns the exit status. A panic of the run
+// ends it with its report and the status of a failed run (ADR-0068).
+func run(ctx context.Context, args []string, e env) (code int) {
+	if e.crash == nil {
+		e.crash = newCrash(e.stderr, nil)
+	}
+	defer e.crash.recoverRun(&code)
 	if len(args) == 0 {
 		_, _ = io.WriteString(e.stderr, usage)
 		return exitError
 	}
 	switch args[0] {
 	case "plan":
+		e.crash.start("plan")
 		return runPlan(ctx, args[1:], e)
 	case "apply":
+		e.crash.start("apply")
 		return runApply(ctx, args[1:], e)
 	case "export":
+		e.crash.start("export")
 		return runExport(ctx, args[1:], e)
 	case "version", "--version":
 		return runVersion(args[1:], e)

@@ -19,7 +19,11 @@ import (
 	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
 
+// TestMain runs the test binary as kortopi for a test of a crash, with a
+// session of PostgreSQL (runCrashProcess), and otherwise the tests, with
+// their servers.
 func TestMain(m *testing.M) {
+	runCrashProcess(crashSource)
 	os.Exit(pgtest.Main(m))
 }
 
