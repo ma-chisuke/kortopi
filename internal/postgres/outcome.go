@@ -190,11 +190,19 @@ func (s *Session) askable(id commitIdentity, err error) bool {
 // commitStatusPoll, as long as commitStatusWait leaves time for it. No
 // cancel request leaves kortopi, as during the commit (ADR-0043): the bound
 // and the second interrupt end the wait for the answer, and with it the
-// connection, and the last answer stands. The first interrupt does not end
-// it, as it does not end the wait for the answer of the commit.
+// connection, and the last answer stands; what the session found says which
+// of them ended it. The first interrupt does not end it, as it does not end
+// the wait for the answer of the commit.
+//
+// The driver closes the connection itself after an error message whose
+// ReadyForQuery does not say that no transaction is open, which PostgreSQL
+// never sends in answer to COMMIT: the session then cannot ask.
 func (s *Session) askCommit(ctx context.Context, id commitIdentity, err error) commitStatus {
 	if !s.askable(id, err) {
 		return commitStatus{}
+	}
+	if s.conn != nil && s.conn.IsClosed() {
+		return commitStatus{found: "and then the connection had closed, so the session could not ask the server what became of the transaction"}
 	}
 	wait := commitStatusWait
 	if s.statusWait > 0 {
@@ -206,11 +214,8 @@ func (s *Session) askCommit(ctx context.Context, id commitIdentity, err error) c
 	var last commitStatus
 	for {
 		answer, err := s.askStatus(askCtx, id.xid)
-		switch {
-		case err != nil && last.pending:
-			return last
-		case err != nil:
-			return commitStatus{found: "and then the question of what became of the transaction failed: " + err.Error()}
+		if err != nil {
+			return s.questionEnded(askCtx, last, err, wait)
 		}
 		last = id.judge(answer)
 		if !last.pending || time.Until(deadline) < 2*commitStatusPoll {
@@ -221,7 +226,29 @@ func (s *Session) askCommit(ctx context.Context, id commitIdentity, err error) c
 			return last
 		case <-time.After(commitStatusPoll):
 		}
+		if s.gaveUp() {
+			return s.questionEnded(askCtx, last, errGaveUp, wait)
+		}
 	}
+}
+
+// questionEnded returns what the session learned of a commit when a question
+// of what became of its transaction failed with err, after the answers of
+// last, under askCtx, whose bound is wait: the second interrupt gave up the
+// wait for the answer; the bound ended it; or the question failed. An answer
+// that the transaction was in progress stands.
+func (s *Session) questionEnded(askCtx context.Context, last commitStatus, err error, wait time.Duration) commitStatus {
+	switch {
+	case s.gaveUp() && last.pending:
+		return commitStatus{pending: true, found: "and then the server said that the transaction was still in progress, until " + errGaveUp.Error()}
+	case s.gaveUp():
+		return commitStatus{found: "and then, as the session asked the server what became of the transaction, " + errGaveUp.Error()}
+	case last.pending:
+		return last
+	case askCtx.Err() != nil:
+		return commitStatus{found: fmt.Sprintf("and then the server did not answer the question of what became of the transaction within %s", wait)}
+	}
+	return commitStatus{found: "and then the question of what became of the transaction failed: " + err.Error()}
 }
 
 // askStatus asks the server what became of transaction xid (statusSQL).

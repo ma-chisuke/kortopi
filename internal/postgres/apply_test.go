@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -1110,6 +1111,80 @@ func TestAskCommit(t *testing.T) {
 	}}
 	if got := s.askCommit(t.Context(), testIdentity, timeout); got != want || asked != 2 {
 		t.Errorf("askCommit whose second question fails = %+v after %d questions, want %+v after 2", got, asked, want)
+	}
+}
+
+// What the session found says why the question of what became of a commit
+// ended without an answer that tells: the second interrupt gave up the wait,
+// or the server did not answer within the bound; an answer that the
+// transaction was in progress stands (ADR-0069).
+func TestAskCommitEnded(t *testing.T) {
+	timeout := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
+	inProgress := askedStatus{status: pgtype.Text{String: "in progress", Valid: true}, server: testStart}
+	gaveUp := "and then, as the session asked the server what became of the transaction, a second interrupt gave up the wait for the answer"
+	stillGaveUp := "and then the server said that the transaction was still in progress, until a second interrupt gave up the wait for the answer"
+	for _, tt := range []struct {
+		name string
+		// wait, when it is not 0, is the bound of the question, 1s otherwise.
+		wait time.Duration
+		// answer answers question n, from 1, of session s.
+		answer func(ctx context.Context, s *Session, n int) (askedStatus, error)
+		want   commitStatus
+		asked  int
+	}{
+		{
+			name: "the second interrupt during the first question",
+			answer: func(_ context.Context, s *Session, _ int) (askedStatus, error) {
+				s.interrupt.gaveUp = true
+				return askedStatus{}, os.ErrDeadlineExceeded
+			},
+			want: commitStatus{found: gaveUp}, asked: 1,
+		},
+		{
+			name: "the second interrupt during a question after an answer in progress",
+			answer: func(_ context.Context, s *Session, n int) (askedStatus, error) {
+				if n == 1 {
+					return inProgress, nil
+				}
+				s.interrupt.gaveUp = true
+				return askedStatus{}, os.ErrDeadlineExceeded
+			},
+			want: commitStatus{pending: true, found: stillGaveUp}, asked: 2,
+		},
+		{
+			name: "the second interrupt between two questions",
+			answer: func(_ context.Context, s *Session, _ int) (askedStatus, error) {
+				s.interrupt.gaveUp = true
+				return inProgress, nil
+			},
+			want: commitStatus{pending: true, found: stillGaveUp}, asked: 1,
+		},
+		{
+			name: "no answer within the bound",
+			wait: 100 * time.Millisecond,
+			answer: func(ctx context.Context, _ *Session, _ int) (askedStatus, error) {
+				<-ctx.Done()
+				return askedStatus{}, ctx.Err()
+			},
+			want:  commitStatus{found: "and then the server did not answer the question of what became of the transaction within 100ms"},
+			asked: 1,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			asked := 0
+			s := &Session{statusWait: time.Second}
+			if tt.wait != 0 {
+				s.statusWait = tt.wait
+			}
+			s.statusHook = func(ctx context.Context, _ string) (askedStatus, error) {
+				asked++
+				return tt.answer(ctx, s, asked)
+			}
+			start := time.Now()
+			if got := s.askCommit(t.Context(), testIdentity, timeout); got != tt.want || asked != tt.asked || time.Since(start) > 2*time.Second {
+				t.Errorf("askCommit = %+v after %d questions in %v, want %+v after %d", got, asked, time.Since(start), tt.want, tt.asked)
+			}
+		})
 	}
 }
 
