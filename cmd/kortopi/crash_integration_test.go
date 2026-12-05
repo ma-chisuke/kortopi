@@ -30,30 +30,32 @@ func crashSource() (dialect.Dialect, error) {
 
 // crashed runs kortopi with args and the flags of the connection in a
 // process of its own, as the binary runs, whose session ends the run as how
-// says (panicking). The process takes the settings of the connection of e
-// through its dialect, as a run in the process of the test does
-// (ADR-0052).
+// says (panicking), and which holds as it exits (crashHold). The process
+// takes the settings of the connection of e through its dialect, as a run in
+// the process of the test does (ADR-0052).
 func (e *e2e) crashed(t *testing.T, how string, args ...string) *crashProcess {
 	t.Helper()
 	settings, err := json.Marshal(e.settings)
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := []string{crashSettings + "=" + string(settings), crashHome + "=" + t.TempDir()}
+	env := []string{crashSettings + "=" + string(settings), crashHome + "=" + t.TempDir(), crashHold + "=1"}
 	return startCrashProcess(t, how, env, append(args, e.conn...)...)
 }
+
+// sessionsOfKortopi is the query of the sessions of kortopi on the database.
+const sessionsOfKortopi = "SELECT pid, state FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'kortopi'"
 
 // waitForNoSession waits until the database has no session of kortopi, and
 // fails the test after a minute.
 func waitForNoSession(t *testing.T, db *pgtest.DB) {
 	t.Helper()
-	query := "SELECT pid, state FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'kortopi'"
 	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		if len(db.Query(t, query)) == 0 {
+		if len(db.Query(t, sessionsOfKortopi)) == 0 {
 			return
 		}
 	}
-	t.Errorf("after kortopi exited, its sessions stay: %v", db.Query(t, query))
+	t.Errorf("the sessions of kortopi stay: %v", db.Query(t, sessionsOfKortopi))
 }
 
 // TestCrashCommand runs kortopi in a process of its own, as the binary runs,
@@ -64,9 +66,11 @@ func waitForNoSession(t *testing.T, db *pgtest.DB) {
 // before the commit, and the outcome is not known once the commit has
 // started.
 //
-// A panic of the goroutine of the run ends the session before the process
-// ends. A panic of another goroutine ends the process, and the server ends
-// the session once it notices that the connection closed: at once when the
+// The process holds as it exits, and the test looks at the server
+// meanwhile. A panic of the goroutine of the run closes the session before
+// the report, so the server has no session of kortopi by then. A panic of
+// another goroutine ends the process with the session open, and the server
+// ends it once it notices that the connection closed: at once when the
 // session waits for kortopi, and only after its statement when one runs,
 // which goes on to its end. A transaction that had not committed is rolled
 // back then; a commit that had started is made.
@@ -132,10 +136,19 @@ func TestCrashCommand(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
+					p.stdout.waitFor(t, "exiting\n")
+					if strings.HasPrefix(tt.how, "panic ") {
+						waitForNoSession(t, db)
+					} else if rows := db.Query(t, sessionsOfKortopi); len(rows) == 0 {
+						t.Error("the session of kortopi closed before the process ended")
+					}
+					if _, err := io.WriteString(p.stdin, "\n"); err != nil {
+						t.Fatal(err)
+					}
 					got := ended(p.wait(t))
 					stderr := p.stderr.String()
-					if got != "status 1" || p.stdout.String() != tt.wantStdout {
-						t.Errorf("kortopi %s ended with %s, stdout\n%s\nwant status 1, stdout\n%s", tt.command, got, p.stdout.String(), tt.wantStdout)
+					if wantStdout := tt.wantStdout + "exiting\n"; got != "status 1" || p.stdout.String() != wantStdout {
+						t.Errorf("kortopi %s ended with %s, stdout\n%s\nwant status 1, stdout\n%s", tt.command, got, p.stdout.String(), wantStdout)
 					}
 					head, stack, tail := crashReport(t, stderr)
 					if head != internalError || tail != tt.wantTail || !strings.Contains(stack, "(*panickingSession).") {

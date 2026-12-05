@@ -209,6 +209,9 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 	if err := ctx.Err(); err != nil {
 		return nil, afterMoves(err, moved)
 	}
+	if opts.Committing != nil {
+		opts.Committing(moved, left(r.Sequences))
+	}
 	if err := db.Commit(context.WithoutCancel(ctx)); err != nil {
 		// When the outcome of the commit is not known, the rows may have
 		// been written, and with them the sequences that the apply left

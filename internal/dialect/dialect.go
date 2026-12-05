@@ -81,21 +81,25 @@ type Options struct {
 	// for the answer of a commit, which the first interrupt does not stop
 	// (ADR-0043). It may be nil.
 	GiveUp <-chan struct{}
-	// Crash reports a panic of a goroutine that the session starts
-	// (Recover), and ends the process (ADR-0068). It may be nil: such a
-	// panic then ends the process as the runtime ends it.
+	// Crash reports a panic of a goroutine that the session starts, and of
+	// a function of the session that the driver runs (Recover), and ends the
+	// process (ADR-0068). It may be nil: such a panic then ends the process
+	// as the runtime ends it.
 	Crash Crash
 }
 
-// Crash reports a panic of kortopi that a goroutine other than the one of
-// the run recovered, with the stack of that goroutine, and ends the process
-// with the status of a failed run: it says what kortopi knows of the
-// database at that moment, which only the command knows (ADR-0068).
+// Crash reports a panic of kortopi that a goroutine recovered, with the
+// stack of that goroutine, and ends the process with the status of a failed
+// run: it says what kortopi knows of the database at that moment, which only
+// the command knows (ADR-0068). It does not return: from the start of the
+// report, the run neither commits, nor moves a sequence, nor writes a line.
 type Crash func(value any, stack []byte)
 
 // Recover hands a panic of the goroutine that defers it to crash. Every
-// goroutine that kortopi starts, with a go statement or with
-// context.AfterFunc, defers it first, as
+// goroutine that kortopi starts, with a go statement, with
+// context.AfterFunc, or with Go of a group, defers it first, and so does
+// every function of kortopi that a library runs in a goroutine of its own,
+// such as a dialer of the driver, as
 //
 //	go func() {
 //		defer dialect.Recover(crash)

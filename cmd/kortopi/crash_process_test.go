@@ -144,6 +144,10 @@ const (
 	// home directory of the test (e2e.dialects).
 	crashSettings = "KORTOPI_TEST_SETTINGS"
 	crashHome     = "KORTOPI_TEST_HOME"
+	// crashHold, when it is set, holds the process as it exits: it writes
+	// "exiting" on standard output, and exits once it reads a line on
+	// standard input, so that a test can look at the server meanwhile.
+	crashHold = "KORTOPI_TEST_HOLD"
 )
 
 // runCrashProcess runs the test binary as kortopi, when the environment
@@ -156,6 +160,14 @@ func runCrashProcess(source func() (dialect.Dialect, error)) {
 	how := os.Getenv(crashCase)
 	if how == "" {
 		return
+	}
+	exit := os.Exit
+	if os.Getenv(crashHold) != "" {
+		exit = func(code int) {
+			_, _ = fmt.Fprintln(os.Stdout, "exiting")
+			_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+			os.Exit(code)
+		}
 	}
 	if how == "limits" {
 		endCrashesWithSignal()
@@ -176,7 +188,7 @@ func runCrashProcess(source func() (dialect.Dialect, error)) {
 		}
 		return dialect.NewRegistry(panicking{Dialect: d, mode: mode, at: at})
 	}
-	os.Exit(start(registry, os.Args[1:], os.Stdout, os.Stderr))
+	start(registry, os.Args[1:], os.Stdout, os.Stderr, exit)
 }
 
 // crashProcess is a process of the test binary that runs as kortopi

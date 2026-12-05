@@ -214,6 +214,13 @@ func applyFlagSet(o *applyOptions) *flag.FlagSet {
 // first write, so that the output shows what the apply was about to do also
 // when it fails. It returns the error of closing the session apart when the
 // apply committed: the changes are lasting all the same.
+//
+// The session closes also when a panic stops the apply, before the report
+// of the panic, so that the server ends the session at once and rolls back
+// a transaction that had not committed (ADR-0068). A commit that the panic
+// stopped before its answer keeps the connection busy: the rollback then
+// sends nothing, the close sends no cancel request during a commit
+// (ADR-0043), and the server finishes the commit, as when the process ends.
 func makeApply(ctx context.Context, o applyOptions, e env) (r *apply.Result, closeErr, err error) {
 	d, err := e.dialects.Choose()
 	if err != nil {
@@ -228,6 +235,12 @@ func makeApply(ctx context.Context, o applyOptions, e env) (r *apply.Result, clo
 	if err != nil {
 		return nil, nil, err
 	}
+	returned := false
+	defer func() {
+		if !returned {
+			_ = closeSession(ctx, db)
+		}
+	}()
 	r, err = apply.Run(ctx, decl, settings, committing{Session: db, run: ctx, stderr: e.stderr, notes: notes, crash: e.crash}, apply.Options{
 		AllowDelete: o.allowDelete,
 		MaxDelete:   o.maxDelete,
@@ -237,7 +250,9 @@ func makeApply(ctx context.Context, o applyOptions, e env) (r *apply.Result, clo
 			}
 			return nil
 		},
+		Committing: e.crash.beforeCommit,
 	})
+	returned = true
 	closeErr = closeSession(ctx, db)
 	switch {
 	case err != nil:

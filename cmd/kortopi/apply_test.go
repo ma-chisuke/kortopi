@@ -593,7 +593,7 @@ func TestRunApply(t *testing.T) {
 				// The notes of the server go to stderr, through the hold of the
 				// commit (heldNotes).
 				notes, held := fd.opts.Notes.(*heldNotes)
-				if !fd.opts.Apply || fd.opts.Wait != &stderr || !held || notes.w != &stderr || fd.opts.Dir != dir {
+				if !fd.opts.Apply || gated(fd.opts.Wait) != &stderr || !held || gated(notes.w) != &stderr || fd.opts.Dir != dir {
 					t.Errorf("kortopi apply connected to %+v, want a session for an apply in %s that tells on stderr that it waits, and the warnings of the server", fd.opts, dir)
 				}
 				if tt.session != nil && !tt.session.closed && tt.session.closeErr == nil {

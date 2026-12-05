@@ -65,18 +65,26 @@ const (
 )
 
 func main() {
-	os.Exit(start(newRegistry, os.Args[1:], os.Stdout, os.Stderr))
+	start(newRegistry, os.Args[1:], os.Stdout, os.Stderr, os.Exit)
 }
 
-// start sets up the process and runs the command of args, with the dialects
-// of registry, and returns the exit status. A crash that kortopi does not
-// recover ends the process with a signal where it can, and not with the
-// status 2 of the runtime, which a plan gives to a plan that is not empty;
-// a panic that it recovers ends the run with its report (ADR-0068). SIGINT
+// start sets up the process, runs the command of args, with the dialects of
+// registry, and ends the process with exit and the status of the run. A
+// crash that kortopi does not recover ends the process with a signal where
+// it can, and not with the status 2 of the runtime, which a plan gives to a
+// plan that is not empty; a panic that it recovers ends the run with its
+// report, which a status of the run then never cuts short (ADR-0068). SIGINT
 // and SIGTERM interrupt the run (ADR-0043).
-func start(registry func() (*dialect.Registry, error), args []string, stdout, stderr io.Writer) (code int) {
+func start(registry func() (*dialect.Registry, error), args []string, stdout, stderr io.Writer, exit func(int)) {
 	endCrashesWithSignal()
-	c := newCrash(stderr, os.Exit)
+	c := newCrash(stderr, exit)
+	c.end(startRun(c, registry, args, stdout, stderr))
+}
+
+// startRun runs the command of args for start, with the dialects of
+// registry, and returns its status: that of a failed run after a panic, which
+// c reports.
+func startRun(c *crash, registry func() (*dialect.Registry, error), args []string, stdout, stderr io.Writer) (code int) {
 	defer c.recoverRun(&code)
 	dialects, err := registry()
 	if err != nil {
@@ -141,12 +149,14 @@ type env struct {
 }
 
 // run executes one command and returns the exit status. A panic of the run
-// ends it with its report and the status of a failed run (ADR-0068).
+// ends it with its report and the status of a failed run, and the lines of
+// the run wait for a report, and stop after it (ADR-0068).
 func run(ctx context.Context, args []string, e env) (code int) {
 	if e.crash == nil {
 		e.crash = newCrash(e.stderr, nil)
 	}
 	defer e.crash.recoverRun(&code)
+	e.stdout, e.stderr = e.crash.writer(e.stdout), e.crash.writer(e.stderr)
 	if len(args) == 0 {
 		_, _ = io.WriteString(e.stderr, usage)
 		return exitError

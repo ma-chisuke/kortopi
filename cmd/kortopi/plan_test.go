@@ -537,14 +537,15 @@ func TestRunPlanConnection(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("kortopi plan exit status = %d, want %d (stderr %q)", code, exitOK, stderr.String())
 	}
-	// The warnings of the server are notes on standard error, and a panic of
-	// a goroutine of the session goes to the reporter of the run, which the
+	// The warnings of the server are notes on standard error, which go
+	// through the reporter of a panic, as every line of the run does, and a
+	// panic of a goroutine of the session goes to that reporter, which the
 	// options do not compare.
 	got := fd.opts
-	if got.Crash == nil {
-		t.Error("kortopi plan connected without the reporter of a panic (Options.Crash)")
+	if _, ok := got.Notes.(*crashWriter); got.Crash == nil || !ok {
+		t.Error("kortopi plan connected without the reporter of a panic (Options.Crash), or with notes that do not go through it")
 	}
-	got.Crash = nil
+	got.Crash, got.Notes = nil, gated(got.Notes)
 	want := dialect.Options{Host: "h", Port: "6543", User: "u", Database: "d", Dir: dir, Notes: &stderr}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("kortopi plan connected with %+v, want %+v", got, want)

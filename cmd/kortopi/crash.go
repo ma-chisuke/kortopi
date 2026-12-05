@@ -21,14 +21,20 @@ var (
 	// changes nothing.
 	errPlanCrashed = errors.New("the plan was stopped, and the database is as it was")
 	// errExportCrashed is the last line of an export that a panic stopped:
-	// it prints a line for each file once the file is in place, and a panic
-	// leaves the temporary files that it had not moved (export.Run).
-	errExportCrashed = errors.New("the export was stopped: it may have written files of the tables, which standard output names once they are in place, " +
+	// a panic leaves the temporary files that the export had not moved
+	// (export.Run), and the export may go on moving files into place until
+	// the process ends, without naming them.
+	errExportCrashed = errors.New("the export was stopped: it may have written files of the tables, " +
 		"and left temporary files, whose names start with a dot and end with .tmp, in the data directory: remove the temporary files, and export again")
 	// errCommitCrashed is the error of an apply that a panic stopped once
 	// its commit had started: the commit may have gone to the database, and
 	// the server then finishes it without kortopi.
 	errCommitCrashed = fmt.Errorf("commit the apply: %w (cause: kortopi stopped on an internal error after the commit had started)", apply.ErrUnknownOutcome)
+	// errMovedCrashed is the last line of an apply that a panic stopped
+	// before its commit, after it had moved sequences or started to, when
+	// the line that names them could not be written (crash.leastOutcome).
+	errMovedCrashed = fmt.Errorf("%w but the sequences that the apply had moved before its commit, which a rollback does not move back, so they only skip values",
+		errNothingChanged)
 )
 
 // crash reports a panic of a run, and says what kortopi knows of the
@@ -36,18 +42,28 @@ var (
 // last line (ADR-0068).
 //
 // run recovers a panic of its own goroutine, and returns the status of a
-// failed run. Every goroutine that kortopi starts recovers its panics with
-// dialect.Recover, whose report ends the process, since nothing else can
-// stop the goroutine of the run. Either way, the process ends: its
-// connections close, and the server rolls back a transaction that had not
-// committed, once it notices that the connection closed.
+// failed run, which main then exits with (end). Every goroutine that kortopi
+// starts, and every function of kortopi that a library runs in a goroutine
+// of its own, recovers its panics with dialect.Recover, whose report ends
+// the process, since nothing else can stop the goroutine of the run. Either
+// way, the process ends: its connections close, and the server rolls back a
+// transaction that had not committed, once it notices that the connection
+// closed.
+//
+// The report is whole, and the line of its outcome is the last line of
+// kortopi: mu orders the report with what the run does that the outcome
+// speaks of (start, startMoves, endMoves, beforeCommit, startCommit), with
+// every line of the run (writer), and with the exit of main (end).
 type crash struct {
 	stderr io.Writer
 	// exit ends the process after the report of a panic of a goroutine
-	// other than the one of the run: os.Exit, in main. Without it, as in a
-	// test, the panic goes on after its report.
+	// other than the one of the run, and in end: os.Exit, in main. Without
+	// it, as in a test, the panic goes on after its report.
 	exit func(code int)
 
+	// mu stays locked from the start of the report of a goroutine other
+	// than the one of the run until the process is gone (goroutine), and
+	// from end on.
 	mu sync.Mutex
 	// command is the command of the run that says an outcome: plan, apply,
 	// or export; or empty.
@@ -59,6 +75,9 @@ type crash struct {
 	// its session said; moving holds those of the table whose moves run,
 	// each of which may have moved forward.
 	moved, moving []apply.SequenceMove
+	// left holds, once an apply heads for its commit, the sequences that a
+	// note names if the commit was made (apply.Options.Committing).
+	left []apply.SequenceMove
 	// reported is true once a panic was reported: a panic of another
 	// goroutine after it ends the process without a report of its own.
 	reported bool
@@ -78,15 +97,29 @@ func (c *crash) start(command string) {
 	c.command = command
 }
 
-// startCommit records that an apply calls the commit of its session.
+// startCommit records that an apply calls the commit of its session. Once a
+// report of another goroutine has begun, it never returns, so that no commit
+// leaves kortopi after a report that may say that nothing was changed.
 func (c *crash) startCommit() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.committing = true
 }
 
+// beforeCommit records, last before an apply commits, the sequences that it
+// moved, or may have moved, and those that a note names if the commit was
+// made, as the error of a commit whose outcome is not known holds them
+// (apply.Options.Committing).
+func (c *crash) beforeCommit(moved, left []apply.SequenceMove) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.moved, c.moving, c.left = moved, nil, left
+}
+
 // startMoves records the sequences of table that an apply tries to move,
-// before their moves: each may move forward.
+// before their moves: each may move forward. Once a report of another
+// goroutine has begun, it never returns, so that no sequence moves after a
+// report that does not name it.
 func (c *crash) startMoves(table declaration.TableName, sequences []plan.Sequence) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -112,19 +145,55 @@ func (c *crash) endMoves(table declaration.TableName, done []plan.Sequence) {
 	}
 }
 
-// recoverRun, which start and run defer, reports a panic of the goroutine of
-// the run, and sets the status of the run to that of a failed run.
-func (c *crash) recoverRun(code *int) {
-	if v := recover(); v != nil {
-		c.report(v, debug.Stack())
-		*code = exitError
+// writer returns w for the lines of the run: a line waits while a report is
+// written, and is dropped once a panic was reported, so that the line of the
+// outcome of the report is the last line of kortopi.
+func (c *crash) writer(w io.Writer) io.Writer {
+	return &crashWriter{crash: c, w: w}
+}
+
+// crashWriter is a writer of crash.writer.
+type crashWriter struct {
+	crash *crash
+	w     io.Writer
+}
+
+func (w *crashWriter) Write(p []byte) (int, error) {
+	w.crash.mu.Lock()
+	defer w.crash.mu.Unlock()
+	if w.crash.reported {
+		return len(p), nil
 	}
+	return w.w.Write(p)
+}
+
+// recoverRun, which start and run defer, reports a panic of the goroutine of
+// the run, and sets the status of the run to that of a failed run. The
+// functions that the run deferred, such as the close of its session, have
+// run by then.
+func (c *crash) recoverRun(code *int) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	*code = exitError
+	stack := debug.Stack()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.report(v, stack)
 }
 
 // goroutine reports a panic that a goroutine other than the one of the run
 // recovered (dialect.Recover), and ends the process with the status of a
 // failed run. It is the dialect.Crash of the run.
+//
+// mu stays locked until the process is gone. The run goes on until the exit
+// takes effect, and it can then neither commit nor move a sequence, nor
+// write a line, and main cannot exit with the status of the run: each waits
+// for mu. This cannot hold up the exit, since nothing that this goroutine
+// does after the lock needs mu, and os.Exit runs no deferred function.
 func (c *crash) goroutine(value any, stack []byte) {
+	c.mu.Lock()
 	c.report(value, stack)
 	if c.exit == nil {
 		panic(value)
@@ -132,21 +201,27 @@ func (c *crash) goroutine(value any, stack []byte) {
 	c.exit(exitError)
 }
 
-// report writes the report of a panic: the error, with the value of the
-// panic; the stack of the goroutine that panicked, as the runtime prints it;
-// and the line of the outcome of the command. It reports one panic only.
-func (c *crash) report(value any, stack []byte) {
+// end ends the process with code, the status of the run, once the run has
+// returned. It waits for a report that has begun, whose goroutine then ends
+// the process, and keeps a later report from beginning, since mu stays
+// locked.
+func (c *crash) end(code int) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.exit(code)
+}
+
+// report writes the report of a panic, with mu locked: the error, with the
+// value of the panic; the stack of the goroutine that panicked, as the
+// runtime prints it; and the line of the outcome of the command. It reports
+// one panic only.
+func (c *crash) report(value any, stack []byte) {
 	if c.reported {
 		return
 	}
 	c.reported = true
+	defer c.recoverReport()
 	printError(c.stderr, fmt.Errorf("internal error: %v: kortopi stopped on a bug of its own: report it, with the stack that follows", value))
-	if len(stack) > 0 && stack[len(stack)-1] != '\n' {
-		stack = append(stack, '\n')
-	}
-	_, _ = c.stderr.Write(stack)
+	writeStack(c.stderr, stack)
 	switch c.command {
 	case "plan":
 		printError(c.stderr, errPlanCrashed)
@@ -155,11 +230,58 @@ func (c *crash) report(value any, stack []byte) {
 	case "apply":
 		moved := slices.Concat(c.moved, c.moving)
 		if c.committing {
-			printUnknownOutcome(c.stderr, &apply.SequencesMovedError{Err: errCommitCrashed, Moved: moved})
+			printUnknownOutcome(c.stderr, &apply.SequencesMovedError{Err: errCommitCrashed, Moved: moved, Left: c.left})
 			return
 		}
 		// The process ends without a commit, so the server rolls the
 		// transaction back, but the sequences that moved stay moved.
 		printError(c.stderr, nothingChanged(&apply.SequencesMovedError{Err: errNothingChanged, Moved: moved}))
 	}
+}
+
+// recoverReport, which report defers, reports a panic of the report itself:
+// the error and the stack of that panic, and then the line of the outcome
+// that names nothing (leastOutcome), so that the last line still says what
+// is true.
+func (c *crash) recoverReport() {
+	v := recover()
+	if v == nil {
+		return
+	}
+	printError(c.stderr, fmt.Errorf("internal error: %v: kortopi stopped on a second bug of its own as it wrote the outcome: report it, with the stack that follows", v))
+	writeStack(c.stderr, debug.Stack())
+	if err := c.leastOutcome(); err != nil {
+		printError(c.stderr, err)
+	}
+}
+
+// leastOutcome returns the line of the outcome that the state of the run
+// makes true by itself, without the names of sequences, which the full line
+// of the report could not give: nothing was changed only when the apply had
+// neither started its commit nor moved a sequence.
+func (c *crash) leastOutcome() error {
+	switch c.command {
+	case "plan":
+		return errPlanCrashed
+	case "export":
+		return errExportCrashed
+	case "apply":
+		switch {
+		case c.committing:
+			return errCommitCrashed
+		case len(c.moved) > 0 || len(c.moving) > 0:
+			return errMovedCrashed
+		}
+		return errNothingChanged
+	}
+	return nil
+}
+
+// writeStack writes a stack as the runtime prints it, with a line feed at
+// its end.
+func writeStack(w io.Writer, stack []byte) {
+	if len(stack) > 0 && stack[len(stack)-1] != '\n' {
+		stack = append(stack, '\n')
+	}
+	_, _ = w.Write(stack)
 }

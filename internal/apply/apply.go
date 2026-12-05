@@ -223,6 +223,12 @@ type Options struct {
 	// when the apply then fails. An error of Planned stops the apply before
 	// it writes.
 	Planned func(*plan.Plan) error
+	// Committing, when it is not nil, is called last before the commit,
+	// with the sequences that the apply moved, or may have moved, and those
+	// that a note names if the commit is made, as a SequencesMovedError of a
+	// commit whose outcome is not known holds them: a caller that reports a
+	// crash of the commit says them (ADR-0068).
+	Committing func(moved, left []SequenceMove)
 }
 
 // DefaultMaxDelete is the limit of deleted rows when the user names none.
