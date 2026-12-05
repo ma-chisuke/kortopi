@@ -323,3 +323,6 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | run (of a server, from a start to the next restart) | 稼働 |
 | recovery (of PostgreSQL, after a crash or on a standby) | リカバリ |
 | error message (a message of severity ERROR, FATAL, or PANIC on the connection) | エラーメッセージ |
+| stand-in (for a connection pooler, in the tests) | 代役 |
+| source (of an error message: the file, the line, and the routine of PostgreSQL that raised it) | 発生箇所 |
+| line of a wait (that kortopi prints when a step has had no answer from the database for a while) | 待ちの行 |

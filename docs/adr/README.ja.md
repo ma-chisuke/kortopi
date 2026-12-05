@@ -75,5 +75,6 @@
 | [ADR-0067](ADR-0067-distribute-kortopi-through-a-homebrew-tap-whose-formula-installs-the-release-archives.ja.md) | リリースのアーカイブを入れるフォーミュラを置いた Homebrew のタップで kortopi を配る | accepted | 2026-12-05 |
 | [ADR-0068](ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) | クラッシュを終了コード 1 とその結果の行で報告し、kortopi が報告できないクラッシュは SIGABRT で、コアファイルなしに終える | accepted | 2026-12-05 |
 | [ADR-0069](ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) | エラーメッセージを受けたコミットがどうなったかをサーバーに尋ね、結果が分からないときはそのセッションとトランザクションを挙げる | accepted | 2026-12-05 |
+| [ADR-0070](ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.ja.md) | PostgreSQL から来なかったエラーメッセージを見分け、2つ目の接続を開く全体に上限を設け、コネクションプーラーの後ろで実行が待つときはそう伝える | accepted | 2026-12-05 |
 
-<!-- i18n-source: README.md sha256:c4a0931d6147743df5e68279d9dcdd7ed64d2b3470f1e1a9bccadb33fe884deb -->
+<!-- i18n-source: README.md sha256:5ae44d9353988ba3f057c17b92c5bca582903da02a24b12e1339e314c942b68d -->
