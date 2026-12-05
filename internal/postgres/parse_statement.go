@@ -84,8 +84,9 @@ type parseSetting struct {
 	// written, as the names of files and locales: an unquoted word, which the
 	// parser folds to lower case, does not name them.
 	names []string
-	// invalid, when it is not nil, says why PostgreSQL refuses the values of
-	// a statement and what to do instead, or returns "".
+	// invalid, when it is not nil, says why the reader refuses the values of
+	// a statement, such as why PostgreSQL refuses them, and what to do
+	// instead, or returns "" for either: an empty todo keeps todo below.
 	invalid func(values []*pg.Node, call bool) (why, todo string)
 	// accepts reports whether the values of a statement mean the pinned value.
 	// call is true for the values of pg_catalog.set_config, which writes the
@@ -116,7 +117,8 @@ var parseSettings = []parseSetting{
 		todo: "write the offset in each value, as in '2026-04-01 09:00:00+09', and remove the statement",
 	},
 	{
-		name: "DateStyle", pinned: "ISO, MDY", accepts: parseIsISODates,
+		name: "DateStyle", pinned: "ISO, MDY", accepts: parseIsISODates, invalid: parseDateStyleProblem,
+		rule: "must set no other output format than ISO and no other date order than MDY",
 		todo: "write dates as YYYY-MM-DD and remove the statement",
 	},
 	{
@@ -229,7 +231,9 @@ func (r *parseReader) checkSetting(raw *pg.RawStmt, limit int) error {
 			if setting.invalid != nil {
 				if why, instead := setting.invalid(values, inCall); why != "" {
 					how += ", " + why
-					todo = instead
+					if instead != "" {
+						todo = instead
+					}
 				}
 			}
 		}
@@ -375,10 +379,193 @@ func parseIsZero(s string) bool {
 	return err == nil && f == 0
 }
 
-// parseIsISODates reports whether the values of DateStyle mean ISO, MDY:
-// ISO alone or with MDY, in any order and case. PostgreSQL joins the values
-// with commas and reads the parts, of SET and of set_config alike.
+// parseIsISODates reports whether the values of DateStyle set no other
+// output format than ISO and no other date order than MDY, as PostgreSQL
+// reads them (parseReadDateStyle). The date order decides how a date such as
+// 01/02/2026 reads, and the output format how a date that the file casts to
+// text reads, as '2026-01-02'::date::text. A part that the values do not
+// set stays as the session has it, as without the statement: a file that
+// psql runs leaves it to the session either way, and kortopi reads the file
+// in its own settings (ADR-0066). The part DEFAULT takes the value that the
+// session started with, which the file does not show, so a value that holds
+// it is refused, as TO DEFAULT is.
+//
+// It also accepts every value that parseWasISODates accepts, so that no file
+// that a plan read before fails.
 func parseIsISODates(values []*pg.Node, _ bool) bool {
+	if parseWasISODates(values) {
+		return true
+	}
+	s, ok := parseDateStyleText(values)
+	if !ok {
+		return false
+	}
+	d := parseReadDateStyle(s)
+	return d.refused == "" && !d.defaulted && (d.format == "" || d.format == "ISO") && (d.order == "" || d.order == "MDY")
+}
+
+// parseDateStyleProblem says why the reader refuses the values of DateStyle
+// that parseIsISODates does not accept, and what to do when that is not to
+// write dates as YYYY-MM-DD.
+func parseDateStyleProblem(values []*pg.Node, _ bool) (string, string) {
+	s, ok := parseDateStyleText(values)
+	if !ok {
+		return "", ""
+	}
+	d := parseReadDateStyle(s)
+	switch {
+	case d.refused != "":
+		return d.refused + ", so PostgreSQL refuses the statement", "write the value as 'ISO, MDY', or remove the statement"
+	case d.defaulted:
+		return "where DEFAULT stands for the value of the session, which the file does not show", ""
+	}
+	var sets []string
+	if d.format != "" && d.format != "ISO" {
+		sets = append(sets, "the output format "+d.format)
+	}
+	if d.order != "" && d.order != "MDY" {
+		sets = append(sets, "the date order "+d.order)
+	}
+	if len(sets) == 0 {
+		return "", ""
+	}
+	return "which sets " + strings.Join(sets, " and "), ""
+}
+
+// parseDateStyleText returns the value of DateStyle that the values of a
+// statement give, as PostgreSQL makes it: SET joins its values with ", ",
+// and set_config gives one string. It reports false when a value is not a
+// constant.
+func parseDateStyleText(values []*pg.Node) (string, bool) {
+	texts := make([]string, 0, len(values))
+	for _, v := range values {
+		switch c := v.GetAConst().GetVal().(type) {
+		case *pg.A_Const_Sval:
+			texts = append(texts, c.Sval.GetSval())
+		case *pg.A_Const_Ival:
+			texts = append(texts, strconv.Itoa(int(c.Ival.GetIval())))
+		case *pg.A_Const_Fval:
+			texts = append(texts, c.Fval.GetFval())
+		default:
+			return "", false
+		}
+	}
+	return strings.Join(texts, ", "), true
+}
+
+// parseDateStyle is what a value of DateStyle sets, as PostgreSQL reads it.
+type parseDateStyle struct {
+	// format is the output format, ISO, SQL, Postgres, or German, and order
+	// the date order, MDY, DMY, or YMD, as SHOW DateStyle writes them. Each
+	// is "" when the value leaves it as the session has it, and DEFAULT when
+	// the value takes it from the value that the session started with.
+	format, order string
+	// defaulted is true when a part of the value is DEFAULT.
+	defaulted bool
+	// refused says why PostgreSQL refuses the value, or is "".
+	refused string
+}
+
+// parseReadDateStyle reads a value of DateStyle as PostgreSQL 15 to 18 read
+// it (check_datestyle). The value is a list of parts separated by commas,
+// which PostgreSQL splits as a list of names (parseSplitNames); an empty
+// value sets nothing. A part, compared in any case of ASCII, is one of these:
+//
+//   - an output format: ISO, SQL, a word that starts with POSTGRES, or
+//     GERMAN, which also sets the date order DMY when no part sets one;
+//   - a date order: YMD; DMY or a word that starts with EURO; MDY, US, or a
+//     word that starts with NONEURO;
+//   - DEFAULT, which takes each of the two that no part sets from the value
+//     that the session started with.
+//
+// PostgreSQL refuses a value that is not such a list, a value with another
+// part, and a value with two output formats or two date orders; a part
+// twice is no conflict.
+//
+// PostgreSQL 17 and 18 read a vertical tab as white space between the
+// parts, and 15 and 16 as a character of a part, which they do not know.
+// The reader reads it as 17 does, so each version reads a value with a
+// vertical tab as the reader does, or refuses it.
+func parseReadDateStyle(s string) parseDateStyle {
+	parts, ok := parseSplitNames(s)
+	if !ok {
+		return parseDateStyle{refused: "which is not a list that PostgreSQL reads"}
+	}
+	var (
+		d                   parseDateStyle
+		hasFormat, hasOrder bool
+		unknown             bool
+		conflicts           []string
+	)
+	set := func(part *string, has *bool, value, conflict string) {
+		if *has && *part != value && !slices.Contains(conflicts, conflict) {
+			conflicts = append(conflicts, conflict)
+		}
+		*part, *has = value, true
+	}
+	format := func(value string) { set(&d.format, &hasFormat, value, "two output formats") }
+	order := func(value string) { set(&d.order, &hasOrder, value, "two date orders") }
+	for _, p := range parts {
+		switch p = parseASCIIFold(p); {
+		case p == "iso":
+			format("ISO")
+		case p == "sql":
+			format("SQL")
+		case strings.HasPrefix(p, "postgres"):
+			format("Postgres")
+		case p == "german":
+			format("German")
+			if !hasOrder {
+				d.order = "DMY"
+			}
+		case p == "ymd":
+			order("YMD")
+		case p == "dmy", strings.HasPrefix(p, "euro"):
+			order("DMY")
+		case p == "mdy", p == "us", strings.HasPrefix(p, "noneuro"):
+			order("MDY")
+		case p == "default":
+			d.defaulted = true
+			if !hasFormat {
+				d.format = "DEFAULT"
+			}
+			if !hasOrder {
+				d.order = "DEFAULT"
+			}
+		default:
+			unknown = true
+		}
+	}
+	switch {
+	case unknown:
+		return parseDateStyle{refused: "which holds a part that PostgreSQL does not know"}
+	case conflicts != nil:
+		return parseDateStyle{refused: "which sets " + strings.Join(conflicts, " and ")}
+	}
+	return d
+}
+
+// parseASCIIFold returns s with the capital letters of ASCII in lower case,
+// as PostgreSQL folds a word that it compares in any case. Other letters
+// stay, so a word with the capital I with a dot is not a word of ASCII.
+func parseASCIIFold(s string) string {
+	return strings.Map(func(c rune) rune {
+		if c >= 'A' && c <= 'Z' {
+			return c - 'A' + 'a'
+		}
+		return c
+	}, s)
+}
+
+// parseWasISODates is the rule of ADR-0058 for DateStyle: ISO alone or with
+// MDY, in any order and case, with the values joined and split at commas,
+// and white space around each part. Its case and its white space are those
+// of Unicode, so it also accepts values that PostgreSQL refuses, such as
+// 'İSO' or 'ISO' with a no-break space after it: psql stops on the
+// statement, or goes on with DateStyle as the session has it, as without
+// the statement. parseIsISODates keeps accepting them, so that no file that
+// a plan read before fails.
+func parseWasISODates(values []*pg.Node) bool {
 	iso := false
 	for _, v := range values {
 		s, ok := parseStringConst(v)

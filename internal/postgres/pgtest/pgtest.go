@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/testcontainers/testcontainers-go"
+	tcexec "github.com/testcontainers/testcontainers-go/exec"
 	tclog "github.com/testcontainers/testcontainers-go/log"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 )
@@ -80,6 +82,8 @@ type Server struct {
 	config *pgx.ConnConfig
 	// databases counts the databases that tests created.
 	databases atomic.Int64
+	// files counts the files that Psql copied into the container.
+	files atomic.Int64
 }
 
 // Container returns the container of the server, to run a program of the
@@ -302,6 +306,30 @@ func (db *DB) Exec(t *testing.T, sql string) {
 	if _, err := db.conn.PgConn().Exec(t.Context(), sql).ReadAll(); err != nil {
 		t.Fatalf("set up: %v\n%s", err, sql)
 	}
+}
+
+// Psql runs sql as a file with the psql of the server, in its container,
+// as a user runs a declaration with psql: as the superuser in the database,
+// with -X, which reads no file of settings, and ON_ERROR_STOP, and with the
+// variables of env, such as "PGOPTIONS=-c DateStyle=ISO,DMY". It returns
+// what psql printed, and fails the test when psql fails.
+func (db *DB) Psql(t *testing.T, sql string, env ...string) string {
+	t.Helper()
+	ctr := db.Server.Container()
+	file := "/tmp/" + db.Name + "-" + strconv.FormatInt(db.Server.files.Add(1), 10) + ".sql"
+	if err := ctr.CopyToContainer(t.Context(), []byte(sql), file, 0o644); err != nil {
+		t.Fatalf("copy the file of psql: %v", err)
+	}
+	code, out, err := ctr.Exec(t.Context(), []string{"psql", "-X", "--quiet", "--set=ON_ERROR_STOP=1",
+		"--username=" + db.Config.User, "--dbname=" + db.Name, "--file=" + file}, tcexec.Multiplexed(), tcexec.WithEnv(env))
+	var printed []byte
+	if out != nil {
+		printed, _ = io.ReadAll(out)
+	}
+	if err != nil || code != 0 {
+		t.Fatalf("psql: exit %d, %v: %s\n%s", code, err, printed, sql)
+	}
+	return string(printed)
 }
 
 // Query runs sql as the superuser, and returns its rows as text, with NULL

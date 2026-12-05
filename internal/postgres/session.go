@@ -186,8 +186,11 @@ type Session struct {
 	adjustNewest      func(cfg *pgx.ConnConfig, pinned string) string
 	// afterFailedWrite, when it is not nil, runs after a write of an apply
 	// failed and before the reads of its error, so that a test can
-	// interrupt the apply there.
+	// interrupt the apply there. failureWait, when it is not 0, replaces
+	// failureReadWait (readWait), so that a test can show that an interrupt,
+	// and not that bound, ends a read after a failure.
 	afterFailedWrite func()
+	failureWait      time.Duration
 	// deletesChecked is true after the privileges of the deletions were
 	// checked, and writtenBefore holds the counters of the rows that the
 	// transaction had deleted, updated, and inserted then, by relation.

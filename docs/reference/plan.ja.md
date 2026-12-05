@@ -296,6 +296,11 @@ kortopi: create the temporary table of table facility.room_types: ERROR: canceli
 セッションの `statement_timeout` は、理由を問わず長くかかりすぎる文を終わらせ、ロックを待つ文も終わらせる。そのときのエラーは、`statement_timeout` かほかのセッションが文をキャンセルしたと伝え、フラグを挙げない。kortopi にはそのためのフラグがない。
 デプロイのときの実行には、毎回ロック待ちの上限を与える。そこでは、待っている実行がデプロイ全体を止めてしまうからである（[スクリプトから kortopi を実行する](automation.ja.md#デプロイのとき)）。
 
+apply の文が失敗すると、apply はトランザクションをロールバックし、それからエラーの原因を示すものを読む。たとえば、書き込みを外部キーが拒んだときは、そのキーが参照するテーブルを読む（[実行中のスキーマの変更](#実行中のスキーマの変更)）。
+このときトランザクションのロック待ちの上限はもう効かないので、これらの読み取りはテーブルをロックしない。ほかのセッションがテーブルやそのパーティションに持つロックが、読み取りを止めることはない。
+システムカタログのロックは読み取りを止めうるが、それも1つの読み取りにつき、その前のロールバックも含めて最大2秒であり、割り込みは読み取りをすぐに終わらせる（[kortopi apply](apply.ja.md#存在しない行を参照する行)）。
+たいていの失敗では、そうした読み取りは1つである。宣言したテーブルの外部キーが削除を拒んだときは、キーの動作と参照されるテーブルの2つを読むので、そうしたロックは apply を4秒止めうる。
+
 ### 実行中のスキーマの変更
 
 計画・apply・書き出しは、トランザクションの最初の文でスナップショットを取り、すべてのテーブルをそのスナップショットで読む。
@@ -322,9 +327,24 @@ kortopi が確かめるのは、実行の宣言したテーブルと、外部キ
 
 実行はテーブルを一度読むと、終わるまでそのロックを持つ。
 テーブルに新しいストレージや別の実体を与える変更は、このロックを待つ。テーブルを書き換える `ALTER TABLE` の形・`TRUNCATE`・`VACUUM FULL`・`CLUSTER` がそうである。`DROP TABLE`・`ALTER TABLE ... RENAME`・`CONCURRENTLY` のない `DETACH PARTITION` も同じである。そのため、確認はそうした変更をすべて見る。
-`ATTACH PARTITION` と `DETACH PARTITION ... CONCURRENTLY` は、このロックを待たない。
+`ATTACH PARTITION` は、このロックを待たない。`DETACH PARTITION ... CONCURRENTLY` も、このロックを待たずにパーティションを印付けする（下を参照）。
 アタッチより前に動いた文は、そのパーティションの行を読んでいない。最後の確認のあとのアタッチは、その確認には見えない。
 apply は、書き込みとコミット前の比較でテーブルをもう一度読み、そうしたパーティションの行を、計画が示さなかった行として見つける（[kortopi apply](apply.ja.md#コミット前の比較)）。
+
+`DETACH PARTITION ... CONCURRENTLY` は、まずパーティションをデタッチ待ちとしてコミットする。次に、パーティションテーブルにロックを持つトランザクションを待ち、続いてそのパーティションにロックを持つトランザクションを待ち、それからパーティションを外す。
+どちらのロックも持たないトランザクションは、スナップショットがいつのものでも待たない。
+実行は、宣言したテーブルのパーティションのロックをカタログを読むときから持ち、読むテーブルのロックをそれを初めて読んだときから持つ。
+そのため、実行の間に始まったデタッチは、実行がそうしたロックを持ったあとなら実行を待つ。そのときは、実行はスナップショットが示すとおりに、そのパーティションも含めてテーブルを読み、デタッチは実行が終わってから終わる。
+実行のスナップショットのあと、実行がそうしたロックを持つ前に始まったデタッチは、実行を待たない。デタッチはパーティションを外し、上の確認が `another session detached or dropped a partition of table ...` で実行を止める。`CONCURRENTLY` のないデタッチと同じである。
+待つ間に取り消されるか中断されたデタッチは、`ALTER TABLE ... DETACH PARTITION ... FINALIZE` までパーティションをデタッチ待ちに残す。PostgreSQL はそのパーティションをテーブルから外すが、カタログはそれをまだパーティションとして持つ。
+実行が読むテーブルのパーティションをスナップショットがデタッチ待ちと示すとき、実行は止まる。宣言したテーブルを通して読むときも、削除が着くテーブルを通して読むときも同じである。
+
+```text
+kortopi: partition app.regions_us of table app.regions is pending detach: a DETACH PARTITION ... CONCURRENTLY was cancelled or failed, or has not finished yet, and PostgreSQL leaves the rows of the partition out of table app.regions, while the catalogs still hold it as a partition: nothing was changed: finish the detach with ALTER TABLE "app"."regions" DETACH PARTITION "app"."regions_us" FINALIZE, unless it still runs, and run the plan again
+```
+
+デタッチがまだ動いているのでなければ、エラーが示す文でデタッチを終え、もう一度実行する。テーブルにそのパーティションの行を残すべきなら、そのあとでパーティションをもう一度アタッチする。
+宣言がデタッチ待ちのパーティションそのものを挙げるなら、それは独立したテーブルであり、実行はほかのテーブルと同じくそれを読み書きする。
 
 失敗した読み取りのあとも確かめる。ほかのセッションが型を変えた列や、ほかのセッションが削除したテーブルは、読み取りを失敗させうるからである。
 テーブルが変わっていれば、エラーはまず読み取りのエラーを示し、次に、失敗の原因でありうるものとしてその変更を示す。エラーは読み取りのエラーで始まり、次のように続く。
@@ -341,6 +361,15 @@ apply はそのテーブルを自分では読まない。しかし、キーの�
 kortopi: another session rewrote or truncated table m.country after the apply began, and foreign key "city_country_fkey" of table m.city references table m.country, so the check of the key may not have seen its rows: run the apply again, and make schema changes before a run of kortopi, not during one: insert into table m.city: insert or update on table "city" violates foreign key constraint "city_country_fkey" (detail: Key (country)=(FR) is not present in table "country".) (constraint: city_country_fkey)
 kortopi: nothing was changed
 ```
+
+apply は、失敗したトランザクションが終わってから参照されるテーブルを読む。そのため、その読み取りはテーブルをロックせず、2秒のうちに終わり、割り込みでも終わる（[ロックを待つとき](#ロックを待つとき)）。
+テーブルを読めなかったときは、書き込みのエラーはその助言を保ち、助言は次のように続く。
+
+```text
+; or another session rewrote, truncated, or replaced table m.country, which the key references, or changed its partitions, after the apply began, so the check of the key may not have seen its rows, which kortopi could not rule out, as it could not read the table after the failure: if so, run the apply again, and make schema changes before a run of kortopi, not during one
+```
+
+参照されるテーブルのデタッチ待ちのパーティションは、変更ではない。PostgreSQL はそれをテーブルから外し、apply も外す（[kortopi apply](apply.ja.md#存在しない行を参照する行)）。
 
 スナップショットのあと、実行がカタログを読む前にほかのセッションが削除したテーブルは、カタログを読む時点で実行を止める。外部キーを通して削除が着くテーブルも同じである。
 
@@ -1060,4 +1089,4 @@ fi
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:a0865d16f787d551cc762c1b66f1bf2e9dea6b5b594799c9df3b861c539ca806 -->
+<!-- i18n-source: plan.md sha256:f49dbc581c63f13df137bc27d143b898e13758f96fadf3825e9866829841657a -->

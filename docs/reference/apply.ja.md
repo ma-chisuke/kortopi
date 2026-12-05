@@ -55,6 +55,7 @@ exit status:
 
 `--dir`・`--schema`・`--lock-timeout`・接続のフラグは、[kortopi plan](plan.ja.md#データベースへの接続) と同じように働く。
 `--lock-timeout` は、apply がロックを待つすべての場面に効く。別の apply を待つこと、読み取り、書き込みとそれが発火させるトリガー、そしてコミットである（[ロックを待つとき](plan.ja.md#ロックを待つとき)）。
+失敗した文の原因を示すものの読み取りは、ロールバックのあとに来る。そこではこの上限はもう効かないので、その読み取りはテーブルをロックしない。
 `--max-delete` は 0 以上の整数を受け取り、`--allow-delete` がなければ誤りである。
 apply は何も尋ねない。実行する前に、`kortopi plan` で計画をレビューする。
 
@@ -661,6 +662,8 @@ kortopi: the commit has started, so the interrupt does not stop it: waiting for 
 ```
 
 応答が来れば、apply は割り込みがなかったときと同じように終わる。書いたものを出力して終わるか、データベースがコミットを拒んだときは、コミットのエラーと `kortopi: nothing was changed` を出力して終わる。遅らせた制約や、遅らせたトリガーの中のロック待ちの上限が、コミットを拒ませることがある。
+遅らせた外部キーがコミットを拒んだときは、そのあとの参照されるテーブルの読み取りを割り込みが終わらせる（[存在しない行を参照する行](#存在しない行を参照する行)）。そして助言は、そのテーブルの変更を、kortopi が除けなかった原因として挙げる。
+応答が来たあと、その読み取りの間に来た割り込みには、それ自身の行は出ない。
 2度目の割り込みは応答を待つのをやめ、kortopi は応答のないコミットのメッセージとともに終了コード 1 で終わる。
 
 ```text
@@ -879,6 +882,13 @@ kortopi: insert into table app.rate: insert or update on table "rate" violates f
 kortopi: insert into table app.city: insert or update on table "city" violates foreign key constraint "city_country_region_code_fkey" (detail: MATCH FULL does not allow mixing of null and nonnull key values.) (constraint: city_country_region_code_fkey): a row refers to a row that does not exist, or holds NULL in some of the columns of foreign key "city_country_region_code_fkey" but not in all of them, which MATCH FULL does not allow: declare the referenced row too, correct the reference, or give the row a value in every column of the key, or NULL in each
 ```
 
+失敗のあと、apply は、apply が始まってからほかのセッションが参照されるテーブルを変えたかどうかを読む。そうした変更があると、キーはテーブルが持つ行を見落とす。変更があれば、エラーはこの助言の代わりにそう伝える（[実行中のスキーマの変更](plan.ja.md#実行中のスキーマの変更)）。
+その読み取りはテーブルをロックしない。そのため、ほかのセッションが参照されるテーブルやそのパーティションに持つロックが、読み取りを止めることはない。システムカタログのロックは読み取りを止めうるが、それもその前のロールバックを含めて最大2秒であり、割り込みは読み取りをすぐに終わらせる。
+テーブルを読めなかったときは、kortopi が除けなかった原因として、助言にその変更を加える。失敗のあとに来た割り込みでは、書き込みのエラーが apply のエラーになる。
+
+参照されるテーブルのデタッチ待ちのパーティションは、PostgreSQL にとってはテーブルの外にある（[実行中のスキーマの変更](plan.ja.md#実行中のスキーマの変更)）。`DETACH PARTITION ... CONCURRENTLY` が終わらなかったときに残るものである。そのため、行がそのパーティションにあっても、キーはその行への参照を上のエラーで拒む。
+デタッチを終え、テーブルにそのパーティションの行を残すべきなら、パーティションをもう一度アタッチする。
+
 ### まだ参照されている削除する行
 
 ```text
@@ -894,6 +904,12 @@ PostgreSQL は、外部キーが参照する列（生成された ID など）�
 ```text
 kortopi: delete from table app.fdp: insert or update on table "fdc" violates foreign key constraint "fdc_p_fkey" (detail: Key (p)=(99) is not present in table "fdp".) (constraint: fdc_p_fkey): the deletion set the columns of foreign key "fdc_p_fkey" in rows of table app.fdc that reference a row that it deletes to their defaults, through ON DELETE SET DEFAULT, and the defaults refer to a row that does not exist: give those columns defaults that refer to a row that stays, change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
 ```
+
+外部キーの動作の読み取りは、参照されるテーブルの読み取りと同じく、失敗のあとの読み取りである（[存在しない行を参照する行](#存在しない行を参照する行)）。参照する側のテーブルを宣言しているときは、そのあとに参照されるテーブルの読み取りが続く。
+システムカタログのロックはそれぞれの読み取りを最大2秒止めうるので、そのときは apply を4秒止めうる。
+
+外部キー `RESTRICT` は、削除と、その外部キーが参照する値の更新を `NO ACTION` と同じく拒み、そのエラーは同じ助言を得る。
+PostgreSQL 18 からは、PostgreSQL はそのエラーに独自の文言 `violates RESTRICT setting of foreign key constraint` と独自の SQLSTATE を与える。その SQLSTATE から外部キーが既定値を設定しないことが分かるので、apply はそのとき外部キーの動作を読まず、助言は `ON DELETE SET DEFAULT` を挙げない。
 
 ### 別の一意キーの値
 
@@ -1021,6 +1037,8 @@ kortopi: tables app.nodes_1 and app.nodes_2 reference each other through a forei
 kortopi: commit: insert or update on table "x" violates foreign key constraint "x_y" (detail: ...) (constraint: x_y): a deferred foreign key failed at the commit: a row refers to a row that does not exist, or a deleted row is still referenced
 kortopi: nothing was changed
 ```
+
+そのあと apply は、キーが拒んだ書き込みのあとと同じく、キーが参照するテーブルを読む（[存在しない行を参照する行](#存在しない行を参照する行)）。もうコミットは動いていないので、割り込みはその読み取りも終わらせ、コミットのエラーが残る。
 
 シーケンスを進める apply は、これらの制約を、最初に進める直前で確かめる。失敗する apply のためにシーケンスを進めないためであり、そこでそう伝える（[シーケンス](#シーケンス)）。
 
@@ -1430,4 +1448,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:977cbdaa998fb9e34cb14a73b14a3c04ac3e168bbe5603ff56cbaa3eb1dbcd10 -->
+<!-- i18n-source: apply.md sha256:729c541ff79589fd15477db9a0d8737c07207b3484572a204231585ae10a2b03 -->

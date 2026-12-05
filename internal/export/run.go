@@ -90,9 +90,10 @@ type job struct {
 //   - A new table gets the file <schema>/<table>.csv or .sql in the format of
 //     opts, with every column of the table but the generated ones and those
 //     that the settings of the table name in on_insert, in the order of the
-//     table. Its names must make a file name that every file
-//     system keeps apart from the others of the run and of the directory,
-//     also one that ignores case or the form of Unicode characters.
+//     table. Its names must make a file name, and a directory, that every
+//     file system keeps apart from the others of the run and of the
+//     directory, also one that ignores case or the form of Unicode
+//     characters.
 //   - A table without rows cannot be written as SQL: a SQL file without an
 //     INSERT declares nothing. CSV declares it with its header.
 //

@@ -146,6 +146,63 @@ func TestExportCommand(t *testing.T) {
 	}
 }
 
+// TestExportOfDirectoriesThatAreOne exports, in one run, two tables whose
+// directories differ only in the case of their letters, or only in their
+// Unicode normalization form: a file system that ignores case, or that
+// normalizes names, would make the two directories one, and a plan would
+// then read the file of one table as a table of the other schema. The export
+// stops before it creates any file or directory, whether --schema or --table
+// names the tables, and on every file system (ADR-0028). ガス is in NFC in one
+// schema and in NFD in the other (names_integration_test.go).
+func TestExportOfDirectoriesThatAreOne(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, `CREATE SCHEMA "Foo";
+				CREATE SCHEMA foo;
+				CREATE TABLE "Foo".a (id integer PRIMARY KEY, v text);
+				CREATE TABLE foo.b (id integer PRIMARY KEY, v text);
+				INSERT INTO "Foo".a VALUES (1, 'one');
+				INSERT INTO foo.b VALUES (2, 'two');
+				CREATE SCHEMA "`+gasNFC+`";
+				CREATE SCHEMA "`+gasNFD+`";
+				CREATE TABLE "`+gasNFC+`".a (id integer PRIMARY KEY);
+				CREATE TABLE "`+gasNFD+`".b (id integer PRIMARY KEY);`)
+			e := connect(t, db)
+			byCase := "tables Foo.a and foo.b would be written to DIR/Foo/a.csv and DIR/foo/b.csv, whose directories DIR/Foo and DIR/foo " +
+				"are one directory on a file system that ignores case or the form of Unicode characters: export them into two data directories, or rename one of them"
+			for _, tt := range []struct {
+				name string
+				args []string
+				want string
+			}{
+				{name: "two schemas", args: []string{"--schema", "Foo", "--schema", "foo"}, want: byCase},
+				{name: "two tables", args: []string{"--table", "Foo.a", "--table", "foo.b"}, want: byCase},
+				{
+					// The name in NFD sorts first, and shows its escape.
+					name: "two forms of a schema", args: []string{"--schema", gasNFC, "--schema", gasNFD},
+					want: "tables " + gasPrinted + ".b and " + gasNFC + `.a would be written to "DIR/` + strings.Trim(gasPrinted, `"`) + `/b.csv" and DIR/` + gasNFC + "/a.csv, " +
+						`whose directories "DIR/` + strings.Trim(gasPrinted, `"`) + `" and DIR/` + gasNFC + " differ only in their Unicode normalization form, " +
+						"and are one directory on a file system that normalizes names: export them into two data directories, or rename one of them",
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					dir := filepath.Join(t.TempDir(), "data")
+					code, stdout, stderr := e.command(t, append([]string{"export", "--dir", dir}, tt.args...)...)
+					want := "kortopi: " + strings.ReplaceAll(tt.want, "DIR", dir) + "\n"
+					if code != exitError || stdout != "" || stderr != want {
+						t.Errorf("kortopi export %v: status %d, stdout:\n%s\nstderr:\n%s\nwant status %d and the error\n%s", tt.args, code, stdout, stderr, exitError, want)
+					}
+					if entries, err := os.ReadDir(filepath.Dir(dir)); err != nil || len(entries) != 0 {
+						t.Errorf("the export left %v, %v, want nothing", entries, err)
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestPlanSQLCommand runs the plan as SQL through a plain connection of the
 // test, without kortopi: the deletions stay as comments, so a plan after it
 // shows them alone, and with them uncommented the database matches the

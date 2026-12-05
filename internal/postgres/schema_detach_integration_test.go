@@ -47,7 +47,8 @@ const detachRows = `SELECT (SELECT string_agg(code, ' ' ORDER BY code) FROM app.
 // detachConcurrently starts DETACH PARTITION ... CONCURRENTLY of app.orders_1
 // in a session of its own, waits until its first phase has committed, and
 // returns a channel that gets its end: its second phase waits for the
-// transactions that began before it, the apply among them.
+// transactions that hold a lock on app.orders or on the partition, the apply
+// among them, which read the table in the walk of the deletions.
 func detachConcurrently(t *testing.T, db testDB) <-chan error {
 	t.Helper()
 	conn, err := pgx.ConnectConfig(t.Context(), db.Config)
@@ -763,8 +764,12 @@ func TestDeferredTriggersOfAnApplyThatDeletes(t *testing.T) {
 			if seen := read(); !slices.Equal(seen, []string{"Asia/Tokyo | t,public"}) {
 				t.Errorf("after the check, the deferred trigger saw %v, want the settings of the session", seen)
 			}
-			if err := s.Commit(t.Context()); err != nil {
+			answered := false
+			if err := s.Commit(dialect.WithCommitAnswered(t.Context(), func() { answered = true })); err != nil {
 				t.Fatal(err)
+			}
+			if !answered {
+				t.Error("the session did not say that PostgreSQL answered the commit")
 			}
 			if got := db.Query(t, "SELECT count(*) FROM public.at_commit"); got[0][0] != "1" {
 				t.Errorf("after the commit, the trigger ran %s times, want once", got[0][0])

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/dialect"
@@ -255,15 +256,19 @@ type committing struct {
 }
 
 // Commit commits, and writes errCommitStarted as soon as the first
-// interrupt comes, also when it came just before the commit started. The
-// notes that the session writes during the commit, such as of a warning of
-// the commit, come after that line, as the outcome that they say comes
-// after the interrupt.
+// interrupt comes, also when it came just before the commit started, while
+// the answer of the database is outstanding. Once the database has answered
+// (dialect.CommitAnswered), the line is not true, and an interrupt then ends
+// the reads of the session after a refused commit (ADR-0064). The notes that
+// the session writes during the commit, such as of a warning of the commit,
+// come after that line, as the outcome that they say comes after the
+// interrupt.
 func (c committing) Commit(ctx context.Context) error {
 	c.notes.hold()
 	defer c.notes.release()
 	done := make(chan struct{})
 	exited := make(chan struct{})
+	var answered atomic.Bool
 	go func() {
 		defer close(exited)
 		select {
@@ -272,12 +277,14 @@ func (c committing) Commit(ctx context.Context) error {
 			case <-done:
 				// The commit had returned.
 			default:
-				printError(c.stderr, errCommitStarted)
+				if !answered.Load() {
+					printError(c.stderr, errCommitStarted)
+				}
 			}
 		case <-done:
 		}
 	}()
-	err := c.Session.Commit(ctx)
+	err := c.Session.Commit(dialect.WithCommitAnswered(ctx, func() { answered.Store(true) }))
 	close(done)
 	// Nothing writes to stderr until the line has been written.
 	<-exited

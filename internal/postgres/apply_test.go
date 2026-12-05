@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -147,6 +146,22 @@ func TestWriteError(t *testing.T) {
 				"change or remove those rows first, or declare the row with the values that they reference",
 		},
 		{"row to delete", &pgconn.PgError{Code: "23503", TableName: "other"}, "delete from", "the row is still referenced"},
+		// A key RESTRICT refuses a row that rows still reference, with an
+		// error of its own from PostgreSQL 18, also when the key is one of
+		// the table itself, and never waits for the commit.
+		{"row to delete under RESTRICT", &pgconn.PgError{Code: "23001", TableName: "other"}, "delete from", stillReferencedRow},
+		{
+			"update of a referenced row under RESTRICT", &pgconn.PgError{Code: "23001", SchemaName: "s", TableName: "other", ConstraintName: "other_t_fkey"}, "update",
+			`the update changes the values of a row that rows of table s.other still reference through foreign key "other_t_fkey": ` +
+				"change or remove those rows first, or declare the row with the values that they reference",
+		},
+		{
+			"update of a row that its own table references under RESTRICT", &pgconn.PgError{Code: "23001", SchemaName: "s", TableName: "t", ConstraintName: "t_parent_fkey"}, "update",
+			`the update changes the values of a row that rows of table s.t still reference through foreign key "t_parent_fkey"`,
+		},
+		{"RESTRICT at the commit", &pgconn.PgError{Code: "23001"}, "commit", ""},
+		{"RESTRICT before the moves", &pgconn.PgError{Code: "23001"}, checkDeferredVerb, ""},
+		{"RESTRICT in an insert", &pgconn.PgError{Code: "23001"}, "insert into", ""},
 		{"deferred at the commit", &pgconn.PgError{Code: "23503"}, "commit", "a deferred foreign key failed at the commit"},
 		{"deferred before the moves", &pgconn.PgError{Code: "23503"}, checkDeferredVerb, "a deferred foreign key failed before the moves of the sequences, as it would at the commit"},
 		{"check", &pgconn.PgError{Code: "23514"}, "commit", "a row that the apply writes breaks a CHECK constraint of the table: change the value that breaks it"},
@@ -701,6 +716,15 @@ func TestWriteFailureOfADeletion(t *testing.T) {
 	start := `delete from table s.t: update or delete on table "t" violates foreign key constraint "r_t_fkey" on table "r" ` +
 		`(detail: Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is still referenced from table "r".) (constraint: r_t_fkey): ` +
 		"the row is still referenced by other rows: "
+	// PostgreSQL 18 refuses the deletion of a key RESTRICT with an error of
+	// its own.
+	restricted := &pgconn.PgError{
+		Code: "23001", Message: `update or delete on table "t" violates RESTRICT setting of foreign key constraint "r_t_fkey" on table "r"`,
+		Detail: `Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is referenced from table "r".`, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey",
+	}
+	restrictStart := `delete from table s.t: update or delete on table "t" violates RESTRICT setting of foreign key constraint "r_t_fkey" on table "r" ` +
+		`(detail: Key (id)=(56583e77-12aa-4a9a-bfd7-a4d7cd5e3977) is referenced from table "r".) (constraint: r_t_fkey): ` +
+		"the row is still referenced by other rows: "
 	for _, tt := range []struct {
 		name    string
 		deletes int
@@ -738,7 +762,28 @@ func TestWriteFailureOfADeletion(t *testing.T) {
 			if err == nil || err.Error() != want {
 				t.Errorf("writeFailure without the facts =\n%v\nwant\n%s", err, want)
 			}
+			// RESTRICT sets no default, so its advice names the row alone,
+			// without the facts, which the apply does not read for it.
+			err = lt.writeFailure("delete from table s.t", true, "delete from", restricted, writeFacts{})
+			if want := restrictStart + tt.want; err == nil || err.Error() != want {
+				t.Errorf("writeFailure of RESTRICT =\n%v\nwant\n%s", err, want)
+			}
 		})
+	}
+	// No rows to delete are known: the advice names the row.
+	lt := &loadedTable{meta: testMeta(), c: &comparison{key: []column{{name: "code", eq: op}}}}
+	if err := lt.writeFailure("delete from table s.t", true, "delete from", restricted, writeFacts{}); err == nil || err.Error() != restrictStart+
+		"change or remove those rows first, or keep the row in the declaration" {
+		t.Errorf("writeFailure of RESTRICT without the rows to delete = %v", err)
+	}
+	// A key RESTRICT never refuses a reference to a row that does not exist,
+	// and the apply reads nothing after it: a read would roll back the
+	// transaction of the session, which has none here.
+	if lt.refersToMissing(restricted, "update") || lt.refersToMissing(restricted, "insert into") {
+		t.Error("refersToMissing(RESTRICT) = true")
+	}
+	if facts := (&Session{}).failureFacts(t.Context(), lt, "delete from", true, restricted); facts.known {
+		t.Errorf("failureFacts(RESTRICT) = %+v, want no facts", facts)
 	}
 }
 
@@ -891,20 +936,60 @@ func TestWriteFailureOfAWrittenNull(t *testing.T) {
 	}
 }
 
-// The error of a reference that a foreign key refused, whose referenced
-// table the check after the failure reads, is one whose advice depends on
-// that check: after an interrupt, the apply reports the interrupt, as main
-// does, and not the error (write).
-func TestChecksReference(t *testing.T) {
-	s := &Session{references: map[constraintKey]readTable{{schema: "s", table: "r", name: "r_t_fkey"}: {}}}
-	refused := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: foreignKeyViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey"}}
-	if !s.checksReference(refused) || !s.checksReference(fmt.Errorf("wrapped: %w", refused)) {
-		t.Error("checksReference(a reference that the check reads) = false")
+// When the read of the referenced table after a write that a foreign key
+// refused cannot tell whether another session changed that table, as after
+// an interrupt, the write keeps its error and its advice, and the advice
+// names that change as a cause that kortopi could not rule out, with its way
+// out. A key that the snapshot shows NOT ENFORCED gives its own error, which
+// names the change of the table only when the read found one (ADR-0064).
+func TestReferencedChangeNotKnown(t *testing.T) {
+	t.Parallel()
+	key := constraintKey{schema: "m", table: "city", name: "city_country_fkey"}
+	country := declaration.TableName{Schema: "m", Name: "country"}
+	refused := func() *writeError {
+		pgErr := &pgconn.PgError{
+			Code: foreignKeyViolation, SchemaName: "m", TableName: "city", ConstraintName: "city_country_fkey",
+			Message: `insert or update on table "city" violates foreign key constraint "city_country_fkey"`,
+			Detail:  `Key (country)=(FR) is not present in table "country".`,
+		}
+		return &writeError{statement: "insert into table m.city", err: pgErr, advice: adviceFor(pgErr, "insert into", declaration.TableName{Schema: "m", Name: "city"}), refers: true}
 	}
-	other := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: foreignKeyViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_u_fkey"}}
-	unique := &writeError{statement: "insert into table s.r", err: &pgconn.PgError{Code: uniqueViolation, SchemaName: "s", TableName: "r", ConstraintName: "r_t_fkey"}}
-	if s.checksReference(other) || s.checksReference(unique) || s.checksReference(errors.New("conn closed")) {
-		t.Error("checksReference(another error) = true")
+	// The read does not run once the context has ended.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	write := `insert into table m.city: insert or update on table "city" violates foreign key constraint "city_country_fkey" ` +
+		`(detail: Key (country)=(FR) is not present in table "country".) (constraint: city_country_fkey)`
+	for _, tt := range []struct {
+		name        string
+		notEnforced bool
+		want        string
+	}{
+		{
+			name: "an enforced key",
+			want: write + ": a row refers to a row that does not exist: declare the referenced row too, or correct the reference; " +
+				"or another session rewrote, truncated, or replaced table m.country, which the key references, or changed its partitions, after the apply began, " +
+				"so the check of the key may not have seen its rows, which kortopi could not rule out, as it could not read the table after the failure: " +
+				"if so, run the apply again, and make schema changes before a run of kortopi, not during one",
+		},
+		{
+			name: "a key NOT ENFORCED in the snapshot", notEnforced: true,
+			want: `another session made foreign key "city_country_fkey" of table m.city, which references table m.country, enforced after the apply began, ` +
+				"or replaced it with a key of the same name that PostgreSQL enforces, and the apply planned its writes without the key, " +
+				"which its snapshot shows NOT ENFORCED: run the apply again, and make schema changes before a run of kortopi, not during one: " + write,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Session{references: map[constraintKey]readTable{key: {oid: 1, name: country, notEnforced: tt.notEnforced}}}
+			we := refused()
+			err := s.referencedChange(ctx, we, true)
+			if err == nil || err.Error() != tt.want {
+				t.Errorf("error:\n%v\nwant:\n%s", err, tt.want)
+			}
+			var got *writeError
+			if !errors.As(err, &got) || got != we {
+				t.Error("the error of the write is lost")
+			}
+		})
 	}
 }
 

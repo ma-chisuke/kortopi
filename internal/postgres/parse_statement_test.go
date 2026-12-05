@@ -3,6 +3,7 @@ package postgres
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
@@ -102,13 +103,6 @@ func TestParseInsertsSkipsSettings(t *testing.T) {
 		"SET LOCAL TimeZone TO 'UTC';",
 		"SET SESSION timezone = '0';",
 		"SELECT pg_catalog.set_config('TimeZone', 'UTC', false);",
-		"SET DateStyle = ISO, MDY;",
-		"SET datestyle TO 'iso, mdy';",
-		"SET DateStyle = 'MDY,ISO';",
-		"SET DateStyle = mdy, 'ISO';",
-		"SET DateStyle = 'ISO';",
-		"SET LOCAL DateStyle = iso;",
-		"SELECT pg_catalog.set_config('datestyle', 'ISO, MDY', false);",
 		"SET IntervalStyle = postgres;",
 		"SET intervalstyle TO 'POSTGRES';",
 		"SET SESSION IntervalStyle = 'postgres';",
@@ -126,7 +120,7 @@ func TestParseInsertsRejectsSettings(t *testing.T) {
 	const standard = "seed.sql:2: standard_conforming_strings must stay on, but this statement sets it %s: write the strings in the standard form, where a backslash is an ordinary character and E'...' holds escapes, and remove the statement"
 	const encoding = "seed.sql:2: client_encoding must stay UTF8, but this statement sets it %s: convert the file to UTF-8 and remove the statement"
 	const zone = "seed.sql:2: TimeZone must stay UTC, but this statement sets it %s: write the offset in each value, as in '2026-04-01 09:00:00+09', and remove the statement"
-	const dates = "seed.sql:2: DateStyle must stay ISO, MDY, but this statement sets it %s: write dates as YYYY-MM-DD and remove the statement"
+	const dates = "seed.sql:2: DateStyle must set no other output format than ISO and no other date order than MDY, but this statement sets it %s: write dates as YYYY-MM-DD and remove the statement"
 	const intervals = "seed.sql:2: IntervalStyle must stay postgres, but this statement sets it %s: write intervals in the form of the postgres style, such as '1 day 02:00:00', and remove the statement"
 	const arrays = `seed.sql:2: array_nulls must stay on, but this statement sets it %s: write an element that is the text NULL in double quotes, as in '{a,"NULL"}', and remove the statement`
 	const abbreviations = "seed.sql:2: timezone_abbreviations must stay Default, but this statement sets it %s: write the offset in each value instead of an abbreviation of a time zone, as in '2026-01-01 00:00:00+10', and remove the statement"
@@ -179,14 +173,12 @@ func TestParseInsertsRejectsSettings(t *testing.T) {
 		{"SET LOCAL TimeZone TO 'UTC+1';", zone, "to 'UTC+1'"},
 		{"SET SESSION timezone = 'utc ';", zone, "to 'utc '"},
 		{"SELECT pg_catalog.set_config('timezone', 'America/New_York', false);", zone, "to 'America/New_York'"},
-		{"SET DateStyle = ISO, DMY;", dates, "to ISO, DMY"},
-		{"SET datestyle TO 'German';", dates, "to 'German'"},
-		{"SET DateStyle = 'SQL, MDY';", dates, "to 'SQL, MDY'"},
-		{"SET DateStyle = 'MDY';", dates, "to 'MDY'"},
-		{"SET DateStyle = 'ISO,';", dates, "to 'ISO,'"},
-		{"SET LOCAL DateStyle = 'ISO, YMD';", dates, "to 'ISO, YMD'"},
+		// The values of DateStyle are the cases of TestParseInsertsDateStyle.
 		{"SET DateStyle TO DEFAULT;", dates, "to DEFAULT"},
-		{"SELECT pg_catalog.set_config('DateStyle', 'Postgres, DMY', false);", dates, "to 'Postgres, DMY'"},
+		{"SET LOCAL DateStyle = DEFAULT;", dates, "to DEFAULT"},
+		{"SET DateStyle FROM CURRENT;", dates, "FROM CURRENT"},
+		{"SELECT pg_catalog.set_config('DateStyle', NULL, false);", dates, "to NULL, which PostgreSQL takes as DEFAULT, the value of the session"},
+		{"SELECT pg_catalog.set_config('DateStyle', 'IS' || 'O', false);", dates, "to an expression"},
 		{"SET IntervalStyle = sql_standard;", intervals, "to sql_standard"},
 		{"SET intervalstyle TO 'iso_8601';", intervals, "to 'iso_8601'"},
 		{"SET SESSION IntervalStyle = postgres_verbose;", intervals, "to postgres_verbose"},
@@ -232,6 +224,167 @@ func TestParseInsertsRejectsSettings(t *testing.T) {
 		want := fmt.Sprintf(tt.want, tt.how)
 		if err == nil || err.Error() != want {
 			t.Errorf("%s: got the error\n%v\nwant\n%s", tt.stmt, err, want)
+		}
+	}
+}
+
+// The reasons for which the reader refuses a value of DateStyle, after the
+// value in the error.
+const (
+	dateStyleDefault  = ", where DEFAULT stands for the value of the session, which the file does not show"
+	dateStyleNoList   = ", which is not a list that PostgreSQL reads, so PostgreSQL refuses the statement"
+	dateStyleUnknown  = ", which holds a part that PostgreSQL does not know, so PostgreSQL refuses the statement"
+	dateStyleFormats  = ", which sets two output formats, so PostgreSQL refuses the statement"
+	dateStyleOrders   = ", which sets two date orders, so PostgreSQL refuses the statement"
+	dateStyleRefused  = "so PostgreSQL refuses the statement"
+	dateStyleTodo     = "write dates as YYYY-MM-DD and remove the statement"
+	dateStyleRefTodo  = "write the value as 'ISO, MDY', or remove the statement"
+	dateStyleErrorFmt = "seed.sql:2: DateStyle must set no other output format than ISO and no other date order than MDY, but this statement sets it to %s: %s"
+)
+
+// dateStyleCases are values of DateStyle, as SET writes them, with the
+// reason for which the reader refuses each, or "" when it accepts it. list
+// marks a value that is not one string, which set_config could not take.
+// TestDateStyleAsTheServerReadsIt runs each of them on every server.
+var dateStyleCases = []struct {
+	value string
+	list  bool
+	why   string
+}{
+	// An output format ISO, or none.
+	{value: "'ISO'"},
+	{value: "'iso'"},
+	{value: "ISO", list: true},
+	{value: `"ISO"`, list: true},
+	{value: `'"Iso"'`},
+	// A date order MDY, in each of its spellings, or none.
+	{value: "'MDY'"},
+	{value: "mdy", list: true},
+	{value: "'US'"},
+	{value: "'NonEuropean'"},
+	{value: "'noneuro'"},
+	// Both.
+	{value: "'ISO, MDY'"},
+	{value: "ISO, MDY", list: true},
+	{value: "'MDY,ISO'"},
+	{value: "mdy, 'ISO'", list: true},
+	{value: "'ISO, US'"},
+	{value: "'US, NonEuropean, MDY'"},
+	{value: "'ISO, ISO'"},
+	{value: `"ISO, MDY"`, list: true},
+	{value: `'"ISO", "MDY"'`},
+	{value: `E' ISO ,\tMDY\n'`},
+	{value: `E'\fISO\r'`},
+	// PostgreSQL 15 and 16 refuse a vertical tab, which 17 and 18 read as
+	// white space.
+	{value: `E'\vISO'`},
+	{value: `E'\vMDY'`},
+	// Nothing at all.
+	{value: "''"},
+	{value: "'   '"},
+	// Values that PostgreSQL refuses, but that the rule of ADR-0058 accepted.
+	{value: "'İSO'"},
+	{value: "'ISO '"},
+	{value: "'ISO,　MDY'"},
+	// Another date order.
+	{value: "'DMY'", why: ", which sets the date order DMY"},
+	{value: "'ISO, DMY'", why: ", which sets the date order DMY"},
+	{value: "ISO, DMY", list: true, why: ", which sets the date order DMY"},
+	{value: "'European'", why: ", which sets the date order DMY"},
+	{value: "'Euro'", why: ", which sets the date order DMY"},
+	{value: "'YMD'", why: ", which sets the date order YMD"},
+	{value: "'ISO, YMD'", why: ", which sets the date order YMD"},
+	{value: `E'\vDMY'`, why: ", which sets the date order DMY"},
+	// Another output format, which changes a date that the file casts to
+	// text.
+	{value: "'SQL'", why: ", which sets the output format SQL"},
+	{value: "'SQL, MDY'", why: ", which sets the output format SQL"},
+	{value: "'Postgres'", why: ", which sets the output format Postgres"},
+	{value: "'PostgreSQL, US'", why: ", which sets the output format Postgres"},
+	{value: "'postgres_verbose'", why: ", which sets the output format Postgres"},
+	{value: "'German, MDY'", why: ", which sets the output format German"},
+	{value: "'MDY, German'", why: ", which sets the output format German"},
+	// Both. German sets the date order DMY when no part sets one.
+	{value: "'German'", why: ", which sets the output format German and the date order DMY"},
+	{value: "'Postgres, DMY'", why: ", which sets the output format Postgres and the date order DMY"},
+	{value: "'SQL, DMY'", why: ", which sets the output format SQL and the date order DMY"},
+	// DEFAULT, as the value or as a part.
+	{value: "'DEFAULT'", why: dateStyleDefault},
+	{value: "'default'", why: dateStyleDefault},
+	{value: `'"DEFAULT"'`, why: dateStyleDefault},
+	{value: "'ISO, DEFAULT'", why: dateStyleDefault},
+	{value: "'DEFAULT, MDY'", why: dateStyleDefault},
+	{value: "'ISO, MDY, DEFAULT'", why: dateStyleDefault},
+	{value: "'German, DEFAULT'", why: dateStyleDefault},
+	{value: "'DEFAULT, German'", why: dateStyleDefault},
+	// Values that PostgreSQL refuses.
+	{value: "'ISO,'", why: dateStyleNoList},
+	{value: "',ISO'", why: dateStyleNoList},
+	{value: "'ISO,,MDY'", why: dateStyleNoList},
+	{value: "'ISO MDY'", why: dateStyleNoList},
+	{value: `'"ISO'`, why: dateStyleNoList},
+	{value: `'"ISO"MDY'`, why: dateStyleNoList},
+	{value: "'ISO,', 'MDY'", list: true, why: dateStyleNoList},
+	{value: "'XYZ'", why: dateStyleUnknown},
+	{value: "'ISO, MYD'", why: dateStyleUnknown},
+	{value: "'ISO;MDY'", why: dateStyleUnknown},
+	{value: `'"ISO, MDY"'`, why: dateStyleUnknown},
+	{value: `'""'`, why: dateStyleUnknown},
+	{value: "'Post'", why: dateStyleUnknown},
+	{value: "'Eur'", why: dateStyleUnknown},
+	{value: "'İSO, DMY'", why: dateStyleUnknown},
+	{value: "'ISO, SQL, XYZ'", why: dateStyleUnknown},
+	{value: "1", list: true, why: dateStyleUnknown},
+	{value: "true", list: true, why: dateStyleUnknown},
+	{value: "on", list: true, why: dateStyleUnknown},
+	{value: "'ISO, SQL'", why: dateStyleFormats},
+	{value: "ISO, 'SQL'", list: true, why: dateStyleFormats},
+	{value: "'German, ISO'", why: dateStyleFormats},
+	{value: "'DMY, MDY'", why: dateStyleOrders},
+	{value: "'US, Euro'", why: dateStyleOrders},
+	{value: "'ISO, MDY', 'DMY'", list: true, why: dateStyleOrders},
+	{value: "'ISO, SQL, DMY, MDY'", why: ", which sets two output formats and two date orders, so PostgreSQL refuses the statement"},
+}
+
+// dateStyleStatements returns the statements that give DateStyle the value
+// of a case: SET, SET LOCAL, SET SESSION, and set_config, for a value that
+// is one string.
+func dateStyleStatements(value string, list bool) []string {
+	stmts := []string{
+		"SET DateStyle = " + value + ";",
+		"SET LOCAL datestyle TO " + value + ";",
+		"SET SESSION DATESTYLE = " + value + ";",
+	}
+	if !list {
+		stmts = append(stmts,
+			"SELECT pg_catalog.set_config('DateStyle', "+value+", false);",
+			"SELECT pg_catalog.set_config('datestyle', "+value+", true);")
+	}
+	return stmts
+}
+
+// The reader accepts a SET of DateStyle that sets no other output format
+// than ISO and no other date order than MDY, and refuses every other with
+// the reason, the same way through SET, SET LOCAL, SET SESSION, and
+// set_config (ADR-0066).
+func TestParseInsertsDateStyle(t *testing.T) {
+	t.Parallel()
+	for _, tt := range dateStyleCases {
+		for _, stmt := range dateStyleStatements(tt.value, tt.list) {
+			_, err := parseRun(t, "INSERT INTO s.t (a) VALUES (1);\n"+stmt+"\nINSERT INTO s.t (a) VALUES (2);\n")
+			if tt.why == "" {
+				if err != nil {
+					t.Errorf("%s: got the error\n%v\nwant none", stmt, err)
+				}
+				continue
+			}
+			todo := dateStyleTodo
+			if strings.HasSuffix(tt.why, dateStyleRefused) {
+				todo = dateStyleRefTodo
+			}
+			if want := fmt.Sprintf(dateStyleErrorFmt, tt.value+tt.why, todo); err == nil || err.Error() != want {
+				t.Errorf("%s: got the error\n%v\nwant\n%s", stmt, err, want)
+			}
 		}
 	}
 }

@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
@@ -1352,6 +1354,76 @@ func TestApplyErrors(t *testing.T) {
 	}
 }
 
+// A foreign key RESTRICT refuses a deletion, or an update of the values that
+// it references, of a row that rows of another table still reference, with
+// the advice that NO ACTION gets, on every version: PostgreSQL 18 reports the
+// refusal of RESTRICT with SQLSTATE 23001 and words of its own, and the
+// versions before it as NO ACTION, with 23503. Nothing is changed.
+func TestApplyErrorsOfNoActionAndRestrict(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, tt := range []struct {
+				name string
+				// schema creates the tables, with %s for the action of the key.
+				schema string
+				files  map[string]string
+				table  declaration.Table
+				advice string
+			}{
+				{
+					name: "a row to delete",
+					schema: `CREATE SCHEMA billing;
+						CREATE TABLE billing.methods (code text PRIMARY KEY);
+						INSERT INTO billing.methods VALUES ('card'), ('qr_test');
+						CREATE TABLE billing.payments (id integer PRIMARY KEY, method text NOT NULL REFERENCES billing.methods ON DELETE %s);
+						INSERT INTO billing.payments VALUES (1, 'qr_test');`,
+					files: map[string]string{"billing/methods.csv": "code\ncard\n"},
+					table: csvTable("billing", "methods", "code"),
+					advice: "the row is still referenced by other rows: it is code=qr_test, the row to delete of table billing.methods, " +
+						"or a row that the deletion deletes with it, through ON DELETE CASCADE or a trigger: " +
+						"change or remove the rows that reference it first, or keep code=qr_test in the declaration",
+				},
+				{
+					name: "an update of a referenced value",
+					schema: `CREATE SCHEMA billing;
+						CREATE TABLE billing.methods (id integer PRIMARY KEY, code text NOT NULL UNIQUE);
+						INSERT INTO billing.methods VALUES (1, 'card'), (2, 'qr_test');
+						CREATE TABLE billing.payments (id integer PRIMARY KEY, method text NOT NULL REFERENCES billing.methods (code) ON UPDATE %s);
+						INSERT INTO billing.payments VALUES (1, 'qr_test');`,
+					files: map[string]string{"billing/methods.csv": "id,code\n1,card\n2,qr\n"},
+					table: csvTable("billing", "methods", "id", "code"),
+					advice: `the update changes the values of a row that rows of table billing.payments still reference through foreign key "payments_method_fkey": ` +
+						"change or remove those rows first, or declare the row with the values that they reference",
+				},
+			} {
+				for _, action := range []string{"NO ACTION", "RESTRICT"} {
+					t.Run(tt.name+", "+action, func(t *testing.T) {
+						db := database(t, srv)
+						db.Exec(t, fmt.Sprintf(tt.schema, action))
+						before := dump(t, db, "billing.methods", "billing.payments")
+						s := db.applySession(t, db.Config, writeFiles(t, tt.files))
+						_, err := applyAll(t.Context(), s, []plan.DiffRequest{request(t, s, tt.table, nil, config.ModeSync)}, true)
+						code := foreignKeyViolation
+						if action == "RESTRICT" && srv.Major >= 18 {
+							code = restrictViolation
+						}
+						var pgErr *pgconn.PgError
+						if !errors.As(err, &pgErr) || pgErr.Code != code {
+							t.Fatalf("apply: %v, want an error of SQLSTATE %s", err, code)
+						}
+						if want := "(constraint: payments_method_fkey): " + tt.advice; !strings.HasSuffix(err.Error(), want) {
+							t.Errorf("apply:\n%v\nwant it to end with\n%s", err, want)
+						}
+						if got := dump(t, db, "billing.methods", "billing.payments"); !slices.Equal(got, before) {
+							t.Errorf("rows after the failed apply = %v, want %v", got, before)
+						}
+					})
+				}
+			}
+		})
+	}
+}
+
 // A reference that a foreign key refuses gets advice from what the key and
 // the declaration tell: a key MATCH FULL refuses a reference with NULL in a
 // part of its columns, and a key to a column that the declaration of the
@@ -1650,9 +1722,13 @@ func TestCommitWithoutAnAnswer(t *testing.T) {
 			if got := db.Query(t, fmt.Sprintf("SELECT pg_terminate_backend(%d, 30000)", pid)); fmt.Sprint(got) != "[[t]]" {
 				t.Fatalf("pg_terminate_backend = %v", got)
 			}
-			err = s.Commit(t.Context())
+			answered := false
+			err = s.Commit(dialect.WithCommitAnswered(t.Context(), func() { answered = true }))
 			if !errors.Is(err, apply.ErrUnknownOutcome) {
 				t.Fatalf("Commit = %v, want ErrUnknownOutcome", err)
+			}
+			if answered {
+				t.Error("the session said that PostgreSQL answered a commit that got no answer")
 			}
 			wantError(t, err, "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made")
 			if got := dump(t, db, "app.t"); len(got) != 0 {
