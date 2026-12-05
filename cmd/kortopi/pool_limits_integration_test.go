@@ -21,7 +21,7 @@ import (
 // fromBetween is what kortopi says after an error message that did not come
 // from PostgreSQL.
 const fromBetween = "the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: " +
-	"look there for a limit on the time of a query, or on the wait for a server connection of a pool"
+	"read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool"
 
 // stillWaiting is the line of a step of a run on db that has waited 5s for
 // the database to do what, behind a connection pooler for a server
@@ -265,9 +265,10 @@ func TestWaitInAPool(t *testing.T) {
 // ends its wait, whose error says so (ADR-0048, ADR-0070).
 func TestSecondConnectionInAPool(t *testing.T) {
 	const notStarted = "the check after the deletions could not start the transaction of its second connection, so the apply stops before its commit, and nothing was changed: "
-	const twoConnections = "behind a connection pooler, the start of a transaction waits for a server connection of the pool, " +
-		"and an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: " +
+	const poolNeeds = "an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: " +
 		"give the pool enough server connections, or apply without deleting rows"
+	const twoConnections = "behind a connection pooler, the start of a transaction waits for a server connection of the pool, and " + poolNeeds
+	const ifTwoConnections = "if the error that follows ended a wait for a server connection of a connection pooler, " + poolNeeds
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			t.Parallel()
@@ -288,7 +289,7 @@ func TestSecondConnectionInAPool(t *testing.T) {
 				t.Parallel()
 				db, _, e, dir := setUp(t, 1, waitLimit(2*time.Second))
 				code, stdout, stderr := e.command(t, "apply", "--dir", dir, "--allow-delete")
-				want := lines("kortopi: "+notStarted+twoConnections+": begin the transaction of the check: FATAL: query_wait_timeout (SQLSTATE 08P01): "+fromBetween,
+				want := lines("kortopi: "+notStarted+ifTwoConnections+": begin the transaction of the check: FATAL: query_wait_timeout (SQLSTATE 08P01): "+fromBetween,
 					"kortopi: nothing was changed")
 				if code != exitError || stdout != deletingPlan || stderr != want {
 					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, deletingPlan, want)

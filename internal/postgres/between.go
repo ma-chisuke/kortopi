@@ -25,9 +25,13 @@ func fromPostgreSQL(err *pgconn.PgError) bool {
 }
 
 // betweenAdvice says what an error message that did not come from PostgreSQL
-// tells: where it came from, and which limits to look at there.
+// tells: where it came from, and that it is an error of that thing, with two
+// of its limits for examples. A connection pooler also refuses options of
+// the start of a session, checks a password itself, does not know a database
+// or a user, pauses or shuts down, and says that the server ended a server
+// connection.
 const betweenAdvice = "the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: " +
-	"look there for a limit on the time of a query, or on the wait for a server connection of a pool"
+	"read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool"
 
 // betweenCause says the same, in the cause of a commit whose outcome is not
 // known, after the error message.

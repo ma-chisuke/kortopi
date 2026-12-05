@@ -433,7 +433,7 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 				"and nothing was changed: the connection was made, but the start of its transaction got no answer: %s", boundText(opening.bound, checkConnectWait, "connect_timeout"), twoServerConnections), err: err}
 		case errors.As(err, &opening) && errors.As(err, &pgErr) && !fromPostgreSQL(pgErr):
 			return schemaReading{}, &checkError{message: "the check after the deletions could not start the transaction of its second connection, so the apply stops before its commit, " +
-				"and nothing was changed: " + twoServerConnections, err: err}
+				"and nothing was changed: " + ifTwoServerConnections, err: err}
 		}
 		if pgconn.Timeout(err) || errors.Is(err, context.DeadlineExceeded) {
 			return schemaReading{}, &checkError{message: fmt.Sprintf("the check after the deletions could not open its second connection within %s, so the apply stops before its commit, "+
@@ -497,14 +497,23 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 		"so the apply stops, and nothing was changed: read the foreign keys, the triggers, the rules, and the partitions of the tables as they are now", err: fromBetween(err)}
 }
 
-// twoServerConnections says why the start of the transaction of the second
-// session of an apply can wait behind a connection pooler, and what to do.
-// The apply holds a server connection of the pool in its transaction while
-// the second session waits for another, and so does each apply that waits
-// for the lock of kortopi that the apply holds (ADR-0070).
-const twoServerConnections = "behind a connection pooler, the start of a transaction waits for a server connection of the pool, " +
-	"and an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: " +
+// poolNeeds says what an apply that deletes rows needs of the pool of a
+// connection pooler in transaction mode, and what to do: the apply holds a
+// server connection of the pool in its transaction while its second session
+// waits for another, and so does each apply that waits for the lock of
+// kortopi that the apply holds (ADR-0070).
+const poolNeeds = "an apply that deletes rows needs two server connections of the pool at once, and one more for each apply that waits for it: " +
 	"give the pool enough server connections, or apply without deleting rows"
+
+// twoServerConnections says why the start of the transaction of the second
+// session of an apply can get no answer behind a connection pooler.
+const twoServerConnections = "behind a connection pooler, the start of a transaction waits for a server connection of the pool, and " + poolNeeds
+
+// ifTwoServerConnections says the same of an error message that did not come
+// from PostgreSQL in answer to that start: it can end the wait for a server
+// connection, or be another error of the pooler, as one of a database that
+// the pooler does not know.
+const ifTwoServerConnections = "if the error that follows ended a wait for a server connection of a connection pooler, " + poolNeeds
 
 // checkError is an error of the second session of the check after the
 // deletions. Its message says what failed in that session, so explainWait,
