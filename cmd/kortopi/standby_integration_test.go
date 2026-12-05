@@ -53,7 +53,9 @@ func TestApplyWhoseSessionEndsDuringTheWaitForAStandby(t *testing.T) {
 					"although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: "+
 					"run kortopi plan to see whether the changes are on that server once the session of the apply has ended its commit there, as a plan does not see the changes before: "+
 					"the session is pid "+pid+" in pg_stat_activity, and SELECT pg_xact_status('"+xid+"') on that server tells what became of its transaction: "+
-					"committed, aborted, or in progress; and check the standbys that synchronous_standby_names names, "+
+					"committed, aborted, or in progress, unless the server has restarted or failed over since: "+
+					"the pid and the ID can then name another session and another transaction, and only a plan tells; "+
+					"and check the standbys that synchronous_standby_names names, "+
 					"as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: conn closed)",
 				"kortopi: whether or not the commit was made, the sequences that the apply had moved before it stay moved, which only skips values: "+
 					"billing.fees_id_seq to next value 4",

@@ -1640,7 +1640,8 @@ func TestApplyCommitWhoseStandbyWaitEnds(t *testing.T) {
 					wantErr: "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, " +
 						"although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: " +
 						"run kortopi plan to see whether the changes are on that server once the session of the apply has ended its commit there, as a plan does not see the changes before: " +
-						"the session is pid %d in pg_stat_activity, and SELECT pg_xact_status('%s') on that server tells what became of its transaction: committed, aborted, or in progress; " +
+						"the session is pid %d in pg_stat_activity, and SELECT pg_xact_status('%s') on that server tells what became of its transaction: committed, aborted, or in progress, " +
+						"unless the server has restarted or failed over since: the pid and the ID can then name another session and another transaction, and only a plan tells; " +
 						"and check the standbys that synchronous_standby_names names, " +
 						"as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: conn closed)",
 				},
@@ -1715,7 +1716,8 @@ func TestApplyCommitWhoseStandbyWaitEnds(t *testing.T) {
 func TestCommitWithoutAnAnswer(t *testing.T) {
 	unknown := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
 		"run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: " +
-		"the session is pid %d in pg_stat_activity, and SELECT pg_xact_status('%s') on that server tells what became of its transaction: committed, aborted, or in progress (cause: "
+		"the session is pid %d in pg_stat_activity, and SELECT pg_xact_status('%s') on that server tells what became of its transaction: committed, aborted, or in progress, " +
+		"unless the server has restarted or failed over since: the pid and the ID can then name another session and another transaction, and only a plan tells (cause: "
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			t.Parallel()

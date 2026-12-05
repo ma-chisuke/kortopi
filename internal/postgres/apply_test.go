@@ -815,7 +815,12 @@ var testIdentity = commitIdentity{xid: "1234", pid: 567, server: testStart}
 // outcome is not known.
 const testAdvice = "run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, " +
 	"as a plan does not see the changes before: the session is pid 567 in pg_stat_activity, " +
-	"and SELECT pg_xact_status('1234') on that server tells what became of its transaction: committed, aborted, or in progress"
+	"and SELECT pg_xact_status('1234') on that server tells what became of its transaction: committed, aborted, or in progress" + testUnless
+
+// testUnless is the condition of the advice of testIdentity: the names hold
+// only on the run of the server that ran the transaction.
+const testUnless = ", unless the server has restarted or failed over since: " +
+	"the pid and the ID can then name another session and another transaction, and only a plan tells"
 
 // commitSession returns a session of an apply whose commit returns err, with
 // the identity testIdentity, as PrepareCommit reads it, and whose server
@@ -1189,8 +1194,13 @@ func TestAskCommitEnded(t *testing.T) {
 	}
 }
 
+// pidUnless is the condition of the advice that names the session alone.
+const pidUnless = ", unless the server has restarted or failed over since: the pid can then name another session, and only a plan tells"
+
 // The advice of a commit whose outcome is not known names the session and
 // the transaction that the session read, and leaves out what it could not.
+// The names hold only until the server restarts or fails over, and the
+// advice says so (ADR-0069).
 func TestIdentityAdvice(t *testing.T) {
 	t.Parallel()
 	xact := "SELECT pg_xact_status('1234') on that server tells what became of its transaction: committed, aborted, or in progress"
@@ -1199,9 +1209,9 @@ func TestIdentityAdvice(t *testing.T) {
 		xid  string
 		want string
 	}{
-		{567, "1234", ": the session is pid 567 in pg_stat_activity, and " + xact},
-		{567, "", ": the session is pid 567 in pg_stat_activity"},
-		{0, "1234", ": " + xact},
+		{567, "1234", ": the session is pid 567 in pg_stat_activity, and " + xact + testUnless},
+		{567, "", ": the session is pid 567 in pg_stat_activity" + pidUnless},
+		{0, "1234", ": " + xact + ", unless the server has restarted or failed over since: the ID can then name another transaction, and only a plan tells"},
 		{0, "", ""},
 	} {
 		if got := identityAdvice(tt.pid, tt.xid); got != tt.want {
@@ -1210,7 +1220,7 @@ func TestIdentityAdvice(t *testing.T) {
 	}
 	// Without the identity, the session names its process as it began.
 	s := &Session{pid: 890}
-	if got, want := s.unknownAdvice(commitIdentity{}), apply.UnknownOutcomeAdvice+": the session is pid 890 in pg_stat_activity"; got != want {
+	if got, want := s.unknownAdvice(commitIdentity{}), apply.UnknownOutcomeAdvice+": the session is pid 890 in pg_stat_activity"+pidUnless; got != want {
 		t.Errorf("unknownAdvice without the identity = %q, want %q", got, want)
 	}
 }
@@ -1345,7 +1355,8 @@ func TestCommitErrorAfterAStandbyWarning(t *testing.T) {
 	want := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made, " +
 		"although the server warned during the commit that the transaction had committed on it, as it does when its wait for a synchronous standby ends early: " +
 		"run kortopi plan to see whether the changes are on that server once the session of the apply has ended its commit there, as a plan does not see the changes before: " +
-		"the session is pid 567 in pg_stat_activity, and SELECT pg_xact_status('1234') on that server tells what became of its transaction: committed, aborted, or in progress; " +
+		"the session is pid 567 in pg_stat_activity, and SELECT pg_xact_status('1234') on that server tells what became of its transaction: committed, aborted, or in progress" +
+		testUnless + "; " +
 		"and check the standbys that synchronous_standby_names names, " +
 		"as pg_stat_replication on that server shows them, since a plan does not show what a standby holds (cause: "
 	note := "note: the server warned: canceling the wait for synchronous replication and terminating connection due to administrator command " +
@@ -1399,11 +1410,11 @@ func TestCommitErrorAfterAStandbyWarning(t *testing.T) {
 	}
 }
 
-// A commit goes on with what PrepareCommit could read of its identity:
-// without it, its error of an outcome not known names the process of the
-// session as it began; without the run of the server, it names the session
-// and the transaction, and the session does not ask what became of the
-// transaction, as it could not believe the answer (ADR-0069).
+// A commit goes on with what PrepareCommit could read of its identity: without
+// it, its error of an outcome not known names the process of the session as
+// it began; without the run of the server, it names the session and the
+// transaction, and the session does not ask what became of the transaction,
+// as it could not believe the answer (ADR-0069).
 func TestCommitWithoutTheIdentity(t *testing.T) {
 	timeout := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
 	s := commitSession(t, timeout, "", false)
@@ -1411,7 +1422,7 @@ func TestCommitWithoutTheIdentity(t *testing.T) {
 	s.commitID = commitIdentity{}
 	err := s.Commit(t.Context())
 	want := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
-		apply.UnknownOutcomeAdvice + ": the session is pid 890 in pg_stat_activity (cause: ERROR: query timeout (SQLSTATE 08P01))"
+		apply.UnknownOutcomeAdvice + ": the session is pid 890 in pg_stat_activity" + pidUnless + " (cause: ERROR: query timeout (SQLSTATE 08P01))"
 	if err == nil || err.Error() != want {
 		t.Errorf("Commit without the identity = %v, want %s", err, want)
 	}

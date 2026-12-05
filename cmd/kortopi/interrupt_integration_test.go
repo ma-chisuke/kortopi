@@ -219,10 +219,7 @@ func TestInterruptedCommitCommand(t *testing.T) {
 					if gaveUp {
 						close(again)
 						code := r.wait(t)
-						want := notice + "kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
-							"run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: " +
-							"the session is pid " + pid + " in pg_stat_activity, and SELECT pg_xact_status('" + xid + "') on that server tells what became of its transaction: " +
-							"committed, aborted, or in progress (cause: a second interrupt gave up the wait for the answer)\n"
+						want := notice + unknownLine(pid, xid, "a second interrupt gave up the wait for the answer")
 						if code != exitError || r.stderr.String() != want {
 							t.Errorf("kortopi apply = %d, stderr\n%s\nwant %d, stderr\n%s", code, r.stderr.String(), exitError, want)
 						}

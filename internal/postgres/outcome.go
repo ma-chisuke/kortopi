@@ -372,20 +372,30 @@ func committedNote(err error) string {
 // advice of a commit whose outcome is not known: the session in
 // pg_stat_activity, by its process ID, pid, and the transaction xid, by the
 // question that tells what became of it. pid 0 and an empty xid are not
-// known.
+// known. The names hold only on the run of the server that ran the
+// transaction: after a restart or a failover, the server can give the ID to
+// another transaction, as a restart after a crash does with the ID of a
+// transaction whose records it lost, and the process ID to another process,
+// and the question then answers for them. The advice says so.
 func identityAdvice(pid int32, xid string) string {
-	var advice string
+	var advice, names, others string
 	if pid != 0 {
 		advice = fmt.Sprintf(": the session is pid %d in pg_stat_activity", pid)
+		names, others = "the pid", "another session"
 	}
 	if xid != "" {
 		join := ", and "
+		names, others = "the pid and the ID", "another session and another transaction"
 		if advice == "" {
 			join = ": "
+			names, others = "the ID", "another transaction"
 		}
 		advice += fmt.Sprintf("%sSELECT pg_xact_status('%s') on that server tells what became of its transaction: committed, aborted, or in progress", join, xid)
 	}
-	return advice
+	if advice == "" {
+		return ""
+	}
+	return advice + ", unless the server has restarted or failed over since: " + names + " can then name " + others + ", and only a plan tells"
 }
 
 // unknownOutcome returns the error of a commit whose outcome is not known,

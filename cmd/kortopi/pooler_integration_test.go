@@ -347,6 +347,16 @@ func (s *proxySession) commit(q *pgproto3.Query) error {
 	return errors.New("no such answer")
 }
 
+// unknownLine is the line of a commit whose outcome is not known, which names
+// the session pid and the transaction xid, with its cause.
+func unknownLine(pid, xid, cause string) string {
+	return "kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
+		"run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: " +
+		"the session is pid " + pid + " in pg_stat_activity, and SELECT pg_xact_status('" + xid + "') on that server tells what became of its transaction: " +
+		"committed, aborted, or in progress, unless the server has restarted or failed over since: " +
+		"the pid and the ID can then name another session and another transaction, and only a plan tells (cause: " + cause + ")\n"
+}
+
 // TestCommitAnsweredByAPooler applies through something between kortopi and
 // the server that answers the commit with an error message of severity
 // ERROR, which PostgreSQL sends when it refuses a commit. kortopi asks the
@@ -433,10 +443,7 @@ func TestCommitAnsweredByAPooler(t *testing.T) {
 				case <-time.After(time.Minute):
 					t.Fatal("the apply did not end")
 				}
-				want := "kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
-					"run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: " +
-					"the session is pid " + pid + " in pg_stat_activity, and SELECT pg_xact_status('" + xid + "') on that server tells what became of its transaction: " +
-					"committed, aborted, or in progress (cause: ERROR: query timeout (SQLSTATE 08P01), and then the server said that the transaction was still in progress)\n"
+				want := unknownLine(pid, xid, "ERROR: query timeout (SQLSTATE 08P01), and then the server said that the transaction was still in progress")
 				if r.code != exitError || r.stdout != planned || r.stderr != want {
 					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", r.code, r.stdout, r.stderr, exitError, planned, want)
 				}

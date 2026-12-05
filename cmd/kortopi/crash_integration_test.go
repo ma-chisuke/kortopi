@@ -90,7 +90,8 @@ func TestCrashCommand(t *testing.T) {
 	// fills them in.
 	unknown := "kortopi: commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " +
 		"run kortopi plan to see the state of the database once the session of the apply has ended its commit on the server, as a plan does not see the changes before: " +
-		"the session is pid %s in pg_stat_activity, and SELECT pg_xact_status('%s') on that server tells what became of its transaction: committed, aborted, or in progress " +
+		"the session is pid %s in pg_stat_activity, and SELECT pg_xact_status('%s') on that server tells what became of its transaction: committed, aborted, or in progress, " +
+		"unless the server has restarted or failed over since: the pid and the ID can then name another session and another transaction, and only a plan tells " +
 		"(cause: kortopi stopped on an internal error after the commit had started)\n"
 	named := regexp.MustCompile(`the session is pid (\d+) in pg_stat_activity, and SELECT pg_xact_status\('(\d+)'\)`)
 	for _, srv := range eachServer(t) {
