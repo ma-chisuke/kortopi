@@ -72,11 +72,12 @@ func (s *Session) readSessionSettings(ctx context.Context) error {
 		names[i] = p[0]
 	}
 	var values []string
-	// The read is the first statement of the session, outside a transaction:
-	// behind a connection pooler in transaction mode, it waits for a server
-	// connection of the pool (waitLine).
+	// The read is the first statement of the session, outside a transaction,
+	// so it takes one round trip (queryRowOutside): behind a connection
+	// pooler in transaction mode, it waits for a server connection of the
+	// pool (waitLine).
 	stop := s.lines.waitFor(ctx, "answer the read of the settings of the session of "+s.of())
-	err := s.conn.QueryRow(ctx, `SELECT pg_catalog.array_agg(pg_catalog.current_setting(n.name) ORDER BY n.i)
+	err := s.queryRowOutside(ctx, `SELECT pg_catalog.array_agg(pg_catalog.current_setting(n.name) ORDER BY n.i)
 		FROM pg_catalog.unnest($1::pg_catalog.text[]) WITH ORDINALITY AS n(name, i)`, names).Scan(&values)
 	stop()
 	if err != nil {

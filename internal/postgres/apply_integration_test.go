@@ -1653,7 +1653,7 @@ func TestApplyCommitWhoseStandbyWaitEnds(t *testing.T) {
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					t.Parallel()
-					db := testDB{srv.Database(t)}
+					db := newDatabase(t, srv)
 					db.Exec(t, `CREATE SCHEMA m;
 						CREATE TABLE m.status (code text PRIMARY KEY, label text NOT NULL);
 						INSERT INTO m.status VALUES ('paid', 'Paid')`)

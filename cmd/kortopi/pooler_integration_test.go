@@ -27,7 +27,10 @@ import (
 // as a connection pooler can when its own limit of time passes, while the
 // server goes on with the commit or not (ADR-0069). The tests start no
 // pooler: the proxy below speaks the protocol with the packages of the
-// driver.
+// driver. Whenever the server is idle outside a transaction, the proxy
+// sends a statement of its own before the next message of the client, as a
+// pooler in transaction mode does when it hands the server connection over
+// (handOverQuery, ADR-0072).
 
 // commitAnswer is how the proxy answers the commit of an apply, the query
 // that ends with "; COMMIT" (commitSQL). Every other message passes.
@@ -203,7 +206,7 @@ func (p *commitProxy) serve(client net.Conn) {
 			return
 		}
 	}
-	s := &proxySession{p: p, params: params, client: be, conn: client}
+	s := &proxySession{p: p, params: params, client: be, conn: client, idle: true}
 	up, err := s.connect()
 	if err != nil {
 		be.Send(&pgproto3.ErrorResponse{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "08006", Message: "the proxy cannot reach the server: " + err.Error()})
@@ -262,7 +265,10 @@ type proxySession struct {
 	// commit the client leaves, whose messages the proxy drops from the
 	// moment the commit goes to the server; and, in mode lateCommit, late,
 	// which holds the answer of the server to the commit, and lateDone,
-	// which is closed once late holds all of it.
+	// which is closed once late holds all of it. idle is true while the
+	// server is idle outside a transaction, as the last ReadyForQuery that
+	// the client got says, and handing counts the statements of the proxy
+	// (handOverQuery) whose answers the proxy drops.
 	mu       sync.Mutex
 	up       *pgconn.HijackedConn
 	swallow  bool
@@ -270,6 +276,10 @@ type proxySession struct {
 	late     []byte
 	lateDone chan struct{}
 	lateOpen bool
+	idle     bool
+	handing  int
+	// trips follows the round trips of the client (tripCheck).
+	trips tripCheck
 }
 
 // connect connects to the server as the client asked, with the password of
@@ -320,11 +330,19 @@ func (s *proxySession) use(up *pgconn.HijackedConn) {
 			if err != nil {
 				return
 			}
-			_, ready := msg.(*pgproto3.ReadyForQuery)
+			rfq, ready := msg.(*pgproto3.ReadyForQuery)
 			s.mu.Lock()
 			current, swallow, late := s.up == up && s.left != up, s.swallow, s.lateOpen
-			if swallow && current && ready {
+			handing := current && s.handing > 0
+			switch {
+			case handing:
+				if ready {
+					s.handing--
+				}
+			case swallow && current && ready:
 				s.swallow = false
+			case current && !late && ready:
+				s.idle = rfq.TxStatus == 'I'
 			}
 			if late && current {
 				// The message is the proxy's to keep: the next Receive
@@ -340,6 +358,8 @@ func (s *proxySession) use(up *pgconn.HijackedConn) {
 			}
 			s.mu.Unlock()
 			switch {
+			case handing:
+				// The answer of the statement of the proxy.
 			case !current, late:
 				// The answer of a commit that the client has left, or that
 				// the proxy relays later.
@@ -398,6 +418,9 @@ func (s *proxySession) send(msg pgproto3.BackendMessage) {
 // ReadyForQuery whose status of the transaction is status: 'I' says that no
 // transaction is open, as a pooler does.
 func (s *proxySession) answerError(status byte) {
+	s.mu.Lock()
+	s.idle = status == 'I'
+	s.mu.Unlock()
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	s.client.Send(poolerError)
@@ -453,10 +476,24 @@ func (s *proxySession) relay() {
 	}
 }
 
-// toServer sends msg on the connection of the client to the server.
+// toServer sends msg on the connection of the client to the server, after
+// the statement of the proxy when the server is idle outside a transaction
+// (handOverQuery).
 func (s *proxySession) toServer(msg pgproto3.FrontendMessage) error {
+	buf, err := msg.Encode(nil)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	up := s.up
+	if why := s.trips.see(buf[0], s.idle); why != "" {
+		s.p.t.Errorf("the proxy got %s", why)
+	}
+	if s.idle {
+		s.idle = false
+		s.handing++
+		up.Frontend.Send(handOverQuery(s.params["application_name"]))
+	}
 	s.mu.Unlock()
 	up.Frontend.Send(msg)
 	return up.Frontend.Flush()
@@ -849,12 +886,18 @@ func TestCommitQuestionThroughAPooler(t *testing.T) {
 				db, p, e, dir := setUp(t, lateCommit, "")
 				code, stdout, stderr := e.command(t, "apply", "--dir", dir)
 				pid, xid := named(t, db, p)
-				// The driver reads the answer of the commit as the answer
-				// of the question, which then fails: no answer is taken
-				// for another.
-				want := unknownLine(pid, xid, timeout+causeFromBetween+", and then the question of what became of the transaction failed: expected 0 arguments, got 1")
-				if code != exitError || stdout != planned || stderr != want {
-					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, planned, want)
+				// The driver reads the answer of the commit, whose first
+				// statement returns a column for each setting that the
+				// commit sets again, as the answer of the question, which
+				// then fails: no answer is taken for another. The words of
+				// the driver after "failed: " are its own, and its count of
+				// the columns follows the settings that kortopi pins, so
+				// the test pins the start of them alone.
+				const driver = "number of field descriptions must equal number of destinations"
+				before, after, _ := strings.Cut(unknownLine(pid, xid, timeout+causeFromBetween+", and then the question of what became of the transaction failed: \x00"), "\x00")
+				rest, starts := strings.CutPrefix(stderr, before)
+				if code != exitError || stdout != planned || !starts || !strings.HasPrefix(rest, driver) || !strings.HasSuffix(rest, after) {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s%s...%s", code, stdout, stderr, exitError, planned, before, driver, after)
 				}
 				if got := db.Query(t, rows); got[0][0] != changed {
 					t.Errorf("rows after the apply: %v, want the commit that the server made", got)

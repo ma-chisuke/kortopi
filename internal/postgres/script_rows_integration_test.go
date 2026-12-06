@@ -87,7 +87,7 @@ func TestChangesThatNeedOneStatementForTheTable(t *testing.T) {
 					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{tt.table}}
 					settings := config.New(map[declaration.TableName]config.Table{tt.table.Name: {Mode: config.ModeUpsert}})
 
-					byApply := testDB{srv.Database(t)}
+					byApply := newDatabase(t, srv)
 					byApply.Exec(t, tt.schema)
 					before := dump(t, byApply, "u.plain")
 					a, err := ConnectConfig(ctx, byApply.Config, Options{Dir: dir, Apply: true})
@@ -108,7 +108,7 @@ func TestChangesThatNeedOneStatementForTheTable(t *testing.T) {
 						t.Errorf("after the failed apply, the rows are %v, want %v", after, before)
 					}
 
-					byScript := testDB{srv.Database(t)}
+					byScript := newDatabase(t, srv)
 					byScript.Exec(t, tt.schema)
 					s := byScript.session(t, dir)
 					p, err := plan.Build(ctx, decl, settings, s, plan.Options{})

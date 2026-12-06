@@ -255,7 +255,9 @@ func timeGap(t *testing.T, a, b string) time.Duration {
 // a commit leaves the settings of the session as they were before the
 // apply: nothing that kortopi set outlives its transaction, so the next
 // transaction of a server connection that a pooler hands on starts with the
-// session's own settings.
+// session's own settings. The read after the commit goes outside a
+// transaction, in one round trip, as each read of kortopi there does
+// (ADR-0072).
 func TestSettingsAroundTheWrites(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -312,7 +314,7 @@ func TestSettingsAroundTheWrites(t *testing.T) {
 			if err := s.Commit(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if got := read(s.conn); !slices.Equal(got, own) {
+			if got := read(outsideReader{s}); !slices.Equal(got, own) {
 				t.Errorf("the settings after the commit = %v, want those of the session %v", got, own)
 			}
 			// The triggers saw the session's own settings, those that the
@@ -329,6 +331,14 @@ func TestSettingsAroundTheWrites(t *testing.T) {
 			}
 		})
 	}
+}
+
+// outsideReader reads a row with a session while no transaction is open, in
+// one round trip, which the guard of the tests asks of every such read.
+type outsideReader struct{ s *Session }
+
+func (r outsideReader) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return r.s.queryRowOutside(ctx, sql, args...)
 }
 
 // Which compared columns of a row differ is decided in the pinned settings,

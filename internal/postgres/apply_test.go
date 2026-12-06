@@ -942,6 +942,16 @@ func TestCommitOutcome(t *testing.T) {
 			unknown: true,
 			want:    unknown + " (cause: FATAL: terminating connection (SQLSTATE 57P01))",
 		},
+		{
+			// The severity is FATAL without the field that PostgreSQL never
+			// translates, as a pooler sends it before it closes the
+			// connection: the session asks nothing (ADR-0072).
+			name:    "session ended by something between",
+			err:     &pgconn.PgError{Severity: "FATAL", Code: "08P01", Message: "query timeout"},
+			unknown: true,
+			want: unknown + " (cause: FATAL: query timeout (SQLSTATE 08P01), which did not come from PostgreSQL but from something between kortopi and the server, " +
+				"such as a connection pooler)",
+		},
 		{name: "timeout", err: context.DeadlineExceeded, unknown: true, want: unknown + " (cause: context deadline exceeded)"},
 	}
 	for _, tt := range tests {

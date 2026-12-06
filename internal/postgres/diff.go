@@ -264,7 +264,7 @@ func (s *Session) countUndeclared(ctx context.Context, tx pgx.Tx, table declarat
 		return int(count), "", nil
 	}
 	var pgErr *pgconn.PgError
-	if ctx.Err() != nil || !errors.As(err, &pgErr) || pgErr.SeverityUnlocalized == "FATAL" || pgErr.SeverityUnlocalized == "PANIC" {
+	if ctx.Err() != nil || !errors.As(err, &pgErr) || fatal(pgErr) {
 		return 0, "", fmt.Errorf("%s: %w", what, err)
 	}
 	if rbErr := sp.Rollback(ctx); rbErr != nil {

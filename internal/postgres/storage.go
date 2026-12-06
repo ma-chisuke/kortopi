@@ -369,7 +369,8 @@ func referencesSQL(major int) string {
 // no privilege.
 //
 // It is a read after a failure, so it follows the rules of those reads
-// (failureFacts, ADR-0055, ADR-0064): it reads the catalogs alone, with no
+// (failureFacts, ADR-0055, ADR-0064): it takes one round trip, outside a
+// transaction (queryOutside), and it reads the catalogs alone, with no
 // function that takes a lock on a table, as pg_partition_tree takes one on
 // each partition, so a lock that another session holds on the table or a
 // partition of it does not hold it up, and it qualifies every operator.
@@ -519,7 +520,7 @@ func (s *Session) referencedStorageChange(ctx context.Context, ref readTable, en
 	if ctx.Err() != nil || !ended && !s.endFailed(ctx) {
 		return "", false
 	}
-	rows, err := s.conn.Query(ctx, currentStorageSQL, ref.oid)
+	rows, err := s.queryOutside(ctx, currentStorageSQL, ref.oid)
 	if err != nil {
 		return "", false
 	}

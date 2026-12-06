@@ -485,7 +485,7 @@ func TestOnInsertScriptInOtherSettings(t *testing.T) {
 				t.Fatalf("run the script: %v\n%s", err, sql)
 			}
 
-			byApply := testDB{srv.Database(t)}
+			byApply := newDatabase(t, srv)
 			byApply.Exec(t, schema)
 			a := byApply.applySession(t, byApply.Config, dir)
 			if _, err := apply.Run(ctx, decl, settings, a, apply.Options{}); err != nil {

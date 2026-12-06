@@ -51,7 +51,7 @@ const maxNotes = 10
 // A warning of the commit is held, also without a writer, since the error of
 // a commit that got no answer depends on it (endCommit).
 func (n *serverNotes) receive(_ *pgconn.PgConn, notice *pgconn.Notice) {
-	if n == nil || notice.SeverityUnlocalized != "WARNING" {
+	if n == nil || severity((*pgconn.PgError)(notice)) != "WARNING" {
 		return
 	}
 	n.mu.Lock()
@@ -113,7 +113,7 @@ func (n *serverNotes) endCommit(committed bool) (standby bool) {
 			n.show(notice, warningNote(notice), waited)
 			continue
 		}
-		line := "note: the commit was made, and the server warned during it: " + noticeText(notice)
+		line := "note: the commit was made, and " + warner(notice) + " warned during it: " + noticeText(notice)
 		if waited {
 			line += ": the changes may not be on a synchronous standby yet: " +
 				"check the standbys that synchronous_standby_names names, as pg_stat_replication shows them, before you rely on the changes there"
@@ -211,9 +211,21 @@ func (n *serverNotes) write(line string) {
 	_, _ = fmt.Fprintln(n.w, line)
 }
 
-// warningNote is the note of a warning of the server.
+// warningNote is the note of a warning, which names where it came from
+// (warner).
 func warningNote(notice *pgconn.Notice) string {
-	return "note: the server warned: " + noticeText(notice)
+	return "note: " + warner(notice) + " warned: " + noticeText(notice)
+}
+
+// warner names what sent the warning notice: the server, or, for a notice
+// that names no place in the source of PostgreSQL, something between
+// kortopi and the server, as for an error message (fromPostgreSQL,
+// ADR-0070).
+func warner(notice *pgconn.Notice) string {
+	if fromPostgreSQL((*pgconn.PgError)(notice)) {
+		return "the server"
+	}
+	return "something between kortopi and the server, such as a connection pooler,"
 }
 
 // noticeText is the message of a notice with its detail and its hint, on

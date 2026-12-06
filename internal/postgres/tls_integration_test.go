@@ -160,7 +160,7 @@ func TestTLS(t *testing.T) {
 	for _, base := range servers {
 		t.Run(base.Name, func(t *testing.T) {
 			srv := base.StartTLS(t, cert, key)
-			db := testDB{srv.Database(t)}
+			db := newDatabase(t, srv)
 			db.Exec(t, schemaCheckSchema)
 			pool := x509.NewCertPool()
 			pool.AppendCertsFromPEM(authority.PEM)

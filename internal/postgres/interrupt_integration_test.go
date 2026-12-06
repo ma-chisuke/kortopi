@@ -357,7 +357,7 @@ func TestInterruptWithoutAnAnswer(t *testing.T) {
 					}
 					why := "the server did not confirm within 1s that the session of the apply ended"
 					if gaveUp {
-						why = "kortopi stopped waiting for the server to end the session of the apply"
+						why = "a second interrupt gave up the wait for the server to end the session of the apply"
 					}
 					wantError(t, err, why+": its statement may still run on the server and hold its locks",
 						fmt.Sprintf(`where application_name is "kortopi" and pid is %d, and end it with `+
@@ -747,7 +747,9 @@ func TestLockTimeoutEndsWithTheTransaction(t *testing.T) {
 				t.Fatal(err)
 			}
 			var after string
-			if err := s.conn.QueryRow(t.Context(), "SELECT current_setting('lock_timeout')").Scan(&after); err != nil || after != "0" {
+			// No transaction is open, so the read goes in one round trip, as
+			// the guard of the tests asks (ADR-0072).
+			if err := s.queryRowOutside(t.Context(), "SELECT pg_catalog.current_setting('lock_timeout')").Scan(&after); err != nil || after != "0" {
 				t.Errorf("lock_timeout after the transaction = %q, %v, want 0, the value of the session", after, err)
 			}
 			if strings.Contains(s.beginSQL(false), "SESSION") {

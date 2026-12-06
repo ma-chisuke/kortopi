@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,23 +26,28 @@ import (
 // a stand-in for one in transaction mode, which speaks the protocol with the
 // packages of the driver: it gives a client a server connection of its pool
 // from the first message that the client sends outside a transaction until
-// the end of the transaction, or of the statement outside one, and the
+// the end of the transaction, or of the round trip outside one, and the
 // client waits meanwhile while every server connection of the pool is in
-// use. Its limits answer as a pooler does, with error messages that carry a
-// severity, a SQLSTATE, and a message, and no field that PostgreSQL adds:
-// one on the wait of a client for a server connection, and one on the time
-// of a query.
+// use. Each time it gives a client a server connection, it first sends a
+// statement of its own on it, as a pooler does (handOverQuery): a statement
+// outside a transaction that takes two round trips fails then, as it fails
+// behind a pooler, and the stand-in fails the test on it too (tripCheck),
+// also when kortopi takes that failure for something else (ADR-0072). Its limits answer as a pooler does, with error
+// messages that carry a severity, a SQLSTATE, and a message, and no field
+// that PostgreSQL adds: one on the wait of a client for a server
+// connection, and one on the time of a query.
 
 // The error messages of the limits of the stand-in. Both close the
-// connection of the client, so both are FATAL, as the issue that recorded
-// the message of the limit on a query recorded it. The limit on a query can
-// also end it with an ERROR before the close, or with the close alone
+// connection of the client, so both are FATAL, as a pooler sent them, with
+// the severity only in the field that PostgreSQL translates, and not in the
+// one that it never translates (ADR-0072). The limit on a query can also end
+// it with an ERROR before the close, or with the close alone
 // (queryEndsWith): the reader of the driver for a statement of the simple
 // protocol, or for a batch, loses an ERROR that the close follows, and
 // kortopi says what it lost (ADR-0070, ADR-0071).
 var (
-	poolWaitEnded = &pgproto3.ErrorResponse{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "08P01", Message: "query_wait_timeout"}
-	queryTimedOut = &pgproto3.ErrorResponse{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "08P01", Message: "query timeout"}
+	poolWaitEnded = &pgproto3.ErrorResponse{Severity: "FATAL", Code: "08P01", Message: "query_wait_timeout"}
+	queryTimedOut = &pgproto3.ErrorResponse{Severity: "FATAL", Code: "08P01", Message: "query timeout"}
 )
 
 // poolStandIn is the stand-in for a connection pooler in transaction mode in
@@ -265,26 +271,67 @@ var (
 )
 
 // acquire takes a server connection of the pool for c, and waits for one
-// while all are in use.
+// while all are in use. Before the first message of c reaches it, the
+// stand-in sets the application_name of c on it (handOver).
 func (p *poolStandIn) acquire(c *poolClient) (*pgconn.HijackedConn, error) {
 	if err := p.slot(c); err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
+	var srv *pgconn.HijackedConn
 	if n := len(p.idle); n > 0 {
-		srv := p.idle[n-1]
+		srv = p.idle[n-1]
 		p.idle = p.idle[:n-1]
-		p.mu.Unlock()
-		return srv, nil
 	}
 	p.mu.Unlock()
-	srv, err := serverConn(p.db, c.params)
-	if err != nil {
-		p.slots <- struct{}{}
+	if srv == nil {
+		var err error
+		if srv, err = serverConn(p.db, c.params); err != nil {
+			p.slots <- struct{}{}
+			return nil, err
+		}
+		p.keep(srv.Conn)
+	}
+	if err := handOver(srv, c.params["application_name"]); err != nil {
+		p.discard(srv)
 		return nil, err
 	}
-	p.keep(srv.Conn)
 	return srv, nil
+}
+
+// handOver sends the server connection srv, idle outside a transaction, a
+// statement of the stand-in's own before a client takes it (handOverQuery),
+// and drops the answer.
+func handOver(srv *pgconn.HijackedConn, application string) error {
+	srv.Frontend.Send(handOverQuery(application))
+	if err := srv.Frontend.Flush(); err != nil {
+		return err
+	}
+	var failed error
+	for {
+		msg, err := srv.Frontend.Receive()
+		if err != nil {
+			return err
+		}
+		switch m := msg.(type) {
+		case *pgproto3.ErrorResponse:
+			failed = pgconn.ErrorResponseToPgError(m)
+		case *pgproto3.ReadyForQuery:
+			return failed
+		}
+	}
+}
+
+// handOverQuery is the statement that something between kortopi and the
+// server sends on a server connection that is idle outside a transaction
+// before it passes the next message of a client, as a pooler sets the
+// application_name of its next client. A simple query drops the unnamed
+// statement of the session, so a statement that kortopi sent in two round
+// trips outside a transaction, which a pooler in transaction mode can hand
+// over between them as it would hand the server connection to another
+// client, finds no statement in its second round trip (ADR-0072).
+func handOverQuery(application string) *pgproto3.Query {
+	return &pgproto3.Query{String: "SET application_name = '" + strings.ReplaceAll(application, "'", "''") + "'"}
 }
 
 // slot takes the token of a server connection, as acquire says.
@@ -353,6 +400,50 @@ func (p *poolStandIn) cancel(m *pgproto3.CancelRequest) {
 	sendCancel(p.db, &pgproto3.CancelRequest{ProcessID: srv.PID, SecretKey: srv.SecretKey})
 }
 
+// tripCheck follows the extended messages that a client sends from one Sync
+// to the next, a round trip, and tells half of a statement in two round
+// trips while the server is idle outside a transaction: a round trip that
+// parses or describes a statement and runs none, or that runs a statement
+// that an earlier round trip parsed. Something between kortopi and the
+// server can hand the server connection over between the two, so kortopi
+// sends each statement outside a transaction in one round trip (ADR-0072).
+type tripCheck struct {
+	open, idle, parsed, described, executed, bound bool
+}
+
+// see takes the kind of a message of the client, and whether the server was
+// idle outside a transaction when it came, and returns what is wrong with
+// the round trip that a Sync ends, or nothing.
+func (c *tripCheck) see(kind byte, idle bool) string {
+	switch kind {
+	case 'P', 'B', 'D', 'E', 'C':
+		if !c.open {
+			*c = tripCheck{open: true, idle: idle}
+		}
+	}
+	switch kind {
+	case 'P':
+		c.parsed = true
+	case 'B':
+		c.bound = c.bound || !c.parsed
+	case 'D':
+		c.described = true
+	case 'E':
+		c.executed = true
+	case 'S':
+		trip := *c
+		*c = tripCheck{}
+		switch {
+		case !trip.open || !trip.idle:
+		case (trip.parsed || trip.described) && !trip.executed:
+			return "a round trip that describes a statement and runs none while no transaction is open, the first of two: kortopi sends each statement outside a transaction in one round trip (ADR-0072)"
+		case trip.bound:
+			return "a round trip that runs a statement that an earlier round trip parsed while no transaction is open, the second of two: kortopi sends each statement outside a transaction in one round trip (ADR-0072)"
+		}
+	}
+	return ""
+}
+
 // clientMessage is a message of a client, as it came.
 type clientMessage struct {
 	buf []byte
@@ -376,6 +467,8 @@ type poolClient struct {
 	gone chan struct{}
 	// queued is true while the client waits for a server connection.
 	queued atomic.Bool
+	// trips follows the round trips of the client.
+	trips tripCheck
 
 	sendMu sync.Mutex
 	// mu guards server, the server connection of the client, or nil;
@@ -498,6 +591,9 @@ func (c *poolClient) dispatch() {
 		c.mu.Lock()
 		srv := c.server
 		c.mu.Unlock()
+		if why := c.trips.see(m.kind(), srv == nil); why != "" {
+			c.p.t.Errorf("the stand-in for a pooler got %s", why)
+		}
 		if srv == nil {
 			var err error
 			if srv, err = c.p.acquire(c); err != nil {

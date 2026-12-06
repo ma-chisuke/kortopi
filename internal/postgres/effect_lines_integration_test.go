@@ -133,7 +133,7 @@ func TestEffectLinesThroughTheWalk(t *testing.T) {
 				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
-					db := testDB{srv.Database(t)}
+					db := newDatabase(t, srv)
 					db.Exec(t, root+tt.schema)
 					dir := writeFiles(t, map[string]string{"m/root.csv": "code\nkeep\n"})
 					table := csvTable("m", "root", "code")

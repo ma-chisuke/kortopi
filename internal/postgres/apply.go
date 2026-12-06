@@ -821,9 +821,10 @@ type writeFacts struct {
 // returns no facts for another error, or when the read fails, and the advice
 // then names every cause that the read would have told apart.
 //
-// The reads run after the rollback, without the settings that the session
-// pins, such as its search path and the lock_timeout of --lock-timeout, so
-// they qualify every operator (op), and read the catalogs alone, with no
+// The reads run after the rollback, outside a transaction, so each takes one
+// round trip (queryRowOutside), without the settings that the session pins,
+// such as its search path and the lock_timeout of --lock-timeout, so they
+// qualify every operator (op), and read the catalogs alone, with no
 // function that takes a lock on a table: a lock that another session holds
 // on the table or a partition of it does not hold them up. A lock on a
 // system catalog can, until the deadline of ctx (failureReadWait), and an
@@ -838,14 +839,14 @@ func (s *Session) failureFacts(ctx context.Context, lt *loadedTable, verb string
 	var dest []any
 	switch {
 	case isWrite && pgErr.Code == uniqueViolation && lt.matchKeyError(pgErr):
-		row = func() pgx.Row { return s.conn.QueryRow(ctx, triggersSQL, lt.meta.oid, triggerTypes[verb]) }
+		row = func() pgx.Row { return s.queryRowOutside(ctx, triggersSQL, lt.meta.oid, triggerTypes[verb]) }
 		dest = []any{&facts.triggers}
 	case pgErr.Code == uniqueViolation || pgErr.Code == exclusionViolation:
-		row = func() pgx.Row { return s.conn.QueryRow(ctx, uniqueIndexSQL, pgErr.SchemaName, pgErr.ConstraintName) }
+		row = func() pgx.Row { return s.queryRowOutside(ctx, uniqueIndexSQL, pgErr.SchemaName, pgErr.ConstraintName) }
 		dest = []any{&facts.deferrable, &facts.referenced}
 	case pgErr.Code == foreignKeyViolation && verb == "delete from":
 		row = func() pgx.Row {
-			return s.conn.QueryRow(ctx, foreignKeyActionSQL, pgErr.SchemaName, pgErr.TableName, pgErr.ConstraintName)
+			return s.queryRowOutside(ctx, foreignKeyActionSQL, pgErr.SchemaName, pgErr.TableName, pgErr.ConstraintName)
 		}
 		dest = []any{&facts.action}
 	default:
@@ -1126,6 +1127,10 @@ type writeError struct {
 	// refers is true for a foreign key that refuses a row that the write
 	// gives a reference (refersToMissing).
 	refers bool
+	// adviceAfterLoss is true when the error of a lost connection wraps
+	// this one and gives betweenAdvice at the end of its line, so this one
+	// leaves it out (Session.lost, ADR-0072).
+	adviceAfterLoss bool
 }
 
 // refersToMissing reports whether err is a foreign key that refuses a row
@@ -1142,7 +1147,8 @@ func (lt *loadedTable) refersToMissing(err *pgconn.PgError, verb string) bool {
 // detail of a deadlock names each process on a line of its own, has its
 // lines joined with spaces. An error message that did not come from
 // PostgreSQL gets betweenAdvice in place of the advice, which reads it as
-// one of PostgreSQL by its SQLSTATE (ADR-0070).
+// one of PostgreSQL by its SQLSTATE (ADR-0070), unless the error of a lost
+// connection gives it after the loss (adviceAfterLoss).
 func (e *writeError) Error() string {
 	var b strings.Builder
 	b.WriteString(e.statement + ": " + e.err.Message)
@@ -1156,7 +1162,11 @@ func (e *writeError) Error() string {
 		b.WriteString(" (constraint: " + e.err.ConstraintName + ")")
 	}
 	advice := e.advice
-	if !fromPostgreSQL(e.err) {
+	switch {
+	case fromPostgreSQL(e.err):
+	case e.adviceAfterLoss:
+		advice = ""
+	default:
 		advice = betweenAdvice
 	}
 	if advice != "" {

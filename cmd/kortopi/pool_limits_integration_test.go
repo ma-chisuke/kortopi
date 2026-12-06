@@ -171,11 +171,12 @@ func TestLimitsOfAPooler(t *testing.T) {
 
 // TestLimitOfAPoolerInASavepoint runs a plan and an apply through a pool
 // whose limit on a query ends the first step of the comparison, which runs
-// in a savepoint, while another session holds a lock on the table: with an
-// ERROR, which the driver loses as the close follows, or with the close
-// alone. The error says once that the connection was lost, with the message
-// that came before, and says nothing of the rollback to the savepoint, which
-// found the connection closed (ADR-0071).
+// in a savepoint, while another session holds a lock on the table: with a
+// FATAL, which says why the session ended; with an ERROR, which the driver
+// loses as the close follows; or with the close alone. The error says once
+// that the connection was lost, with the message that came before, after an
+// ERROR or nothing, and says nothing of the rollback to the savepoint, which
+// found the connection closed (ADR-0071, ADR-0072).
 func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 	const step = "kortopi: create the temporary table of table m.status: "
 	for _, srv := range eachServer(t) {
@@ -186,6 +187,7 @@ func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 				end  *pgproto3.ErrorResponse
 				want string
 			}{
+				{name: "a FATAL", end: queryTimedOut, want: step + "FATAL: query timeout (SQLSTATE 08P01): " + fromBetween},
 				{
 					name: "an ERROR",
 					end:  &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"},
