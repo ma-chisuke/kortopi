@@ -626,7 +626,7 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
   - エラーメッセージのあとの `ReadyForQuery` が、トランザクションが開いていないことを示さないプーラーでは、ドライバーが接続を閉じる。PostgreSQL は、`COMMIT` のあとにそうした `ReadyForQuery` を送らない。そのとき apply は尋ねられない。原因は `and then the connection had closed, so the session could not ask the server what became of the transaction` となる。
   - エラーメッセージのあと、答えの終わりの前に接続を閉じるプーラーでも、尋ねるための接続は残らない。重大度 `ERROR` のそうしたメッセージを kortopi のドライバーは失うが、kortopi はそれを保つ（[kortopi plan](plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。原因はそのメッセージを挙げ、同じ言葉で終わる。メッセージなしに閉じた接続の原因は `the connection to the server was lost before the answer came, and no error message said why: ...` である。ただし、コミットの同期スタンバイの待ちが終わったという下の警告のあとは別である。接続が閉じた理由は、その警告が伝えている。
 
-  セッションは、尋ねるのに使うものを、コミットの直前にセーブポイントの中で読む。トランザクション ID、セッションのプロセス ID、そしてサーバーの稼働を見分けるものである。この読み取りはコミットの前の手順の1つであり、割り込みはそれを止めて `kortopi: interrupted: the apply was stopped` と `kortopi: nothing was changed` を出す。サーバーが読み取りを拒んだときは、別のセーブポイントの中で、トランザクション ID とプロセス ID だけを読み直す。そのロールが読み取りの関数の1つを呼べないときなどである。サーバーの稼働を見分けるものがなければ、apply は尋ねない。コミットにエラーメッセージが答えれば応答のないコミットのメッセージになり、それは読めたセッションとトランザクションを挙げる。読み取りがほかの理由で失敗したとき（接続が切れたときなど）は、apply はコミットの前に止まる。`kortopi: commit the apply: read the ID of the transaction before the commit: ...` と `kortopi: nothing was changed` を出す。
+  セッションは、尋ねるのに使うものを、コミットの直前にセーブポイントの中で読む。トランザクション ID、セッションのプロセス ID、そしてサーバーの稼働を見分けるものである。この読み取りはコミットの前の手順の1つであり、割り込みはそれを止めて `kortopi: interrupted: the apply was stopped` と `kortopi: nothing was changed` を出す。サーバーが読み取りを拒んだときは、別のセーブポイントの中で、トランザクション ID とプロセス ID だけを読み直す。そのロールが読み取りの関数の1つを呼べないときなどである。サーバーの稼働を見分けるものがなければ、apply は尋ねない。コミットにエラーメッセージが答えれば応答のないコミットのメッセージになり、それは読めたセッションとトランザクションを挙げる。読み取りがほかの理由で失敗したとき（接続が切れたときなど。読み取りを拒むエラーメッセージのあとで切れたときも含む）は、apply はコミットの前に止まる。`kortopi: commit the apply: read the ID of the transaction before the commit: ...` と `kortopi: nothing was changed` を出す。
 
 - kortopi が自身の不具合でクラッシュしたときは、エラーが `kortopi: internal error:` で始まり、不具合の報告のために、クラッシュのスタックがそのあとに続く。最後の行は、それでも結果を伝える。コミットの前なら `kortopi: nothing was changed` であり、apply が進めたシーケンスや進めたかもしれないシーケンスを挙げる。コミットが始まったあとなら、応答のないコミットのメッセージであり、原因は `kortopi stopped on an internal error after the commit had started` である。apply がセッションとトランザクションを読んでいれば、メッセージはそれを挙げる。そのあとに、上と同じくシーケンスの行が続く。apply がシーケンスを進めていれば進めたままのシーケンスの行が、進めずに残したシーケンスがあればそれぞれの注記が出る。報告のあと、apply はコミットもシーケンスの進めもしない。kortopi が報告できないクラッシュは、Go のランタイムの報告だけを出す（[スクリプトから kortopi を実行する](automation.ja.md#kortopi-のクラッシュ)）。
 
@@ -743,6 +743,13 @@ kortopi はコミットをキャンセルしないので、サーバーはコミ
 プローブを送るのは、サーバーの確認応答を待つデータのない接続だけである。kortopi が文や `COMMIT` を送った直後、サーバーが確認応答する前に切れたときは、待つのは TCP の再送に委ねられ、何分もかかることがある。その待ちも、2度目の割り込みで終わらせられる。
 プローブに応答するのはサーバーのホストである。そのため、ホストが動いたままサーバーやコネクションプーラーのプロセスが固まっても、接続は応答し続ける。
 応答する接続で遅いコミットには上限がない。同期スタンバイを待つときと、サーバーかコネクションプーラーのプロセスの固まったときがそうである。そこから抜け出す手段は2度目の割り込みである。
+
+コミットの前に接続が閉じていたために kortopi が送らなかったコミットは、結果が分かっている。何も変わっていない。その行は、接続が閉じた原因をどこで探すかを伝える。
+
+```text
+kortopi: commit the apply: conn closed: the connection to the server had closed before the commit, so kortopi did not send it: look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler
+kortopi: nothing was changed
+```
 
 ## 終了コード
 
@@ -1544,4 +1551,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:b133763aab34575cd2bfd84dcf21162787f248e0deccf3196bdf08f74d93e3a0 -->
+<!-- i18n-source: apply.md sha256:2961a8739e2e9aa970cb40b75e6ac5eb4838be5d67d6733aa43e9c90c4e03438 -->

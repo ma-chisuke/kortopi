@@ -213,7 +213,8 @@ kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 
 
 A pooler can also send a message whose severity is `ERROR`, and then close the connection.
 The driver of kortopi then loses the message in the answer to most statements: it reads on for the end of the answer, and returns the error of that read in its place, such as `unexpected EOF`.
-kortopi keeps the error message that came last before the connection was lost, and gives it in place of the error of the driver. It then says that the connection was lost after the message, and last, where to look: the advice above when the message did not come from PostgreSQL ([ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md)):
+In the answer to a statement with parameters, it returns the message itself, once the connection has closed.
+kortopi keeps the error message that came last before the connection was lost, and gives it in place of the error of the driver; a message that the driver returned on a closed connection is that message too. kortopi then says that the connection was lost after the message, and last, where to look: the advice above when the message did not come from PostgreSQL ([ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md)):
 
 ```text
 kortopi: update table m.status: ERROR: query timeout (SQLSTATE 08P01): the connection to the server was lost after this error message, before the end of the answer: the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
@@ -226,9 +227,10 @@ kortopi: update table m.status: conn closed: the connection to the server was lo
 ```
 
 - kortopi takes an error message for the one before the loss only when no other message began after it, so that it is part of the answer that was in progress. A message that came with the end of its answer was the error of its statement already, and a message longer than 64 KiB is not kept; those of PostgreSQL hold a few hundred bytes.
-- A statement that kortopi did not send, as one meant for a connection that had already closed, gets the error of the driver alone, and so do an interrupt and a bound of kortopi, which keep their own errors. Such a statement, as the rollback to the savepoint in which kortopi runs a step, adds no line after the step that lost the connection. A message whose severity is `FATAL` reaches kortopi as before.
+- A statement that kortopi did not send, as one meant for a connection that had already closed, gets the error of the driver alone, and so do an interrupt and a bound of kortopi, which keep their own errors. Such a statement, as the rollback to the savepoint in which kortopi runs a step, adds no line after the step that lost the connection. A message whose severity is `FATAL` reaches kortopi as before. So does an error of kortopi's own side after which the driver closes the connection, as a write of `kortopi export` to a disk that is full.
+- No step goes on from an error message after which the connection closed, as from an answer: the read of a sequence that the role may not read, and the read right before the commit of an apply that the server refuses, go on only while the connection is open, and say the loss otherwise.
 - An error of a write that is no error message of PostgreSQL names the write as a whole, such as `update table m.status`, and not a statement of its batch, since the answers that came do not tell which statement failed.
-- An apply before its commit still ends with `kortopi: nothing was changed`. An error message so kept in answer to the commit is the answer of the commit, and a commit whose connection was lost without one has an outcome that is not known ([kortopi apply](apply.md#read-the-output)).
+- An apply before its commit still ends with `kortopi: nothing was changed`. An error message so kept in answer to the commit is the answer of the commit, and a commit whose connection was lost without one has an outcome that is not known ([kortopi apply](apply.md#read-the-output)). A commit that kortopi did not send, because the connection had closed before it, changed nothing.
 
 ### Verify the server
 
