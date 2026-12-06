@@ -131,16 +131,16 @@ What the experiments observed, through the stand-in, against PostgreSQL 15 to 18
   The server counts the interval from a statement of the session, not from the close of the connection, so the end comes at any moment within it.
 - An export whose read of the rows waited for a table that another session had locked printed the error of the limit, the line, and `kortopi: no file was written`, in that order; its session was `active`, waited for the lock on the table, and held no lock of kortopi.
 
-What runs through a connection pooler observed, in transaction mode unless a point says otherwise, against PostgreSQL 18.7 and 15.20, with the builds before and after this decision.
-These runs printed the statement with `pg_cancel_backend`, before the line gave `pg_terminate_backend` alone; the run is repeated for the final text.
+What a first run through a connection pooler observed, in transaction mode unless a point says otherwise, against PostgreSQL 18.7 and 15.20, with the builds before and after this decision.
+These runs printed the statement with `pg_cancel_backend`, before the line gave `pg_terminate_backend` alone; a second run, below, repeated them.
 
 - The limit of the pooler on the time of a query, 3 seconds, ended the update of an apply that waited for a row that a direct session held.
   The new build printed the line in 20 of 20 runs on the two versions, and the old build in none of 10.
-  In all 30, the session was `active` at the exit, waiting, with one granted advisory lock; in the 20 runs of the new build its process ID and `xact_start` were those of the line, and 5 seconds later it was still there.
+  In all 30, the session was `active` at the exit, waiting, with one granted advisory lock; in the 20 runs of the new build its process ID and `xact_start` were those of the line.
   The statement, run as printed as the role of the apply, through the pooler and directly, returned one row, `t`, in 10 of 10, and the session was gone at the next look, 0.1 to 0.2 seconds later, while the row was still held.
-  Left alone, the session was gone 0.1 to 0.2 seconds after the row was released, in 20 of 20.
+  Left alone, in 20 runs, 10 of each build, the session was still there 5 seconds later, and was gone 0.1 to 0.2 seconds after the row was released.
   In every run the rows were unchanged, and a second apply then applied.
-- The commands of the pooler that end a client or the connections of a database, which send a `FATAL` of the pooler with SQLSTATE `08P01` and without the unlocalized severity, the file, the line, or the routine; a shutdown of the pooler; and the pooler killed, which closes the connection with no message: the new build printed the line in 24 of 24, and the old build in none of 16.
+- The commands of the pooler that end a client or the connections of a database, which send a `FATAL` of the pooler with SQLSTATE `08P01` and without the unlocalized severity, the file, the line, or the routine; and a shutdown of the pooler and the pooler killed, both of which closed the connection with no message: the new build printed the line in 24 of 24, and the old build in none of 16.
   The session on the server was as above, and the statement returned `t` in 16 of 16.
 - A plan and an export whose read waited for a table that another session had locked: the line for the session of the plan and of the export in 12 of 12, the session `active`, waiting for the lock on the table, with no advisory lock; the statement ended it in 8 of 8.
   The line of the export came after `kortopi: no file was written`, in 6 of 6; this decision then moved it before that line.
@@ -158,10 +158,37 @@ These runs printed the statement with `pg_cancel_backend`, before the line gave 
   It left a second session queued for that lock on the server, `active`, waiting for the advisory lock, in 2 of 2, and the new build named that session with a line of its own after `kortopi: wait for another apply on database "app": FATAL: query timeout (SQLSTATE 08P01): …`.
   Both sessions were gone at once when the row was released.
   With `--lock-timeout 2s`, the second apply stopped at its lock timeout with its advice, in 4 of 4.
-- With no other client, a plan, an apply with deletions, a plan again, and an export, in transaction and session mode on both versions, gave the same exit status, standard output, standard error, and exported files with the old build and the new, in 32 runs.
+- With no other client, a plan, an apply with deletions, a plan again, and an export, in transaction and session mode on both versions, gave the same exit status, standard error, and exported files with the old build and the new, and the same standard output but for the path of the export directory, in 32 runs.
 
-That run did not cover a network that was cut or reset, a failed write, a deadline of kortopi, a rollback without an answer, a `PANIC`, a crash of another server process, an error of kortopi's own side, the line of the check after the deletions, an unknown process ID, or a pooler that sends a cancel request.
-The tests of this decision cover, against the fake server of the unit tests, a close of the connection without a message, a failed write, a deadline of kortopi, a rollback without an answer, a `PANIC`, the warning of a crash of another server process, an error of the writer of `COPY ... TO`, and an unknown process ID, after a closed connection and after an interrupt; and, against each version of PostgreSQL, the line of the check after the deletions.
+What a second run through the same connection pooler observed, in transaction mode, against PostgreSQL 18.7 and 15.20, with a build whose line gave `pg_terminate_backend` alone:
+
+- The limit of the pooler on the time of a query, 3 seconds, ended the update of an apply that waited for a row that a direct session held.
+  The line came in 16 of 16 runs, each with `pg_terminate_backend` alone.
+  In 16 of 16, the session was `active` at the exit of kortopi, waiting, with one granted advisory lock, and the process ID and `xact_start` of the line.
+- The statement, run as printed as the role of the apply, through the pooler in 6 runs and directly in 4, returned one row, `t`, in 10 of 10.
+  The session was gone at the next look, within 0.1 seconds, while the row was still held, and the server logged `FATAL: terminating connection due to administrator command`.
+- Left alone, the session was still there 5 seconds later, and was gone within 0.1 seconds after the row was released, in 6 of 6.
+  In all 16 runs the rows were unchanged, and a second apply applied.
+- The command of the pooler that ends the connections of a database, and the pooler killed: the line in 8 of 8, and the statement ended the session in 8 of 8.
+- A plan and an export whose read waited for a table that another session had locked: the line in 8 of 8, and the statement ended the session in 8 of 8.
+  The export printed the error, the line, and `kortopi: no file was written` last, in 4 of 4.
+- A second apply without `--lock-timeout`, which the limit ended while it waited for the lock of kortopi, printed a line of its own, in 4 of 4.
+  The statement of each line ended its own session and not the other.
+  Run first, the statement of the second left the first session holding the lock, in 2 of 2.
+  Run first, the statement of the first let the second session end by itself, after which the statement of the second returned no row, in 2 of 2.
+- No line of this decision, in 20 runs:
+  - `pg_terminate_backend` by an administrator;
+  - an immediate shutdown;
+  - an interrupt while the apply waited for the row;
+  - the limit of the pooler during a commit that took longer;
+  - the limit of the pooler on the wait for a server connection;
+  - statement mode;
+  - two applies at once, with no limit reached.
+- Exports that were interrupted while they waited, 2 at the lock of the table and 2 in the pool, gave no line of this decision either.
+- With no other client, 32 runs were the same as with the build before this decision, but for the path of the export directory.
+
+Neither run covered a network that was cut or reset, a failed write, a deadline of kortopi, a rollback without an answer, a `PANIC`, a crash of another server process, an error of kortopi's own side, the line of the check after the deletions, an unknown process ID, the order of the line of an interrupt against the outcome of an export, an interrupt with the process ID unknown after the begin, the commit of the wait for another apply, or a pooler that sends a cancel request.
+The tests of this decision cover, against the fake server of the unit tests, a close of the connection without a message, a failed write, a deadline of kortopi, a rollback without an answer, a `PANIC`, the warning of a crash of another server process, an error of the writer of `COPY ... TO`, and an unknown process ID, after a closed connection and after an interrupt, also after the begin; the commit of the wait for another apply, the read of the second session after each kind of answer, and the order of the line of an interrupt before the outcome of an export; and, against each version of PostgreSQL, the line of the check after the deletions.
 None covers a reset, a network that was cut, or a pooler that sends a cancel request.
 
 What the source of PostgreSQL 15 to 18 says of `client_connection_check_interval`:
