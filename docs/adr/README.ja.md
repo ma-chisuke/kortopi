@@ -80,5 +80,6 @@
 | [ADR-0072](ADR-0072-send-each-statement-outside-a-transaction-in-one-round-trip-and-read-the-severity-that-a-pooler-sends.ja.md) | トランザクションの外の文はどれも1回の往復で送り、コネクションプーラーが送る重大度を読む | accepted | 2026-12-06 |
 | [ADR-0073](ADR-0073-in-ci-hold-make-check-to-its-budget-on-a-pull-request-alone-and-ask-once-more-for-a-link-that-failed.ja.md) | CI で `make check` に時間の上限を課すのはプルリクエストだけとし、失敗したリンクは待ってからもう一度だけ問い合わせる | accepted | 2026-12-06 |
 | [ADR-0074](ADR-0074-read-the-settings-of-the-session-of-an-apply-in-the-message-that-begins-its-transaction.ja.md) | apply のセッションの設定は、そのトランザクションを始めるメッセージで読む | accepted | 2026-12-06 |
+| [ADR-0075](ADR-0075-say-that-a-session-may-go-on-after-its-connection-closed.ja.md) | トランザクションが開いたまま接続が閉じたとき、セッションがサーバーで動き続けているかもしれないと伝える | accepted | 2026-12-07 |
 
-<!-- i18n-source: README.md sha256:06758e4a116a654a9378e479e6002a54e47cfbde2424d135794dfe1b87076d47 -->
+<!-- i18n-source: README.md sha256:f67e74604e8e5d85475e77c8d1d13b7565dac1cb5b5dd43a403785ae91076246 -->
