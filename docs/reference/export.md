@@ -465,6 +465,7 @@ kortopi works in this order, and moves no file into place until every step befor
 A failure before step 4 leaves the data directory as it was.
 A mistake of step 1 or 2 ends the export with its errors alone, before the export has created anything.
 A failure in step 3 removes the temporary files, and the directories that the export created, and the last line is `kortopi: no file was written`.
+When the connection closed with the transaction open, before PostgreSQL said that the session ended, a line before that one says that the session of the export may still run on the server, and how to end it ([kortopi apply](apply.md#a-session-that-may-still-run-on-the-server)).
 Only a failure in step 4 can leave some files replaced, and the error names those that are in place.
 A new file is linked to its name, so a file that appeared in its place while the export ran is not replaced:
 
@@ -486,7 +487,7 @@ The files then hold what the export read in its snapshot, since every read had e
 Press Ctrl-C to stop an export, or send it SIGTERM.
 kortopi asks the server to cancel the statement that runs, as for a plan ([kortopi plan](plan.md#what-the-session-needs)).
 The error then starts with `kortopi: interrupted: the export was stopped`, and still says which files were written.
-When the server does not confirm within 5 seconds that the session ended, a last line says that its statement may still run, and how to find it in `pg_stat_activity` and end it ([kortopi apply](apply.md#interrupt-an-apply)).
+When the server does not confirm within 5 seconds that the session ended, a line before the one that says which files were written says that its statement may still run, and how to find it in `pg_stat_activity` and end it ([kortopi apply](apply.md#interrupt-an-apply)).
 
 A crash of kortopi, on a bug of its own, stops the export without its cleanup: the error starts with `kortopi: internal error:`, the stack of the crash follows it, for the report of the bug, and the last line says what the export may have left:
 
