@@ -648,6 +648,7 @@ The line gives a statement that finds the session and ends it at once.
 Its condition names the pid, and the time at which the transaction of the session began, `xact_start` in `pg_stat_activity`, which kortopi reads with the pid. kortopi writes the time in UTC, with its offset, so the condition holds whatever `TimeZone` and `DateStyle` your session has ([ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md)).
 After the transaction, the pid can name another session, or, behind a connection pooler in transaction mode, the server connection that the apply had, in a transaction of another client, which began later and keeps the `application_name` of the apply: the condition keeps the statement from ending either.
 `pg_cancel_backend` ends the statement that runs, and leaves a session that is `idle in transaction` with its locks; `pg_terminate_backend` ends the session.
+A row with `t` from `pg_cancel_backend` says only that the signal went out: for a session that is `idle in transaction`, it ended nothing, and the session keeps its locks until `pg_terminate_backend` ends it.
 
 A statement that returns no row ended nothing. No row means one of these:
 
