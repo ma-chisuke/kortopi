@@ -272,8 +272,14 @@ func kortopiWraps(err error) bool {
 // An error message of another severity that the driver returned, which it
 // does for a statement of the extended protocol once the connection has
 // closed before the end of the answer, is the message that came last before
-// the loss. A step must not take it for an answer that the session can go on
-// from (readInSavepoint, sequenceError).
+// the loss when the watch kept the same message: no byte of another message,
+// as the end of its answer, came after it. A step must not take it for an
+// answer that the session can go on from (readInSavepoint, sequenceError).
+// One whose answer ended is the whole answer of its statement, with its own
+// advice, also when a later statement of the step, whose error the step
+// drops, as a read for its advice, found the connection closed: err stays as
+// it is, and says nothing of that loss, which no statement of the step
+// depended on.
 //
 // A step that calls lost gives it its own error, and not one that joins it
 // to the error of a later statement, such as the rollback to a savepoint
@@ -295,9 +301,11 @@ func (s *Session) lost(ctx context.Context, err error) error {
 		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, os.ErrDeadlineExceeded):
 		return err
 	case errors.As(driverError(err), &pgErr):
-		if fatal(pgErr) {
+		if fatal(pgErr) || message == nil || *message != *pgErr {
 			return err
 		}
+		// The message of the driver, which the error of the step holds
+		// (lostError.Error).
 		message = pgErr
 	case errors.As(err, &pgErr) && fatal(pgErr):
 		return err

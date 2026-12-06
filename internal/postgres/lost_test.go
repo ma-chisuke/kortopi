@@ -201,6 +201,50 @@ func TestLostConnection(t *testing.T) {
 			t.Errorf("the error of the step =\n%v\nwant\n%s", err, want)
 		}
 	})
+	t.Run("an error message whose answer ended, before a later statement lost the connection", func(t *testing.T) {
+		// The message is the whole answer of the statement of the step, with
+		// its own advice; a later statement, whose error the step drops,
+		// as a read for advice, found the connection closed, and the line
+		// says nothing of it.
+		for _, tt := range []struct {
+			code, message string
+			want          func(*Session) string
+		}{
+			{
+				uniqueViolation, `duplicate key value violates unique constraint "t_pkey"`,
+				func(*Session) string {
+					return name + `: ERROR: duplicate key value violates unique constraint "t_pkey" (SQLSTATE 23505)`
+				},
+			},
+			{
+				lockNotAvailable, "canceling statement due to lock timeout",
+				func(s *Session) string {
+					return name + ": ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): " +
+						"another session holds a lock on a table or on rows that the apply needs, and the apply waited for it as long as " + s.lockLimit() +
+						" allows: run the apply again once that session has released the lock" + s.moreTime()
+				},
+			},
+		} {
+			end := &pgproto3.ErrorResponse{
+				Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: tt.code, Message: tt.message,
+				File: "nbtinsert.c", Line: 666, Routine: "_bt_check_unique",
+			}
+			s := fakeSession(t, startFake(t, extended(1, map[int]execEnd{1: {err: end}, 2: {close: true}})))
+			var n int64
+			err := s.tx.QueryRow(t.Context(), "SELECT 1").Scan(&n)
+			if !errors.As(err, new(*pgconn.PgError)) || s.conn.IsClosed() {
+				t.Fatalf("QueryRow = %v, closed %v, want the error message on an open connection", err, s.conn.IsClosed())
+			}
+			if read := s.tx.QueryRow(t.Context(), "SELECT 2").Scan(&n); read == nil || !s.conn.IsClosed() {
+				t.Fatalf("the read for advice = %v, closed %v, want an error and a closed connection", read, s.conn.IsClosed())
+			}
+			err = fmt.Errorf("%s: %w", name, err)
+			s.explain(t.Context(), &err, false)
+			if want := tt.want(s); err.Error() != want || errors.As(err, new(*lostError)) {
+				t.Errorf("%s: the error of the step =\n%v\nwant\n%s", tt.code, err, want)
+			}
+		}
+	})
 	t.Run("a rollback to a savepoint that lost the connection", func(t *testing.T) {
 		// The step in the savepoint succeeded, or failed with an error of
 		// its own; the rollback after it is the statement whose connection
