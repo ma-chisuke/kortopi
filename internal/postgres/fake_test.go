@@ -195,15 +195,18 @@ func serveFake(conn net.Conn, answer fakeAnswer) {
 }
 
 // fakeSession connects a session of an apply to the fake server at addr,
-// as Connect does, with the notes of the warnings of the server, which it
-// drops, and begins its transaction. Each option changes the configuration
-// of the connection first.
+// as Connect does, in the mode of its queries and with the notes of the
+// warnings of the server, which it drops, and begins its transaction. Each
+// option changes the configuration of the connection first.
 func fakeSession(t *testing.T, addr string, options ...func(*pgx.ConnConfig)) *Session {
 	t.Helper()
 	cfg, err := pgx.ParseConfig("postgres://kortopi@" + addr + "/app?sslmode=disable&connect_timeout=10")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A query is described in an unnamed statement, as in a session that
+	// ConnectConfig connects.
+	cfg.DefaultQueryExecMode = pgx.QueryExecModeDescribeExec
 	for _, o := range options {
 		o(cfg)
 	}
