@@ -352,6 +352,9 @@ func TestWaitForAnotherApplyWhoseCommitGetsNoAnswer(t *testing.T) {
 // After an interrupt, a session whose connection closed has the line of the
 // interrupt alone, which says the same, and a session whose commit was sent
 // has none: the error of the commit names the session (ADR-0043, ADR-0069).
+// Without the process ID, the line of the interrupt says that the session
+// may never have reached the server only when its transaction had not
+// begun, as the line of a closed connection does (ADR-0075).
 func TestGoneOnAfterAnInterruptOrACommit(t *testing.T) {
 	t.Run("an interrupt", func(t *testing.T) {
 		s := named(fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), poolerFatal))))
@@ -366,6 +369,48 @@ func TestGoneOnAfterAnInterruptOrACommit(t *testing.T) {
 			t.Errorf("Close after an interrupt =\n%s\nwant the line of the interrupt alone", got)
 		}
 	})
+	for _, tt := range []struct {
+		name  string
+		began bool
+		want  string
+	}{
+		{
+			name: "an interrupt after the start of the transaction, before the process ID was read", began: true,
+			want: "the server did not confirm within 1s that the session of the apply ended: kortopi does not know the process ID of the session: its statement may still run",
+		},
+		{
+			name: "an interrupt before the start of the transaction had its answer", began: false,
+			want: "the server did not confirm within 1s that the session of the apply ended: kortopi does not know the process ID of the session, " +
+				"and the apply may never have reached the server, as when it waits in a connection pooler for a server connection: if it did, its statement may still run",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			status := byte('I')
+			if tt.began {
+				status = 'T'
+			}
+			before := endAt(isQuery("SELECT 1"), nil)
+			s := fakeSession(t, startFake(t, func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+				if isQuery("BEGIN")(m) {
+					be.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
+					be.Send(&pgproto3.ReadyForQuery{TxStatus: status})
+					_ = be.Flush()
+					return true
+				}
+				return before(be, m)
+			}))
+			s.application = "kortopi"
+			if _, err := s.tx.Exec(t.Context(), "SELECT 1"); err == nil {
+				t.Fatal("the step succeeded, want the error of a lost connection")
+			}
+			run, stop := context.WithCancel(t.Context())
+			stop()
+			s.run = run
+			if got := goneOnLine(s.closeOwn(t.Context())); !strings.HasPrefix(got, tt.want) {
+				t.Errorf("Close after an interrupt =\n%s\nwant a line that starts with\n%s", got, tt.want)
+			}
+		})
+	}
 	t.Run("a commit that got no answer", func(t *testing.T) {
 		s := named(fakeSession(t, startFake(t, endAt(isQuery("COMMIT"), nil))))
 		s.commitID = testIdentity

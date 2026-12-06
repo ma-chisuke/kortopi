@@ -378,8 +378,11 @@ func (s *Session) gaveUp() bool {
 // the name is in progress, and names none to end (ADR-0070). A session idle
 // in transaction (aborted) that shows no xact_start, after an error or a
 // cancel outside a savepoint, holds no lock, as the experiments of ADR-0071
-// found, and the error says so.
-func (s *Session) notEnded() error {
+// found, and the error says so. A session whose transaction began, as the
+// last answer of the server said, reached the server, also without the
+// process ID: began says so, and the error then does not say that it may
+// never have (ADR-0075).
+func (s *Session) notEnded(began bool) error {
 	still := "its statement may still run on the server and hold its locks until the server notices that kortopi has gone, " +
 		"although its transaction can no longer commit"
 	if s.newest {
@@ -391,7 +394,7 @@ func (s *Session) notEnded() error {
 	if s.gaveUp() {
 		why = fmt.Sprintf("a second interrupt gave up the wait for the server to end %s", s.sessionName())
 	}
-	return s.endSession(why, still, false)
+	return s.endSession(why, still, began)
 }
 
 // goneOn returns the error of a session whose connection closed, with no

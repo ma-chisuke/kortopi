@@ -1317,7 +1317,7 @@ func (s *Session) closeOwn(ctx context.Context) error {
 	switch {
 	case s.commitSent || answered:
 	case interrupted:
-		return s.notEnded()
+		return s.notEnded(began)
 	case began && !s.localClose && !s.waitEnding && !s.readEnded && !s.guard.serverEnded():
 		// The connection closed with a transaction open, with no word of
 		// PostgreSQL that the session ended (ADR-0075).
