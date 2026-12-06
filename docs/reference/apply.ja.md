@@ -744,12 +744,7 @@ kortopi はコミットをキャンセルしないので、サーバーはコミ
 プローブに応答するのはサーバーのホストである。そのため、ホストが動いたままサーバーやコネクションプーラーのプロセスが固まっても、接続は応答し続ける。
 応答する接続で遅いコミットには上限がない。同期スタンバイを待つときと、サーバーかコネクションプーラーのプロセスの固まったときがそうである。そこから抜け出す手段は2度目の割り込みである。
 
-コミットの前に接続が閉じていたために kortopi が送らなかったコミットは、結果が分かっている。何も変わっていない。その行は、接続が閉じた原因をどこで探すかを伝える。
-
-```text
-kortopi: commit the apply: conn closed: the connection to the server had closed before the commit, so kortopi did not send it: look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler
-kortopi: nothing was changed
-```
+kortopi は、閉じた接続にコミットを送らない。コミットの直前の読み取りが、そうした接続では、接続が切れたときのエラーで apply を止めるからである。そのとき apply がコミットまで進むのは、その前の手順が接続の閉じたことを見逃したときだけである。そのコミットは送られず、何も変わらない。
 
 ## 終了コード
 
@@ -1551,4 +1546,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:2961a8739e2e9aa970cb40b75e6ac5eb4838be5d67d6733aa43e9c90c4e03438 -->
+<!-- i18n-source: apply.md sha256:8b846e74e8a96e57cda2e41474d66902185e25b2aa27d70cbaa804cea764d26a -->

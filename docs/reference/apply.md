@@ -714,12 +714,7 @@ The probes go only on a connection with no data that waits for the server to ack
 The host of the server answers the probes, so a server or a connection pooler whose process hangs while its host runs keeps the connection answering.
 A commit that is slow on a connection that answers, as when it waits for a synchronous standby, or on such a process, has no limit: the second interrupt is the way out.
 
-A commit that kortopi did not send, because the connection had closed before it, has an outcome that is known: nothing was changed. Its line says where to look for the cause of the close:
-
-```text
-kortopi: commit the apply: conn closed: the connection to the server had closed before the commit, so kortopi did not send it: look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler
-kortopi: nothing was changed
-```
+kortopi sends no commit on a connection that has closed: the read right before the commit stops the apply on such a connection, with the error of a lost connection. Only a step before it that missed the close could take an apply to the commit then; the commit is not sent, and nothing was changed.
 
 ## Exit status
 
