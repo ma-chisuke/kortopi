@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -127,29 +128,31 @@ func copyOut(rows ...string) fakeAnswer {
 }
 
 // execEnd is how extended answers an Execute: with the error message err,
-// and with the end of the connection after it when close is true.
+// and with the end of the connection after it when close is true; without a
+// message, with the end of the connection alone when close is true, or with
+// no row when empty is true.
 type execEnd struct {
-	err   *pgproto3.ErrorResponse
-	close bool
+	err          *pgproto3.ErrorResponse
+	close, empty bool
 }
 
 // extended returns the answer that serves statements of the extended
-// protocol without parameters, as a query of a session sends them: it
-// describes each statement with columns columns of type bigint, and answers
-// each Execute with a row whose values are 1, but the Execute that ends
-// names, counted from 1, with its error message, after which it ends the
-// connection, or skips the messages until the Sync, which it answers with
-// the status of a failed transaction. It answers a simple query as endAt
-// does.
+// protocol, as a query of a session sends them: it describes each statement
+// with a parameter of type bigint for each $1, $2, and so on of its text, and
+// with columns columns of type bigint, and answers each Execute with a row
+// whose values are 1, but the Execute that ends names, counted from 1, as its
+// execEnd says. After an error message that does not end the connection, it
+// skips the messages until the Sync, which it answers with the status of a
+// failed transaction. It answers a simple query as endAt does.
 func extended(columns int, ends map[int]execEnd) fakeAnswer {
 	simple := endAt(func(pgproto3.FrontendMessage) bool { return false }, nil)
 	fields := make([]pgproto3.FieldDescription, columns)
-	values := make([][]byte, columns)
 	for i := range fields {
 		fields[i] = pgproto3.FieldDescription{Name: []byte("c" + strconv.Itoa(i)), DataTypeOID: 20, DataTypeSize: 8, TypeModifier: -1}
-		values[i] = []byte("1")
 	}
-	executes, failed := 0, false
+	// values is the row in the formats that the Bind asked for.
+	var values [][]byte
+	executes, failed, params := 0, false, 0
 	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
 		switch m := m.(type) {
 		case *pgproto3.Query:
@@ -169,24 +172,46 @@ func extended(columns int, ends map[int]execEnd) fakeAnswer {
 		}
 		switch m := m.(type) {
 		case *pgproto3.Parse:
+			params = 0
+			for strings.Contains(m.Query, "$"+strconv.Itoa(params+1)) {
+				params++
+			}
 			be.Send(&pgproto3.ParseComplete{})
 		case *pgproto3.Describe:
 			if m.ObjectType == 'S' {
-				be.Send(&pgproto3.ParameterDescription{})
+				oids := make([]uint32, params)
+				for i := range oids {
+					oids[i] = 20
+				}
+				be.Send(&pgproto3.ParameterDescription{ParameterOIDs: oids})
 			}
 			be.Send(&pgproto3.RowDescription{Fields: fields})
 		case *pgproto3.Bind:
+			values = make([][]byte, columns)
+			for i := range values {
+				values[i] = []byte("1")
+				if f := m.ResultFormatCodes; len(f) == 1 && f[0] == 1 || len(f) == columns && f[i] == 1 {
+					values[i] = binary.BigEndian.AppendUint64(nil, 1)
+				}
+			}
 			be.Send(&pgproto3.BindComplete{})
 		case *pgproto3.Execute:
 			executes++
-			if end, ok := ends[executes]; ok {
+			end := ends[executes]
+			switch {
+			case end.err != nil:
 				be.Send(end.err)
 				_ = be.Flush()
 				failed = true
 				return !end.close
+			case end.close:
+				return false
+			case end.empty:
+				be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 0")})
+			default:
+				be.Send(&pgproto3.DataRow{Values: values})
+				be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
 			}
-			be.Send(&pgproto3.DataRow{Values: values})
-			be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
 		}
 		return true
 	}
