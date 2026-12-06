@@ -18,14 +18,14 @@ ADR-0043 は、サーバーがセッションの終わりを確かめなかっ�
 閉じた接続の上では何もロールバックできない。それでも自動化のリファレンスは、kortopi がエラーで止めた実行はトランザクションをロールバックし、サーバーのセッションを終わらせると述べていた。
 
 テストはこの場合を示さなかった。
-テストのプーラーの代役（ADR-0070）は、問い合わせの制限に達すると、サーバー接続を閉じる前に文のキャンセル要求をサーバーへ送っていた。ADR-0072 は、プーラーとのこの違いを記録し、のちの変更に残した。
+テストのプーラーの代役（ADR-0070）は、問い合わせの制限に達すると、サーバー接続を閉じる前にキャンセル要求をサーバーへ送っていた。ADR-0072 は、プーラーとのこの違いを記録し、のちの変更に残した。
 
 接続が閉じて実行が終わり、セッションがまだサーバーで動いているかもしれないとき、kortopi は何を伝え、何をするのか。
 
 ## 判断の基準
 
 - メッセージは kortopi に見える原因を挙げ、それ以上のことは言わない（ADR-0056）。接続が閉じたあとは、セッションが動き続けているかどうかは kortopi に見えない。
-- パイプラインが読むものは変えない。終了コード、コミットの前の失敗の最後の行である `kortopi: nothing was changed`、終わらなかったセッションの行の最初の言葉である（[自動化のリファレンス](../reference/automation.ja.md)）。
+- パイプラインが読むものは変えない。終了コード、失敗の最後の行、終わらなかったセッションの行の最初の言葉である（[自動化のリファレンス](../reference/automation.ja.md)）。失敗の最後の行は結果を伝え、apply のコミットの前なら `kortopi: nothing was changed` である。
 - 実行のどの終わり方でも、同じことを言う行を2つ出さない。
 - kortopi とサーバーの間にあるものについての決まりは、そうしたものすべてに当てはまり、どれも名指ししない（ADR-0070）。
 - kortopi は実行の設定が示すところへ接続する。サーバーには、セッションの一時テーブルのほかに何も作らない（ADR-0010）。
@@ -47,11 +47,14 @@ ADR-0043 は、サーバーがセッションの終わりを確かめなかっ�
 - 割り込みなしにセッションを閉じるとき、接続がすでに閉じているか、閉じるときのロールバックに PostgreSQL の答えがない。接続が切れたロールバックも、kortopi の期限が終わらせたロールバックも、これに当たる。
 - 接続が閉じたときに、トランザクションが開いていた。つまり、サーバーの最後の答えが示したトランザクションの状態が、待機中ではない。ドライバーは、接続が閉じたあともこの状態を保つ。
 - コミットを送っていない。送ったコミットのエラーは、それ自身がセッションを挙げ、結果が分からないと伝える（ADR-0069）。
+- セッションが、実行の何かをまだ動かしているかもしれない。
+  別の apply を待つだけのトランザクションは、それを終えるコミットが動いたかどうかによらず、実行のものを何も持たない。そのため、そのコミットで接続が閉じても行は出ない。
+  apply の2つ目のセッションも、読み取りに答えが来たあとは、閉じるときに行を出さない。エラーの答えも同じである。このセッションはもう何も動かさず、読み取り専用のトランザクションで待機している。サーバーは、閉じた接続を読むときにこのセッションを終わらせる。この決定の前も、2つ目のセッションを閉じる処理はここで何も言わなかった。
 - PostgreSQL が、セッションが終わったと言っていない。
-  重大度 `FATAL` か `PANIC` の PostgreSQL のエラーメッセージはそう言う。別のプロセスのクラッシュや即時の停止でサーバーのプロセスがすぐに終わるとき、そのプロセスは自分のクライアントにだけ警告を送る。この警告もそう言う。この警告のあとにエラーメッセージは来ない（PostgreSQL のソースの `quickdie`。警告はこの名前をルーチンとして持つ）。
+  重大度 `FATAL` か `PANIC` の PostgreSQL のエラーメッセージはそう言う。別のサーバープロセスのクラッシュや即時の停止でサーバーのプロセスがすぐに終わるとき、そのプロセスは自分のクライアントにだけ警告を送る。この警告もそう言う。この警告のあとにエラーメッセージは来ない（PostgreSQL のソースの `quickdie`。警告はこの名前をルーチンとして持つ）。
   そうしたメッセージが来たかどうかは、サーバーのメッセージの監視（ADR-0071）が保つ。
   プーラーの `FATAL` のように PostgreSQL から来なかったメッセージは、サーバーのセッションについて何も言わない（ADR-0070）。
-- kortopi の側のエラーのあとで、ドライバーが自分で接続を閉じたのではない。書き出しで `COPY ... TO` の書き込み側が失敗したときは、これに当たる。このときドライバーはキャンセル要求を送る。行を送っていたサーバーは、遅くとも次の行を送るとき、接続が閉じていることに気付く。
+- kortopi の側のエラーのあとで、ドライバーが自分で接続を閉じたのではない。書き出しで `COPY ... TO` の書き込み側が失敗したときは、ドライバーが自分で接続を閉じるので、これに当たらない。このときドライバーはキャンセル要求を送る。行を送っていたサーバーは、遅くとも次の行を送るとき、接続が閉じていることに気付く。
 
 実行の終わり方と、kortopi が出すもの：
 
@@ -68,24 +71,39 @@ ADR-0043 は、サーバーがセッションの終わりを確かめなかっ�
 | 割り込みのあと | 出ない | サーバーが終わりを確かめなかったときの、割り込みの行（ADR-0043） |
 | コミットの間 | 出ない | セッションを挙げる、結果が分からないという行（ADR-0069） |
 | コミットの前（ドライバーはそのコミットを送らない） | 出る | 送らなかったと伝えるコミットのエラー（ADR-0071） |
+| 別の apply を待つだけのトランザクションのコミットで | 出ない | そのコミットのエラー |
+| apply の2つ目のセッションで、読み取りの前か読み取りの間 | 出る | 確認のエラー |
+| apply の2つ目のセッションで、読み取りに答えが来たあと | 出ない | 閉じる処理からは何も出ない。読み取りが失敗したならそのエラーが出る。そうでなければ確認は続き、apply はコミットできる |
 
 行：
 
 - apply では、行は次のとおりである。
 
   ```text
-  kortopi: the connection closed before PostgreSQL said that the session of the apply ended: its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, although its transaction can no longer commit: find the session in pg_stat_activity, where application_name is "kortopi" and pid is 4242, and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 4242 AND xact_start = '2026-12-06 01:02:03.456789+00', or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, and a statement that returns no row ended nothing
+  kortopi: the connection closed before PostgreSQL said that the session of the apply ended: its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, although its transaction can no longer commit: find the session in pg_stat_activity, where application_name is "kortopi" and pid is 4242, and end it with SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = 4242 AND xact_start = '2026-12-06 01:02:03.456789+00': the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, and a statement that returns no row ended nothing
   ```
 
 - 行は、セッションを仕事で挙げる。計画のセッション、書き出しのセッション、apply のセッション、削除のあとの確認の読み取り専用のセッションである。
-  確認のセッションについては、問い合わせが動き続けるかもしれないと伝える。システムカタログのロックを持つか待ったまま、問い合わせが終わり、接続が閉じたことにサーバーが気付くまでである。
+  確認のセッションについては、問い合わせについて次のように伝える。
+
+  ```text
+  may still run on the server, and hold or wait for a lock on a system catalog, until it ends and the server notices that the connection has closed
+  ```
+
 - セッションがまだ何をするかを伝えたあとの部分は、同じコードから出る ADR-0071 の行である。プロセス ID、トランザクションの開始時刻、セッションを終わらせる文、行を返さない文の意味を伝える。
+- 文は `pg_terminate_backend` だけを使う。プロセス ID と `xact_start` の条件は変わらない。
+  セッションのクライアントはもういないので、`pg_cancel_backend` に穏やかな手段としての意味はない。`pg_cancel_backend` は文だけを終わらせる。トランザクションで待機しているセッションには何もせず、それでも `true` を返す。間にあるものがサーバー接続を開いたままにしているセッションが、その例である。そのため、「行を返さない文は何も終わらせていない」という説明と並ぶと、終わらせたように読める。
+  同じコードの引数が文を選ぶ。割り込みの行は文言を変えない（ADR-0071）。
 - kortopi がプロセス ID を読む前にトランザクションが始まっていたときは、kortopi はプロセス ID を知らないと伝える。そして、`application_name` だけで見つけたセッションについての ADR-0070 の言葉を示す。
   ただし「may never have reached the server」は付けない。トランザクションの開始への答えが示すとおり、トランザクションはサーバーで始まっている。
   kortopi のロックを取る文がプロセス ID を読むので、その文で接続が閉じたセッションは、ロックを持っているかもしれない。
+  プロセス ID のない割り込みの行も、同じ場合にはこの言葉を付けない。閉じる処理は、トランザクションについてサーバーの最後の答えが示したことを、両方の行に渡す。
 - トランザクションが開いていなければ、何も言わない。実行のロックを持つトランザクションがない。
-- 行は、割り込みの行と同じく、実行のエラーのあと、`kortopi: nothing was changed` の前に来る。
-  apply の2つ目のセッションの行は、apply のセッションの行のあとに、独立した行として来る。2つ目のセッションがトランザクションを始められなかった確認のエラーは、その行を含まない。
+- 行は、実行のエラーのあと、結果の行の前に来る。結果の行は最後の行のままである。apply では `kortopi: nothing was changed` であり、書き込みか移動で失敗した書き出しでは、書いたファイルを伝える行である。
+  計画には結果の行がなく、行で終わる。書く前に失敗した書き出しも同じである。
+  サーバーが終わりを確かめなかった割り込みの行も、書き出しでは結果の行の前に移る。そこは ADR-0043 が置いた、最後の行の前である。前は結果の行のあとに来ていた。
+- apply の2つ目のセッションの行は、独立した行として結果の行の前に来る。2つ目のセッションの接続が読み取りの前か読み取りの間に閉じたときは、確認のエラーのあとに来る。両方の接続が閉じたときは、apply のセッションの行のあとに来る。
+  2つ目のセッションがトランザクションを始められなかった確認のエラーは、その行を含まない。
 - 終了コードは 1 のままである。
 
 `kortopi: nothing was changed` は正しいままである。
@@ -105,15 +123,55 @@ ADR-0043 は、サーバーがセッションの終わりを確かめなかっ�
 
 - kortopi は、制限のエラー、行、`kortopi: nothing was changed` を出し、終了コード 1 で終わった。
 - 行が挙げたセッションは `active` で、ロックを待ち、kortopi のロックを持っていた。
-- 行の文を出力のとおりに動かすと、1行（`true`）を返した。別のセッションがまだ行を持っている間に、セッションは 25 ミリ秒以内に消えた。そのあと、2つ目の apply が動いた。テストは 20 ミリ秒ごとにセッションを探した。
-- 文を動かさなければ、セッションは、別のセッションが行を手放してから 25 ミリ秒以内に消えた。行は変わっていなかった。
-- データベースのロールに、`ALTER ROLE ... IN DATABASE ... SET` で `client_connection_check_interval` を `1s` と設定した。すると、セッションは kortopi が終わってから 0.92 から 0.95 秒で消えた。そのとき、別のセッションはまだ行を持っていた。行は変わっていなかった。
+- kortopi が出した行の文を出力のとおりに動かすと、1行（`true`）を返した。別のセッションがまだ行を持っている間に、セッションはすぐに消えた。そのあと、2つ目の apply が動いた。テストは 20 ミリ秒ごとにセッションを探す。
+- 文を動かさなければ、セッションは、別のセッションが行を手放すとすぐに消えた。行は変わっていなかった。
+- データベースのロールに、`ALTER ROLE ... IN DATABASE ... SET` で `client_connection_check_interval` を設定した。すると、セッションは kortopi が終わってから間隔のうちに消えた。そのとき、別のセッションはまだ行を持っていた。行は変わっていなかった。
+  最初の試行では1秒の間隔のうちに消えた。いまのテストは5秒を設定し、セッションはその5秒のうちに消えた。この5秒があるので、テストは確認がセッションを終わらせる前にセッションを見られる。
+  サーバーは間隔を、接続が閉じたときからではなく、セッションの文から数える。そのため、セッションは間隔のうちのどの時点でも終わりうる。
+- 別のセッションがロックしたテーブルを、書き出しの行の読み取りが待っていた。書き出しは、制限のエラー、行、`kortopi: no file was written` をこの順に出した。セッションは `active` で、テーブルのロックを待ち、kortopi のロックは持っていなかった。
+
+コネクションプーラーを通した試行で観察したこと：PostgreSQL 18.7 と 15.20 に対し、この決定の前と後のビルドで試した。特に断らない限り、トランザクションモードである。
+これらの試行は、行が `pg_terminate_backend` だけを示すようになる前のもので、文は `pg_cancel_backend` だった。最終の文言で試行をやり直す。
+
+- プーラーの問い合わせの時間の制限（3秒）が、apply の更新を終わらせた。更新は、直接つないだセッションが持つ行を待っていた。
+  新しいビルドは、2つのバージョンで 20 回中 20 回、行を出した。古いビルドは 10 回中 1 回も出さなかった。
+  30 回すべてで、セッションは終わるときに `active` で待っていた。許可された advisory lock を1つ持っていた。新しいビルドの 20 回では、プロセス ID と `xact_start` が行のものと一致した。5秒後もセッションは残っていた。
+  apply のロールで文を出力のとおりに動かすと、プーラー経由でも直接でも、10 回中 10 回、1行（`t`）を返した。次に見たとき（0.1 から 0.2 秒後）にはセッションは消えていた。そのとき行はまだ持たれていた。
+  文を動かさなければ、セッションは行が手放されてから 0.1 から 0.2 秒で消えた（20 回中 20 回）。
+  どの試行でも行は変わらず、そのあと2つ目の apply が変更を適用した。
+- プーラーのコマンドで、クライアントやデータベースの接続を終わらせた。このときプーラーは、SQLSTATE `08P01` の自分の `FATAL` を送る。そこには、ローカライズされない重大度、ファイル、行番号、ルーチンがない。プーラーを停止したときと、プーラーを強制終了したときも試した。強制終了では、接続はメッセージなしに閉じる。
+  新しいビルドは 24 回中 24 回、行を出した。古いビルドは 16 回中 1 回も出さなかった。
+  サーバーのセッションの状態は上と同じで、文は 16 回中 16 回 `t` を返した。
+- 計画と書き出しの読み取りが、別のセッションがロックしたテーブルを待っていた。計画のセッションにも書き出しのセッションにも、12 回中 12 回、行が出た。セッションは `active` でテーブルのロックを待ち、advisory lock は持っていなかった。文は 8 回中 8 回、セッションを終わらせた。
+  書き出しの行は、6 回中 6 回、`kortopi: no file was written` のあとに来た。この決定は、そのあとでこの行をその前に移した。
+- 次の場合は、古いビルドでも新しいビルドでも行が出なかった。
+  - `pg_terminate_backend` か高速停止で終わったサーバープロセス。PostgreSQL の SQLSTATE `57P01` の `FATAL` が、ローカライズされない重大度、ファイル、行番号、ルーチンとともにプーラーを通って届いた。プーラーはそのあとに自分の `FATAL` を足した。
+  - 即時の停止。ルーチン `quickdie` の SQLSTATE `57P01` の `WARNING` がプーラーを通って届き、そのあとにプーラーの `FATAL` が来た。
+  - apply が行を待っている間の割り込み。セッションは残らなかった。
+  - 時間のかかるコミットの間のプーラーの制限。結果が分からないというエラーだけが出た。コミットは、kortopi が終わってから約3秒後にサーバーで完了した。
+  - サーバー接続の待ちに対するプーラーの制限。サーバーにトランザクションはなかった。
+  - ステートメントモード。
+- セッションモードでも、トランザクションモードと同じだった。行は 6 回中 6 回出た。
+- apply のロールに `ALTER ROLE ... SET` で `client_connection_check_interval` を `1s` と設定し、行は持たれたままにした。セッションは kortopi が終わってから 0.7 から 1.1 秒で消えた（10 回中 10 回）。サーバーのログには `FATAL: connection to client lost` が残った。
+  行はそれでも出た（6 回中 6 回）。セッションが終わったあとに動かしたその文は、6 回中 6 回、行を返さなかった。
+- プーラーの問い合わせの時間の制限が待ちより短いとき、`--lock-timeout` なしの2つ目の apply は kortopi のロックを待った。そのロックは、最初の apply のセッションがまだ持っていた。2つ目の apply も、待っている間にプーラーが終わらせた。
+  2つ目の apply は、サーバーにそのロックを待つ2つ目のセッションを残した。そのセッションは `active` で advisory lock を待っていた（2 回中 2 回）。新しいビルドは、そのセッションを独立した行で挙げた。その行は `kortopi: wait for another apply on database "app": FATAL: query timeout (SQLSTATE 08P01): …` のあとに来た。
+  行が手放されると、2つのセッションはどちらもすぐに消えた。
+  `--lock-timeout 2s` を付けると、2つ目の apply はロック待ちの上限で止まり、その助言を出した（4 回中 4 回）。
+- ほかのクライアントがいないときは、計画、削除を含む apply、もう一度の計画、書き出しを、両方のバージョンのトランザクションモードとセッションモードで動かした。古いビルドと新しいビルドで、終了コード、標準出力、標準エラー出力、書き出したファイルは同じだった（32 回）。
+
+この試行は、切れたネットワークやリセットされたネットワーク、失敗した書き込み、kortopi の期限、答えのないロールバックを扱っていない。`PANIC`、別のサーバープロセスのクラッシュ、kortopi の側のエラーも扱っていない。削除のあとの確認の行、分からないプロセス ID、キャンセル要求を送るプーラーも扱っていない。
+この決定のテストは、単体テストの偽のサーバーに対して次を扱う。メッセージなしに閉じた接続、失敗した書き込み、kortopi の期限、答えのないロールバック、`PANIC` である。別のサーバープロセスのクラッシュの警告、`COPY ... TO` の書き込み側のエラーも扱う。分からないプロセス ID は、閉じた接続のあとと割り込みのあとの両方で扱う。
+PostgreSQL の各バージョンに対しては、削除のあとの確認の行を扱う。
+リセット、切れたネットワーク、キャンセル要求を送るプーラーは、どのテストも扱わない。
 
 PostgreSQL 15 から 18 のソースが示す `client_connection_check_interval` の働き：
 
-- どのロールも、セッション、ロール、データベースに対して設定できる（`PGC_USERSET`）。単位はミリ秒で、既定値の 0 は確認を止める。
+- どのロールも、`SET` で自分のセッションに設定できる（`PGC_USERSET`）。`ALTER ROLE ... SET` では、自分のロールに設定できる。設定を1つのデータベースに限ってもよい。`ALTER DATABASE ... SET` にはデータベースの所有権が要る。ほかのロールへの `ALTER ROLE ... SET` には、そのロールに対する権限が要る。
+  単位はミリ秒で、既定値の 0 は確認を止める。
 - 0 以外の値を受け付けるのは、サーバーの待ちが、ソケットが閉じたことを知らせられるときだけである。Linux の `epoll`、macOS と BSD の `kqueue`、`POLLRDHUP` のある `poll` がそれに当たる（`WaitEventSetCanReportClosed`）。
-  ほかの環境（Windows など）では、設定は `ERROR: invalid value for parameter "client_connection_check_interval": 1000` で失敗する。詳細は `client_connection_check_interval must be set to 0 on this platform.`、SQLSTATE は `22023` である。
+  Windows などほかの環境では、設定が `ERROR: invalid value for parameter "client_connection_check_interval": 1000` で失敗する。SQLSTATE は `22023` である。
+  詳細は、15 と 16 では `client_connection_check_interval must be set to 0 on this platform.` である。17 からは `"client_connection_check_interval" must be set to 0 on this platform.` である。
 - 文が動いている間、サーバーはこの間隔で接続を確かめる。クライアントが閉じた接続を見つけると、`FATAL: connection to client lost` でセッションを終わらせる。このメッセージはクライアントに届かない。
   ロックの待ちは、目を覚ますたびに割り込みを確かめる（`ProcSleep`）。そのため、実験のとおり、この確認はロックを待つセッションも終わらせる。
   確認が探すのは接続を閉じたことである。切れたネットワークは何も閉じない。自動化のリファレンスは、確認だけではそれに気付かなかったことを記録している。
@@ -121,9 +179,9 @@ PostgreSQL 15 から 18 のソースが示す `client_connection_check_interval`
 
 この決定は、4つの記録を細かくする。
 
-- ADR-0043：サーバーが終わりを確かめなかったセッションの行は、割り込みがなくても出る。トランザクションを開いたまま接続が閉じたときである。`NotEndedError` は両方を表す。
-- ADR-0070：代役は、制限に達した問い合わせを、キャンセル要求なしに終わらせる。
-- ADR-0071：終わらなかったセッションの行は、接続が閉じたあとにも、同じコードからその文を示す。
+- ADR-0043：サーバーが終わりを確かめなかったセッションの行は、割り込みがなくても出る。トランザクションを開いたまま接続が閉じたときである。`NotEndedError` は両方を表す。書き出しは、apply と同じく、どちらの行も結果の行の前に置く。
+- ADR-0070：代役は、制限に達した問い合わせを、キャンセル要求なしに終わらせる。プロセス ID のない割り込みの行が、セッションはサーバーに届かなかったかもしれないと言うのは、トランザクションが始まっていなかったときだけである。
+- ADR-0071：終わらなかったセッションの行は、接続が閉じたあとにも、同じコードからその文を示す。その文は `pg_terminate_backend` だけを使う。
 - ADR-0072：問い合わせの制限での、代役とプーラーの違いはなくなる。
 
 そして、自動化のリファレンスを正す。kortopi がエラーで止めた実行は、接続が閉じていなければ、トランザクションをロールバックしてサーバーのセッションを終わらせる。接続が閉じていれば、セッションが動き続けているかもしれないと行が伝える。
@@ -131,11 +189,14 @@ PostgreSQL 15 から 18 のソースが示す `client_connection_check_interval`
 ### 結果
 
 - 良い点：実行のセッションが kortopi のロックとトランザクションのロックをまだ持っているかもしれないことを、運用者はすぐに知り、それを終わらせる文を得る。前は、次の apply のロック待ちの上限だけがそれを伝えていた。
-- 良い点：行は ADR-0071 の文と言葉を使い回す。ADR-0071 の実験は、それを PostgreSQL 15 から 18 で確かめた。
-- 良い点：PostgreSQL の `FATAL`、kortopi の側のエラー、トランザクションの開いていない実行は、行を足さない。割り込みとコミットは、それぞれの行を保つ。
+- 良い点：行は ADR-0071 の言葉と文の条件を使い回す。テストは、行の文を PostgreSQL 15 から 18 で動かす。
+- 良い点：PostgreSQL の `FATAL`、kortopi の側のエラー、トランザクションの開いていない実行は、行を足さない。実行のものを何も持たず何も動かさないセッションも、行を足さない。割り込みとコミットは、それぞれの行を保つ。
 - 良い点：代役は、制限に達したとき、プーラーと同じことをするようになる。そのため、テストは動き続けるセッションを固定する。
-- 悪い点：行は「may」と言う。キャンセル要求を送るプーラーの後ろや、サーバーが気付いたネットワークのリセットのあとのように、サーバーがすでに終わらせたセッションにも行が出る。その文は行を返さない。
+- 良い点：失敗した書き出しの最後の行は、割り込みの行があっても、結果を伝える。自動化のリファレンスがどの実行についても述べるとおりである。
+- 悪い点：行は「may」と言う。サーバーがすでに終わらせたセッションにも行が出る。その文は行を返さない。キャンセル要求を送るプーラーの後ろ、サーバーの気付いたネットワークのリセットのあと、`client_connection_check_interval` による終わりのあとがその例である。
+- 悪い点：セッションが実行のものを何も持たないときにも、行は「may」と言って出る。apply のトランザクションを始める2つのメッセージの間で接続が閉じると、そのトランザクションで何も動かしていないセッションが残る（ADR-0074）。`COPY ... FROM` の間に閉じると、サーバーが接続を次に読むときに終わらせるセッションが残る。
 - 悪い点：行は長い。コミットの前の失敗で標準エラー出力の全体を比べるパイプラインは、`kortopi: nothing was changed` の前に新しい行を見つける。
+- 悪い点：サーバーが確かめなかった割り込みの行を、失敗した書き出しの最後の行として読んでいたパイプラインは、その行を結果の行の前で見つける。
 - 悪い点：セッションは、運用者が動くか、文が終わるか、サーバーの設定が終わらせるまで動き続ける。kortopi 自身は何も終わらせない。
 - 悪い点：セッションの `xact_start` を見られないロールや、セッションにシグナルを送れないロールは、文を使えない。この場合は issue 186 が追っており、この決定はそれを変えない。
 - 悪い点：kortopi は、`quickdie` の警告を、警告が挙げるルーチンで見分ける。PostgreSQL の将来のバージョンがその名前を変えることがある。テストがそれを固定する。
@@ -144,13 +205,17 @@ PostgreSQL 15 から 18 のソースが示す `client_connection_check_interval`
 ### 確認の方法
 
 - `internal/postgres` では、`TestSessionThatMayGoOn` が行を固定する。対象は、間にあるものの `FATAL` と `ERROR` のあと、メッセージなしに閉じた接続（PostgreSQL の警告のあとを含む）、失敗した書き込み、kortopi の期限、答えのなかったロールバックである。
-  `TestSessionThatEnded` は、行が出ないことを固定する。対象は、PostgreSQL の `FATAL` と `PANIC` のあと、クラッシュと即時の停止の警告のあと、`COPY ... TO` の書き込み側のエラーのあとである。失敗した書き込みのロールバックのあとの読み取りと、サーバーが答えたロールバックも対象である。
-  `TestGoneOnNamesTheSession` は、仕事ごとの言葉と、プロセス ID がないときの言葉を固定する。`TestGoneOnAfterAnInterruptOrACommit` は、割り込みの行だけが出ることと、答えのなかったコミットのあとに行が出ないことを固定する。
+  `TestSessionThatEnded` は、行が出ないことを固定する。対象は、PostgreSQL の `FATAL` と `PANIC` のあと、クラッシュと即時の停止の警告のあと、`COPY ... TO` の書き込み側のエラーのあとである。失敗した書き込みのロールバックのあとの読み取り、サーバーが答えたロールバック、読み取りに答えが来た2つ目のセッションを閉じる処理も対象である。
+  `TestWaitForAnotherApplyWhoseCommitGetsNoAnswer` は、別の apply を待つトランザクションのコミットのあとに行が出ないことを固定する。
+  `TestGoneOnNamesTheSession` は、仕事ごとの言葉と、プロセス ID がないときの言葉を固定する。`TestGoneOnAfterAnInterruptOrACommit` は、割り込みの行だけが出ることと、答えのなかったコミットのあとに行が出ないことを固定する。プロセス ID がないときの割り込みの行の言葉も、トランザクションの開始の前とあとで固定する。
   `TestCommitNotSent` は、ドライバーが送らなかったコミットのあとの行を固定する。`TestMessageWatch` は、セッションの終わりについて監視が保つものを固定する。
 - PostgreSQL の各バージョンに対して、`TestCheckWhoseConnectionClosesAfterItsBegin` が、トランザクションの開始のあとで接続が閉じた2つ目のセッションの行を固定する。その行は確認のエラーに含まれない。
+  `TestCheckWhoseConnectionClosesAfterItsRead` は、2つ目のセッションの接続が読み取りのあとで閉じたとき、行が出ずにコミットできることを固定する。
+- `cmd/kortopi` では、`TestGoneOnLineBeforeTheOutcome` が行の順序を固定する。対象は、計画、行が1つと2つの apply、コミットを送らなかった apply、書き込みで失敗した書き出し、その前に失敗した書き出しである。`TestInterruptedSessionNotEnded` は、書き出しの結果の行の前に来る割り込みの行を固定する。
 - `cmd/kortopi` では、代役を通して、PostgreSQL の各バージョンに対して次を固定する。
-  `TestSessionAfterTheLimitOfAPooler` は、issue 182 の場合の出力の全体と終了コード、kortopi のロックを持って動き続けるセッションを固定する。行がまだ持たれている間に行の文でセッションが終わり、そのあと2つ目の apply が動くことも固定する。行が空いたあとにセッションが終わって行が変わらないことと、`client_connection_check_interval` でセッションが終わることも固定する。
+  `TestSessionAfterTheLimitOfAPooler` は、issue 182 の場合の出力の全体と終了コードを固定する。kortopi のロックを持ち、`active` で待ちながら動き続けるセッションも固定する。ほかのセッションがまだ行を持っている間に、kortopi が出した行の文でセッションが終わり、そのあと2つ目の apply が動くことも固定する。行が空いたあとにセッションが終わって行が変わらないことも固定する。`client_connection_check_interval` でセッションが間隔に応じた上限のうちに終わることも固定する。
   `TestLimitsOfAPooler` と `TestLimitOfAPoolerInASavepoint` は、制限が問い合わせを終わらせたどの場合にも、行と動き続けるセッションを固定する。サーバー接続の待ちの制限のあとに行が出ないことも固定する。
+  `TestExportAfterTheLimitOfAPooler` は、書き出しの行の順序と、動き続けるそのセッションを固定する。
 
 ## 選択肢の長所と短所
 
@@ -185,8 +250,9 @@ PostgreSQL 15 から 18 のソースが示す `client_connection_check_interval`
 - ADR-0010、ADR-0019、ADR-0043、ADR-0056、ADR-0069、ADR-0070、ADR-0071、ADR-0072、ADR-0074。
 - PostgreSQL の文書の [`client_connection_check_interval`](https://www.postgresql.org/docs/current/runtime-config-connection.html#GUC-CLIENT-CONNECTION-CHECK-INTERVAL) と、[`pg_cancel_backend` と `pg_terminate_backend`](https://www.postgresql.org/docs/current/functions-admin.html#FUNCTIONS-ADMIN-SIGNAL)。
 - PostgreSQL 15 から 18 のソースの次の関数。
-  - `src/backend/tcop/postgres.c` の `check_client_connection_check_interval`・`ProcessInterrupts`・`quickdie`
+  - `src/backend/tcop/postgres.c` の `ProcessInterrupts`・`quickdie`
+  - 15 では `src/backend/utils/misc/guc.c`、16 からは `src/backend/tcop/postgres.c` の `check_client_connection_check_interval`
   - `src/backend/storage/ipc/latch.c`（18 からは `waiteventset.c`）の `WaitEventSetCanReportClosed`
   - `src/backend/storage/lmgr/proc.c` の `ProcSleep`
 
-<!-- i18n-source: ADR-0075-say-that-a-session-may-go-on-after-its-connection-closed.md sha256:33691755ae51c52d13e513ffd35f1606d9a4306f185aec61751ab3888dfa3da0 -->
+<!-- i18n-source: ADR-0075-say-that-a-session-may-go-on-after-its-connection-closed.md sha256:9a803c4c322a4fa18729a54a846cc8b192ae1eb299845a184971975848294e88 -->
