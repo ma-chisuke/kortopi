@@ -26,8 +26,8 @@ const fromBetween = "the error did not come from PostgreSQL but from something b
 	"read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool"
 
 // lostAfter and lostWithout are what kortopi says of a connection that was
-// lost before the answer came, after an error message, or without one
-// (ADR-0071).
+// lost before the answer came, after an error message, which fromBetween
+// follows when it did not come from PostgreSQL, or without one (ADR-0071).
 const (
 	lostAfter   = "the connection to the server was lost after this error message, before the end of the answer"
 	lostWithout = "the connection to the server was lost before the answer came, and no error message said why: " +
@@ -99,9 +99,9 @@ func TestLimitsOfAPooler(t *testing.T) {
 				{
 					name: "a query longer than the limit, which it ends with an ERROR",
 					end:  &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"},
-					want: "kortopi: update table m.status: ERROR: query timeout (SQLSTATE 08P01): " + fromBetween + ": " + lostAfter + ": unexpected EOF",
+					want: "kortopi: update table m.status: ERROR: query timeout (SQLSTATE 08P01): " + lostAfter + ": " + fromBetween,
 				},
-				{name: "a query longer than the limit, which it ends without a message", want: "kortopi: update table m.status: " + lostWithout + ": conn closed"},
+				{name: "a query longer than the limit, which it ends without a message", want: "kortopi: update table m.status: conn closed: " + lostWithout},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					t.Parallel()
@@ -187,9 +187,9 @@ func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 				{
 					name: "an ERROR",
 					end:  &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"},
-					want: step + "ERROR: query timeout (SQLSTATE 08P01): " + fromBetween + ": " + lostAfter + ": unexpected EOF",
+					want: step + "ERROR: query timeout (SQLSTATE 08P01): " + lostAfter + ": " + fromBetween,
 				},
-				{name: "no message", want: step + lostWithout + ": conn closed"},
+				{name: "no message", want: step + "conn closed: " + lostWithout},
 			} {
 				for _, command := range []string{"plan", "apply"} {
 					t.Run(command+", with "+tt.name, func(t *testing.T) {

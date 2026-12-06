@@ -181,32 +181,38 @@ type lostError struct {
 	message *pgconn.PgError
 }
 
-// lostWithout says that the connection was lost without an error message,
-// and where to look for the cause, which kortopi does not know.
-const lostWithout = "the connection to the server was lost before the answer came, and no error message said why: " +
-	"look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler"
+// lostWithout says that the connection was lost without an error message.
+const lostWithout = "the connection to the server was lost before the answer came, and no error message said why"
 
 // lostAfter says that the connection was lost after an error message.
 const lostAfter = "the connection to the server was lost after this error message, before the end of the answer"
 
-// Error returns the error of the step, with what happened before the error
-// that the driver returned: no error message, or the error message, with
-// betweenAdvice when it did not come from PostgreSQL (ADR-0070).
+// lostWhere says where to look for the cause of a lost connection, which
+// kortopi does not know.
+const lostWhere = "look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler"
+
+// Error returns the error of the step in the order of a message of kortopi
+// (docs/guides/messages.md): what happened, then that the connection was
+// lost, then where to look. What happened is the error of the step, which
+// ends with the error that the driver returned; the error message, when one
+// came, takes the place of that error. Where to look is betweenAdvice after
+// an error message that did not come from PostgreSQL (ADR-0070), and
+// lostWhere otherwise.
 func (e *lostError) Error() string {
-	said := lostWithout
-	if e.message != nil {
-		said = e.message.Error()
-		if !fromPostgreSQL(e.message) {
-			said += ": " + betweenAdvice
-		}
-		said += ": " + lostAfter
-	}
 	text := e.err.Error()
-	driver := driverError(e.err).Error()
-	if before, ok := strings.CutSuffix(text, driver); ok {
-		return before + said + ": " + driver
+	if e.message == nil {
+		return text + ": " + lostWithout + ": " + lostWhere
 	}
-	return text + ": " + said
+	where := lostWhere
+	if !fromPostgreSQL(e.message) {
+		where = betweenAdvice
+	}
+	if before, ok := strings.CutSuffix(text, driverError(e.err).Error()); ok {
+		text = before + e.message.Error()
+	} else {
+		text += ": " + e.message.Error()
+	}
+	return text + ": " + lostAfter + ": " + where
 }
 
 // Unwrap returns the error of the step. The error message is not part of

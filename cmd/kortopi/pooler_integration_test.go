@@ -722,7 +722,7 @@ func TestCommitQuestionThroughAPooler(t *testing.T) {
 					name: "a connection lost after the error message", answer: lostCommit,
 					cause: timeout + causeFromBetween + ", and then the connection had closed, so the session could not ask the server what became of the transaction",
 				},
-				{name: "a connection lost without a message", answer: silentCommit, cause: lostWithout + ": conn closed"},
+				{name: "a connection lost without a message", answer: silentCommit, cause: "conn closed: " + lostWithout},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					t.Parallel()

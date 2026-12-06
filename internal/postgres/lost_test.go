@@ -17,8 +17,9 @@ import (
 )
 
 // wantLost checks that err is the error of the step that names itself with
-// step, and whose connection was lost: said says what happened before the
-// error that the driver returned.
+// step, and whose connection was lost: said says what happened after the
+// step, and after the error that the driver returned when no error message
+// came, which the error message replaces otherwise.
 func wantLost(t *testing.T, err error, step, said string) {
 	t.Helper()
 	var lost *lostError
@@ -26,7 +27,11 @@ func wantLost(t *testing.T, err error, step, said string) {
 		t.Fatalf("the error of the step = %v, want a lost connection", err)
 	}
 	driver := driverError(lost.err).Error()
-	if want := step + ": " + said + ": " + driver; err.Error() != want {
+	want := step + ": " + said
+	if lost.message == nil {
+		want = step + ": " + driver + ": " + said
+	}
+	if err.Error() != want {
 		t.Errorf("the error of the step =\n%v\nwant\n%s", err, want)
 	}
 	// The error of the driver is one error, of the step, and joins none of a
@@ -36,11 +41,12 @@ func wantLost(t *testing.T, err error, step, said string) {
 	}
 }
 
-// The texts that a lost connection says with the error messages of the fake
-// server.
+// The texts that a lost connection says without an error message, and with
+// the error messages of the fake server.
 var (
-	saidBetween = "ERROR: query timeout (SQLSTATE 08P01): " + betweenAdvice + ": " + lostAfter
-	saidServer  = "ERROR: canceling statement due to statement timeout (SQLSTATE 57014): " + lostAfter
+	saidWithout = lostWithout + ": " + lostWhere
+	saidBetween = "ERROR: query timeout (SQLSTATE 08P01): " + lostAfter + ": " + betweenAdvice
+	saidServer  = "ERROR: canceling statement due to statement timeout (SQLSTATE 57014): " + lostAfter + ": " + lostWhere
 )
 
 // A step whose connection is lost says so, before the error that the driver
@@ -64,7 +70,7 @@ func TestLostConnection(t *testing.T) {
 	}
 	t.Run("no error message", func(t *testing.T) {
 		s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), nil)))
-		wantLost(t, step(t, s, "SELECT 1"), name, lostWithout)
+		wantLost(t, step(t, s, "SELECT 1"), name, saidWithout)
 	})
 	t.Run("an error message of something between", func(t *testing.T) {
 		s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), poolerTimeout)))
@@ -78,7 +84,7 @@ func TestLostConnection(t *testing.T) {
 		before string
 		end    *pgproto3.ErrorResponse
 		said   string
-	}{{"no error message", nil, lostWithout}, {"an error message", poolerTimeout, saidBetween}} {
+	}{{"no error message", nil, saidWithout}, {"an error message", poolerTimeout, saidBetween}} {
 		t.Run("a step in a savepoint, with "+tt.before, func(t *testing.T) {
 			s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), tt.end)))
 			err := s.savepoint(t.Context(), true, func(tx pgx.Tx) error {
@@ -126,7 +132,7 @@ func TestLostConnection(t *testing.T) {
 		}
 		err = fmt.Errorf("%s: %w", name, err)
 		s.explain(t.Context(), &err, false)
-		wantLost(t, err, name, lostWithout)
+		wantLost(t, err, name, saidWithout)
 	})
 	t.Run("an error after the step that lost the connection", func(t *testing.T) {
 		s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), poolerTimeout)))
@@ -156,7 +162,7 @@ func TestLostConnection(t *testing.T) {
 		if err := step(t, s, "SELECT 1"); !strings.Contains(err.Error(), "query timeout") || errors.As(err, new(*lostError)) {
 			t.Fatalf("the first step = %v, want the error message alone", err)
 		}
-		wantLost(t, step(t, s, "SELECT 2"), name, lostWithout)
+		wantLost(t, step(t, s, "SELECT 2"), name, saidWithout)
 	})
 	t.Run("an error message that the driver returned", func(t *testing.T) {
 		// The reader of a statement of the extended protocol with its
@@ -199,7 +205,7 @@ func TestLostReadBeforeCommit(t *testing.T) {
 	for _, tt := range []struct {
 		end  *pgproto3.ErrorResponse
 		said string
-	}{{nil, lostWithout}, {poolerTimeout, saidBetween}} {
+	}{{nil, saidWithout}, {poolerTimeout, saidBetween}} {
 		// The read is a statement of the extended protocol, which a Sync
 		// ends.
 		s := fakeSession(t, startFake(t, endAt(isSync, tt.end)))
@@ -238,7 +244,7 @@ func TestLostCommit(t *testing.T) {
 	}{
 		{end: poolerTimeout, cause: "ERROR: query timeout (SQLSTATE 08P01), " + betweenCause +
 			", and then the connection had closed, so the session could not ask the server what became of the transaction"},
-		{cause: lostWithout + ": "},
+		{cause: "conn closed: " + saidWithout + ")"},
 	} {
 		s := fakeSession(t, startFake(t, endAt(isQuery("COMMIT"), tt.end)))
 		s.commitID = testIdentity
