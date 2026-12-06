@@ -312,12 +312,14 @@ type Session struct {
 	// server notices, or the commit may have run: the line of Close says so
 	// (goneOn, ADR-0075).
 	waitEnding bool
-	// readEnded is true once the read of the second session of an apply got
-	// its answer: the session then runs nothing, idle in its read-only
-	// transaction, and the server ends it as it reads the connection that
-	// closed, so Close says nothing of a session that may go on, as of one
-	// whose connection closed before or during the read (readNewestSchema,
-	// ADR-0075).
+	// readEnded is true once the read of the second session of an apply had
+	// the answer of the server, with its connection open: no error, an error
+	// message of PostgreSQL, or an error of kortopi's own side (endRead). The
+	// session then runs nothing, idle in its read-only transaction, and Close
+	// says nothing of a session that may go on, as before ADR-0075: the server
+	// ends the session as the close of the connection reaches it, and under a
+	// network that was cut, the session stays, with its locks on the
+	// catalogs, until the server notices.
 	readEnded bool
 	// commitID is the identity of the commit, which PrepareCommit reads
 	// before the commit: zero until then.

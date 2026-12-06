@@ -701,8 +701,9 @@ kortopi: nothing was changed
 - 行は「may」と言う。サーバー接続を閉じるときにキャンセル要求を送るプーラーの後ろのように、セッションがもう終わっていることがある。そのとき、文は行を返さない。
 - 行は `kortopi: nothing was changed` の前に来る。`kortopi: nothing was changed` は最後の行のままである。
 - 削除のあとの検査の2つ目の接続には、独立した行が出る。その行は、問い合わせがシステムカタログのロックを持つか待つかもしれないと伝える。
-  この行が出るのは、検査の読み取りの前か読み取りの間に、その接続が閉じたときである。apply の接続が開いていれば、検査のエラーのあとに来る。両方が閉じたときは、apply のセッションの行のあとに来る。
-  読み取りに答えが来たあとは、その接続はもう何も動かさず、閉じた接続を読むときにサーバーがセッションを終わらせる。そのため、閉じても行は出ず、apply は続く。
+  この行が出るのは、検査の読み取りの前か読み取りの間に、その接続が閉じたときである。読み取りへのエラーメッセージが PostgreSQL から来なかったときや、kortopi の期限のあとも出る。apply の接続が開いていれば、検査のエラーのあとに来る。両方が閉じたときは、apply のセッションの行のあとに来る。
+  接続を開いたまま読み取りにサーバーの答えが来たら、そのセッションはもう何も動かさず、閉じても行を出さない。その答えは、エラーなし、PostgreSQL のエラーメッセージ、kortopi の側のエラーのどれかである。エラーがなければ apply は続く。
+  接続を閉じたことがサーバーに届くと、サーバーはそのセッションを終わらせる。切れたネットワークでは、サーバーが気付くまで、セッションはシステムカタログのロックを持ったまま待機し続ける。以前と同じである。
 - kortopi は、トランザクションの最初の文でプロセス ID を読む。2つの apply を分けておくロックを取る文がその例である。トランザクションの開始のあと、その読み取りの前に接続が閉じたときは、kortopi がプロセス ID を知らないことと、`application_name` でセッションを見つける方法を行が伝える。そのときの割り込みの行と同じである。ただし、apply がサーバーに届いていないかもしれないとは言わない。トランザクションはサーバーで始まっている。
 - 計画と書き出しも、それぞれのセッションについて同じ行を出す。書き出しは、書いたファイルを伝える行の前にこの行を出す。書いたファイルを伝える行が、最後の行のままである。計画にはそうした行がなく、この行で終わる。
 
@@ -1606,4 +1607,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:935b596f46c02b604c8628588c9a829c6441456f2ae6e2e8fe299d5f91c160cd -->
+<!-- i18n-source: apply.md sha256:11a3b75ce18dea77d955d5c79f842ae7885da93bd468acd72791c067da43c095 -->

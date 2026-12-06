@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/ma-chisuke/kortopi/internal/config"
@@ -602,6 +603,66 @@ func TestCheckWhoseConnectionClosesAfterItsBegin(t *testing.T) {
 			if err := s.Close(t.Context()); !errors.As(err, &notEnded) || !strings.HasPrefix(notEnded.Message, want) || strings.Contains(notEnded.Message, "\n") {
 				t.Errorf("Close = %v\nwant the line of the second session alone, which starts with\n%s", err, want)
 			}
+		})
+	}
+}
+
+// A second session of the check whose connection closes during its read,
+// here as the test closes its socket while the read waits in pg_sleep, stops
+// the apply with the error of the check, and its query may run on: the close
+// of the apply names the second session in a line of its own, with its
+// process ID. Without something between, the cancel request that the driver
+// sends as it drops the connection ends the query, and the server then ends
+// the session (ADR-0075).
+func TestCheckWhoseConnectionClosesDuringItsRead(t *testing.T) {
+	const sleep = "SELECT pg_catalog.pg_sleep(60)"
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, schemaCheckSchema)
+			s, err := ConnectConfig(t.Context(), db.Config, Options{Dir: writeFiles(t, map[string]string{"m/plan.csv": "id,code\n1,basic\n"}), Apply: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
+			conns := make(chan net.Conn, 1)
+			s.adjustNewest = func(cfg *pgx.ConnConfig, pinned string) string {
+				cfg.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, conn net.Conn) (net.Conn, error) {
+					conns <- conn
+					return conn, nil
+				}
+				return pinned
+			}
+			s.beforeNewestRead = sleep
+			req := request(t, s, csvTable("m", "plan", "id", "code"), []string{"code"}, config.ModeSync)
+			if _, err := s.Diff(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Effects(t.Context(), []declaration.TableName{req.Table.Name}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Delete(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			checked := make(chan error, 1)
+			go func() { checked <- s.checkEffect(t.Context()) }()
+			pid := waitForBackend(t, db, "state = 'active' AND query = '"+sleep+"'")
+			if err := (<-conns).Close(); err != nil {
+				t.Fatal(err)
+			}
+			const start = "the check after the deletions, which reads the schema of the tables that they reach through a second connection, failed"
+			if err := <-checked; err == nil || !strings.HasPrefix(err.Error(), start) || errors.As(err, new(*dialect.NotEndedError)) {
+				t.Errorf("check = %v\nwant an error that starts with\n%s", err, start)
+			}
+			want := "the connection closed before PostgreSQL said that the read-only session of the check after the deletions ended: " +
+				"its query may still run on the server, and hold or wait for a lock on a system catalog, until it ends and the server notices that the connection has closed: " +
+				fmt.Sprintf(`find the session in pg_stat_activity, where application_name is "kortopi" and pid is %d, and end it with `, pid) +
+				"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE "
+			var notEnded *dialect.NotEndedError
+			if err := s.Close(t.Context()); !errors.As(err, &notEnded) || !strings.HasPrefix(notEnded.Message, want) || strings.Contains(notEnded.Message, "\n") {
+				t.Fatalf("Close = %v\nwant the line of the second session alone, which starts with\n%s", err, want)
+			}
+			waitGone(t, db, pid)
 		})
 	}
 }

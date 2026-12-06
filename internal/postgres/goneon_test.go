@@ -156,8 +156,7 @@ func TestSessionThatMayGoOn(t *testing.T) {
 // FATAL or PANIC, or with the warning of a crash or of an immediate shutdown;
 // when the driver closed the connection after an error of kortopi's own side
 // while the server sent rows; when no transaction was open, as after the
-// rollback of a failed write; when the server answered the rollback; and
-// when the second session of an apply had the answer of its read.
+// rollback of a failed write; and when the server answered the rollback.
 func TestSessionThatEnded(t *testing.T) {
 	crash := &pgproto3.ErrorResponse{
 		Severity: "WARNING", SeverityUnlocalized: "WARNING", Code: "57P02", Message: "terminating connection because of crash of another server process",
@@ -218,16 +217,6 @@ func TestSessionThatEnded(t *testing.T) {
 		{
 			name: "a rollback that the server answered", answer: endAt(func(pgproto3.FrontendMessage) bool { return false }, nil),
 			step: func(*testing.T, *Session) error { return nil },
-		},
-		{
-			// The second session of an apply whose read got its answer runs
-			// nothing, idle in its read-only transaction, when the rollback of
-			// its close gets no answer.
-			name: "a rollback of the second session after its read", answer: endAt(isQuery("rollback"), nil),
-			step: func(_ *testing.T, s *Session) error {
-				s.newest, s.readEnded = true, true
-				return nil
-			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -389,6 +378,69 @@ func TestWaitForAnotherApply(t *testing.T) {
 			t.Errorf("Close in the transaction of the apply after the wait =\n%s\nwant a line that starts with\n%s", got, want)
 		}
 	})
+}
+
+// endsAt returns the answer that answers the simple query SELECT 1 with
+// message, or with its command tag when message is nil, and then closes the
+// connection at the rollback, without an answer, as endAt does.
+func endsAt(message *pgproto3.ErrorResponse) fakeAnswer {
+	before := endAt(isQuery("rollback"), nil)
+	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		if isQuery("SELECT 1")(m) && message != nil {
+			be.Send(message)
+			be.Send(&pgproto3.ReadyForQuery{TxStatus: 'E'})
+			_ = be.Flush()
+			return true
+		}
+		return before(be, m)
+	}
+}
+
+// The second session of an apply whose read had the answer of the server
+// runs nothing, idle in its read-only transaction, so the rollback of its
+// close that gets no answer gives no line: after a read without an error,
+// after an error message of PostgreSQL, or after an error of kortopi's own
+// side. After an error message that did not come from PostgreSQL, or a
+// deadline of kortopi, the query may run on, also with the connection open,
+// and the line comes (ADR-0075).
+func TestSecondSessionAfterItsRead(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		message *pgproto3.ErrorResponse
+		// own, when it is not nil, is the error that the read returns,
+		// after the server answered it without an error.
+		own  error
+		line bool
+	}{
+		{name: "a read without an error"},
+		{name: "an error message of PostgreSQL", message: serverTimeout},
+		{name: "an error of kortopi's own side", own: errors.New("cannot scan the value")},
+		{name: "an error message of something between", message: poolerTimeout, line: true},
+		{name: "a deadline of kortopi", own: context.DeadlineExceeded, line: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := named(fakeSession(t, startFake(t, endsAt(tt.message))))
+			s.newest = true
+			_, err := s.tx.Exec(t.Context(), "SELECT 1")
+			if (err != nil) != (tt.message != nil) {
+				t.Fatalf("the read = %v", err)
+			}
+			if tt.own != nil {
+				err = tt.own
+			}
+			_ = s.endRead(t.Context(), err)
+			want := ""
+			if tt.line {
+				want = "the connection closed before PostgreSQL said that the read-only session of the check after the deletions ended: " +
+					"its query may still run on the server, and hold or wait for a lock on a system catalog, until it ends and the server notices that the connection has closed: " +
+					`find the session in pg_stat_activity, where application_name is "kortopi" and pid is 386, and end it with ` +
+					"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 14:05:10.604455+00'" + goneOnEnding
+			}
+			if got := goneOnLine(s.closeOwn(t.Context())); got != want {
+				t.Errorf("Close after the read =\n%s\nwant\n%s", got, want)
+			}
+		})
+	}
 }
 
 // After an interrupt, a session whose connection closed has the line of the
