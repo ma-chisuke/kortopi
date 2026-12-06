@@ -21,12 +21,17 @@ import (
 
 // poolerTimeout is an error message of something between kortopi and the
 // server, which names no place in the source of PostgreSQL (ADR-0070), and
-// serverTimeout one of PostgreSQL, which does.
+// serverTimeout one of PostgreSQL, which does. adminShutdown is the FATAL
+// message of PostgreSQL that ends a session.
 var (
 	poolerTimeout = &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
 	serverTimeout = &pgproto3.ErrorResponse{
 		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "57014", Message: "canceling statement due to statement timeout",
 		File: "postgres.c", Line: 3370, Routine: "ProcessInterrupts",
+	}
+	adminShutdown = &pgproto3.ErrorResponse{
+		Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "57P01", Message: "terminating connection due to administrator command",
+		File: "postgres.c", Line: 3300, Routine: "ProcessInterrupts",
 	}
 )
 
@@ -117,6 +122,72 @@ func copyOut(rows ...string) fakeAnswer {
 		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("COPY " + strconv.Itoa(len(rows)))})
 		be.Send(&pgproto3.ReadyForQuery{TxStatus: 'T'})
 		_ = be.Flush()
+		return true
+	}
+}
+
+// execEnd is how extended answers an Execute: with the error message err,
+// and with the end of the connection after it when close is true.
+type execEnd struct {
+	err   *pgproto3.ErrorResponse
+	close bool
+}
+
+// extended returns the answer that serves statements of the extended
+// protocol without parameters, as a query of a session sends them: it
+// describes each statement with columns columns of type bigint, and answers
+// each Execute with a row whose values are 1, but the Execute that ends
+// names, counted from 1, with its error message, after which it ends the
+// connection, or skips the messages until the Sync, which it answers with
+// the status of a failed transaction. It answers a simple query as endAt
+// does.
+func extended(columns int, ends map[int]execEnd) fakeAnswer {
+	simple := endAt(func(pgproto3.FrontendMessage) bool { return false }, nil)
+	fields := make([]pgproto3.FieldDescription, columns)
+	values := make([][]byte, columns)
+	for i := range fields {
+		fields[i] = pgproto3.FieldDescription{Name: []byte("c" + strconv.Itoa(i)), DataTypeOID: 20, DataTypeSize: 8, TypeModifier: -1}
+		values[i] = []byte("1")
+	}
+	executes, failed := 0, false
+	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		switch m := m.(type) {
+		case *pgproto3.Query:
+			return simple(be, m)
+		case *pgproto3.Sync:
+			status := byte('T')
+			if failed {
+				status = 'E'
+			}
+			failed = false
+			be.Send(&pgproto3.ReadyForQuery{TxStatus: status})
+			_ = be.Flush()
+			return true
+		}
+		if failed {
+			return true
+		}
+		switch m := m.(type) {
+		case *pgproto3.Parse:
+			be.Send(&pgproto3.ParseComplete{})
+		case *pgproto3.Describe:
+			if m.ObjectType == 'S' {
+				be.Send(&pgproto3.ParameterDescription{})
+			}
+			be.Send(&pgproto3.RowDescription{Fields: fields})
+		case *pgproto3.Bind:
+			be.Send(&pgproto3.BindComplete{})
+		case *pgproto3.Execute:
+			executes++
+			if end, ok := ends[executes]; ok {
+				be.Send(end.err)
+				_ = be.Flush()
+				failed = true
+				return !end.close
+			}
+			be.Send(&pgproto3.DataRow{Values: values})
+			be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+		}
 		return true
 	}
 }

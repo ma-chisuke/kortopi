@@ -179,7 +179,10 @@ func (e *refusedReadError) Unwrap() error {
 // *refusedReadError for a query that failed with an error message that is
 // not FATAL, once the savepoint has rolled the transaction back to where it
 // was. Any other error, as of a connection that broke, or after an
-// interrupt, is returned as it is.
+// interrupt, is returned as it is, and so is any error once the connection
+// has closed: an error message after which the connection closed is the
+// last word before its loss, which the apply says (Session.lost), and the
+// driver keeps the status of the transaction from before the close.
 func (s *Session) readInSavepoint(ctx context.Context, sql string, dest ...any) error {
 	var readErr error
 	err := s.savepoint(ctx, true, func(tx pgx.Tx) error {
@@ -188,7 +191,7 @@ func (s *Session) readInSavepoint(ctx context.Context, sql string, dest ...any) 
 	})
 	var pgErr *pgconn.PgError
 	switch {
-	case err == nil || ctx.Err() != nil:
+	case err == nil || ctx.Err() != nil || s.conn.IsClosed():
 		return err
 	case errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction && fromPostgreSQL(pgErr):
 		// Only PostgreSQL says that the transaction had failed (ADR-0070).

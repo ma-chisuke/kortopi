@@ -66,7 +66,8 @@ func fromBetween(err error) error {
 	var said *betweenError
 	var we *writeError
 	var failure *connectFailure
-	if errors.As(err, &said) || errors.As(err, &we) && we.err == pgErr || errors.As(err, &failure) {
+	var lost *lostError
+	if errors.As(err, &said) || errors.As(err, &we) && we.err == pgErr || errors.As(err, &failure) || errors.As(err, &lost) {
 		return err
 	}
 	return &betweenError{err: err}

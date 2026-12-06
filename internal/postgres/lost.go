@@ -195,9 +195,10 @@ const lostWhere = "look for the cause in the server, in the network, and in anyt
 // (docs/guides/messages.md): what happened, then that the connection was
 // lost, then where to look. What happened is the error of the step, which
 // ends with the error that the driver returned; the error message, when one
-// came, takes the place of that error. Where to look is betweenAdvice after
-// an error message that did not come from PostgreSQL (ADR-0070), and
-// lostWhere otherwise.
+// came, takes the place of that error, unless the driver returned the
+// message itself, which the error of the step holds already. Where to look
+// is betweenAdvice after an error message that did not come from PostgreSQL
+// (ADR-0070), and lostWhere otherwise.
 func (e *lostError) Error() string {
 	text := e.err.Error()
 	if e.message == nil {
@@ -207,17 +208,21 @@ func (e *lostError) Error() string {
 	if !fromPostgreSQL(e.message) {
 		where = betweenAdvice
 	}
-	if before, ok := strings.CutSuffix(text, driverError(e.err).Error()); ok {
+	driver := driverError(e.err)
+	switch before, ok := strings.CutSuffix(text, driver.Error()); {
+	case errors.Is(driver, e.message):
+	case ok:
 		text = before + e.message.Error()
-	} else {
+	default:
 		text += ": " + e.message.Error()
 	}
 	return text + ": " + lostAfter + ": " + where
 }
 
-// Unwrap returns the error of the step. The error message is not part of
-// it: kortopi did not get it as the answer of a statement, so no rule of an
-// answer applies to it.
+// Unwrap returns the error of the step. An error message that the watch kept
+// is not part of it: kortopi did not get it as the answer of a statement. One
+// that the driver returned is, but the connection closed before the end of
+// its answer. No rule of an answer applies to either (Session.explain).
 func (e *lostError) Unwrap() error {
 	return e.err
 }
@@ -248,11 +253,18 @@ func kortopiWraps(err error) bool {
 // *lostError when the connection to the server was lost before the answer of
 // its statement came: the driver has closed the connection, and err is the
 // first error that the session takes after it closed (messageWatch.takeClose).
-// err is no error message, nor the error of a bound of kortopi or of an
-// interrupt, nor the error of a statement that the driver did not send
-// (notSent), nor an error of kortopi's own side, after which the driver
-// closed the connection itself (localError). Any other err is returned as it
-// is.
+// err is no error message of severity FATAL or PANIC, after which the driver
+// closes the connection itself, and which says why the session ended; nor
+// the error of a bound of kortopi or of an interrupt; nor the error of a
+// statement that the driver did not send (notSent); nor an error of
+// kortopi's own side, after which the driver closed the connection itself
+// (localError). Any other err is returned as it is.
+//
+// An error message of another severity that the driver returned, which it
+// does for a statement of the extended protocol once the connection has
+// closed before the end of the answer, is the message that came last before
+// the loss. A step must not take it for an answer that the session can go on
+// from (readInSavepoint, sequenceError).
 //
 // A step that calls lost gives it its own error, and not one that joins it
 // to the error of a later statement, such as the rollback to a savepoint
@@ -270,8 +282,15 @@ func (s *Session) lost(ctx context.Context, err error) error {
 	var said *lostError
 	switch {
 	case !first, ctx.Err() != nil, notSent(err), errors.As(err, new(*localError)),
-		errors.As(err, &pgErr), errors.As(err, &said), errors.Is(err, apply.ErrUnknownOutcome), errors.Is(err, errGaveUp),
+		errors.As(err, &said), errors.Is(err, apply.ErrUnknownOutcome), errors.Is(err, errGaveUp),
 		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, os.ErrDeadlineExceeded):
+		return err
+	case errors.As(driverError(err), &pgErr):
+		if fatal(pgErr) {
+			return err
+		}
+		message = pgErr
+	case errors.As(err, &pgErr) && fatal(pgErr):
 		return err
 	}
 	return &lostError{err: err, message: message}

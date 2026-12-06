@@ -87,8 +87,9 @@ func (s *Session) explain(ctx context.Context, err *error, waits bool) {
 	var pgErr *pgconn.PgError
 	var explained *waitError
 	var check *checkError
+	var lost *lostError
 	if *err == nil || ctx.Err() != nil || !errors.As(*err, &pgErr) || errors.As(*err, &explained) || errors.As(*err, &check) ||
-		errors.Is(*err, apply.ErrUnknownOutcome) {
+		errors.As(*err, &lost) || errors.Is(*err, apply.ErrUnknownOutcome) {
 		return
 	}
 	if !fromPostgreSQL(pgErr) {

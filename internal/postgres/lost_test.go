@@ -164,20 +164,40 @@ func TestLostConnection(t *testing.T) {
 		}
 		wantLost(t, step(t, s, "SELECT 2"), name, saidWithout)
 	})
-	t.Run("an error message that the driver returned", func(t *testing.T) {
-		// The reader of a statement of the extended protocol with its
-		// parameters keeps the error message of its answer, and the driver
-		// returns it; the connection is closed then, and a later statement
-		// is not sent.
-		s := fakeSession(t, startFake(t, endAt(isSync, poolerTimeout)))
-		err := s.conn.PgConn().ExecParams(t.Context(), "SELECT $1::integer", [][]byte{[]byte("1")}, nil, nil, nil).Read().Err
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || !s.conn.IsClosed() {
-			t.Fatalf("Exec = %v, closed %v, want the error message and a closed connection", err, s.conn.IsClosed())
-		}
-		err = step(t, s, "SELECT 2")
-		if errors.As(err, new(*lostError)) || strings.Contains(err.Error(), "query timeout") {
-			t.Errorf("a step after the connection closed = %v, want the error of the driver alone", err)
+	for _, tt := range []struct {
+		end  *pgproto3.ErrorResponse
+		said string
+	}{{poolerTimeout, saidBetween}, {serverTimeout, saidServer}} {
+		t.Run("an error message that the driver returned, of "+tt.end.Code, func(t *testing.T) {
+			// The reader of a statement of the extended protocol keeps the
+			// error message of its answer, and the driver returns it once the
+			// connection has closed. The step says that the connection was
+			// lost after it; a later statement is not sent.
+			s := fakeSession(t, startFake(t, extended(1, map[int]execEnd{1: {err: tt.end, close: true}})))
+			var n int64
+			err := s.tx.QueryRow(t.Context(), "SELECT 1").Scan(&n)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || !s.conn.IsClosed() {
+				t.Fatalf("QueryRow = %v, closed %v, want the error message and a closed connection", err, s.conn.IsClosed())
+			}
+			err = fmt.Errorf("%s: %w", name, err)
+			s.explain(t.Context(), &err, false)
+			wantLost(t, err, name, tt.said)
+			err = step(t, s, "SELECT 2")
+			if errors.As(err, new(*lostError)) || strings.Contains(err.Error(), tt.end.Message) {
+				t.Errorf("a step after the connection closed = %v, want the error of the driver alone", err)
+			}
+		})
+	}
+	t.Run("an error message of FATAL that the driver returned", func(t *testing.T) {
+		// The message says why the session ended.
+		s := fakeSession(t, startFake(t, extended(1, map[int]execEnd{1: {err: adminShutdown, close: true}})))
+		var n int64
+		err := s.tx.QueryRow(t.Context(), "SELECT 1").Scan(&n)
+		err = fmt.Errorf("%s: %w", name, err)
+		s.explain(t.Context(), &err, false)
+		if want := name + ": FATAL: terminating connection due to administrator command (SQLSTATE 57P01)"; err == nil || err.Error() != want {
+			t.Errorf("the error of the step =\n%v\nwant\n%s", err, want)
 		}
 	})
 	t.Run("an error that is not of the connection", func(t *testing.T) {
@@ -218,17 +238,66 @@ func TestLostConnection(t *testing.T) {
 
 // The read of the identity of the commit, in a savepoint, before the commit,
 // says that the connection was lost, once: the rollback to its savepoint
-// found the connection closed (ADR-0069, ADR-0071).
+// found the connection closed (ADR-0069, ADR-0071). An error message that
+// answers the read, after which the connection closed, is no refusal of the
+// read after which the commit goes on, nor, with 25P02, a transaction that
+// had failed: the driver keeps the status of the transaction from before the
+// close.
 func TestLostReadBeforeCommit(t *testing.T) {
+	const step = "commit the apply: read the ID of the transaction before the commit"
 	for _, tt := range []struct {
 		end  *pgproto3.ErrorResponse
 		said string
 	}{{nil, saidWithout}, {poolerTimeout, saidBetween}} {
-		// The read is a statement of the extended protocol, which a Sync
-		// ends.
+		// The read is a statement of the extended protocol: the Sync of its
+		// description comes first.
 		s := fakeSession(t, startFake(t, endAt(isSync, tt.end)))
-		err := s.PrepareCommit(t.Context())
-		wantLost(t, err, "commit the apply: read the ID of the transaction before the commit", tt.said)
+		wantLost(t, s.PrepareCommit(t.Context()), step, tt.said)
+	}
+	failed := &pgproto3.ErrorResponse{
+		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: inFailedTransaction,
+		Message: "current transaction is aborted, commands ignored until end of transaction block", File: "postgres.c", Line: 1110, Routine: "exec_parse_message",
+	}
+	for _, tt := range []struct {
+		end  *pgproto3.ErrorResponse
+		said string
+	}{
+		{poolerTimeout, saidBetween},
+		{serverTimeout, saidServer},
+		{failed, failed.Severity + ": " + failed.Message + " (SQLSTATE 25P02): " + lostAfter + ": " + lostWhere},
+	} {
+		s := fakeSession(t, startFake(t, extended(4, map[int]execEnd{1: {err: tt.end, close: true}})))
+		wantLost(t, s.PrepareCommit(t.Context()), step, tt.said)
+	}
+}
+
+// After PostgreSQL refused the first read of the identity of the commit, as
+// for a role that lacks EXECUTE on one of its functions, an error message
+// that answers the second read, after which the connection closed, stops the
+// apply before the commit: the commit would find the connection closed
+// (ADR-0069, ADR-0071).
+func TestLostSecondReadBeforeCommit(t *testing.T) {
+	denied := &pgproto3.ErrorResponse{
+		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "42501", Message: "permission denied for function pg_postmaster_start_time",
+		File: "aclchk.c", Line: 2843, Routine: "aclcheck_error",
+	}
+	s := fakeSession(t, startFake(t, extended(4, map[int]execEnd{1: {err: denied}, 2: {err: poolerTimeout, close: true}})))
+	wantLost(t, s.PrepareCommit(t.Context()), "commit the apply: read the ID of the transaction before the commit", saidBetween)
+}
+
+// After the connection closed, a statement on a sequence that an error
+// message ended stops the run, whatever the message: the plan does not go
+// on with the sequence unread, nor the apply with the sequence unmoved, on a
+// session that can do nothing more (ADR-0071).
+func TestSequenceErrorAfterTheConnectionClosed(t *testing.T) {
+	locked := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: lockNotAvailable, Message: "canceling statement due to lock timeout"}
+	s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), nil)))
+	if _, _, ok := s.sequenceError(t.Context(), locked, 1000); !ok {
+		t.Error("sequenceError on an open connection = false, want the reason")
+	}
+	_, _ = s.tx.Exec(t.Context(), "SELECT 1")
+	if why, _, ok := s.sequenceError(t.Context(), locked, 1000); ok {
+		t.Errorf("sequenceError on a closed connection = %q, want false", why)
 	}
 }
 
