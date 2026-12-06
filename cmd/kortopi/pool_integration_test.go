@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,12 +26,15 @@ import (
 // a stand-in for one in transaction mode, which speaks the protocol with the
 // packages of the driver: it gives a client a server connection of its pool
 // from the first message that the client sends outside a transaction until
-// the end of the transaction, or of the statement outside one, and the
+// the end of the transaction, or of the round trip outside one, and the
 // client waits meanwhile while every server connection of the pool is in
-// use. Its limits answer as a pooler does, with error messages that carry a
-// severity, a SQLSTATE, and a message, and no field that PostgreSQL adds:
-// one on the wait of a client for a server connection, and one on the time
-// of a query.
+// use. Each time it gives a client a server connection, it first sends a
+// statement of its own on it, as a pooler does (handOverQuery): a statement
+// outside a transaction that takes two round trips fails then, as it fails
+// behind a pooler (ADR-0072). Its limits answer as a pooler does, with error
+// messages that carry a severity, a SQLSTATE, and a message, and no field
+// that PostgreSQL adds: one on the wait of a client for a server
+// connection, and one on the time of a query.
 
 // The error messages of the limits of the stand-in. Both close the
 // connection of the client, so both are FATAL, as the issue that recorded
@@ -265,26 +269,67 @@ var (
 )
 
 // acquire takes a server connection of the pool for c, and waits for one
-// while all are in use.
+// while all are in use. Before the first message of c reaches it, the
+// stand-in sets the application_name of c on it (handOver).
 func (p *poolStandIn) acquire(c *poolClient) (*pgconn.HijackedConn, error) {
 	if err := p.slot(c); err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
+	var srv *pgconn.HijackedConn
 	if n := len(p.idle); n > 0 {
-		srv := p.idle[n-1]
+		srv = p.idle[n-1]
 		p.idle = p.idle[:n-1]
-		p.mu.Unlock()
-		return srv, nil
 	}
 	p.mu.Unlock()
-	srv, err := serverConn(p.db, c.params)
-	if err != nil {
-		p.slots <- struct{}{}
+	if srv == nil {
+		var err error
+		if srv, err = serverConn(p.db, c.params); err != nil {
+			p.slots <- struct{}{}
+			return nil, err
+		}
+		p.keep(srv.Conn)
+	}
+	if err := handOver(srv, c.params["application_name"]); err != nil {
+		p.discard(srv)
 		return nil, err
 	}
-	p.keep(srv.Conn)
 	return srv, nil
+}
+
+// handOver sends the server connection srv, idle outside a transaction, a
+// statement of the stand-in's own before a client takes it (handOverQuery),
+// and drops the answer.
+func handOver(srv *pgconn.HijackedConn, application string) error {
+	srv.Frontend.Send(handOverQuery(application))
+	if err := srv.Frontend.Flush(); err != nil {
+		return err
+	}
+	var failed error
+	for {
+		msg, err := srv.Frontend.Receive()
+		if err != nil {
+			return err
+		}
+		switch m := msg.(type) {
+		case *pgproto3.ErrorResponse:
+			failed = pgconn.ErrorResponseToPgError(m)
+		case *pgproto3.ReadyForQuery:
+			return failed
+		}
+	}
+}
+
+// handOverQuery is the statement that something between kortopi and the
+// server sends on a server connection that is idle outside a transaction
+// before it passes the next message of a client, as a pooler sets the
+// application_name of its next client. A simple query drops the unnamed
+// statement of the session, so a statement that kortopi sent in two round
+// trips outside a transaction, which a pooler in transaction mode can hand
+// over between them as it would hand the server connection to another
+// client, finds no statement in its second round trip (ADR-0072).
+func handOverQuery(application string) *pgproto3.Query {
+	return &pgproto3.Query{String: "SET application_name = '" + strings.ReplaceAll(application, "'", "''") + "'"}
 }
 
 // slot takes the token of a server connection, as acquire says.

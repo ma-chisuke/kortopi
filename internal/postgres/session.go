@@ -757,7 +757,9 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 	config := cfg.Copy()
 	cfg = cfg.Copy()
 	// Describe each query in an unnamed statement, so the session prepares
-	// no statement that outlives a query.
+	// no statement that outlives a query. That takes two round trips, which
+	// only a transaction keeps on one server connection behind a connection
+	// pooler: a statement outside a transaction takes one (queryOutside).
 	cfg.DefaultQueryExecMode = pgx.QueryExecModeDescribeExec
 	if _, ok := cfg.RuntimeParams["application_name"]; !ok {
 		cfg.RuntimeParams["application_name"] = applicationName

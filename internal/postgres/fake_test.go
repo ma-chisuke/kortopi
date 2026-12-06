@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -139,9 +140,10 @@ type execEnd struct {
 // extended returns the answer that serves statements of the extended
 // protocol, as a query of a session sends them: it describes each statement
 // with a parameter of type bigint for each $1, $2, and so on of its text, and
-// with columns columns of type bigint, and answers each Execute with a row
-// whose values are 1, but the Execute that ends names, counted from 1, as its
-// execEnd says. After an error message that does not end the connection, it
+// with columns columns of type bigint, in the formats of the last Bind when
+// it describes a portal, as PostgreSQL does, and answers each Execute with a
+// row whose values are 1, but the Execute that ends names, counted from 1, as
+// its execEnd says. After an error message that does not end the connection, it
 // skips the messages until the Sync, which it answers with the status of a
 // failed transaction. It answers a simple query with simple, when it is
 // given, and as endAt does otherwise.
@@ -153,8 +155,10 @@ func extended(columns int, ends map[int]execEnd, simple ...fakeAnswer) fakeAnswe
 	for i := range fields {
 		fields[i] = pgproto3.FieldDescription{Name: []byte("c" + strconv.Itoa(i)), DataTypeOID: 20, DataTypeSize: 8, TypeModifier: -1}
 	}
-	// values is the row in the formats that the Bind asked for.
+	// values is the row in the formats that the Bind asked for, and formats
+	// are those formats.
 	var values [][]byte
+	formats := make([]int16, columns)
 	executes, failed, params := 0, false, 0
 	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
 		switch m := m.(type) {
@@ -188,13 +192,19 @@ func extended(columns int, ends map[int]execEnd, simple ...fakeAnswer) fakeAnswe
 				}
 				be.Send(&pgproto3.ParameterDescription{ParameterOIDs: oids})
 			}
-			be.Send(&pgproto3.RowDescription{Fields: fields})
+			described := slices.Clone(fields)
+			for i := range described {
+				if m.ObjectType == 'P' {
+					described[i].Format = formats[i]
+				}
+			}
+			be.Send(&pgproto3.RowDescription{Fields: described})
 		case *pgproto3.Bind:
 			values = make([][]byte, columns)
 			for i := range values {
-				values[i] = []byte("1")
+				values[i], formats[i] = []byte("1"), 0
 				if f := m.ResultFormatCodes; len(f) == 1 && f[0] == 1 || len(f) == columns && f[i] == 1 {
-					values[i] = binary.BigEndian.AppendUint64(nil, 1)
+					values[i], formats[i] = binary.BigEndian.AppendUint64(nil, 1), 1
 				}
 			}
 			be.Send(&pgproto3.BindComplete{})
@@ -217,6 +227,60 @@ func extended(columns int, ends map[int]execEnd, simple ...fakeAnswer) fakeAnswe
 			}
 		}
 		return true
+	}
+}
+
+// unnamedDropped is the error message of PostgreSQL for a Bind of the
+// unnamed statement when there is none.
+var unnamedDropped = &pgproto3.ErrorResponse{
+	Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "26000", Message: "unnamed prepared statement does not exist",
+	File: "postgres.c", Line: 1600, Routine: "exec_bind_message",
+}
+
+// roundTrips counts the statements that dropsUnnamed passed on, and those
+// whose Bind it refused.
+type roundTrips struct {
+	executed, refused atomic.Int32
+}
+
+// dropsUnnamed returns answer behind something that drops the unnamed
+// statement at the end of each round trip, at its Sync, as a connection
+// pooler in transaction mode can when the server is idle outside a
+// transaction (ADR-0072): a Bind of the unnamed statement that no Parse of
+// its own round trip prepared gets the error message of PostgreSQL for it,
+// and the messages until the Sync are dropped. It counts in counts the
+// statements that it passed on to answer, by their Execute, and the Binds
+// that it refused.
+func dropsUnnamed(answer fakeAnswer, counts *roundTrips) fakeAnswer {
+	parsed, refusing := false, false
+	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		switch m := m.(type) {
+		case *pgproto3.Sync:
+			parsed = false
+			if refusing {
+				refusing = false
+				be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+				_ = be.Flush()
+				return true
+			}
+		case *pgproto3.Parse:
+			parsed = parsed || m.Name == ""
+		case *pgproto3.Bind:
+			if m.PreparedStatement == "" && !parsed && !refusing {
+				counts.refused.Add(1)
+				refusing = true
+				be.Send(unnamedDropped)
+				_ = be.Flush()
+			}
+		case *pgproto3.Execute:
+			if !refusing {
+				counts.executed.Add(1)
+			}
+		}
+		if refusing {
+			return true
+		}
+		return answer(be, m)
 	}
 }
 

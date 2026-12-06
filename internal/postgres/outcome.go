@@ -317,13 +317,14 @@ func (s *Session) questionEnded(askCtx context.Context, last commitStatus, err e
 	return commitStatus{found: "and then the question of what became of the transaction failed: " + err.Error()}
 }
 
-// askStatus asks the server what became of transaction xid (statusSQL).
+// askStatus asks the server what became of transaction xid (statusSQL), in
+// one round trip, as the transaction has ended (queryRowOutside).
 func (s *Session) askStatus(ctx context.Context, xid string) (askedStatus, error) {
 	if s.statusHook != nil {
 		return s.statusHook(ctx, xid)
 	}
 	var a askedStatus
-	err := s.conn.QueryRow(ctx, statusSQL, xid).Scan(&a.status, &a.recovery, &a.server.postmaster, &a.server.reset)
+	err := s.queryRowOutside(ctx, statusSQL, xid).Scan(&a.status, &a.recovery, &a.server.postmaster, &a.server.reset)
 	return a, err
 }
 
