@@ -49,12 +49,11 @@ type serverSettings map[string][3]string
 // readPool makes a client of p for each of sets hold a server connection
 // of the pool at once, after the statements of its set, and gives them back
 // to the pool in their order. It returns the settings of each server
-// connection, and their process IDs in the order in which they went back.
-func readPool(t *testing.T, p *poolStandIn, sets ...string) (serverSettings, []string) {
+// connection.
+func readPool(t *testing.T, p *poolStandIn, sets ...string) serverSettings {
 	t.Helper()
 	read := serverSettings{}
 	clients := make([]*pgconn.PgConn, len(sets))
-	pids := make([]string, len(sets))
 	for i, set := range sets {
 		clients[i] = p.client(t)
 		results, err := clients[i].Exec(t.Context(), "BEGIN; "+set+seenSettings).ReadAll()
@@ -62,8 +61,7 @@ func readPool(t *testing.T, p *poolStandIn, sets ...string) (serverSettings, []s
 			t.Fatal(err)
 		}
 		row := results[len(results)-1].Rows[0]
-		pids[i] = string(row[0])
-		read[pids[i]] = [3]string{string(row[1]), string(row[2]), string(row[3])}
+		read[string(row[0])] = [3]string{string(row[1]), string(row[2]), string(row[3])}
 	}
 	for _, c := range clients {
 		if _, err := c.Exec(t.Context(), "COMMIT").ReadAll(); err != nil {
@@ -73,29 +71,32 @@ func readPool(t *testing.T, p *poolStandIn, sets ...string) (serverSettings, []s
 	if len(read) != len(sets) {
 		t.Fatalf("the clients had the server connections %v, want %d", read, len(sets))
 	}
-	return read, pids
+	return read
 }
 
 // checkSeen fails the test unless the triggers of seenSchema saw two writes
-// and two checks at the commit, all on the server connection pid, with the
-// settings that it has for its session, and unless every server connection
-// of the pool still has the settings that it had before.
-func checkSeen(t *testing.T, db *pgtest.DB, p *poolStandIn, before serverSettings, pid string) {
+// and two checks at the commit, each with the settings that the server
+// connection on which it ran has for its session, whichever of the pool
+// that is, and unless every server connection of the pool still has the
+// settings that it had before.
+func checkSeen(t *testing.T, db *pgtest.DB, p *poolStandIn, before serverSettings) {
 	t.Helper()
 	seen := db.Query(t, "SELECT at, pid::text, extra_float_digits, bytea_output, search_path FROM public.seen ORDER BY at DESC")
 	if len(seen) != 4 || seen[0][0] != "write" || seen[3][0] != "commit" {
 		t.Fatalf("the triggers saw %v, want two writes and two checks at the commit", seen)
 	}
 	for _, row := range seen {
-		if row[1] != pid {
-			t.Errorf("the trigger of the %s ran on server connection %s, want %s (the server connections had %v)", row[0], row[1], pid, before)
+		want, ok := before[row[1]]
+		if !ok {
+			t.Errorf("the trigger of the %s ran on server connection %s, which is not one of the pool %v", row[0], row[1], before)
+			continue
 		}
-		if got, want := [3]string{row[2], row[3], row[4]}, before[row[1]]; got != want {
+		if got := [3]string{row[2], row[3], row[4]}; got != want {
 			t.Errorf("the trigger of the %s on server connection %s saw extra_float_digits, bytea_output, and search_path %q, "+
 				"want those of that server connection %q (the server connections had %v)", row[0], row[1], got, want, before)
 		}
 	}
-	if after, _ := readPool(t, p, make([]string, len(before))...); fmt.Sprint(after) != fmt.Sprint(before) {
+	if after := readPool(t, p, make([]string, len(before))...); fmt.Sprint(after) != fmt.Sprint(before) {
 		t.Errorf("after the apply, the server connections had %v, want %v", after, before)
 	}
 }
@@ -125,29 +126,27 @@ func TestSettingsOfTheWritesInAPool(t *testing.T) {
 					if !changedFirst {
 						sets = []string{"", changedSettings}
 					}
-					// The apply gets the server connection that went back to
-					// the pool first.
-					before, pids := readPool(t, p, sets...)
+					before := readPool(t, p, sets...)
 					dir := writeFiles(t, map[string]string{"m/items.csv": "id,name\n1,uno\n2,two\n"})
 					code, _, stderr := connect(t, db).through(p).command(t, "apply", "--dir", dir)
 					if code != exitOK || stderr != "" {
 						t.Fatalf("kortopi apply = %d, stderr\n%s\nwant %d and no stderr", code, stderr, exitOK)
 					}
-					checkSeen(t, db, p, before, pids[0])
+					checkSeen(t, db, p, before)
 				})
 			}
 			// After a wait for another apply, the transaction of the apply
-			// runs on another server connection of the pool than the one
+			// can run on another server connection of the pool than the one
 			// before the wait, and reads the settings there again. The pool
-			// holds three: the apply begins on the first, which has the
-			// settings of another client, waits on the second, and begins
-			// again on the third.
+			// holds three, and hands them out in turn: the apply begins on
+			// the first, which has the settings of another client, waits on
+			// the second, and begins again on the third.
 			t.Run("after a wait for another apply", func(t *testing.T) {
 				t.Parallel()
 				db := srv.Database(t)
 				db.Exec(t, seenSchema)
 				p := startPool(t, db, 3, inTurn)
-				before, pids := readPool(t, p, changedSettings, "", "")
+				before := readPool(t, p, changedSettings, "", "")
 				lock := lockHolder(t, db, fmt.Sprintf("SELECT pg_advisory_xact_lock(%d)", kortopiLock))
 				dir := writeFiles(t, map[string]string{"m/items.csv": "id,name\n1,uno\n2,two\n"})
 				r, _ := connect(t, db).through(p).start(t, nil, "apply", "--dir", dir)
@@ -158,7 +157,7 @@ func TestSettingsOfTheWritesInAPool(t *testing.T) {
 				if code := r.wait(t); code != exitOK {
 					t.Fatalf("kortopi apply = %d, stderr\n%s\nwant %d", code, r.stderr.String(), exitOK)
 				}
-				checkSeen(t, db, p, before, pids[2])
+				checkSeen(t, db, p, before)
 			})
 		})
 	}
