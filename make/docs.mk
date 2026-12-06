@@ -5,7 +5,7 @@
 
 FMT_TARGETS += fmt-md
 GEN_TARGETS += gen-adr-index
-CHECK_TARGETS += lint-md lint-prose-en lint-prose-ja lint-links lint-adr lint-i18n
+CHECK_TARGETS += lint-md lint-prose-en lint-prose-ja lint-links lint-adr lint-i18n test-links-remote
 CHECK_ALL_TARGETS += lint-links-remote
 
 MD_EN := "*.md" ":(exclude)*.ja.md"
@@ -32,9 +32,18 @@ lint-prose-ja:
 lint-links:
 	@$(TASK) $@ '$(FILES) "*.md" | xargs -r lychee --offline --include-fragments --no-progress --format compact'
 
-# Every link, including the ones that leave the repository.
+# Every link, including the ones that leave the repository. A site can answer
+# an error once for a page that exists, so the links that fail are asked for
+# once more, after a wait, and a link fails the check only when it fails both
+# times. The note of the check names the links that passed only the second
+# time (tools/scripts/links-remote.sh, ADR-0073).
 lint-links-remote:
-	@$(TASK) $@ '$(FILES) "*.md" | xargs -r lychee --include-fragments --no-progress --format compact'
+	@$(TASK) $@ '$(FILES) "*.md" | xargs -r tools/scripts/links-remote.sh'
+
+# The script behind lint-links-remote, against a server on 127.0.0.1 that the
+# test starts, so it needs no network.
+test-links-remote:
+	@$(TASK) $@ 'if [ -n "$$($(FILES) "tools/scripts/links-remote.sh" "tools/tests/links_remote_test.sh" "make/docs.mk")" ]; then tools/tests/links_remote_test.sh; fi'
 
 # Records: file names, front matter, titles, sections, and docs/adr/README.md.
 lint-adr:

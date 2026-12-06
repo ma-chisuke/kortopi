@@ -1,6 +1,9 @@
 # lychee checks links in Markdown. `make check` runs it offline (links between
 # files); `make check-all` also follows links that leave the repository.
 max_concurrency = 16
+# lychee asks again only after a timeout, a connection that was reset or cut
+# off, or a status of 429. tools/scripts/links-remote.sh asks once more, after
+# a wait, for every link that failed (ADR-0073).
 max_retries = 2
 timeout = 20
 accept = ["200..=299", "429"]

@@ -492,6 +492,17 @@ EOF
   passes
 }
 
+case_test_links_remote() {
+  # A script that asks for each link once must fail its tests.
+  put tools/scripts/links-remote.sh << 'EOF'
+#!/usr/bin/env bash
+exec lychee --include-fragments --no-progress --format compact "$@"
+EOF
+  fails 'links-remote/test'
+  run git checkout -q -- tools/scripts/links-remote.sh
+  passes
+}
+
 # Go files outside a module are not checked. The fixtures live in the root
 # module, which holds kortopi itself, unless a case names another directory;
 # the tools module (tools/) is checked the same way.
@@ -1014,7 +1025,8 @@ EOF
 
 # A run of `make check` in which every check passed fails when it takes longer
 # than its budget, and its message names a slow check and the machine as the
-# causes (ADR-0004, ADR-0061). Without a budget, the same run passes.
+# causes (ADR-0004, ADR-0061). Without a budget, as CI runs it outside a pull
+# request (ADR-0073), the same run passes and its summary still gives the time.
 case_check__budget() {
   TARGET=check
   put make/selftest-budget.mk << 'EOF'
@@ -1031,6 +1043,24 @@ EOF
   (cd "$COPY" && "$make_cmd" --no-print-directory check CHECK_TARGETS=budget-slow CHECK_BUDGET=0) > "$OUT" 2>&1 \
     || report "expected $LAST to pass, but it failed"
   omits 'over the time budget'
+  omits '(budget'
+  grep -qE '^check: 1 passed, 0 failed in [0-9]+s$' "$OUT" \
+    || report "expected the output of $LAST to end its summary with the time"
+}
+
+# A check that passes shows its note under its line, and nothing else of its
+# output, such as the links that lint-links-remote asked for twice (ADR-0073).
+case_check__note() {
+  TARGET=check
+  put make/selftest-note.mk << 'EOF'
+.PHONY: note-pass
+note-pass: ; @$(TASK) $@ 'echo the output; echo the note > "$$CHECK_NOTE"'
+EOF
+  LAST='make check with a check that passes and leaves a note'
+  (cd "$COPY" && "$make_cmd" --no-print-directory check CHECK_TARGETS=note-pass CHECK_BUDGET=0) > "$OUT" 2>&1 \
+    || report "expected $LAST to pass, but it failed"
+  prints 'the note'
+  omits 'the output'
 }
 
 # The license rule of scan-deps (make check-all): a dependency that ships
