@@ -56,8 +56,11 @@ type poolStandIn struct {
 	slots chan struct{}
 	// waitLimit ends the wait of a client for a server connection, and
 	// queryLimit a statement, from the message that ends it, as a Sync, to
-	// its answer. Zero is no limit.
+	// its answer. Zero is no limit. queryLimit holds from the first message
+	// of a client that holds limitFrom on, so that the speed of the machine
+	// does not decide which statement it ends.
 	waitLimit, queryLimit time.Duration
+	limitFrom             []byte
 	// queryEnd is the error message with which queryLimit ends a
 	// statement, before it closes the connection of the client, or nil for
 	// none.
@@ -169,8 +172,8 @@ func waitLimit(d time.Duration) func(*poolStandIn) {
 	return func(p *poolStandIn) { p.waitLimit = d }
 }
 
-func queryLimit(d time.Duration) func(*poolStandIn) {
-	return func(p *poolStandIn) { p.queryLimit = d }
+func queryLimit(d time.Duration, from string) func(*poolStandIn) {
+	return func(p *poolStandIn) { p.queryLimit, p.limitFrom = d, []byte(from) }
 }
 
 func queryEndsWith(m *pgproto3.ErrorResponse) func(*poolStandIn) {
@@ -376,12 +379,14 @@ type poolClient struct {
 
 	sendMu sync.Mutex
 	// mu guards server, the server connection of the client, or nil;
-	// pending, the statements that it sent and that have no answer yet; and
-	// timer, the limit of the time of the statement.
+	// pending, the statements that it sent and that have no answer yet;
+	// timer, the limit of the time of the statement; and limited, whether a
+	// message of the client held limitFrom.
 	mu      sync.Mutex
 	server  *pgconn.HijackedConn
 	pending int
 	timer   *time.Timer
+	limited bool
 }
 
 // serve serves one client: it takes the startup message, starts the session
@@ -509,14 +514,15 @@ func (c *poolClient) dispatch() {
 		if !c.hold(m) {
 			return
 		}
+		c.mu.Lock()
+		c.limited = c.limited || bytes.Contains(m.buf, c.p.limitFrom)
 		if kind := m.kind(); kind == 'S' || kind == 'Q' {
-			c.mu.Lock()
 			c.pending++
-			if c.pending == 1 && c.p.queryLimit > 0 {
+			if c.pending == 1 && c.p.queryLimit > 0 && c.limited {
 				c.timer = time.AfterFunc(c.p.queryLimit, func() { c.timedOut(srv) })
 			}
-			c.mu.Unlock()
 		}
+		c.mu.Unlock()
 		if _, err := srv.Conn.Write(m.buf); err != nil {
 			return
 		}

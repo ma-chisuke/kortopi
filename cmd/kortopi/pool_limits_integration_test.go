@@ -108,9 +108,11 @@ func TestLimitsOfAPooler(t *testing.T) {
 					db := srv.Database(t)
 					db.Exec(t, statusSchema)
 					// The update waits for the row that another session holds
-					// on the server, until the limit of the pooler ends it.
+					// on the server, until the limit of the pooler ends it. The
+					// limit holds from the batch of the update on, which no
+					// earlier statement of the apply sends.
 					lockHolder(t, db, "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE")
-					p := startPool(t, db, 2, queryLimit(3*time.Second), queryEndsWith(tt.end))
+					p := startPool(t, db, 2, queryLimit(time.Second, "UPDATE "), queryEndsWith(tt.end))
 					dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 					code, stdout, stderr := connect(t, db).through(p).command(t, "apply", "--dir", dir)
 					want := lines(tt.want, "kortopi: nothing was changed")
@@ -198,9 +200,9 @@ func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 						db.Exec(t, statusSchema)
 						// The temporary table names the columns of the table,
 						// and waits for the lock, until the limit of the pooler
-						// ends it.
+						// ends it. The limit holds from that statement on.
 						lockHolder(t, db, "LOCK TABLE m.status IN ACCESS EXCLUSIVE MODE")
-						p := startPool(t, db, 2, queryLimit(3*time.Second), queryEndsWith(tt.end))
+						p := startPool(t, db, 2, queryLimit(time.Second, "CREATE TEMPORARY TABLE"), queryEndsWith(tt.end))
 						dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 						code, stdout, stderr := connect(t, db).through(p).command(t, command, "--dir", dir)
 						want := lines(tt.want)
