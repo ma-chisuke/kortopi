@@ -333,3 +333,7 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | watch (of the messages of the server, that keeps the error message before a lost connection) | 監視 |
 | reader (of the driver, that reads the messages of the server) | 読み取り側 |
 | start of a transaction (`xact_start` of `pg_stat_activity`, `transaction_timestamp()`) | トランザクションの開始時刻 |
+| runner (of GitHub Actions) | ランナー |
+| link that leaves the repository, ask again (for a link) | リポジトリの外へのリンク、問い合わせ直す |
+| status code (of HTTP) | ステータスコード |
+| note (of a check that passed, that `task.sh` prints under its line) | 注記 |

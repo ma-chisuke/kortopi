@@ -333,5 +333,9 @@
 | watch（サーバーのメッセージの。切れた接続の前のエラーメッセージを保つもの） | 監視 |
 | reader（ドライバーの。サーバーのメッセージを読むもの） | 読み取り側 |
 | start of a transaction（`pg_stat_activity` の `xact_start`、`transaction_timestamp()`） | トランザクションの開始時刻 |
+| runner（GitHub Actions の） | ランナー |
+| link that leaves the repository, ask again（リンクを） | リポジトリの外へのリンク、問い合わせ直す |
+| status code（HTTP の） | ステータスコード |
+| note（通ったチェックの。`task.sh` がその行の下に出す） | 注記 |
 
-<!-- i18n-source: translation.md sha256:af2c1c5a27f4b80e10813ea62d41d56151d49a114f671530f9ab1db053e467eb -->
+<!-- i18n-source: translation.md sha256:a217488b9c871aa09236078a4929cbcdbb87b6909a4bba6a424d709b170ae018 -->
