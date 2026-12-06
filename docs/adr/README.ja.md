@@ -77,5 +77,6 @@
 | [ADR-0069](ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) | エラーメッセージを受けたコミットがどうなったかをサーバーに尋ね、結果が分からないときはそのセッションとトランザクションを挙げる | accepted | 2026-12-05 |
 | [ADR-0070](ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.ja.md) | PostgreSQL から来なかったエラーメッセージを見分け、2つ目の接続を開くまでの全体に上限を設け、コネクションプーラーの後ろで実行が待つときはそう伝える | accepted | 2026-12-05 |
 | [ADR-0071](ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.ja.md) | サーバーへの接続が切れたことを、その前に来たエラーメッセージとともに伝え、終わらなかったセッションのプロセス ID にトランザクションの開始時刻を添える | accepted | 2026-12-06 |
+| [ADR-0072](ADR-0072-send-each-statement-outside-a-transaction-in-one-round-trip-and-read-the-severity-that-a-pooler-sends.ja.md) | トランザクションの外の文はどれも1回の往復で送り、コネクションプーラーが送る重大度を読む | accepted | 2026-12-06 |
 
-<!-- i18n-source: README.md sha256:1e2de888bffe9e74afa42d31dd0430b742a9c0fccd99b1c56097695616da70aa -->
+<!-- i18n-source: README.md sha256:9f77f738dcb5fa660b7f54a11d0b496441f4fb12ae1a6ebb90df2496353e158a -->
