@@ -144,7 +144,7 @@ var notEnded = &dialect.NotEndedError{Message: "the server did not confirm withi
 // After an interrupt, when the database did not confirm that the session
 // ended, each command says so after the line of the interrupt; an apply,
 // whose transaction cannot commit then, still ends with "nothing was
-// changed".
+// changed", and an export with the line that says which files were written.
 func TestInterruptedSessionNotEnded(t *testing.T) {
 	t.Parallel()
 
@@ -183,7 +183,7 @@ func TestInterruptedSessionNotEnded(t *testing.T) {
 			wantStderr: func(dir string) string {
 				return "kortopi: interrupted: the export was stopped\n" +
 					"kortopi: export table app.plans into " + filepath.Join(dir, "out", "app", "plans.csv") + ": context canceled\n" +
-					"kortopi: no file was written\n" + line
+					line + "kortopi: no file was written\n"
 			},
 		},
 	}

@@ -106,7 +106,9 @@ type job struct {
 // all of them are written and checked do they move into place: a replaced
 // file by a rename, a new file by a link that fails when a file has appeared
 // in its place. A failure before the moves leaves the directory as it was;
-// files moved before a later failure stay, and the error names them.
+// files moved before a later failure stay, and the error names them. The
+// error of a failure in the writes or the moves is a *FailedError, whose last
+// line says which files were written.
 func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Settings, db Database, opts Options, out io.Writer) (*Result, error) {
 	if err := Check(decl, opts); err != nil {
 		return nil, err
@@ -163,18 +165,18 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 	files := &staging{dir: decl.Dir, list: opts.list}
 	if err := files.write(ctx, db, jobs); err != nil {
 		files.discard()
-		return nil, errors.Join(err, errors.New("no file was written"))
+		return nil, &FailedError{Err: err, Outcome: written(&Result{})}
 	}
 	if err := emptySQL(jobs); err != nil {
 		files.discard()
-		return nil, errors.Join(err, errors.New("no file was written"))
+		return nil, &FailedError{Err: err, Outcome: written(&Result{})}
 	}
 	r := &Result{}
 	var rows int
 	for _, j := range jobs {
 		if err := files.move(j); err != nil {
 			files.discard()
-			return nil, errors.Join(err, written(r))
+			return nil, &FailedError{Err: err, Outcome: written(r)}
 		}
 		r.Files = append(r.Files, File{Path: j.path, Table: j.req.Table, Rows: j.rows})
 		rows += j.rows
@@ -528,6 +530,27 @@ func emptySQL(jobs []*job) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// FailedError is the error of an export that failed while it wrote or moved
+// its files: Err, the cause, and then Outcome, which says which files the
+// export wrote before it failed, or that it wrote none. Each of them takes a
+// line of its own. A line that the command adds after the cause, as the one
+// of a session that may still run on the server, goes between them, so that
+// the outcome stays the last line, as for an apply (ADR-0043, ADR-0075).
+type FailedError struct {
+	Err     error
+	Outcome error
+}
+
+// Error returns the cause, and the outcome on the line after it.
+func (e *FailedError) Error() string {
+	return e.Err.Error() + "\n" + e.Outcome.Error()
+}
+
+// Unwrap returns the cause and the outcome.
+func (e *FailedError) Unwrap() []error {
+	return []error{e.Err, e.Outcome}
 }
 
 // written says which files an export wrote before it failed.

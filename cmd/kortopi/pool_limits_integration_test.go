@@ -306,6 +306,35 @@ func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 	}
 }
 
+// TestExportAfterTheLimitOfAPooler runs an export through a pool whose limit
+// on the time of a query ends the read of the rows while it waits for a lock
+// on the table that another session holds. The session of the export goes on
+// waiting on the server, as the line after the error says, and the line
+// that says that no file was written stays the last line, as the outcome of
+// an apply does (ADR-0075).
+func TestExportAfterTheLimitOfAPooler(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, statusSchema)
+			lockHolder(t, db, "LOCK TABLE m.status IN ACCESS EXCLUSIVE MODE")
+			p := startPool(t, db, 2, queryLimit("COPY "))
+			out := filepath.Join(t.TempDir(), "out")
+			code, stdout, stderr := connect(t, db).through(p).command(t, "export", "--dir", out, "--table", "m.status")
+			pid, start := printedSession(t, stderr)
+			want := lines("kortopi: export table m.status into "+filepath.Join(out, "m", "status.csv")+": read the rows of table m.status: FATAL: query timeout (SQLSTATE 08P01): "+fromBetween) +
+				goneOnLine("export", pid, start) + lines("kortopi: no file was written")
+			if code != exitError || stdout != "" || stderr != want {
+				t.Errorf("kortopi export = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", code, stdout, stderr, exitError, want)
+			}
+			if got := goneOnState(t, db, pid, start); got != "[active Lock f]" {
+				t.Errorf("the session that kortopi names: %s, want it active, waiting for the lock on the table, without the lock of kortopi", got)
+			}
+		})
+	}
+}
+
 // TestSessionAfterTheLimitOfAPooler runs an apply through a pool whose limit
 // on the time of a query ends the update while it waits for a row that
 // another session holds. The pooler closes the server connection with no
