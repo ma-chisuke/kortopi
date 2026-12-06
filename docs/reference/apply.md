@@ -290,7 +290,7 @@ What an apply does not move:
 An apply reads and compares in the settings that a plan pins ([How values are compared](comparison.md#the-settings-of-the-session)), so the declared values and the values of `on_insert` mean the same in every environment.
 Its inserts, updates, and deletions, and its commit, run with the settings that the session had before kortopi pinned them, but `client_encoding`: what the server, `ALTER DATABASE ... SET`, `ALTER ROLE ... SET`, and `PGOPTIONS` set.
 With `--lock-timeout`, `lock_timeout` is the value of the flag there too.
-So the defaults, the triggers, the actions of the foreign keys, and the deferred checks that the writes fire see what the statements of your application see, but behind a connection pooler in transaction mode, below:
+So the defaults, the triggers, the actions of the foreign keys, and the deferred checks that the writes fire see what the statements of your application see, except behind a connection pooler in transaction mode, which the paragraph after this list describes:
 
 - A default `now()` into a `timestamp` column, or `current_date`, gives the time and the date of the database's `TimeZone`, and a default that turns a value into text gives the form of its `DateStyle` and `IntervalStyle`.
 - A trigger that names a table without its schema finds it through the search path of the role.
