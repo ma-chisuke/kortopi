@@ -451,9 +451,10 @@ func (s *Session) sessionName() string {
 // pg_terminate_backend. It ends the statement alone, and to a session that
 // is idle in its transaction, as one whose server connection something
 // between keeps open, it does nothing, and still returns true. The error
-// then ends the session with pg_terminate_backend alone. After an interrupt,
-// the error offers pg_cancel_backend first, as ADR-0043 and ADR-0071 decided
-// (ADR-0075).
+// then ends the session with pg_terminate_backend alone (ADR-0075). The line
+// of an interrupt, which also comes only once the connection has closed,
+// keeps the order that ADR-0043 and ADR-0071 decided, pg_cancel_backend
+// first: ADR-0075 does not reopen it.
 func (s *Session) endSession(why, still string, began, gone bool) error {
 	if s.pid == 0 {
 		where := fmt.Sprintf("kortopi does not know the process ID of the session, and %s may never have reached the server, "+

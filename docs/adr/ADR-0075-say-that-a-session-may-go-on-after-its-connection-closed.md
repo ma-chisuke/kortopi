@@ -97,6 +97,7 @@ The line:
 - The statement is `pg_terminate_backend` alone, with the same conditions on the process ID and `xact_start`.
   The client of the session has gone, so `pg_cancel_backend` has nothing gentler to offer: it ends the statement alone, and to a session that is idle in its transaction, as one whose server connection something between keeps open, it does nothing, and still returns `true`, next to "a statement that returns no row ended nothing".
   A parameter of the same code chooses the statement; the line of an interrupt keeps its text (ADR-0071).
+  The line of an interrupt also comes only once the connection has closed, so the same reason would hold for it; it keeps the order that ADR-0043 and ADR-0071 decided, `pg_cancel_backend` first, and this record does not reopen it.
 - When the transaction began before kortopi read the process ID, it says that kortopi does not know the process ID, and gives the words of ADR-0070 for a session found by its `application_name` alone, without "may never have reached the server": the transaction began on the server, as its answer said.
   The statement that takes the lock of kortopi reads the process ID, so a session whose connection closed at that statement may hold the lock.
   The line of an interrupt without the process ID leaves those words out in the same case: the close tells both lines what the last answer of the server said of the transaction.

@@ -105,6 +105,7 @@ ADR-0043 は、サーバーがセッションの終わりを確かめなかっ�
 - 文は `pg_terminate_backend` だけを使う。プロセス ID と `xact_start` の条件は変わらない。
   セッションのクライアントはもういないので、`pg_cancel_backend` に穏やかな手段としての意味はない。`pg_cancel_backend` は文だけを終わらせる。トランザクションで待機しているセッションには何もせず、それでも `true` を返す。間にあるものがサーバー接続を開いたままにしているセッションが、その例である。その `true` が、「行を返さない文は何も終わらせていない」という説明と並ぶ。
   同じコードの引数が文を選ぶ。割り込みの行は文言を変えない（ADR-0071）。
+  割り込みの行も、接続が閉じてから出るので、同じ理由はそちらにも当てはまる。ただし割り込みの行は、ADR-0043 と ADR-0071 が決めた順序（まず `pg_cancel_backend`）を保ち、この記録はそれを見直さない。
 - kortopi がプロセス ID を読む前にトランザクションが始まっていたときは、kortopi はプロセス ID を知らないと伝える。そして、`application_name` だけで見つけたセッションについての ADR-0070 の言葉を示す。
   ただし「may never have reached the server」は付けない。トランザクションの開始への答えが示すとおり、トランザクションはサーバーで始まっている。
   kortopi のロックを取る文がプロセス ID を読むので、その文で接続が閉じたセッションは、ロックを持っているかもしれない。
@@ -297,4 +298,4 @@ PostgreSQL 15 から 18 のソースが示す `client_connection_check_interval`
   - `src/backend/storage/ipc/latch.c`（18 からは `waiteventset.c`）の `WaitEventSetCanReportClosed`
   - `src/backend/storage/lmgr/proc.c` の `ProcSleep`
 
-<!-- i18n-source: ADR-0075-say-that-a-session-may-go-on-after-its-connection-closed.md sha256:7778141a891432419d31c50172b225e2d2068abdbfcaf9d5da16ae2d7ace5591 -->
+<!-- i18n-source: ADR-0075-say-that-a-session-may-go-on-after-its-connection-closed.md sha256:2ec1a35f055818191639818081c8451dacdb546a1627283da92172b1efede28f -->
