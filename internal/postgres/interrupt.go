@@ -77,9 +77,12 @@ type guard struct {
 	// the server to its end.
 	committing atomic.Bool
 	// mu orders the deadlines that the watcher and giveUp set on the
-	// connection, and gaveUp is true after giveUp, whose deadline stays.
-	mu     sync.Mutex
-	gaveUp bool
+	// connection, and gaveUp is true after giveUp, whose deadline stays. It
+	// also guards messages, which watches the messages of the server on the
+	// connection (frontend).
+	mu       sync.Mutex
+	gaveUp   bool
+	messages *messageWatch
 	// pinned, when it is not empty, is the address of TCP that every dial
 	// of the connection reaches, whatever host it names: that of the
 	// connection of the apply, for its second session (ADR-0048).
@@ -352,7 +355,18 @@ func (s *Session) gaveUp() bool {
 // the server did not confirm that its work ended: within guard.wait, or
 // before the second interrupt. It names the session as pg_stat_activity
 // shows it, by its application_name and, when kortopi read it in the
-// transaction, its process ID.
+// transaction, its process ID, and the start of the transaction, xact_start.
+//
+// With the process ID, the error gives a statement that checks the session
+// and ends it at once: it signals the process only while pg_stat_activity
+// shows the start of the transaction of the session as its xact_start.
+// After the transaction, the process ID can name another session, or, behind
+// a connection pooler in transaction mode, the same server connection in a
+// transaction of another client, which begins later, so its xact_start is
+// another. A statement that returns no row ended nothing, and the pages say
+// what no row can mean: the session has ended or serves another
+// transaction, the role that asks cannot see xact_start, or the session does
+// not report its activity (ADR-0071).
 //
 // Without the process ID, the session may never have reached the server, as
 // when it waits in a connection pooler for a server connection of the pool,
@@ -361,7 +375,10 @@ func (s *Session) gaveUp() bool {
 // progress, nothing in pg_stat_activity tells its session from this one: its
 // state, its query, and when it began can all be those of this one. The
 // error says to end a session found by the name only when no other run with
-// the name is in progress, and names none to end (ADR-0070).
+// the name is in progress, and names none to end (ADR-0070). A session idle
+// in transaction (aborted) that shows no xact_start, after an error or a
+// cancel outside a savepoint, holds no lock, as the experiments of ADR-0071
+// found, and the error says so.
 func (s *Session) notEnded() error {
 	session := "the session of the " + s.work()
 	still := "its statement may still run on the server and hold its locks until the server notices that kortopi has gone, " +
@@ -382,11 +399,25 @@ func (s *Session) notEnded() error {
 			"a session in pg_stat_activity where application_name is %q may also be of another run: "+
 			"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), "+
 			"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: "+
-			"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of %s",
+			"one idle in transaction (aborted) that shows no xact_start holds no lock, "+
+			"and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of %s",
 			why, s.of(), still, s.application, s.of())}
 	}
 	return &dialect.NotEndedError{Message: fmt.Sprintf("%s: %s: find the session in pg_stat_activity, where application_name is %q and pid is %d, "+
-		"and end it with pg_cancel_backend(%d), or with pg_terminate_backend(%d) if it does not end", why, still, s.application, s.pid, s.pid, s.pid)}
+		"and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = %d AND xact_start = '%s', "+
+		"or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: "+
+		"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, "+
+		"and a statement that returns no row ended nothing",
+		why, still, s.application, s.pid, s.pid, serverTime(s.xactStart))}
+}
+
+// serverTime returns t as PostgreSQL prints a timestamp with time zone in
+// the ISO style, in UTC, to the microsecond, such as 2026-12-05
+// 23:05:10.604455+00. With its offset, a condition on xact_start reads it as
+// the same time whatever the time zone and the date style of the session
+// that reads pg_stat_activity, as the experiments of ADR-0071 found.
+func serverTime(t time.Time) string {
+	return t.UTC().Format("2006-01-02 15:04:05.999999") + "+00"
 }
 
 // joinNotEnded returns the error of the close of the session of an apply,

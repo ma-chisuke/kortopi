@@ -443,7 +443,6 @@ Plan: 0 to insert, 1 to update, 0 to delete in 1 table.
 
 ```text
 kortopi: export table bulk.many into data/bulk/many.csv: read the rows of table bulk.many: FATAL: terminating connection due to conflict with recovery (SQLSTATE 40001)
-kortopi: roll back to the savepoint: conn closed
 kortopi: no file was written
 ```
 
@@ -595,4 +594,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:23def359161f3fb72757c0f2030b9f977b7685d9b45b8ee6d345863c01044363 -->
+<!-- i18n-source: export.md sha256:a50559932ea7eb6fac595659fa4bf2c1d867f68b1007976e33550e97e7882aef -->

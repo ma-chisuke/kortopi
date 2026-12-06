@@ -505,26 +505,32 @@ func allStacks() string {
 //     TryGo, as of sync.WaitGroup or of a group of errgroup;
 //   - a method of a context watcher of the driver, HandleCancel or
 //     HandleUnwatchAfterCancel, which the driver runs with AfterFunc;
+//   - the Read of the messageWatch through which the frontend of the driver
+//     reads the connection, which the driver reads in a goroutine of its own
+//     during COPY FROM (ADR-0071);
 //   - a function literal that dials, with a net.Conn among its results, or
 //     that checks a handshake of TLS, with a parameter of crypto/tls or
 //     crypto/x509: the driver also dials, and makes a handshake, in a
 //     goroutine of its own, to send a cancel request.
 //
 // A go statement, AfterFunc, or Go whose function is not a literal fails
-// it, and so does a dialer or a check of TLS of the configuration of the
-// driver that is neither a literal nor a call, whose function the test
-// cannot read. The test cannot see a function of kortopi that a library
-// runs in a goroutine of its own through an interface or a field that it
-// does not list, such as an io.Reader that a library would read in a
-// goroutine. The package pgtest starts the servers of the tests, and the
-// binary does not import it.
+// it, and so does a dialer, a check of TLS, or a builder of the frontend of
+// the configuration of the driver that is neither a literal nor a call, whose
+// function the test cannot read. The test cannot see a function of kortopi
+// that a library runs in a goroutine of its own through an interface or a
+// field that it does not list, such as another io.Reader that a library
+// would read in a goroutine. The package pgtest starts the servers of the
+// tests, and the binary does not import it.
 func TestEveryGoroutineRecovers(t *testing.T) {
 	t.Parallel()
 
 	const pgtest = "github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 	watcherMethods := map[string]bool{"HandleCancel": true, "HandleUnwatchAfterCancel": true}
+	// readers holds the types of kortopi whose Read the driver runs in a
+	// goroutine of its own.
+	readers := map[string]bool{"messageWatch": true}
 	driverFields := map[string]bool{
-		"DialFunc": true, "AfterNetConnect": true,
+		"DialFunc": true, "AfterNetConnect": true, "BuildFrontend": true,
 		"VerifyConnection": true, "VerifyPeerCertificate": true, "GetClientCertificate": true, "GetCertificate": true,
 	}
 	fset := token.NewFileSet()
@@ -571,6 +577,12 @@ func TestEveryGoroutineRecovers(t *testing.T) {
 							t.Errorf("%s: %s, which the driver runs in a goroutine of its own, does not defer dialect.Recover first", fset.Position(n.Pos()), n.Name.Name)
 						}
 					}
+					if n.Recv != nil && n.Name.Name == "Read" && readers[strings.TrimPrefix(types.ExprString(n.Recv.List[0].Type), "*")] {
+						found["reader"]++
+						if !recoversFirst(n.Body) {
+							t.Errorf("%s: Read, which the driver runs in a goroutine of its own, does not defer dialect.Recover first", fset.Position(n.Pos()))
+						}
+					}
 				case *ast.FuncLit:
 					if forTheDriver(n.Type) {
 						found["driver"]++
@@ -600,7 +612,7 @@ func TestEveryGoroutineRecovers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if files < 50 || found["go"] == 0 || found["AfterFunc"] == 0 || found["watcher"] != len(watcherMethods) || found["driver"] == 0 {
+	if files < 50 || found["go"] == 0 || found["AfterFunc"] == 0 || found["watcher"] != len(watcherMethods) || found["reader"] != len(readers) || found["driver"] == 0 {
 		t.Fatalf("read %d files of the binary, and found %v, want all of them, and some of each", files, found)
 	}
 }

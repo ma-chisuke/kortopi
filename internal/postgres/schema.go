@@ -452,6 +452,10 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 		s.peek = peek
 		return schemaReading{}, &checkError{message: "the check after the deletions, which reads the schema of the tables that they reach through a second connection", err: ctx.Err()}
 	}
+	// Whether the connection of the second session was lost before the
+	// answer of its read came is told before its close, which closes the
+	// connection anyway (ADR-0071).
+	r.err = peek.lost(ctx, r.err)
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
 	defer cancel()
 	if s.beforeNewestClose != nil {

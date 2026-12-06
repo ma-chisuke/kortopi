@@ -423,19 +423,22 @@ func TestInterruptDuringTheCheck(t *testing.T) {
 			want := fmt.Sprintf("kortopi stopped waiting for the server to end the read-only session of the check after the deletions: "+
 				"its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: "+
 				`find the session in pg_stat_activity, where application_name is "kortopi" and pid is %d, `+
-				"and end it with pg_cancel_backend(%d), or with pg_terminate_backend(%d) if it does not end", checkPID, checkPID, checkPID)
+				"and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = %d AND xact_start = '",
+				checkPID, checkPID)
 			var notEnded *dialect.NotEndedError
-			if !errors.As(err, &notEnded) || notEnded.Message != want {
-				t.Errorf("Close = %v\nwant %s", err, want)
+			if !errors.As(err, &notEnded) || !strings.HasPrefix(notEnded.Message, want) || !strings.HasSuffix(notEnded.Message, "', "+
+				"or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: "+
+				"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, "+
+				"and a statement that returns no row ended nothing") {
+				t.Errorf("Close = %v\nwant %s...", err, want)
 			}
 			if got := db.Query(t, schemaCheckRows); !slices.EqualFunc(got, before, slices.Equal) {
 				t.Errorf("rows after the interrupt: %v, want %v", got, before)
 			}
 			// The second session still runs, as the error says, until someone
-			// ends it.
+			// ends it, in the transaction that the error names.
 			waitForBackend(t, db, fmt.Sprintf("pid = %d AND state = 'active'", checkPID))
-			db.Query(t, fmt.Sprintf("SELECT pg_terminate_backend(%d)", checkPID))
-			waitGone(t, db, checkPID)
+			endAsTheLineSays(t, db, checkPID, err.Error())
 		})
 	}
 }
@@ -473,8 +476,12 @@ func TestInterruptAsTheCheckClosesItsSession(t *testing.T) {
 			before := db.Query(t, schemaCheckRows)
 			applyPID := s.pid
 			var checkPID int32
+			var checkStart time.Time
 			s.beforeNewestClose = func(peek *Session) {
-				checkPID = peek.pid
+				checkPID, checkStart = peek.pid, peek.xactStart
+				// The start that the line gives is the xact_start of the
+				// process while its transaction is open, before it closes.
+				wantSession(t, db, checkPID, fmt.Sprintf("pid = %d AND xact_start = '%s'", checkPID, serverTime(checkStart)))
 				interrupt()
 				close(giveUp)
 				// Both sessions notice the second interrupt in the background.
@@ -492,7 +499,10 @@ func TestInterruptAsTheCheckClosesItsSession(t *testing.T) {
 			check := fmt.Sprintf("kortopi stopped waiting for the server to end the read-only session of the check after the deletions: "+
 				"its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: "+
 				`find the session in pg_stat_activity, where application_name is "kortopi" and pid is %d, `+
-				"and end it with pg_cancel_backend(%d), or with pg_terminate_backend(%d) if it does not end", checkPID, checkPID, checkPID)
+				"and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = %d AND xact_start = '%s', "+
+				"or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: "+
+				"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, "+
+				"and a statement that returns no row ended nothing", checkPID, checkPID, serverTime(checkStart))
 			var notEnded *dialect.NotEndedError
 			if !errors.As(err, &notEnded) || !strings.HasPrefix(notEnded.Message, "kortopi stopped waiting for the server to end the session of the apply: ") ||
 				!strings.HasSuffix(notEnded.Message, "\n"+check) {

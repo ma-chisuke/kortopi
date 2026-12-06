@@ -185,6 +185,7 @@ kortopi が自分で設定するものは、どれも自分のトランザクシ
 ロールの設定（`ALTER ROLE ... SET`）は、その後にプーラーが開くサーバーとの接続に、ロールのすべてのセッションについて届く。
 
 kortopi は、通信のない接続に 10 秒後からプローブを送り、5 秒おきに送り、応答のないプローブが4回で接続を落とす。そのため、応答しなくなったホストや切れたネットワークには約 30 秒の沈黙のあとに気付く。コミットの応答を待つ間も同じである。
+そのとき手順のエラーは、サーバーへの接続が切れたことを伝える（[データベースの待ちと、PostgreSQL から来なかったエラー](#データベースの待ちとpostgresql-から来なかったエラー)）。
 プローブに応答するのは、サーバーではなくホストのオペレーティングシステムである。ホストが動いたままサーバーやコネクションプーラーのプロセスが固まると、接続は応答し続ける。そうした実行を終わらせるのは、ジョブの時間の制限だけである。
 プローブを送るのは、サーバーの確認応答を待つデータのない接続だけである。kortopi が文や `COMMIT` を送った直後、サーバーが確認応答する前に切れたときは、待つのは TCP の再送に委ねられ、何分もかかることがある。その待ちも、2度目の割り込みで終わらせられる。
 サービスファイルでは、そのための libpq の設定でこれを変えられる。これらの設定に環境変数はない。`keepalives=0` はプローブを止める。`keepalives_idle`・`keepalives_interval`・`keepalives_count` は、待つ秒数・間隔の秒数・プローブの回数を設定する。libpq と同じく、0 と負の値はシステムの値を保つ。
@@ -210,7 +211,26 @@ kortopi はこれでそうしたメッセージを見分け、その SQLSTATE �
 kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
 ```
 
-重大度が `ERROR` のメッセージのあとにプーラーが接続を閉じると、そのメッセージは代わりに `unexpected EOF` として kortopi に届くことがあり、助言は付かない。kortopi のドライバーがそうしたメッセージを保つのは、PostgreSQL の拡張プロトコルで単独に実行する文の答えだけである。問い合わせやパラメータを持つ文がそうであり、文が実行に入ってからに限る。サーバーがそうした文を解析している間は、メッセージを失う。パラメータを持たない文はすべて単純プロトコルで送るので、その答えでもメッセージを失う。トランザクションの開始・セーブポイント・コミット・ロールバック、`SET CONSTRAINTS`、`ANALYZE`、そして実行の一時テーブルを作り、埋め、捨てる文がそうである。apply の書き込みのような文のバッチと、`COPY` の答えでも失う。重大度が `FATAL` のメッセージは、どの場合も kortopi に届く。
+プーラーは、重大度が `ERROR` のメッセージを送ってから接続を閉じることもある。
+そのとき kortopi のドライバーは、単純プロトコルの文、バッチ、`COPY`、文の解析の答えでそのメッセージを失う。ドライバーは答えの終わりを求めて読み続け、メッセージの代わりにその読み取りのエラー（`unexpected EOF` など）を返すからである。
+拡張プロトコルの文が実行に入ったあとは、ドライバーは接続が閉じたあとでメッセージそのものを返す。行を返す kortopi の問い合わせは、パラメータの有無にかかわらず、どれも拡張プロトコルを使う。
+kortopi は、接続が切れる直前のエラーメッセージを保ち、ドライバーのエラーの代わりにそれを示す。ドライバーが閉じた接続で返したメッセージも、この直前のメッセージとして扱う。続けて、そのメッセージのあとで接続が切れたことを伝え、最後にどこを見ればよいかを伝える。メッセージが PostgreSQL から来なかったときは、それは上の助言である（[ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.ja.md)）。
+
+```text
+kortopi: update table m.status: ERROR: query timeout (SQLSTATE 08P01): the connection to the server was lost after this error message, before the end of the answer: the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
+```
+
+エラーメッセージなしに切れた接続は、ドライバーのエラーのあとで、そのことと原因をどこで探すかを伝える。エラーメッセージなしに接続を閉じるプーラーや、切れたネットワークがその例である。
+
+```text
+kortopi: update table m.status: conn closed: the connection to the server was lost before the answer came, and no error message said why: look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler
+```
+
+- kortopi がエラーメッセージを接続が切れる前のものとみなすのは、そのあとに別のメッセージが始まっていないとき、つまり進行中だった答えの一部であるときに限る。答えの終わりと一緒に来たメッセージは、すでにその文のエラーになっている。失敗した書き込みの助言のための読み取りのように、手順のあとの文が閉じた接続に出会ったときも同じである。手順はそのエラーを助言とともに示し、接続が切れたことには触れない。64 KiB より長いメッセージは保たない。PostgreSQL のメッセージは数百バイトである。
+- すでに閉じていた接続に送ろうとした文のように、kortopi が送らなかった文には、ドライバーのエラーだけが付く。割り込みと kortopi の上限も、それぞれのエラーを保つ。kortopi が手順を実行するセーブポイントへのロールバックのように、そうした文は、接続を失った手順のあとに行を足さない。重大度が `FATAL` のメッセージは、今までどおり kortopi に届く。kortopi の側のエラーのあとでドライバーが接続を閉じたときも同じである。`kortopi export` がいっぱいのディスクに書き込んだときがその例である。
+- 接続が閉じる前のエラーメッセージを、答えとみなして先へ進む手順はない。次の読み取りは、接続が開いているときだけ先へ進み、そうでなければ接続が切れたことを伝える。ロールが読めないシーケンスの読み取りと、行を見つけないシーケンスの読み取り（別のセッションがシーケンスを削除したときなど）である。apply のコミットの直前の読み取りでサーバーが拒んだものも同じである。
+- 書き込みのエラーが PostgreSQL のエラーメッセージでないときは、そのエラーはバッチの文ではなく、`update table m.status` のように書き込みそのものを挙げる。届いた答えからは、どの文が失敗したかが分からないからである。
+- コミットの前の apply は、今までどおり `kortopi: nothing was changed` で終わる。こうして保ったエラーメッセージがコミットに答えたものなら、それはコミットの答えである。エラーメッセージなしに接続が切れたコミットの結果は分からない（[kortopi apply](apply.ja.md#出力の読み方)）。コミットの前に接続が閉じていたために kortopi が送らなかったコミットは、何も変えていない。
 
 ### サーバーの検証
 
@@ -1146,4 +1166,4 @@ esac
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:dbfbe7494d9c62f3c38afb9adcd0b993ccce41377c5893cc609d3a9dc8d8cf84 -->
+<!-- i18n-source: plan.md sha256:2171156a90e7cec5772531d39ce6f0de0708f4fca0843b65f0264cee9cb95461 -->

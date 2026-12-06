@@ -357,9 +357,12 @@ const (
 )
 
 // statementFailure is sequenceError, and says replacedSequence, with
-// replacedCode, for a statement on a sequence that found no row.
+// replacedCode, for a statement on a sequence that found no row while the
+// connection stays open: once it has closed, as when the rollback to the
+// savepoint of the statement lost it, the session can do nothing more, and
+// the error stops the run (Session.lost).
 func (s *Session) statementFailure(ctx context.Context, err error, bound int64) (why, code string, ok bool) {
-	if ctx.Err() == nil && errors.Is(err, pgx.ErrNoRows) {
+	if ctx.Err() == nil && !s.conn.IsClosed() && errors.Is(err, pgx.ErrNoRows) {
 		return replacedSequence, replacedCode, true
 	}
 	return s.sequenceError(ctx, err, bound)
@@ -368,11 +371,13 @@ func (s *Session) statementFailure(ctx context.Context, err error, bound int64) 
 // sequenceError says what happened when PostgreSQL ended a statement on a
 // sequence with an error that leaves the session usable, and returns the
 // SQLSTATE. For any other error, which stops the run, it returns false: an
-// interrupt, a connection that broke, or an error of severity FATAL or
-// PANIC. bound is the lock_timeout of the statement, in milliseconds.
+// interrupt, a connection that broke, an error of severity FATAL or PANIC,
+// or any error once the connection has closed, as an error message after
+// which it closed (Session.lost). bound is the lock_timeout of the
+// statement, in milliseconds.
 func (s *Session) sequenceError(ctx context.Context, err error, bound int64) (why, code string, ok bool) {
 	var pgErr *pgconn.PgError
-	if ctx.Err() != nil || !errors.As(err, &pgErr) || pgErr.SeverityUnlocalized == "FATAL" || pgErr.SeverityUnlocalized == "PANIC" {
+	if ctx.Err() != nil || s.conn.IsClosed() || !errors.As(err, &pgErr) || pgErr.SeverityUnlocalized == "FATAL" || pgErr.SeverityUnlocalized == "PANIC" {
 		return "", "", false
 	}
 	why = pgErr.Error()

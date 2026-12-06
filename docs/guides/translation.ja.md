@@ -328,5 +328,10 @@
 | source（エラーメッセージの。それを出した PostgreSQL のファイル・行・ルーチン） | 発生箇所 |
 | line of a wait（手順がしばらくデータベースから答えを得ないときに kortopi が出す行） | 待ちの行 |
 | step（実行の、データベースの答えを待つもの） | 手順 |
+| answer（文に対するデータベースの）、end of the answer（プロトコルの `ReadyForQuery`）。すでに「応答」を使うメッセージと文章では、コミットへの答えに「応答」を残す | 答え、答えの終わり |
+| lose（サーバーへの接続を）、a lost connection | 接続が切れる、切れた接続 |
+| watch（サーバーのメッセージの。切れた接続の前のエラーメッセージを保つもの） | 監視 |
+| reader（ドライバーの。サーバーのメッセージを読むもの） | 読み取り側 |
+| start of a transaction（`pg_stat_activity` の `xact_start`、`transaction_timestamp()`） | トランザクションの開始時刻 |
 
-<!-- i18n-source: translation.md sha256:80bd08017cfedcbcef6b1a91fb942eabd68188e3a0ec110f291b3c1cf33ba177 -->
+<!-- i18n-source: translation.md sha256:af2c1c5a27f4b80e10813ea62d41d56151d49a114f671530f9ab1db053e467eb -->

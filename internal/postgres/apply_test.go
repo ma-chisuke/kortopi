@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
@@ -921,6 +922,15 @@ func TestCommitOutcome(t *testing.T) {
 			want: "commit the apply: PostgreSQL rolled the transaction back, so nothing was changed",
 		},
 		{
+			// The SQLSTATE of an error message that did not come from
+			// PostgreSQL tells nothing of the transaction (ADR-0070,
+			// ADR-0071).
+			name: "an error message of something between with the SQLSTATE of a transaction that had failed",
+			err:  &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "25P02", Message: "current transaction is aborted"}, status: "in progress", ask: true, unknown: true,
+			want: unknown + " (cause: ERROR: current transaction is aborted (SQLSTATE 25P02), which did not come from PostgreSQL but from something between kortopi and the server, " +
+				"such as a connection pooler, and then the server said that the transaction was still in progress)",
+		},
+		{
 			name:    "connection broken",
 			err:     cause,
 			unknown: true,
@@ -1456,6 +1466,49 @@ func TestPrepareCommit(t *testing.T) {
 	}
 	if err := (&Session{}).PrepareCommit(ctx); !errors.Is(err, errNotApply) {
 		t.Errorf("PrepareCommit of a session of a plan = %v, want %v", err, errNotApply)
+	}
+}
+
+// The read before the commit takes the SQLSTATE 25P02 for a transaction that
+// had failed before only from PostgreSQL: from something between kortopi and
+// the server, it is an error message that the savepoint of the read
+// contained, after which the transaction can still commit (ADR-0069,
+// ADR-0070).
+func TestReadBeforeTheCommitAfter25P02(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		routine string
+		want    func(error) bool
+	}{
+		{"from PostgreSQL", serverRoutine, func(err error) bool { return errors.Is(err, errFailedTransaction) }},
+		{"from something between", "", func(err error) bool { return errors.As(err, new(*refusedReadError)) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			failed := &pgproto3.ErrorResponse{
+				Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: inFailedTransaction,
+				Message: "current transaction is aborted, commands ignored until end of transaction block", Routine: tt.routine,
+			}
+			// The server refuses the read, a statement of the extended
+			// protocol, with the error message, and answers the savepoint and
+			// the rollback to it.
+			before := endAt(func(pgproto3.FrontendMessage) bool { return false }, nil)
+			s := fakeSession(t, startFake(t, func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+				switch m.(type) {
+				case *pgproto3.Parse:
+					be.Send(failed)
+				case *pgproto3.Sync:
+					be.Send(&pgproto3.ReadyForQuery{TxStatus: 'E'})
+					_ = be.Flush()
+				default:
+					return before(be, m)
+				}
+				return true
+			}))
+			var one int
+			if err := s.readInSavepoint(t.Context(), "SELECT 1", &one); !tt.want(err) {
+				t.Errorf("readInSavepoint after 25P02 %s = %v (%T)", tt.name, err, err)
+			}
+		})
 	}
 }
 

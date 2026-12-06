@@ -292,10 +292,13 @@ type Session struct {
 	stopWatch func() bool
 	// application is the application_name of the session, and pid the
 	// process ID of the server that runs its transaction, read inside it: 0
-	// until then. They name the session in the error of an interrupt whose
+	// until then. xactStart is when that transaction began, which the
+	// statement that reads pid reads too, as pg_stat_activity shows it in
+	// xact_start. They name the session in the error of an interrupt whose
 	// end the server did not confirm.
 	application string
 	pid         int32
+	xactStart   time.Time
 	// commitSent is true once the commit has gone to the server.
 	commitSent bool
 	// commitID is the identity of the commit, which PrepareCommit reads
@@ -768,6 +771,9 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 	// connect_timeout; guard.dial dials as it does.
 	cfg.DialFunc = g.dial(cfg.ConnectTimeout)
 	cfg.BuildContextWatcherHandler = g.handler
+	// The session keeps the error message that came last before its
+	// connection was lost, which the driver does not return (ADR-0071).
+	cfg.BuildFrontend = g.frontend()
 	notes, ownNotes := opts.notes, opts.notes == nil
 	if ownNotes {
 		notes = &serverNotes{w: opts.Notes}
@@ -820,9 +826,10 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 		err = s.begin(ctx, opts.Wait)
 	}
 	if err != nil {
-		// An error message that did not come from PostgreSQL says so, before
-		// the line of a session whose end the server did not confirm.
-		err = fromBetween(err)
+		// A connection that was lost says so, and an error message that did
+		// not come from PostgreSQL says so, before the line of a session
+		// whose end the server did not confirm.
+		err = fromBetween(s.lost(ctx, err))
 		// Close rolls back what began, with a context of its own, also after
 		// an interrupt, and says when the server did not confirm the end of
 		// the session.
@@ -882,7 +889,7 @@ func (s *Session) begin(ctx context.Context, wait io.Writer) error {
 		var locked bool
 		var database string
 		err = tx.QueryRow(ctx, `SELECT pg_catalog.pg_try_advisory_xact_lock($1), pg_catalog.current_database()::pg_catalog.text,
-			pg_catalog.pg_backend_pid()`, int64(lockKey)).Scan(&locked, &database, &s.pid)
+			pg_catalog.pg_backend_pid(), pg_catalog.transaction_timestamp()`, int64(lockKey)).Scan(&locked, &database, &s.pid, &s.xactStart)
 		if err != nil {
 			return fmt.Errorf("take the lock of kortopi: %w", err)
 		}
@@ -896,7 +903,7 @@ func (s *Session) begin(ctx context.Context, wait io.Writer) error {
 			return fmt.Errorf("take the lock of kortopi: %w", err)
 		}
 		// The transaction has ended, and so has its process ID.
-		s.pid = 0
+		s.pid, s.xactStart = 0, time.Time{}
 		if !waited && wait != nil {
 			_, _ = fmt.Fprintf(wait, "kortopi: waiting for another apply on database %q to finish\n", database)
 		}
@@ -916,8 +923,8 @@ func (s *Session) begin(ctx context.Context, wait io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("set the settings of the session: %w", err)
 	}
-	if err := s.tx.QueryRow(ctx, "SELECT CURRENT_USER::pg_catalog.text, pg_catalog.current_database()::pg_catalog.text, pg_catalog.pg_backend_pid()").
-		Scan(&s.role, &s.databaseName, &s.pid); err != nil {
+	if err := s.tx.QueryRow(ctx, `SELECT CURRENT_USER::pg_catalog.text, pg_catalog.current_database()::pg_catalog.text, pg_catalog.pg_backend_pid(),
+		pg_catalog.transaction_timestamp()`).Scan(&s.role, &s.databaseName, &s.pid, &s.xactStart); err != nil {
 		return fmt.Errorf("read the role of the session: %w", err)
 	}
 	if s.apply {
@@ -935,7 +942,7 @@ func (s *Session) beginTx(ctx context.Context, begin, commit string) (pgx.Tx, er
 	// The process ID of the transaction before is no longer the session's,
 	// whether this one begins or not: behind a connection pooler in
 	// transaction mode, that process may serve another client by now.
-	s.pid = 0
+	s.pid, s.xactStart = 0, time.Time{}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1043,7 +1050,7 @@ func (s *Session) waitForLock(ctx context.Context, database string) error {
 	if err != nil {
 		return fmt.Errorf("wait for another apply on database %q: %w", database, err)
 	}
-	if err := tx.QueryRow(ctx, "SELECT pg_catalog.pg_backend_pid()").Scan(&s.pid); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT pg_catalog.pg_backend_pid(), pg_catalog.transaction_timestamp()").Scan(&s.pid, &s.xactStart); err != nil {
 		return fmt.Errorf("wait for another apply on database %q: %w", database, err)
 	}
 	if _, err := tx.Exec(ctx, "SELECT pg_catalog.pg_advisory_xact_lock($1)", int64(lockKey)); err != nil {
@@ -1055,7 +1062,7 @@ func (s *Session) waitForLock(ctx context.Context, database string) error {
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("wait for another apply on database %q: %w", database, err)
 	}
-	s.pid = 0
+	s.pid, s.xactStart = 0, time.Time{}
 	return nil
 }
 
@@ -1181,9 +1188,10 @@ func (s *Session) closeOwn(ctx context.Context) error {
 		default:
 			// An error message that did not come from PostgreSQL, as of a
 			// connection pooler, does not say that the work of the server
-			// ended (ADR-0070).
+			// ended (ADR-0070), nor does a connection that was lost
+			// (ADR-0071).
 			answered = false
-			errs = append(errs, fromBetween(fmt.Errorf("roll back the transaction of the %s: %w", s.work(), err)))
+			errs = append(errs, fromBetween(s.lost(ctx, fmt.Errorf("roll back the transaction of the %s: %w", s.work(), err))))
 		}
 	}
 	if err := s.conn.Close(ctx); err != nil {

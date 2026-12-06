@@ -135,12 +135,13 @@ type batchStatement struct {
 // setting is local to the transaction.
 //
 // On an error, failed says what the statement that failed did, and
-// isWrite is true when it is write itself. An error message that did not
-// come from PostgreSQL, as one of a connection pooler that ended the batch,
-// tells not which statement it ended: the server may hold the results of
-// the statements before the one that ran until the batch ends, so they may
-// not have come. Its failed is what write did, for the whole batch, and
-// isWrite is false (ADR-0070).
+// isWrite is true when it is write itself. An error that is no error
+// message of PostgreSQL tells not which statement it ended: an error message
+// of a connection pooler that ended the batch, or a connection that was lost
+// before the answer came. The server may hold the results of the statements
+// before the one that ran until the batch ends, so they may not have come.
+// Its failed is what write did, for the whole batch, and isWrite is false
+// (ADR-0070, ADR-0071).
 func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write batchStatement) (pick, wrote pgconn.CommandTag, failed string, isWrite bool, _ error) {
 	b := &pgconn.Batch{}
 	whats := make([]string, 0, len(prepare)+3)
@@ -158,7 +159,7 @@ func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write
 	if err == nil {
 		return results[0].CommandTag, results[written].CommandTag, "", false, nil
 	}
-	if pgErr := (*pgconn.PgError)(nil); errors.As(err, &pgErr) && !fromPostgreSQL(pgErr) {
+	if pgErr := (*pgconn.PgError)(nil); !errors.As(err, &pgErr) || !fromPostgreSQL(pgErr) {
 		return pgconn.CommandTag{}, pgconn.CommandTag{}, write.what, false, err
 	}
 	i := min(failedStatement(results), len(whats)-1)

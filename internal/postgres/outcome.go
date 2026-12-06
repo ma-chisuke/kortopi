@@ -112,9 +112,9 @@ func (s *Session) PrepareCommit(ctx context.Context) error {
 	id, err := s.readIdentity(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			// An error message that did not come from PostgreSQL says so
-			// (ADR-0070).
-			return fromBetween(err)
+			// A connection that was lost says so (ADR-0071), and an error
+			// message that did not come from PostgreSQL says so (ADR-0070).
+			return fromBetween(s.lost(ctx, err))
 		}
 		return err
 	}
@@ -175,10 +175,14 @@ func (e *refusedReadError) Unwrap() error {
 
 // readInSavepoint runs the query sql, which returns one row, in a savepoint,
 // and scans the row into dest. It returns errFailedTransaction for a
-// transaction that had failed before, and a *refusedReadError for a query
-// that failed with an error message that is not FATAL, once the savepoint has
-// rolled the transaction back to where it was. Any other error, as of a
-// connection that broke, or after an interrupt, is returned as it is.
+// transaction that had failed before, as PostgreSQL says with 25P02, and a
+// *refusedReadError for a query that failed with an error message that is
+// not FATAL, once the savepoint has rolled the transaction back to where it
+// was. Any other error, as of a connection that broke, or after an
+// interrupt, is returned as it is, and so is any error once the connection
+// has closed: an error message after which the connection closed is the
+// last word before its loss, which the apply says (Session.lost), and the
+// driver keeps the status of the transaction from before the close.
 func (s *Session) readInSavepoint(ctx context.Context, sql string, dest ...any) error {
 	var readErr error
 	err := s.savepoint(ctx, true, func(tx pgx.Tx) error {
@@ -187,9 +191,10 @@ func (s *Session) readInSavepoint(ctx context.Context, sql string, dest ...any) 
 	})
 	var pgErr *pgconn.PgError
 	switch {
-	case err == nil || ctx.Err() != nil:
+	case err == nil || ctx.Err() != nil || s.conn.IsClosed():
 		return err
-	case errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
+	case errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction && fromPostgreSQL(pgErr):
+		// Only PostgreSQL says that the transaction had failed (ADR-0070).
 		return errFailedTransaction
 	case readErr != nil && errors.As(readErr, &pgErr) && !fatal(pgErr) && s.conn.PgConn().TxStatus() == 'T':
 		return &refusedReadError{err: err}
@@ -227,13 +232,16 @@ type commitStatus struct {
 // askable reports whether err, the error of COMMIT, is an error message
 // that the server may not have sent, whose outcome the session can ask
 // about: an error that is neither FATAL nor PANIC, which ends the session,
-// nor the error of a transaction that had failed before the commit. The
-// session asks only with the ID of the transaction and the run of the server
-// that ran it, which it believes alone. After the second interrupt, kortopi
-// waits for the server no more, and asks nothing.
+// nor the error of PostgreSQL of a transaction that had failed before the
+// commit: the SQLSTATE of an error message that did not come from PostgreSQL
+// tells nothing of the transaction (ADR-0070, ADR-0071). The session asks
+// only with the ID of the transaction and the run of the server that ran it,
+// which it believes alone. After the second interrupt, kortopi waits for the
+// server no more, and asks nothing.
 func (s *Session) askable(id commitIdentity, err error) bool {
 	var pgErr *pgconn.PgError
-	return id.xid != "" && id.knowsServer() && errors.As(err, &pgErr) && !fatal(pgErr) && pgErr.Code != inFailedTransaction && !s.gaveUp()
+	return id.xid != "" && id.knowsServer() && errors.As(err, &pgErr) && !fatal(pgErr) &&
+		(pgErr.Code != inFailedTransaction || !fromPostgreSQL(pgErr)) && !s.gaveUp()
 }
 
 // askCommit asks the server what became of the transaction of a commit

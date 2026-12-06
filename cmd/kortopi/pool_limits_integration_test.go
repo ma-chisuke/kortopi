@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgproto3"
+
 	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
 
@@ -22,6 +24,15 @@ import (
 // from PostgreSQL.
 const fromBetween = "the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: " +
 	"read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool"
+
+// lostAfter and lostWithout are what kortopi says of a connection that was
+// lost before the answer came, after an error message, which fromBetween
+// follows when it did not come from PostgreSQL, or without one (ADR-0071).
+const (
+	lostAfter   = "the connection to the server was lost after this error message, before the end of the answer"
+	lostWithout = "the connection to the server was lost before the answer came, and no error message said why: " +
+		"look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler"
+)
 
 // stillWaiting is the line of a step of a run on db that has waited 5s for
 // the database to do what, behind a connection pooler for a server
@@ -70,30 +81,49 @@ var (
 // and the wait of a client for a server connection, as the statement of a
 // run, as the start of its transaction, and as the start of its session.
 // The error of each says that it did not come from PostgreSQL, and names the
-// two limits; the apply changes nothing.
+// two limits; the apply changes nothing. A limit on a query that ends it
+// with an ERROR, which the driver loses as the close follows, or with the
+// close alone, says that the connection was lost, with the message that came
+// before, and names the write as a whole (ADR-0071).
 func TestLimitsOfAPooler(t *testing.T) {
 	const statusRows = "SELECT string_agg(code || '=' || label, ' ' ORDER BY code) FROM m.status"
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			t.Parallel()
-			t.Run("a query longer than the limit", func(t *testing.T) {
-				t.Parallel()
-				db := srv.Database(t)
-				db.Exec(t, statusSchema)
-				// The update waits for the row that another session holds on
-				// the server, until the limit of the pooler ends it.
-				lockHolder(t, db, "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE")
-				p := startPool(t, db, 2, queryLimit(3*time.Second))
-				dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
-				code, stdout, stderr := connect(t, db).through(p).command(t, "apply", "--dir", dir)
-				want := lines("kortopi: update table m.status: query timeout: "+fromBetween, "kortopi: nothing was changed")
-				if code != exitError || stdout != statusPlan || stderr != want {
-					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, statusPlan, want)
-				}
-				if got := db.Query(t, statusRows); got[0][0] != "open=Open paid=Paid" {
-					t.Errorf("rows after the apply: %v, want them unchanged", got)
-				}
-			})
+			for _, tt := range []struct {
+				name string
+				end  *pgproto3.ErrorResponse
+				want string
+			}{
+				{name: "a query longer than the limit", end: queryTimedOut, want: "kortopi: update table m.status: query timeout: " + fromBetween},
+				{
+					name: "a query longer than the limit, which it ends with an ERROR",
+					end:  &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"},
+					want: "kortopi: update table m.status: ERROR: query timeout (SQLSTATE 08P01): " + lostAfter + ": " + fromBetween,
+				},
+				{name: "a query longer than the limit, which it ends without a message", want: "kortopi: update table m.status: conn closed: " + lostWithout},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					t.Parallel()
+					db := srv.Database(t)
+					db.Exec(t, statusSchema)
+					// The update waits for the row that another session holds
+					// on the server, until the limit of the pooler ends it. The
+					// limit holds from the batch of the update on, which no
+					// earlier statement of the apply sends.
+					lockHolder(t, db, "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE")
+					p := startPool(t, db, 2, queryLimit(time.Second, "UPDATE "), queryEndsWith(tt.end))
+					dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+					code, stdout, stderr := connect(t, db).through(p).command(t, "apply", "--dir", dir)
+					want := lines(tt.want, "kortopi: nothing was changed")
+					if code != exitError || stdout != statusPlan || stderr != want {
+						t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, statusPlan, want)
+					}
+					if got := db.Query(t, statusRows); got[0][0] != "open=Open paid=Paid" {
+						t.Errorf("rows after the apply: %v, want them unchanged", got)
+					}
+				})
+			}
 			t.Run("a wait for a server connection longer than the limit", func(t *testing.T) {
 				t.Parallel()
 				db := srv.Database(t)
@@ -135,6 +165,56 @@ func TestLimitsOfAPooler(t *testing.T) {
 					t.Errorf("kortopi plan = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", code, stdout, stderr, exitError, want)
 				}
 			})
+		})
+	}
+}
+
+// TestLimitOfAPoolerInASavepoint runs a plan and an apply through a pool
+// whose limit on a query ends the first step of the comparison, which runs
+// in a savepoint, while another session holds a lock on the table: with an
+// ERROR, which the driver loses as the close follows, or with the close
+// alone. The error says once that the connection was lost, with the message
+// that came before, and says nothing of the rollback to the savepoint, which
+// found the connection closed (ADR-0071).
+func TestLimitOfAPoolerInASavepoint(t *testing.T) {
+	const step = "kortopi: create the temporary table of table m.status: "
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, tt := range []struct {
+				name string
+				end  *pgproto3.ErrorResponse
+				want string
+			}{
+				{
+					name: "an ERROR",
+					end:  &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"},
+					want: step + "ERROR: query timeout (SQLSTATE 08P01): " + lostAfter + ": " + fromBetween,
+				},
+				{name: "no message", want: step + "conn closed: " + lostWithout},
+			} {
+				for _, command := range []string{"plan", "apply"} {
+					t.Run(command+", with "+tt.name, func(t *testing.T) {
+						t.Parallel()
+						db := srv.Database(t)
+						db.Exec(t, statusSchema)
+						// The temporary table names the columns of the table,
+						// and waits for the lock, until the limit of the pooler
+						// ends it. The limit holds from that statement on.
+						lockHolder(t, db, "LOCK TABLE m.status IN ACCESS EXCLUSIVE MODE")
+						p := startPool(t, db, 2, queryLimit(time.Second, "CREATE TEMPORARY TABLE"), queryEndsWith(tt.end))
+						dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+						code, stdout, stderr := connect(t, db).through(p).command(t, command, "--dir", dir)
+						want := lines(tt.want)
+						if command == "apply" {
+							want += lines("kortopi: nothing was changed")
+						}
+						if code != exitError || stdout != "" || stderr != want {
+							t.Errorf("kortopi %s = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", command, code, stdout, stderr, exitError, want)
+						}
+					})
+				}
+			}
 		})
 	}
 }
@@ -242,7 +322,8 @@ func TestWaitInAPool(t *testing.T) {
 						`a session in pg_stat_activity where application_name is "kortopi-deploy" may also be of another run: `+
 						"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), "+
 						"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: "+
-						"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the apply",
+						"one idle in transaction (aborted) that shows no xact_start holds no lock, "+
+						"and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the apply",
 					"kortopi: nothing was changed",
 				)
 				if code != exitError || r.stdout.String() != "" || r.stderr.String() != want {
@@ -342,7 +423,8 @@ func TestSecondConnectionInAPool(t *testing.T) {
 						`a session in pg_stat_activity where application_name is "kortopi" may also be of another run: `+
 						"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), "+
 						"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: "+
-						"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the check after the deletions",
+						"one idle in transaction (aborted) that shows no xact_start holds no lock, "+
+						"and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the check after the deletions",
 					"kortopi: nothing was changed")
 				if code != exitError || r.stdout.String() != deletingPlan || r.stderr.String() != want {
 					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, r.stdout.String(), r.stderr.String(), exitError, deletingPlan, want)

@@ -575,3 +575,38 @@ func TestExportOfAValueThatIsNotUTF8(t *testing.T) {
 		})
 	}
 }
+
+// An export whose file cannot take the rows, as on a full disk, says so by
+// the error of the write alone, in either format: the driver closes the
+// connection itself in the middle of COPY TO, which loses no connection, and
+// the rollback to the savepoint of the read, which it does not send, is no
+// second finding.
+func TestExportWhoseWriteFails(t *testing.T) {
+	full := errors.New("no space left on device")
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := testDB{srv.Database(t)}
+			db.Exec(t, `CREATE SCHEMA app; CREATE TABLE app.t (id integer PRIMARY KEY, v text); INSERT INTO app.t SELECT i, 'v' || i FROM generate_series(1, 100) AS i;`)
+			for _, tt := range []struct {
+				format declaration.Format
+				want   string
+			}{
+				{declaration.CSV, "read the rows of table app.t: no space left on device"},
+				{declaration.SQL, "no space left on device"},
+			} {
+				s, err := ConnectConfig(t.Context(), db.Config, Options{Export: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = s.Write(t.Context(), failedWriter{err: full}, export.Request{
+					Table: declaration.TableName{Schema: "app", Name: "t"}, Columns: []string{"id", "v"}, OrderBy: []string{"id"}, Format: tt.format,
+				})
+				if err == nil || err.Error() != tt.want || !errors.Is(err, full) {
+					t.Errorf("Write(%d) = %v\nwant %s", tt.format, err, tt.want)
+				}
+				_ = s.Close(context.Background())
+			}
+		})
+	}
+}

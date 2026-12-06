@@ -92,6 +92,9 @@ func (s *Session) Tables(ctx context.Context, schemas []string) (_ []declaration
 // shows, as Diff does (ADR-0047).
 func (s *Session) Write(ctx context.Context, w io.Writer, req export.Request) (_ int, err error) {
 	defer s.explainWait(ctx, &err)
+	// A write that fails is kortopi's own error, also after the driver
+	// closed the connection for it, in the middle of COPY TO.
+	w = &localWriter{w: w}
 	meta, err := s.table(ctx, req.Table)
 	if err != nil {
 		return 0, err
