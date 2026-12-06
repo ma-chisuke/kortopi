@@ -17,9 +17,15 @@ import (
 // it records in sent: a SHOW of a setting with its value in values, and any
 // other statement with its command tag. At the first SHOW of a setting that
 // values lacks, it sends the error message fail, when it is not nil, and
-// ends the answer, as a server ends a simple query at an error.
-func showAnswer(values map[string]string, fail *pgproto3.ErrorResponse, sent *queries) fakeAnswer {
+// ends the answer, as a server ends a simple query at an error. The answer
+// to a query that starts with idle, when idle is not empty, ends with no
+// transaction in progress; any other, with one. It ends the connection at
+// the Terminate of the client.
+func showAnswer(values map[string]string, fail *pgproto3.ErrorResponse, idle string, sent *queries) fakeAnswer {
 	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		if _, ok := m.(*pgproto3.Terminate); ok {
+			return false
+		}
 		q, ok := m.(*pgproto3.Query)
 		if !ok {
 			sent.add("a message of the extended protocol")
@@ -27,6 +33,9 @@ func showAnswer(values map[string]string, fail *pgproto3.ErrorResponse, sent *qu
 		}
 		sent.add(q.String)
 		status := byte('T')
+		if idle != "" && strings.HasPrefix(q.String, idle) {
+			status = 'I'
+		}
 		for stmt := range strings.SplitSeq(q.String, "; ") {
 			name, show := strings.CutPrefix(stmt, "SHOW ")
 			if !show {
@@ -86,6 +95,18 @@ func connectFake(t *testing.T, addr string) *pgx.Conn {
 	return conn
 }
 
+// fakeValues returns a value for each setting that the writes pin, and the
+// first message of the begin of an apply, which reads them (beginReading).
+func fakeValues() (map[string]string, []string, string) {
+	values := map[string]string{}
+	var names []string
+	for _, p := range pinnedForWrites() {
+		names = append(names, p[0])
+		values[p[0]] = "v-" + p[0]
+	}
+	return values, names, "BEGIN; SHOW " + strings.Join(names, "; SHOW ")
+}
+
 // The transaction of an apply begins in two messages: kortopi's, one simple
 // query of BEGIN and of SHOW for each setting of the writes, and the
 // driver's, which sets the mode of the transaction. The transaction of the
@@ -94,15 +115,10 @@ func connectFake(t *testing.T, addr string) *pgx.Conn {
 func TestBeginOfAnApply(t *testing.T) {
 	t.Parallel()
 
-	values := map[string]string{}
-	var names []string
-	for _, p := range pinnedForWrites() {
-		names = append(names, p[0])
-		values[p[0]] = "v-" + p[0]
-	}
+	values, names, read := fakeValues()
 	values["search_path"] = `"a,b", "it's", ""`
 	var sent queries
-	s := &Session{conn: connectFake(t, startFake(t, showAnswer(values, nil, &sent))), apply: true}
+	s := &Session{conn: connectFake(t, startFake(t, showAnswer(values, nil, "", &sent))), apply: true}
 	tx, err := s.beginTx(t.Context(), "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", true)
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +134,7 @@ func TestBeginOfAnApply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"BEGIN; SHOW " + strings.Join(names, "; SHOW "), "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", commit}
+	want := []string{read, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", commit}
 	if got := sent.get(); !slices.Equal(got, want) {
 		t.Errorf("the session sent\n%q\nwant\n%q", got, want)
 	}
@@ -152,9 +168,9 @@ func TestBeginOfAnApplyFails(t *testing.T) {
 			name: "a connection that ends", closed: true, want: "conn closed",
 			answer: endAt(func(pgproto3.FrontendMessage) bool { return true }, nil),
 		},
-		{name: "an error message that ends the session", answer: showAnswer(nil, panicked, &queries{}), closed: true, want: "PANIK: an error that ends the session (SQLSTATE XX000)"},
-		{name: "an error message", answer: showAnswer(nil, unknown, &queries{}), want: `ERROR: unrecognized configuration parameter "xmloption" (SQLSTATE 42704)`},
-		{name: "an answer without the values", answer: showAnswer(nil, nil, &queries{}), want: "read the settings of the session: 0 answers for 12 settings"},
+		{name: "an error message that ends the session", answer: showAnswer(nil, panicked, "", &queries{}), closed: true, want: "PANIK: an error that ends the session (SQLSTATE XX000)"},
+		{name: "an error message", answer: showAnswer(nil, unknown, "", &queries{}), want: `ERROR: unrecognized configuration parameter "xmloption" (SQLSTATE 42704)`},
+		{name: "an answer without the values", answer: showAnswer(nil, nil, "", &queries{}), want: "read the settings of the session: 0 answers for 12 settings"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -172,6 +188,59 @@ func TestBeginOfAnApplyFails(t *testing.T) {
 			}
 			if s.tx != nil {
 				t.Errorf("after the error, the session has a transaction of the driver")
+			}
+		})
+	}
+}
+
+// The answer to each message that begins a transaction must end with a
+// transaction in progress, or the begin fails and says why: something
+// between kortopi and the server may have sent the second message of an
+// apply to a server connection that did not run the first, which answers
+// SET TRANSACTION and SET LOCAL with no error. The session then
+// sends nothing more and holds no transaction of the driver, so that Close
+// sends no rollback and closes the connection (ADR-0074).
+func TestBeginWithoutATransaction(t *testing.T) {
+	t.Parallel()
+
+	values, _, read := fakeValues()
+	set := "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL lock_timeout = 2000"
+	plan := "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+	advice := "run kortopi on a connection that does not go through it"
+	afterBegin := "the answer to BEGIN reported no transaction in progress, which PostgreSQL never does after BEGIN: " +
+		"something between kortopi and the server, such as a connection pooler, may have changed it: look at that thing, or " + advice
+	for _, tt := range []struct {
+		name, begin string
+		read        bool
+		idle        string
+		sent        []string
+		want        string
+	}{
+		{name: "the first message of an apply", begin: set, read: true, idle: "BEGIN", sent: []string{read}, want: afterBegin},
+		{
+			name: "the second message of an apply", begin: set, read: true, idle: "SET TRANSACTION", sent: []string{read, set},
+			want: "the answer to SET TRANSACTION reported no transaction in progress, so the server connection that answered it did not run the BEGIN before it: " +
+				"something between kortopi and the server, such as a connection pooler, may have sent the two to different server connections: " +
+				"check that it keeps a server connection with one client until the transaction ends, or " + advice,
+		},
+		{name: "the message of a plan", begin: plan, idle: "BEGIN", sent: []string{plan}, want: afterBegin},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var sent queries
+			s := &Session{conn: connectFake(t, startFake(t, showAnswer(values, nil, tt.idle, &sent))), apply: tt.read}
+			_, err := s.beginTx(t.Context(), tt.begin, tt.read)
+			if err == nil || err.Error() != tt.want {
+				t.Errorf("beginTx =\n%v\nwant\n%s", err, tt.want)
+			}
+			if got := sent.get(); !slices.Equal(got, tt.sent) {
+				t.Errorf("the session sent\n%q\nwant\n%q", got, tt.sent)
+			}
+			if s.tx != nil {
+				t.Errorf("after the error, the session has a transaction of the driver")
+			}
+			if s.conn.IsClosed() {
+				t.Errorf("after the error, the connection is closed, and Close cannot end it")
 			}
 		})
 	}

@@ -945,6 +945,9 @@ func (s *Session) begin(ctx context.Context, wait io.Writer) error {
 // those settings again and commit (commitSQL). The driver takes the
 // statements of the commit as its transaction begins, so it begins after
 // the read (ADR-0074).
+//
+// The answer to each message that begins the transaction must end with a
+// transaction in progress (inTransaction).
 func (s *Session) beginTx(ctx context.Context, begin string, read bool) (pgx.Tx, error) {
 	// The process ID of the transaction before is no longer the session's,
 	// whether this one begins or not: behind a connection pooler in
@@ -969,8 +972,42 @@ func (s *Session) beginTx(ctx context.Context, begin string, read bool) (pgx.Tx,
 	if err != nil {
 		return nil, err
 	}
+	first := "BEGIN"
+	if read {
+		first = "SET TRANSACTION"
+	}
+	if err := s.inTransaction(first); err != nil {
+		// The transaction of the driver is not s.tx, so Close sends no
+		// rollback, which would only warn, and closes the connection, which
+		// ends any transaction that the session began.
+		return nil, err
+	}
 	s.tx = tx
 	return tx, nil
+}
+
+// inTransaction returns an error when the last answer of the server, to the
+// message that began the transaction of the session, whose first statement
+// is first, BEGIN or SET TRANSACTION, did not end with a transaction in
+// progress (ADR-0074). PostgreSQL ends its answer to BEGIN with one, and to
+// SET TRANSACTION within a transaction. Outside one, SET TRANSACTION only
+// warns, and with SET LOCAL after it in the message, nothing warns, as the
+// two run in the transaction of the message alone. So the second message
+// of the begin of an apply would succeed on a server connection that did
+// not run the first: the driver would then hold a transaction that the
+// server lacks, and the lock of kortopi would last for one statement.
+func (s *Session) inTransaction(first string) error {
+	if s.conn.PgConn().TxStatus() == 'T' {
+		return nil
+	}
+	const advice = "run kortopi on a connection that does not go through it"
+	if first == "BEGIN" {
+		return errors.New("the answer to BEGIN reported no transaction in progress, which PostgreSQL never does after BEGIN: " +
+			"something between kortopi and the server, such as a connection pooler, may have changed it: look at that thing, or " + advice)
+	}
+	return errors.New("the answer to SET TRANSACTION reported no transaction in progress, so the server connection that answered it did not run the BEGIN before it: " +
+		"something between kortopi and the server, such as a connection pooler, may have sent the two to different server connections: " +
+		"check that it keeps a server connection with one client until the transaction ends, or " + advice)
 }
 
 // errOpeningBound is the cause of the context of the start of the first

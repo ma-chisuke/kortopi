@@ -54,7 +54,8 @@ import (
 //
 // The driver ends the session when a begin fails without an error message,
 // or with one that ends the session (pgx.Conn.BeginTx), and beginReading
-// does so too.
+// does so too. An answer that does not end with a transaction in progress
+// is an error (inTransaction).
 func (s *Session) beginReading(ctx context.Context, names []string) ([]string, error) {
 	var sql strings.Builder
 	sql.WriteString("BEGIN")
@@ -70,6 +71,9 @@ func (s *Session) beginReading(ctx context.Context, names []string) ([]string, e
 			cancel()
 			_ = s.conn.Close(done)
 		}
+		return nil, err
+	}
+	if err := s.inTransaction("BEGIN"); err != nil {
 		return nil, err
 	}
 	if len(results) != len(names)+1 {

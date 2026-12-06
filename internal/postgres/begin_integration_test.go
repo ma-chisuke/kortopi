@@ -99,6 +99,57 @@ func TestShowTakesNoSnapshot(t *testing.T) {
 	}
 }
 
+// The experiment on which the check of the status after each message of a
+// begin rests (ADR-0074): the second message of the begin of an apply, on
+// a server connection that has no transaction, and BEGIN in a transaction,
+// fail with no error. SET TRANSACTION alone warns, and with SET LOCAL after
+// it in the message, nothing warns: the two run in the transaction of the
+// message alone. Only the status at the end of the answer tells that the
+// server connection that answered the second message did not run the
+// first.
+func TestBeginOutOfPlaceFailsWithNoError(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			ctx := t.Context()
+			cfg := db.Config.Config.Copy()
+			var codes []string
+			cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { codes = append(codes, n.SeverityUnlocalized+" "+n.Code) }
+			conn, err := pgconn.ConnectConfig(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close(context.Background()) }()
+			for _, tt := range []struct {
+				name, sql string
+				status    byte
+				codes     []string
+			}{
+				{name: "SET TRANSACTION without a transaction", sql: "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", status: 'I', codes: []string{"WARNING 25P01"}},
+				{
+					name: "SET TRANSACTION and SET LOCAL without a transaction", sql: "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL lock_timeout = 2000",
+					status: 'I',
+				},
+				{name: "BEGIN in a transaction", sql: "BEGIN; BEGIN; SHOW search_path", status: 'T', codes: []string{"WARNING 25001"}},
+			} {
+				codes = nil
+				if _, err := simple(ctx, conn, tt.sql); err != nil {
+					t.Errorf("%s = %v, want no error", tt.name, err)
+				}
+				if got := conn.TxStatus(); got != tt.status {
+					t.Errorf("after %s, the status is %c, want %c", tt.name, got, tt.status)
+				}
+				if !slices.Equal(codes, tt.codes) {
+					t.Errorf("%s warned %q, want %q", tt.name, codes, tt.codes)
+				}
+				if _, err := simple(ctx, conn, "ROLLBACK"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // beginTracer adds to the guard of the tests a step at the start of each
 // statement that the driver sends: at, with the statement.
 type beginTracer struct {
