@@ -15,6 +15,7 @@ import (
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/dialect"
+	"github.com/ma-chisuke/kortopi/internal/plan"
 )
 
 // wantLost checks that err is the error of the step that names itself with
@@ -378,19 +379,46 @@ func TestCommitNotSent(t *testing.T) {
 	}
 }
 
-// After the connection closed, a statement on a sequence that an error
-// message ended stops the run, whatever the message: the plan does not go
-// on with the sequence unread, nor the apply with the sequence unmoved, on a
-// session that can do nothing more (ADR-0071).
+// A read of a sequence whose connection closed stops the run, whatever
+// ended the read: the plan does not go on with the sequence unread, nor the
+// apply with the sequence unmoved, on a session that can do nothing more,
+// and the error says that the connection was lost (ADR-0071). The read ran
+// in a savepoint, after the read of the bound of its wait for a lock.
 func TestSequenceErrorAfterTheConnectionClosed(t *testing.T) {
-	locked := &pgconn.PgError{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: lockNotAvailable, Message: "canceling statement due to lock timeout"}
-	s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), nil)))
-	if _, _, ok := s.sequenceError(t.Context(), locked, 1000); !ok {
-		t.Error("sequenceError on an open connection = false, want the reason")
+	const rollback = "ROLLBACK TO SAVEPOINT kortopi_1; RELEASE SAVEPOINT kortopi_1"
+	locked := &pgproto3.ErrorResponse{
+		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: lockNotAvailable, Message: "canceling statement due to lock timeout",
+		File: "proc.c", Line: 1513, Routine: "ProcSleep",
 	}
-	_, _ = s.tx.Exec(t.Context(), "SELECT 1")
-	if why, _, ok := s.sequenceError(t.Context(), locked, 1000); ok {
-		t.Errorf("sequenceError on a closed connection = %q, want false", why)
+	o := &ownedSequence{name: plan.SequenceName{Schema: "app", Name: "t_id_seq"}, schemaIdent: "app", ident: "app.t_id_seq"}
+	for _, tt := range []struct {
+		name   string
+		answer fakeAnswer
+		said   string
+	}{
+		{
+			// The read found no row, as for a sequence that another session
+			// dropped, and the rollback to the savepoint lost the connection.
+			"no row", extended(2, map[int]execEnd{2: {empty: true}}, endAt(isQuery(rollback), nil)),
+			"read the sequence: no rows in result set\nroll back to the savepoint: conn closed: " + lostWithout + ": " + lostWhere,
+		},
+		{
+			// An error message that leaves the session usable, but the
+			// connection closed after it.
+			"an error message", extended(2, map[int]execEnd{2: {err: locked, close: true}}),
+			"read the sequence: ERROR: canceling statement due to lock timeout (SQLSTATE 55P03): " + lostAfter + ": " + lostWhere,
+		},
+	} {
+		s := fakeSession(t, startFake(t, tt.answer))
+		_, why, _, err := s.readPosition(t.Context(), "read", o, "NULL", "NULL")
+		if err == nil {
+			t.Fatalf("%s: readPosition = %q and no error, want the error of a lost connection", tt.name, why)
+		}
+		err = fmt.Errorf("read the sequence: %w", err)
+		s.explain(t.Context(), &err, false)
+		if err.Error() != tt.said || !errors.As(err, new(*lostError)) {
+			t.Errorf("%s: the error of the read =\n%v\nwant\n%s", tt.name, err, tt.said)
+		}
 	}
 }
 

@@ -143,9 +143,12 @@ type execEnd struct {
 // whose values are 1, but the Execute that ends names, counted from 1, as its
 // execEnd says. After an error message that does not end the connection, it
 // skips the messages until the Sync, which it answers with the status of a
-// failed transaction. It answers a simple query as endAt does.
-func extended(columns int, ends map[int]execEnd) fakeAnswer {
-	simple := endAt(func(pgproto3.FrontendMessage) bool { return false }, nil)
+// failed transaction. It answers a simple query with simple, when it is
+// given, and as endAt does otherwise.
+func extended(columns int, ends map[int]execEnd, simple ...fakeAnswer) fakeAnswer {
+	if len(simple) == 0 {
+		simple = append(simple, endAt(func(pgproto3.FrontendMessage) bool { return false }, nil))
+	}
 	fields := make([]pgproto3.FieldDescription, columns)
 	for i := range fields {
 		fields[i] = pgproto3.FieldDescription{Name: []byte("c" + strconv.Itoa(i)), DataTypeOID: 20, DataTypeSize: 8, TypeModifier: -1}
@@ -156,7 +159,7 @@ func extended(columns int, ends map[int]execEnd) fakeAnswer {
 	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
 		switch m := m.(type) {
 		case *pgproto3.Query:
-			return simple(be, m)
+			return simple[0](be, m)
 		case *pgproto3.Sync:
 			status := byte('T')
 			if failed {

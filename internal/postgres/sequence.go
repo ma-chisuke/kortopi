@@ -357,9 +357,12 @@ const (
 )
 
 // statementFailure is sequenceError, and says replacedSequence, with
-// replacedCode, for a statement on a sequence that found no row.
+// replacedCode, for a statement on a sequence that found no row while the
+// connection stays open: once it has closed, as when the rollback to the
+// savepoint of the statement lost it, the session can do nothing more, and
+// the error stops the run (Session.lost).
 func (s *Session) statementFailure(ctx context.Context, err error, bound int64) (why, code string, ok bool) {
-	if ctx.Err() == nil && errors.Is(err, pgx.ErrNoRows) {
+	if ctx.Err() == nil && !s.conn.IsClosed() && errors.Is(err, pgx.ErrNoRows) {
 		return replacedSequence, replacedCode, true
 	}
 	return s.sequenceError(ctx, err, bound)
