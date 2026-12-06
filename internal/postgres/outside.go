@@ -77,12 +77,16 @@ func (s *Session) beginReading(ctx context.Context, names []string) ([]string, e
 		return nil, err
 	}
 	if len(results) != len(names)+1 {
-		return nil, fmt.Errorf("read the settings of the session: %d answers for %d settings", len(results)-1, len(names))
+		return nil, fmt.Errorf("read the settings of the session: the server answered %d of the %d statements, BEGIN and a SHOW for each setting",
+			len(results), len(names)+1)
 	}
 	values := make([]string, len(names))
 	for i, r := range results[1:] {
-		if len(r.Rows) != 1 || len(r.Rows[0]) != 1 {
+		switch {
+		case len(r.Rows) != 1:
 			return nil, fmt.Errorf("read the settings of the session: the answer to SHOW %s has %d rows instead of one", names[i], len(r.Rows))
+		case len(r.Rows[0]) != 1:
+			return nil, fmt.Errorf("read the settings of the session: the row of the answer to SHOW %s has %d values instead of one", names[i], len(r.Rows[0]))
 		}
 		values[i] = string(r.Rows[0][0])
 	}

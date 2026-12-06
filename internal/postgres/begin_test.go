@@ -149,16 +149,51 @@ func TestBeginOfAnApply(t *testing.T) {
 	}
 }
 
+// answerRows returns the answer of a fake server that answers the first n
+// statements of a simple query, BEGIN with its command tag and each SHOW
+// with one row of the values row, and ends the answer with a transaction
+// in progress.
+func answerRows(n int, row ...string) fakeAnswer {
+	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		q, ok := m.(*pgproto3.Query)
+		if !ok {
+			return false
+		}
+		for i, stmt := range strings.Split(q.String, "; ") {
+			if i == n {
+				break
+			}
+			if !strings.HasPrefix(stmt, "SHOW ") {
+				be.Send(&pgproto3.CommandComplete{CommandTag: []byte(stmt)})
+				continue
+			}
+			fields := make([]pgproto3.FieldDescription, len(row))
+			values := make([][]byte, len(row))
+			for j, v := range row {
+				fields[j] = pgproto3.FieldDescription{Name: []byte("v"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1}
+				values[j] = []byte(v)
+			}
+			be.Send(&pgproto3.RowDescription{Fields: fields})
+			be.Send(&pgproto3.DataRow{Values: values})
+			be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SHOW")})
+		}
+		be.Send(&pgproto3.ReadyForQuery{TxStatus: 'T'})
+		_ = be.Flush()
+		return true
+	}
+}
+
 // A begin that fails ends the session as the driver ends it when its own
 // begin fails: when no error message came, or one that ends the session,
 // also with its severity only in the field that PostgreSQL does not
 // localize. After another error message, the connection stays open, as
 // after a begin of the driver, and Close closes it. An answer without a
-// value for each setting is an error, which says so. No transaction of the
-// driver begins after an error.
+// value for each setting is an error, which says so, as is an answer of
+// another shape. No transaction of the driver begins after an error.
 func TestBeginOfAnApplyFails(t *testing.T) {
 	t.Parallel()
 
+	_, names, _ := fakeValues()
 	panicked := &pgproto3.ErrorResponse{Severity: "PANIK", SeverityUnlocalized: "PANIC", Code: "XX000", Message: "an error that ends the session"}
 	unknown := &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "42704", Message: `unrecognized configuration parameter "xmloption"`}
 	for _, tt := range []struct {
@@ -173,7 +208,18 @@ func TestBeginOfAnApplyFails(t *testing.T) {
 		},
 		{name: "an error message that ends the session", answer: showAnswer(nil, panicked, "", &queries{}), closed: true, want: "PANIK: an error that ends the session (SQLSTATE XX000)"},
 		{name: "an error message", answer: showAnswer(nil, unknown, "", &queries{}), want: `ERROR: unrecognized configuration parameter "xmloption" (SQLSTATE 42704)`},
-		{name: "an answer without the values", answer: showAnswer(nil, nil, "", &queries{}), want: "read the settings of the session: 0 answers for 12 settings"},
+		{
+			name: "an answer without the values", answer: showAnswer(nil, nil, "", &queries{}),
+			want: "read the settings of the session: the server answered 1 of the 13 statements, BEGIN and a SHOW for each setting",
+		},
+		{
+			name: "an empty answer", answer: answerRows(0),
+			want: "read the settings of the session: the server answered 0 of the 13 statements, BEGIN and a SHOW for each setting",
+		},
+		{
+			name: "a row of two values", answer: answerRows(len(names)+1, "on", "off"),
+			want: "read the settings of the session: the row of the answer to SHOW " + names[0] + " has 2 values instead of one",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
