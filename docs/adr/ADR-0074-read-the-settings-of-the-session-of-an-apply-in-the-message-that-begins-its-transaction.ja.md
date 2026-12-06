@@ -47,6 +47,10 @@ apply のトランザクションの始め方：
 - 次に、kortopi のドライバーが、`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ` でトランザクションのオブジェクトを始める。同じメッセージに `--lock-timeout` の `SET LOCAL lock_timeout` を入れ（ADR-0044）、値から作ったコミットの文を渡す。コミットの文は、各設定をその値にする `set_config` と `COMMIT` を1つのメッセージにしたもので、これまでと同じである。
   これでオブジェクトは、サーバーが持つトランザクションを持つ。コミットもロールバックもこれまでどおりである。
 - 2つのメッセージは2回の往復であり、読み取りと `BEGIN` の往復の数と変わらない。1つ目がトランザクションを始めるので、トランザクションモードのコネクションプーラーの後ろでは、それに答えたサーバー接続が、トランザクションが終わるまでセッションのもとに留まる。2つ目はトランザクションの中で動く。
+- 2つのメッセージのそれぞれのあとで、kortopi は、答えがトランザクションの進行中で終わることを確かめる。サーバーは、各答えを終えるメッセージでそれを報告する。
+  PostgreSQL は、`BEGIN` への答えをトランザクションの進行中で終える。トランザクションの中の `SET TRANSACTION` への答えも同じである。トランザクションのないサーバー接続では、`SET TRANSACTION` だけなら警告とともに成功する。同じメッセージでそのあとに `SET LOCAL` を続けると、何も警告しない。2つの文は、そのメッセージだけのトランザクションで動くからである。
+  そのため、この確認がなければ、2つ目のメッセージが1つ目と別のサーバー接続に届いても、誰も気づかない。ドライバーのオブジェクトはサーバーにないトランザクションを持ち、kortopi のロックは1つの文の間しか続かない。
+  セッションのどの開始もこれを確かめる。計画の開始も同じである。
 - トランザクションのそのほかの部分は変わらない。ロックの問い合わせ `pg_try_advisory_xact_lock` が最初の問い合わせであり、これがスナップショットを取る。そのあとに設定の固定、ロールの読み取り、`session_replication_role` の確認が続く。ほかの apply がロックを持つときは、apply はロールバックし、自分のトランザクションで待ち、自分の読み取りから始め直す。そのため値は、新しいトランザクションのサーバー接続のものになる。
 - `SHOW` はスナップショットを取らない。そして、トランザクションの問い合わせがスナップショットを取ったあとでは、`SET TRANSACTION ISOLATION LEVEL` は失敗する（SQLSTATE `25001`）。そのためドライバーのメッセージは、apply のたびに、読み取りがスナップショットを取らなかったことを確かめる。読み取りがスナップショットを取れば、その時点が動くのではなく、すべての apply が失敗する。
 - 計画・書き出し・apply の2つ目の接続・ほかの apply を待つトランザクションは、設定を読まない。これまでどおりドライバーの `BEGIN` で始まる。
@@ -65,18 +69,28 @@ apply のトランザクションの始め方：
 - 答えに kortopi が見つけた不具合は、手順の名前を保つ。どれも `begin the transaction of the apply:` のあとに、次のどれかが続く。
 
   ```text
-  read the settings of the session: N answers for 12 settings
+  read the settings of the session: the server answered N of the 13 statements, BEGIN and a SHOW for each setting
   read the settings of the session: the answer to SHOW <setting> has N rows instead of one
+  read the settings of the session: the row of the answer to SHOW <setting> has N values instead of one
   read the settings of the session: the value of setting <setting> is not valid UTF-8
   ```
 
+- 答えがトランザクションの進行中で終わらなければ、セッションのどのトランザクションの開始も、次のどちらかのエラーで止まる。エラーは、`begin the transaction of the apply:` のような手順の言葉のあとに続く。
+
+  ```text
+  the answer to BEGIN reported no transaction in progress, which PostgreSQL never does after BEGIN: something between kortopi and the server, such as a connection pooler, may have changed it: look at that thing, or run kortopi on a connection that does not go through it
+  the answer to SET TRANSACTION reported no transaction in progress, so the server connection that answered it did not run the BEGIN before it: something between kortopi and the server, such as a connection pooler, may have sent the two to different server connections: check that it keeps a server connection with one client until the transaction ends, or run kortopi on a connection that does not go through it
+  ```
+
+  このときセッションはドライバーのオブジェクトを捨てる。そのため、セッションを閉じるときにロールバックは送らない。ロールバックは警告するだけだからである。代わりに接続を閉じ、セッションが始めたトランザクションをどれも終わらせる。
 - apply の最初の文の待ちの行は、トランザクションの開始の待ちの行になる。これまでの `... to answer the read of the settings of the session of the apply ...` は、次の行に代わる。
 
   ```text
   kortopi: still waiting for database "app" to answer the start of the transaction of the apply, after 5s: ...
   ```
 
-- エラーメッセージのないエラーでは、kortopi はただちに接続を閉じる。`severity` で読んだ重大度が `FATAL` か `PANIC` のエラーメッセージでも同じである（ADR-0072）。ドライバーも、そうして失敗した開始のあとでは同じことをする。ほかのエラーメッセージのあとでは接続は残り、セッションを閉じるときにそれも終わる。2つのメッセージの間に割り込みが来たときは、kortopi はそれ以上何も送らない。セッションを閉じると接続が閉じ、サーバーのトランザクションも終わる。
+- エラーメッセージのないエラーでは、kortopi はただちに接続を閉じる。`severity` で読んだ重大度が `FATAL` か `PANIC` のエラーメッセージでも同じである（ADR-0072）。ドライバーも、そうして失敗した開始のあとでは同じことをする。ほかのエラーメッセージのあとでは接続は残り、セッションを閉じるときにそれも終わる。
+- 2つのメッセージの間に割り込みが来たときは、kortopi はそれ以上何も送らない。セッションを閉じると接続が閉じ、サーバーのトランザクションも終わる。ドライバーなら、割り込みが終わらせたコンテキストを受け取って、代わりに接続をただちに閉じるはずである。そうなれば実行は、サーバーが終わりを確かめなかったセッションを、プロセス ID なしで報告することになる。その apply は何も持っていなかったのにである。
 
 ADR-0072 が定めた規則：
 
@@ -89,11 +103,20 @@ ADR-0072 が定めた規則：
 - `BEGIN; SHOW search_path; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ` は成功する。そのあと `transaction_isolation` は `repeatable read` である。`BEGIN; SELECT 1; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ` は SQLSTATE `25001` で失敗する。
 - apply のセッションで、ドライバーがメッセージを送るときに別のセッションがコミットした行は、トランザクションに見える。トランザクションは kortopi のロックを持ち、分離レベルは `repeatable read` である。`lock_timeout` はフラグの値である。
 - PostgreSQL のソースも同じことを示す。ユーティリティ文は、実行の前にスナップショットを設定する。例外はそれを必要としない少数の文だけで、`SHOW` はその1つである。
+- トランザクションのないセッションで、`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ` は警告（SQLSTATE `25P01`）とともに成功する。同じメッセージでそのあとに `; SET LOCAL lock_timeout = 2000` を続けると、警告なしで成功する。そのあと、セッションはトランザクションの進行中を報告しない。トランザクションの中の `BEGIN` は、警告（SQLSTATE `25001`）とともに成功する。
 - ADR-0070 のプーラーの代役を、2つのサーバー接続を順に渡すプールにして試した。その一方には、別のクライアントが `SET extra_float_digits = 3`、`SET bytea_output = escape`、`SET search_path = marker, public` を残した。
   この決定の前のコードは、どちらのサーバー接続が先に来るときも、どのバージョンでも失敗した。書き込みのトリガーとコミットの制約トリガーは、もう一方のサーバー接続の値を見た。たとえば、値が `["1" "hex" "\"$user\", public"]` のサーバー接続で `["3" "escape" "marker, public"]` を見た。
   この決定では、両方のトリガーが自分のサーバー接続の値を見た。ほかの apply を待ったあと、トランザクションが3つ目のサーバー接続へ移ったときも同じだった。どのサーバー接続も値を保った。
 
-テストしていないもの：本物のプーラー（この決定のビルドを、別の実行がそれで確かめる）と、2つのメッセージの間でサーバー接続を渡すプーラー。トランザクションモードのプーラーは、トランザクションの中ではサーバー接続を渡さない。
+本物のトランザクションモードのコネクションプーラーを通して、PostgreSQL 18.7 と 15.20 に対し、この決定のビルドとその前のコミットのビルドを手作業で動かした。プールのあるサーバー接続には、別のクライアントがセッションの `SET` の値を残していた。
+
+- この決定では、書き込みのトリガーとコミットの制約トリガーは、80回の apply の80回で自分のサーバー接続の値を見た。ほかのクライアントが動いているときも、いないときも同じである。前のビルドは、ほかのクライアントが動いている40回の apply のうち13回で、別のサーバー接続の値を見た。
+- サーバーのログでは、`BEGIN; SHOW ...` に答えたサーバープロセスが、apply のすべての文をコミットまで動かした。その間に別のクライアントの文は入らなかった。ほかのクライアントが動いている20回の apply の20回がそうだった。
+- ADR-0072 が述べるほかのクライアントの負荷のもとでは、その記録より前の apply は失敗した。この決定の apply は、その負荷のもとで140回の140回とも成功した。
+- プーラーは、`TimeZone` と `DateStyle` をクライアントごとに設定し直した。PostgreSQL 18 では `search_path` も設定し直した。このサーバーは `search_path` をクライアントへ報告する。`extra_float_digits` と `bytea_output` は、そのサーバー接続のあとのどのクライアントにも残った。PostgreSQL 15 では、セッションの `SET search_path` も残った。同じサーバー接続でアプリケーションの新しいクライアントが見たものは、apply が見たものとまったく同じだった。
+- `PGTZ` と、`PGOPTIONS` の `TimeZone`・`DateStyle`・`search_path` は、プーラーを通って書き込みに届いた。プーラーはそれらをクライアントごとに設定し直した。`PGOPTIONS` の `extra_float_digits` はプーラーが拒み、実行は接続できなかった。`PGDATESTYLE` は何も変えなかった。kortopi のドライバーはそれを読まないからである。
+
+テストしていないもの：2つのメッセージの間でサーバー接続を渡すプーラー。トランザクションモードのプーラーは、トランザクションの中ではサーバー接続を渡さない。そうしたプーラーの apply は、各メッセージのあとの状態の確認が止める。
 
 この決定は、4つの記録を細かくする。
 
@@ -108,18 +131,21 @@ ADR-0072 が定めた規則：
 - 良い点：コミットは、ドライバーの同じオブジェクトから送る同じ1つのメッセージである。そのため、それについて ADR-0068 と ADR-0069 が決めたことは変えずに成り立つ。
 - 良い点：スナップショットはこれまでと同じところで取り、apply のたびにそれを確かめる。読み取りがスナップショットを取れば、すべての apply がすぐに失敗する。
 - 良い点：apply の開始の往復は、これまでと同じ2回である。
-- 悪い点：apply のトランザクションの開始は2つのメッセージになり、1つ目は kortopi 自身のものである。そのため、失敗した開始のあとでドライバーがすることを、kortopi も行う。
+- 良い点：メッセージが別々のサーバー接続に届いた開始は止まる。ロックが1つの文の間しか続かない apply にはならない。
+- 悪い点：apply のトランザクションの開始は2つのメッセージになり、1つ目は kortopi 自身のものである。そのため、失敗した開始のあとでドライバーがすることを kortopi も行い、それぞれのあとでサーバーが報告するものを確かめる。
 - 悪い点：開始のエラーは、最初の言葉では読み取りと `BEGIN` をもう区別しない。どちらもトランザクションの開始である。
 - 悪い点：別のクライアントがセッションの `SET` でサーバー接続に残した設定を、書き込みはそこで見る。アプリケーションの文もそれを見る。クライアントが自分のセッションのつもりで設定した値かどうかを、kortopi は見分けられない。
 - 悪い点：対応する PostgreSQL のバージョンが知らない設定は、スナップショットを取らない読み方がない限り、書き込みの設定に加えられない。
 
 ### 確認の方法
 
-- `internal/postgres` で、PostgreSQL の各バージョンに対して：`TestShowTakesNoSnapshot` が上の実験を繰り返す。`TestBeginOfAnApplyTakesNoSnapshot` は、2つのメッセージの間で行をコミットし、スナップショット、ロック、分離レベル、`lock_timeout` を確かめる。
+- `internal/postgres` で、PostgreSQL の各バージョンに対して：`TestShowTakesNoSnapshot` と `TestBeginOutOfPlaceFailsWithNoError` が上の実験を繰り返す。`TestBeginOfAnApplyTakesNoSnapshot` は、2つのメッセージの間で行をコミットし、スナップショット、ロック、分離レベル、`lock_timeout` を確かめる。
   `TestSettingsOfTheSessionReadBack` は、いくつかの値で設定を読む。空の `search_path` とその中の空の名前、カンマと引用符を含む名前、カンマや引用符を含むほかの値である。値は接続しただけのセッションが示すものと同じであり、書き込みとコミットがそれを正確に設定し直すことも確かめる。
   `TestSettingsAroundTheWrites` と `TestCommitWithTheSettingsOfTheSession` は、これまでどおり書き込みとコミットの設定を固定する。
-- `internal/postgres` で、偽のサーバーに対して：`TestBeginOfAnApply` が2つのメッセージと、値から作るコミットを固定する。`TestBeginOfAnApplyFails` は、どのエラーで接続を閉じるかを固定する。`TestBeginSQL` は、ドライバーのメッセージの文を固定する。
-- `cmd/kortopi` で、PostgreSQL の各バージョンに対して代役を通して：`TestSettingsOfTheWritesInAPool` は、この決定の前のコードで失敗し、この決定で成功する。`TestWaitInAPool` と `TestLimitsOfAPooler` は、apply のトランザクションの開始の待ちの行とエラーを固定する。
+- `internal/postgres` で、偽のサーバーに対して：`TestBeginOfAnApply` が2つのメッセージと、値から作るコミットを固定する。`TestBeginOfAnApplyFails` は、どのエラーで接続を閉じるかと、ほかの形の答えのエラーを固定する。
+  `TestBeginWithoutATransaction` は、トランザクションの進行中で終わらない答えのエラーを固定する。apply の各メッセージのあとと計画のメッセージのあとで確かめ、そのあとに何も続かないことも確かめる。
+  `TestInterruptBetweenTheMessagesOfTheBegin` は、2つのメッセージの間の割り込みが、割り込みのエラーだけで開始を終えることを固定する。サーバーが終わりを確かめなかったセッションは報告しない。`TestBeginSQL` は、ドライバーのメッセージの文を固定する。
+- `cmd/kortopi` で、PostgreSQL の各バージョンに対して代役を通して：`TestSettingsOfTheWritesInAPool` は、書き込みとコミットが、それが動くサーバー接続の値を見ることを確かめる。それがプールのどのサーバー接続であってもよい。このテストは、この決定の前のコードと、待ったあとに読み直さない読み取りで失敗し、この決定で成功する。`TestWaitInAPool` と `TestLimitsOfAPooler` は、apply のトランザクションの開始の待ちの行とエラーを固定する。
 - `TestStatementsOutsideATransaction` とテストのガードが、ADR-0072 の決まりを守る。
 
 ## 選択肢の長所と短所
@@ -151,4 +177,4 @@ ADR-0072 が定めた規則：
 
 より狭い案として、書き込みに限って各設定を `TO DEFAULT` にすることも検討し、退けた。設定の既定値は、セッションが `SET` を受ける前の値である。そのため、プーラーがクライアントのために設定するパラメータを捨ててしまう。直接の接続でアプリケーションが自分のセッションに `SET` した値も捨てるが、ADR-0037 はその値を保つ。
 
-<!-- i18n-source: ADR-0074-read-the-settings-of-the-session-of-an-apply-in-the-message-that-begins-its-transaction.md sha256:656794cc08dc33a71fac687fef1f939a90273aaa01397e68a3f6b6d34d1bee9b -->
+<!-- i18n-source: ADR-0074-read-the-settings-of-the-session-of-an-apply-in-the-message-that-begins-its-transaction.md sha256:c75a3110060d2ad133a05762e140dc4297eeb760549624a7b1906ec8730b26f8 -->
