@@ -187,7 +187,7 @@ kortopi が自分で設定するものは、どれも自分のトランザクシ
 
 接続のタイムアウトが上限を与えるのは、kortopi が届く先への接続であり、コネクションプーラーの後ろではプーラーへの接続である。
 コネクションプーラーは、後ろのサーバーが止まっていても、セッションの開始を受け入れることがある。前のサーバー接続からサーバーのパラメータを持っていたプーラーがそうした。
-そのとき実行は、最初の文でプールのサーバー接続を待ち、5 秒後に待ちの行を出す。そして、その待ちに対するプーラーの制限で止まる。ある試験では、その制限は既定値で 120 秒だった（[データベースの待ちと、PostgreSQL から来なかったエラー](#データベースの待ちとpostgresql-から来なかったエラー)）。
+そのとき実行は、最初の文であるトランザクションの開始でプールのサーバー接続を待ち、5 秒後に待ちの行を出す。そして、その待ちに対するプーラーの制限で止まる。ある試験では、その制限は既定値で 120 秒だった（[データベースの待ちと、PostgreSQL から来なかったエラー](#データベースの待ちとpostgresql-から来なかったエラー)）。
 サーバーが戻った直後にも、そうしたプーラーは、保っていた失敗で実行を拒むことがある。
 サーバーのパラメータを持たないプーラーでは、代わりにセッションの開始が待ち、接続のタイムアウトがその試みを終わらせる。
 
@@ -206,7 +206,7 @@ kortopi は、通信のない接続に 10 秒後からプローブを送り、5 
 kortopi: still waiting for database "app" to answer the start of the transaction of the plan, after 5s: behind a connection pooler, this is the wait for a server connection of its pool
 ```
 
-- 対象の手順は、セッションの開始（ホストに届いた最初の接続から数える）と、計画・書き出し・apply のトランザクションの開始である。apply にはさらに2つある。セッションの設定の読み取り（トランザクションの前に実行する最初の文）と、ほかの apply を待つトランザクションの開始である（[kortopi apply](apply.ja.md#2つの-apply-を同時に動かす)）。削除をする apply の2つ目の接続にも、それ自身の手順がある（[kortopi apply](apply.ja.md#apply-に要るもの)）。
+- 対象の手順は、セッションの開始（ホストに届いた最初の接続から数える）と、計画・書き出し・apply のトランザクションの開始である。apply のトランザクションの開始は、その最初の文であり、セッションの設定も読む（[kortopi apply](apply.ja.md#書き込みの設定)）。apply にはさらに1つ手順がある。ほかの apply を待つトランザクションの開始である（[kortopi apply](apply.ja.md#2つの-apply-を同時に動かす)）。削除をする apply の2つ目の接続にも、それ自身の手順がある（[kortopi apply](apply.ja.md#apply-に要るもの)）。
 - トランザクションモードのコネクションプーラーの後ろでは、プールのサーバー接続がすべて使われている間、これらの手順はサーバー接続を待つ。プーラーはそのことを kortopi に伝えないので、そこでの待ちが何であるかは、行が伝える。セッションの開始の行は `this can be the wait` と言う。この手順は認証も待つからである。答えの遅いサーバーでも、この行は出る。サーバーが止まっているのにプーラーがセッションの開始を受け入れた実行でも出る（[接続の設定](#接続の設定)）。
 - この行はエラーではない。実行は続き、行は終了コードも標準エラー出力の最後の行も変えない。手順が答えを得たあとや失敗したあと、割り込みのあとには、行は来ない（[スクリプトから kortopi を実行する](automation.ja.md#スクリプトが頼れること)）。
 
@@ -362,7 +362,7 @@ apply の文が失敗すると、apply はトランザクションをロール�
 
 ### 実行中のスキーマの変更
 
-計画・apply・書き出しは、トランザクションの最初の文でスナップショットを取り、すべてのテーブルをそのスナップショットで読む。
+計画・apply・書き出しは、トランザクションの最初の問い合わせでスナップショットを取り、すべてのテーブルをそのスナップショットで読む。apply がトランザクションを始めるときの `SHOW` の文は、スナップショットを取らない（[kortopi apply](apply.ja.md#書き込みの設定)）。
 宣言したテーブルのロックは、それを読むまで取らない。読むのは、カタログを読んだあとである。
 その間にほかのセッションがコミットしたスキーマの変更は、テーブルの読み取りには見え、スナップショットには見えない。
 テーブルに新しいストレージを与える変更は、それより前のスナップショットを持つトランザクションにはテーブルを空に見せる。`ALTER COLUMN ... TYPE` のようにテーブルを書き換える `ALTER TABLE` の形と、`TRUNCATE` がその例である。PostgreSQL は、これらのコマンドを MVCC に対して安全でないと説明している。
@@ -1182,4 +1182,4 @@ esac
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:4136d15985fc0d0e5efe1be77250f2b63f2d05d5d60d08afd9d52251fa15b306 -->
+<!-- i18n-source: plan.md sha256:30158ddb12f6e32d158aaecfa1a25a798c1edbf9ac6340193695ecf45f548662 -->

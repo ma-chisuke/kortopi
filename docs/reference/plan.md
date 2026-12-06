@@ -187,7 +187,7 @@ Outside a transaction, the pooler can hand the server connection to another clie
 
 The connect timeout bounds the connection to what kortopi reaches, which behind a connection pooler is the pooler.
 A connection pooler can accept the start of a session while the server behind it is down, as one did that held the parameters of the server from an earlier server connection.
-The run then waits at its first statement for a server connection of the pool, prints the line of a wait after 5 seconds, and stops at the limit of the pooler on that wait, which was 120 seconds by default in a test ([A wait for the database, and an error that did not come from PostgreSQL](#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
+The run then waits at its first statement, the start of its transaction, for a server connection of the pool, prints the line of a wait after 5 seconds, and stops at the limit of the pooler on that wait, which was 120 seconds by default in a test ([A wait for the database, and an error that did not come from PostgreSQL](#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 Right after the server is back, such a pooler can still refuse a run with the failure that it kept.
 A pooler that holds no parameters of the server makes the start of the session wait instead, until the connect timeout ends the attempt.
 
@@ -206,7 +206,7 @@ A step of the opening of a run that has had no answer from the database for 5 se
 kortopi: still waiting for database "app" to answer the start of the transaction of the plan, after 5s: behind a connection pooler, this is the wait for a server connection of its pool
 ```
 
-- The steps are the start of the session, from the first connection that reaches the host, and the start of the transaction of a plan, an export, or an apply. An apply has two more: the read of the settings of its session, its first statement, which runs before its transaction, and the start of the transaction in which it waits for another apply ([kortopi apply](apply.md#two-applies-at-once)). The second connection of an apply that deletes has its own ([kortopi apply](apply.md#what-an-apply-needs)).
+- The steps are the start of the session, from the first connection that reaches the host, and the start of the transaction of a plan, an export, or an apply. The start of the transaction of an apply is its first statement, which also reads the settings of its session ([kortopi apply](apply.md#the-settings-of-the-writes)). An apply has one more step: the start of the transaction in which it waits for another apply ([kortopi apply](apply.md#two-applies-at-once)). The second connection of an apply that deletes has its own ([kortopi apply](apply.md#what-an-apply-needs)).
 - Behind a connection pooler in transaction mode, these steps wait for a server connection of the pool while every one is in use, and the pooler does not tell kortopi so: the line says what the wait is there. The line of the start of a session says `this can be the wait`, as that step also waits for the authentication. A server that is slow to answer gets the line too, and so does a run whose pooler accepted the start of its session while the server is down ([Connection settings](#connection-settings)).
 - The line is no error: the run goes on, and the line changes neither the exit status nor the last line of standard error. It never comes after the step has its answer or has failed, nor after an interrupt ([Run kortopi from scripts](automation.md#what-a-script-can-rely-on)).
 
@@ -360,7 +360,7 @@ Most failures get one such read. A deletion that a foreign key of a declared tab
 
 ### A schema change during a run
 
-A plan, an apply, and an export take their snapshot with the first statement of their transaction, and read every table in it.
+A plan, an apply, and an export take their snapshot with the first query of their transaction, and read every table in it. The `SHOW` statements with which an apply begins its transaction take none ([kortopi apply](apply.md#the-settings-of-the-writes)).
 They take no lock on a declared table until they read it, after they have read the catalogs.
 A schema change that another session commits in between is seen by the read, and not by the snapshot.
 A change that gives the table new storage, as the forms of `ALTER TABLE` that rewrite a table, such as `ALTER COLUMN ... TYPE`, and `TRUNCATE` do, makes the table look empty to a transaction whose snapshot predates it: PostgreSQL calls these commands not MVCC-safe.
