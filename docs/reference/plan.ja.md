@@ -147,9 +147,10 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 | `PGCONNECT_TIMEOUT` | 接続の1回の試みにかけてよい最長の秒数。ないときは、オペレーティングシステムが許すだけ待つ。ある試験では、何も応答しないアドレスへの試みは約 150 秒で終わった。macOS でも Linux のコンテナでも同じだった。誰も見ていない実行では、10 などに設定する。 |
 | `PGTARGETSESSIONATTRS` | ホストの一覧のうち、残すサーバーの種類。計画と apply が要するプライマリには `read-write` か `primary`、スタンバイには `standby` か `prefer-standby` を使う。書き出しはスタンバイを読める（[kortopi export](export.ja.md#スタンバイからの書き出し)）。libpq と同じく `read-only` もある。既定の `any` は、接続を受け付けた最初のサーバーを残す。 |
 | `PGAPPNAME` | セッションの `application_name`。`pg_stat_activity` に表示される。既定は `kortopi` である。 |
-| `PGOPTIONS` | セッションの設定。`-c statement_timeout=5min` のように `-c name=value` の形で書く。後で述べるとおり、トランザクションモードのコネクションプーラーの後ろでは届かない。 |
+| `PGOPTIONS` | セッションの設定。`-c statement_timeout=5min` のように `-c name=value` の形で書く。後で述べるとおり、トランザクションモードのコネクションプーラーの後ろでは、プーラーが渡すものだけが届く。 |
+| `PGTZ` | セッションの `TimeZone`。`Asia/Tokyo` などで、`PGOPTIONS` の `-c TimeZone=Asia/Tokyo` と同じになる。後で述べるとおり、トランザクションモードのコネクションプーラーの後ろでは、プーラーが渡すときだけ届く。 |
 
-`PGHOSTADDR` か `PGREQUIREPEER` に値を設定したとき、または `PGGSSENCMODE` が `disable` と `prefer` 以外のとき、kortopi は接続する前に止まる。ドライバーはどれも読まないので、`PGHOSTADDR` では kortopi は libpq とは別のサーバーへ接続してしまう。`PGREQUIREPEER` ではソケットのサーバーを動かすユーザーを確かめず、`PGGSSENCMODE=require` では libpq が求める GSS の暗号化を使わない。ホストは `PGHOST` で指定し、ほかは外す。サービスの中の、kortopi もドライバーも使わない libpq のキーワード（`hostaddr`・`requirepeer`・`gssencmode` など）も、kortopi を止める（[サーバーの検証](#サーバーの検証)）。`PGLOADBALANCEHOSTS`・`PGKRBSRVNAME`・`PGGSSLIB`・`PGGSSDELEGATION`・`PGSSLCOMPRESSION` は何も変えない。
+`PGHOSTADDR` か `PGREQUIREPEER` に値を設定したとき、または `PGGSSENCMODE` が `disable` と `prefer` 以外のとき、kortopi は接続する前に止まる。ドライバーはどれも読まないので、`PGHOSTADDR` では kortopi は libpq とは別のサーバーへ接続してしまう。`PGREQUIREPEER` ではソケットのサーバーを動かすユーザーを確かめず、`PGGSSENCMODE=require` では libpq が求める GSS の暗号化を使わない。ホストは `PGHOST` で指定し、ほかは外す。サービスの中の、kortopi もドライバーも使わない libpq のキーワード（`hostaddr`・`requirepeer`・`gssencmode` など）も、kortopi を止める（[サーバーの検証](#サーバーの検証)）。`PGLOADBALANCEHOSTS`・`PGKRBSRVNAME`・`PGGSSLIB`・`PGGSSDELEGATION`・`PGSSLCOMPRESSION` は何も変えない。`PGDATESTYLE` も、ドライバーが読まないので何も変えない。セッションの `DateStyle` は、代わりに `PGOPTIONS` で `-c DateStyle=ISO,DMY` のように与える。
 
 パスワードファイルは、libpq と同じく、サーバーごとに `host:port:database:user:password` の行を持つ（[パスワードファイル](https://www.postgresql.org/docs/current/libpq-pgpass.html)）。kortopi は、次に挙げる違いを除き、libpq と同じようにそれを読む。
 
@@ -162,9 +163,9 @@ kortopi:   127.0.0.1:5432 (127.0.0.1): failed SASL auth: FATAL: password authent
 
 これらの決まりは、この版で新しくなった。以前は kortopi のドライバーが独自の読み方でファイルを読んでいたので、当時使えたファイルが、今後は別のパスワードを渡すか、パスワードを渡さないことがある。既存のファイルでは次の点を確かめる。パスワードのあとの空白やタブは、今後はパスワードの一部である。ホストの前に空白のある行は、今後はどのホストにも合わない。コロンとバックスラッシュ以外の文字の前のバックスラッシュは、今後は取り除かれる。バックスラッシュでエスケープしていないパスワードのコロンは、今後はそこでパスワードを終わらせる。ホストの一覧では、後の各ホストがどの行に合うかを、下に述べるとおり確かめる。
 
-`PGOPTIONS` の設定は、kortopi が固定する設定を変えない（[値の比べ方](comparison.ja.md#セッションの設定)）。
+`PGOPTIONS` や `PGTZ` の設定は、kortopi が固定する設定を変えない（[値の比べ方](comparison.ja.md#セッションの設定)）。
 kortopi は、セッションが始まったあとで、自分のトランザクションの中でそれらを固定する。そのため、`-c TimeZone=Asia/Tokyo` や `-c search_path=app` は計画の何も変えない。
-apply も固定した設定で読み、比べる。ただし書き込みは、`PGOPTIONS` の設定も含めたセッションの設定で行う（[kortopi apply](apply.ja.md#書き込みの設定)）。
+apply も固定した設定で読み、比べる。ただし書き込みは、`PGOPTIONS` と `PGTZ` の設定も含めたセッションの設定で行う（[kortopi apply](apply.ja.md#書き込みの設定)）。
 
 `PGHOST` はコンマで区切って複数のホストを挙げられる。`PGPORT` は、すべてに共通の1つのポートか、同じ順に各ホストのポートを挙げる。
 kortopi はホストを順に試し、接続を受け付け、かつ `PGTARGETSESSIONATTRS` の示す種類である最初のサーバーを残す。
@@ -179,7 +180,8 @@ kortopi apply --dir data
 - 一覧の各ホストは、そのポートとともに、libpq と同じくパスワードファイルの自分の行のパスワードを得る。サービスのホストとポートも同じである。`PGPASSWORD` かサービスにあるパスワードは、すべてのホストに渡る。以前は、最初のホストの行がそのパスワードをすべてのホストに渡していた。その行だけを持つパスワードファイルは、今後は後のホストにパスワードを渡さない。後のホストは、それに合う行を何であれ取る。`*` の行、古い行、別のポートの行などである。そこのパスワードが誤っていれば、以前は接続できた実行で認証が失敗する。ホストごとの行か、ホストを `*` とした行を、そのサーバーのパスワードで書く。
 - パスワードを得なかったホストの認証をサーバーが拒んだときは、その試みの行が、パスワードが与えられなかったと告げる。誤ったパスワードを得たホストの行は、そう終わらない。
 
-トランザクションモードのコネクションプーラーの後ろでは、`PGOPTIONS` のような接続の起動パラメータはサーバーに届かない。プーラーはそれを拒んで実行が接続できなくなるか、何も言わずに捨てる。
+トランザクションモードのコネクションプーラーの後ろでは、`PGOPTIONS` や `PGTZ` の設定のような接続の起動パラメータは、プーラーが渡すときだけセッションに届く。
+あるプーラーは、それらの `TimeZone`・`DateStyle`・`search_path` をクライアントごとに設定し直し、`extra_float_digits` は拒んだ。そのため実行は接続できなかった。プーラーは、その設定によっては、そうしたパラメータを何も言わずに捨てることもある。
 セッションの設定も、全般にそこでは保たれない。トランザクションごとに、別のサーバーとの接続で動くことがあるからである。
 kortopi が自分で設定するものは、どれも自分のトランザクションの中に限られるので、そこでも保たれる。固定する設定と、`--lock-timeout` のロック待ちの上限である。
 ロールの設定（`ALTER ROLE ... SET`）は、その後にプーラーが開くサーバーとの接続に、ロールのすべてのセッションについて届く。
@@ -187,7 +189,7 @@ kortopi が自分で設定するものは、どれも自分のトランザクシ
 
 接続のタイムアウトが上限を与えるのは、kortopi が届く先への接続であり、コネクションプーラーの後ろではプーラーへの接続である。
 コネクションプーラーは、後ろのサーバーが止まっていても、セッションの開始を受け入れることがある。前のサーバー接続からサーバーのパラメータを持っていたプーラーがそうした。
-そのとき実行は、最初の文でプールのサーバー接続を待ち、5 秒後に待ちの行を出す。そして、その待ちに対するプーラーの制限で止まる。ある試験では、その制限は既定値で 120 秒だった（[データベースの待ちと、PostgreSQL から来なかったエラー](#データベースの待ちとpostgresql-から来なかったエラー)）。
+そのとき実行は、最初の文であるトランザクションの開始でプールのサーバー接続を待ち、5 秒後に待ちの行を出す。そして、その待ちに対するプーラーの制限で止まる。ある試験では、その制限は既定値で 120 秒だった（[データベースの待ちと、PostgreSQL から来なかったエラー](#データベースの待ちとpostgresql-から来なかったエラー)）。
 サーバーが戻った直後にも、そうしたプーラーは、保っていた失敗で実行を拒むことがある。
 サーバーのパラメータを持たないプーラーでは、代わりにセッションの開始が待ち、接続のタイムアウトがその試みを終わらせる。
 
@@ -206,7 +208,7 @@ kortopi は、通信のない接続に 10 秒後からプローブを送り、5 
 kortopi: still waiting for database "app" to answer the start of the transaction of the plan, after 5s: behind a connection pooler, this is the wait for a server connection of its pool
 ```
 
-- 対象の手順は、セッションの開始（ホストに届いた最初の接続から数える）と、計画・書き出し・apply のトランザクションの開始である。apply にはさらに2つある。セッションの設定の読み取り（トランザクションの前に実行する最初の文）と、ほかの apply を待つトランザクションの開始である（[kortopi apply](apply.ja.md#2つの-apply-を同時に動かす)）。削除をする apply の2つ目の接続にも、それ自身の手順がある（[kortopi apply](apply.ja.md#apply-に要るもの)）。
+- 対象の手順は、セッションの開始（ホストに届いた最初の接続から数える）と、計画・書き出し・apply のトランザクションの開始である。apply のトランザクションの開始は、その最初の文であり、セッションの設定も読む（[kortopi apply](apply.ja.md#書き込みの設定)）。apply にはさらに1つ手順がある。ほかの apply を待つトランザクションの開始である（[kortopi apply](apply.ja.md#2つの-apply-を同時に動かす)）。削除をする apply の2つ目の接続にも、それ自身の手順がある（[kortopi apply](apply.ja.md#apply-に要るもの)）。
 - トランザクションモードのコネクションプーラーの後ろでは、プールのサーバー接続がすべて使われている間、これらの手順はサーバー接続を待つ。プーラーはそのことを kortopi に伝えないので、そこでの待ちが何であるかは、行が伝える。セッションの開始の行は `this can be the wait` と言う。この手順は認証も待つからである。答えの遅いサーバーでも、この行は出る。サーバーが止まっているのにプーラーがセッションの開始を受け入れた実行でも出る（[接続の設定](#接続の設定)）。
 - この行はエラーではない。実行は続き、行は終了コードも標準エラー出力の最後の行も変えない。手順が答えを得たあとや失敗したあと、割り込みのあとには、行は来ない（[スクリプトから kortopi を実行する](automation.ja.md#スクリプトが頼れること)）。
 
@@ -362,7 +364,7 @@ apply の文が失敗すると、apply はトランザクションをロール�
 
 ### 実行中のスキーマの変更
 
-計画・apply・書き出しは、トランザクションの最初の文でスナップショットを取り、すべてのテーブルをそのスナップショットで読む。
+計画・apply・書き出しは、トランザクションの最初の問い合わせでスナップショットを取り、すべてのテーブルをそのスナップショットで読む。apply がトランザクションを始めるときの `SHOW` の文は、スナップショットを取らない（[kortopi apply](apply.ja.md#書き込みの設定)）。
 宣言したテーブルのロックは、それを読むまで取らない。読むのは、カタログを読んだあとである。
 その間にほかのセッションがコミットしたスキーマの変更は、テーブルの読み取りには見え、スナップショットには見えない。
 テーブルに新しいストレージを与える変更は、それより前のスナップショットを持つトランザクションにはテーブルを空に見せる。`ALTER COLUMN ... TYPE` のようにテーブルを書き換える `ALTER TABLE` の形と、`TRUNCATE` がその例である。PostgreSQL は、これらのコマンドを MVCC に対して安全でないと説明している。
@@ -1182,4 +1184,4 @@ esac
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:4136d15985fc0d0e5efe1be77250f2b63f2d05d5d60d08afd9d52251fa15b306 -->
+<!-- i18n-source: plan.md sha256:8e1d7349ad4157dd2164764af52d6a62b675fb41e6b5592e6066cb6cf4e813b2 -->

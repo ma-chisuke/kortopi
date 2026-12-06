@@ -79,5 +79,6 @@
 | [ADR-0071](ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.ja.md) | サーバーへの接続が切れたことを、その前に来たエラーメッセージとともに伝え、終わらなかったセッションのプロセス ID にトランザクションの開始時刻を添える | accepted | 2026-12-06 |
 | [ADR-0072](ADR-0072-send-each-statement-outside-a-transaction-in-one-round-trip-and-read-the-severity-that-a-pooler-sends.ja.md) | トランザクションの外の文はどれも1回の往復で送り、コネクションプーラーが送る重大度を読む | accepted | 2026-12-06 |
 | [ADR-0073](ADR-0073-in-ci-hold-make-check-to-its-budget-on-a-pull-request-alone-and-ask-once-more-for-a-link-that-failed.ja.md) | CI で `make check` に時間の上限を課すのはプルリクエストだけとし、失敗したリンクは待ってからもう一度だけ問い合わせる | accepted | 2026-12-06 |
+| [ADR-0074](ADR-0074-read-the-settings-of-the-session-of-an-apply-in-the-message-that-begins-its-transaction.ja.md) | apply のセッションの設定は、そのトランザクションを始めるメッセージで読む | accepted | 2026-12-06 |
 
-<!-- i18n-source: README.md sha256:4aded0a1612abaf92928e6c6114b7b16b5744d3e5626ffb634141c7c9e119765 -->
+<!-- i18n-source: README.md sha256:06758e4a116a654a9378e479e6002a54e47cfbde2424d135794dfe1b87076d47 -->

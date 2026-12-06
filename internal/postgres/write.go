@@ -61,37 +61,33 @@ func queueSettings(b *pgconn.Batch, values [][2]string) {
 	b.ExecParams(setSQL(len(values)), params, oids, nil, nil)
 }
 
-// readSessionSettings reads, before the transaction of an apply begins, the
-// values that the settings of its writes have in the session, and writes
-// commitSQL, which the transaction runs to commit. The query runs in the
-// search path of the session, so it names everything with its schema.
-func (s *Session) readSessionSettings(ctx context.Context) error {
+// readSessionSettings begins the transaction of an apply with the read of
+// the values that the settings of its writes have in the session
+// (beginReading), keeps them, and returns the statements that commit the
+// transaction with them (commitSQL). The read runs on the server connection
+// of the transaction, before kortopi sets anything in it, so the writes and
+// the commit run with the settings that the session has there, also behind a
+// connection pooler in transaction mode (ADR-0074). SHOW names a setting
+// alone, so the search path of the session finds nothing in it.
+func (s *Session) readSessionSettings(ctx context.Context) (string, error) {
 	pinned := pinnedForWrites()
 	names := make([]string, len(pinned))
 	for i, p := range pinned {
 		names[i] = p[0]
 	}
-	var values []string
-	// The read is the first statement of the session, outside a transaction,
-	// so it takes one round trip (queryRowOutside): behind a connection
-	// pooler in transaction mode, it waits for a server connection of the
-	// pool (waitLine).
-	stop := s.lines.waitFor(ctx, "answer the read of the settings of the session of "+s.of())
-	err := s.queryRowOutside(ctx, `SELECT pg_catalog.array_agg(pg_catalog.current_setting(n.name) ORDER BY n.i)
-		FROM pg_catalog.unnest($1::pg_catalog.text[]) WITH ORDINALITY AS n(name, i)`, names).Scan(&values)
-	stop()
+	values, err := s.beginReading(ctx, names)
 	if err != nil {
-		return fmt.Errorf("read the settings of the session: %w", err)
-	}
-	if len(values) != len(names) {
-		return fmt.Errorf("read the settings of the session: %d values for %d settings", len(values), len(names))
+		return "", err
 	}
 	s.sessionSettings = make([][2]string, len(names))
 	for i, name := range names {
 		s.sessionSettings[i] = [2]string{name, values[i]}
 	}
-	s.commitSQL, err = commitSQL(s.sessionSettings)
-	return err
+	commit, err := commitSQL(s.sessionSettings)
+	if err != nil {
+		return "", fmt.Errorf("read the settings of the session: %w", err)
+	}
+	return commit, nil
 }
 
 // commitSQL returns the statements that commit an apply: they set the
@@ -100,7 +96,8 @@ func (s *Session) readSessionSettings(ctx context.Context) error {
 // and commit. Both go in one message of the simple protocol, as pgx sends a
 // commit, so that a commit that gets no answer stays one request whose
 // outcome is not known. The literals read the same in any session, and the
-// settings are pinned when the commit comes anyway.
+// settings are pinned when the commit comes anyway. A value is the text that
+// SHOW gave, which set_config takes back as it is.
 func commitSQL(values [][2]string) (string, error) {
 	sets := make([]string, len(values))
 	for i, v := range values {

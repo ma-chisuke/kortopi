@@ -10,11 +10,11 @@ import (
 )
 
 // The guard of the tests watches each session that connects with the
-// configuration of a test database: the read of the settings of an apply
-// and a read in one round trip after its transaction pass, and a query in
-// the mode of the session after the transaction is reported, both of its
-// round trips, though the server answers it without a connection pooler
-// between (ADR-0072).
+// configuration of a test database: the begin of an apply and a read in
+// one round trip after its transaction pass, and a query in the mode of the
+// session after the transaction is reported, both of its round trips,
+// though the server answers it without a connection pooler between
+// (ADR-0072).
 func TestTripGuardWatchesASession(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {

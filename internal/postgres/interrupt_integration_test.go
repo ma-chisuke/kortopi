@@ -752,7 +752,7 @@ func TestLockTimeoutEndsWithTheTransaction(t *testing.T) {
 			if err := s.queryRowOutside(t.Context(), "SELECT pg_catalog.current_setting('lock_timeout')").Scan(&after); err != nil || after != "0" {
 				t.Errorf("lock_timeout after the transaction = %q, %v, want 0, the value of the session", after, err)
 			}
-			if strings.Contains(s.beginSQL(false), "SESSION") {
+			if strings.Contains(s.beginSQL(false, true), "SESSION") {
 				t.Error("the lock timeout is set for the session, not for the transaction")
 			}
 		})

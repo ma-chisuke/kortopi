@@ -270,10 +270,11 @@ type Session struct {
 	// sessionSettings holds, in a session of an apply, the settings that a
 	// write runs with, each with the value that the session had before
 	// kortopi pinned it: what the server, the database, the role, and the
-	// options of the connection set (ADR-0037). commitSQL sets them again,
-	// and commits.
+	// options of the connection set (ADR-0037), as the message that began the
+	// transaction read them, on the server connection that runs it
+	// (ADR-0074). The transaction commits with the statements of commitSQL,
+	// which set them again.
 	sessionSettings [][2]string
-	commitSQL       string
 	// lockTimeout is Options.LockTimeout.
 	lockTimeout time.Duration
 	// lines is where the session says that a step waits for an answer of the
@@ -821,13 +822,7 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 		config: config, giveUp: opts.GiveUp, crash: opts.Crash, lines: lines, openBy: openBy, opening: opts.opening,
 	}
 	s.watchInterrupt(ctx, opts.GiveUp)
-	if s.apply {
-		err = s.readSessionSettings(ctx)
-	}
-	if err == nil {
-		err = s.begin(ctx, opts.Wait)
-	}
-	if err != nil {
+	if err := s.begin(ctx, opts.Wait); err != nil {
 		// A connection that was lost says so, and an error message that did
 		// not come from PostgreSQL says so, before the line of a session
 		// whose end the server did not confirm.
@@ -864,12 +859,14 @@ const lockKey = 0x6b6f72746f7069
 // begin starts the transaction and pins the settings of the session inside
 // it, as SET LOCAL does.
 //
-// In an apply, the first statement of the transaction tries to take the
-// advisory lock of kortopi, for the transaction only, so that its end
-// releases the lock, also through a connection pooler. When another apply
-// holds the lock, begin rolls back, writes one line to wait, waits in a
-// short transaction of its own until the other apply ends, and starts again.
-// The snapshot of REPEATABLE READ is taken by that first statement, a moment
+// In an apply, the message that begins the transaction reads the settings
+// of the session first, which the writes and the commit use (beginTx). The
+// first query of the transaction then tries to take the advisory lock of
+// kortopi, for the transaction only, so that its end releases the lock, also
+// through a connection pooler. When another apply holds the lock, begin
+// rolls back, writes one line to wait, waits in a short transaction of its
+// own until the other apply ends, and starts again, with a read of its own.
+// The snapshot of REPEATABLE READ is taken by that first query, a moment
 // before the lock: an apply that commits in that moment makes the writes of
 // this apply fail with ErrConflict instead of overwriting its rows.
 //
@@ -881,7 +878,7 @@ const lockKey = 0x6b6f72746f7069
 func (s *Session) begin(ctx context.Context, wait io.Writer) error {
 	waited := false
 	for {
-		tx, err := s.beginWaiting(ctx, "the transaction of "+s.of(), s.beginSQL(s.export || s.newest), s.commitSQL)
+		tx, err := s.beginWaiting(ctx, "the transaction of "+s.of(), s.beginSQL(s.export || s.newest, s.apply), s.apply)
 		if err != nil {
 			return fmt.Errorf("begin the transaction of the %s: %w", s.work(), err)
 		}
@@ -936,11 +933,22 @@ func (s *Session) begin(ctx context.Context, wait io.Writer) error {
 }
 
 // beginTx begins a transaction with the statements of begin, which commits
-// with those of commit, or with COMMIT when it is empty, and makes it s.tx.
-// The process ID of the server is not known in it yet. With a context that
-// an interrupt cancelled, it sends nothing: pgx breaks the connection when a
-// begin fails without an answer.
-func (s *Session) beginTx(ctx context.Context, begin, commit string) (pgx.Tx, error) {
+// with COMMIT, and makes it s.tx. The process ID of the server is not known
+// in it yet. With a context that an interrupt cancelled, it sends nothing:
+// pgx breaks the connection when a begin fails without an answer.
+//
+// With read, for the transaction of an apply, the transaction begins in two
+// messages. The first, of kortopi, begins it and reads the settings of the
+// session (beginReading), and the second, of the driver, sets the mode of
+// the transaction, as begin gives it with SET TRANSACTION, and makes the
+// transaction of the driver, which commits with the statements that set
+// those settings again and commit (commitSQL). The driver takes the
+// statements of the commit as its transaction begins, so it begins after
+// the read (ADR-0074).
+//
+// The answer to each message that begins the transaction must end with a
+// transaction in progress (inTransaction).
+func (s *Session) beginTx(ctx context.Context, begin string, read bool) (pgx.Tx, error) {
 	// The process ID of the transaction before is no longer the session's,
 	// whether this one begins or not: behind a connection pooler in
 	// transaction mode, that process may serve another client by now.
@@ -948,12 +956,60 @@ func (s *Session) beginTx(ctx context.Context, begin, commit string) (pgx.Tx, er
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	commit := ""
+	if read {
+		var err error
+		if commit, err = s.readSessionSettings(ctx); err != nil {
+			return nil, err
+		}
+		// The transaction has begun, and holds nothing yet: the connection
+		// ends it as Close closes the connection. The driver would break
+		// the connection at a done context instead, and Close could not tell
+		// that the server ended the session.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	tx, err := s.conn.BeginTx(ctx, pgx.TxOptions{BeginQuery: begin, CommitQuery: commit})
 	if err != nil {
 		return nil, err
 	}
+	first := "BEGIN"
+	if read {
+		first = "SET TRANSACTION"
+	}
+	if err := s.inTransaction(first); err != nil {
+		// The transaction of the driver is not s.tx, so Close sends no
+		// rollback, which would only warn, and closes the connection, which
+		// ends any transaction that the session began.
+		return nil, err
+	}
 	s.tx = tx
 	return tx, nil
+}
+
+// inTransaction returns an error when the last answer of the server, to the
+// message that began the transaction of the session, whose first statement
+// is first, BEGIN or SET TRANSACTION, did not end with a transaction in
+// progress (ADR-0074). PostgreSQL ends its answer to BEGIN with one, and to
+// SET TRANSACTION within a transaction. Outside one, SET TRANSACTION only
+// warns, and with SET LOCAL after it in the message, nothing warns, as the
+// two run in the transaction of the message alone. So the second message
+// of the begin of an apply would succeed on a server connection that did
+// not run the first: the driver would then hold a transaction that the
+// server lacks, and the lock of kortopi would last for one statement.
+func (s *Session) inTransaction(first string) error {
+	if s.conn.PgConn().TxStatus() == 'T' {
+		return nil
+	}
+	const advice = "run kortopi on a connection that does not go through it"
+	if first == "BEGIN" {
+		return errors.New("the answer to BEGIN reported no transaction in progress, which PostgreSQL never does after BEGIN: " +
+			"something between kortopi and the server, such as a connection pooler, may have changed it: look at that thing, or " + advice)
+	}
+	return errors.New("the answer to SET TRANSACTION reported no transaction in progress, so the server connection that answered it did not run the BEGIN before it: " +
+		"something between kortopi and the server, such as a connection pooler, may have sent the two to different server connections: " +
+		"check that it keeps a server connection with one client until the transaction ends, or " + advice)
 }
 
 // errOpeningBound is the cause of the context of the start of the first
@@ -982,7 +1038,9 @@ func (e *openingError) Unwrap() error {
 // beginWaiting begins a transaction, which the lines of the session call
 // what, with beginTx, and says once when its start has had no answer for a
 // while: behind a connection pooler in transaction mode, the start of a
-// transaction waits for a server connection of the pool (waitLine).
+// transaction waits for a server connection of the pool (waitLine). In an
+// apply, the start is the first statement of the session, which also reads
+// the settings of the session (read).
 //
 // The first transaction of the second session of an apply starts within the
 // bound of the opening of the session, which its connection used a part of
@@ -993,10 +1051,10 @@ func (e *openingError) Unwrap() error {
 // the cancel request of a client that waits for a server connection, so the
 // wait would last until the deadline that follows the request. An
 // interrupt ends the wait as it ends any (ADR-0043).
-func (s *Session) beginWaiting(ctx context.Context, what, begin, commit string) (pgx.Tx, error) {
+func (s *Session) beginWaiting(ctx context.Context, what, begin string, read bool) (pgx.Tx, error) {
 	defer s.lines.waitFor(ctx, "answer the start of "+what)()
 	if s.openBy.IsZero() {
-		return s.beginTx(ctx, begin, commit)
+		return s.beginTx(ctx, begin, read)
 	}
 	bounded, cancel := context.WithDeadlineCause(ctx, s.openBy, errOpeningBound)
 	defer cancel()
@@ -1005,7 +1063,7 @@ func (s *Session) beginWaiting(ctx context.Context, what, begin, commit string) 
 	// beginTx returns the error of the context, or the driver an error that
 	// says that it sent nothing, which is safe to retry.
 	late := bounded.Err() != nil
-	tx, err := s.beginTx(bounded, begin, commit)
+	tx, err := s.beginTx(bounded, begin, read)
 	if err != nil && ctx.Err() == nil {
 		opening := &openingError{err: err, unsent: late || pgconn.SafeToRetry(err)}
 		if errors.Is(context.Cause(bounded), errOpeningBound) {
@@ -1023,11 +1081,20 @@ func (s *Session) beginWaiting(ctx context.Context, what, begin, commit string) 
 // to the transaction (ADR-0044). Both go in one message, as pgx sends a
 // begin. SET takes no snapshot, so the snapshot of REPEATABLE READ is still
 // taken by the first query of the transaction.
-func (s *Session) beginSQL(readOnly bool) string {
-	sql := "BEGIN ISOLATION LEVEL REPEATABLE READ"
-	if s.newest {
-		sql = "BEGIN ISOLATION LEVEL READ COMMITTED"
+//
+// When begun is true, the transaction has begun already, in the message
+// that read the settings of the session (beginReading), and the statements
+// set its mode with SET TRANSACTION, which PostgreSQL takes until the first
+// query of the transaction takes its snapshot.
+func (s *Session) beginSQL(readOnly, begun bool) string {
+	sql, level := "BEGIN", "REPEATABLE READ"
+	if begun {
+		sql = "SET TRANSACTION"
 	}
+	if s.newest {
+		level = "READ COMMITTED"
+	}
+	sql += " ISOLATION LEVEL " + level
 	if readOnly {
 		sql += " READ ONLY"
 	}
@@ -1048,7 +1115,7 @@ func (s *Session) lockTimeoutSQL() string {
 // waitForLock waits until the apply that holds the lock of kortopi ends, in
 // a transaction of its own that takes the lock and lets it go at once.
 func (s *Session) waitForLock(ctx context.Context, database string) error {
-	tx, err := s.beginWaiting(ctx, "the transaction that waits for another apply", "BEGIN"+s.lockTimeoutSQL(), "")
+	tx, err := s.beginWaiting(ctx, "the transaction that waits for another apply", "BEGIN"+s.lockTimeoutSQL(), false)
 	if err != nil {
 		return fmt.Errorf("wait for another apply on database %q: %w", database, err)
 	}

@@ -147,9 +147,10 @@ Besides the host, the port, the user, the database, and the password, kortopi ta
 | `PGCONNECT_TIMEOUT` | The longest time, in seconds, that an attempt to connect may take. Without it, an attempt waits as long as the operating system lets it: an attempt to an address that answered nothing ended after about 150 seconds in a test, on macOS and in a Linux container alike. Set it for a run that no one watches, such as to 10. |
 | `PGTARGETSESSIONATTRS` | The kind of server to keep, among the hosts of a list: `read-write` or `primary` for the primary, which a plan and an apply need, `standby` or `prefer-standby` for a standby, which an export can read ([kortopi export](export.md#export-from-a-standby)), and `read-only`, as in libpq. `any`, the default, keeps the first server that accepts the connection. |
 | `PGAPPNAME` | The `application_name` of the session, which `pg_stat_activity` shows: `kortopi` by default. |
-| `PGOPTIONS` | Settings of the session, written as `-c name=value`, such as `-c statement_timeout=5min`. Not behind a connection pooler in transaction mode, as below. |
+| `PGOPTIONS` | Settings of the session, written as `-c name=value`, such as `-c statement_timeout=5min`. Behind a connection pooler in transaction mode, only those that the pooler passes on, as below. |
+| `PGTZ` | The `TimeZone` of the session, such as `Asia/Tokyo`, as `-c TimeZone=Asia/Tokyo` in `PGOPTIONS` gives it. Behind a connection pooler in transaction mode, only when the pooler passes it on, as below. |
 
-kortopi stops before it connects when `PGHOSTADDR` or `PGREQUIREPEER` is set to a value, or `PGGSSENCMODE` to another value than `disable` and `prefer`: its driver reads none of them, and kortopi would connect to another server than libpq, without the check of the user that the server of a socket runs as, or without the encryption of GSS that libpq requires. Name the host in `PGHOST`, and unset the others. In a service, a keyword of libpq that neither kortopi nor its driver uses, such as `hostaddr`, `requirepeer`, or `gssencmode`, stops kortopi too ([Verify the server](#verify-the-server)). `PGLOADBALANCEHOSTS`, `PGKRBSRVNAME`, `PGGSSLIB`, `PGGSSDELEGATION`, and `PGSSLCOMPRESSION` change nothing.
+kortopi stops before it connects when `PGHOSTADDR` or `PGREQUIREPEER` is set to a value, or `PGGSSENCMODE` to another value than `disable` and `prefer`: its driver reads none of them, and kortopi would connect to another server than libpq, without the check of the user that the server of a socket runs as, or without the encryption of GSS that libpq requires. Name the host in `PGHOST`, and unset the others. In a service, a keyword of libpq that neither kortopi nor its driver uses, such as `hostaddr`, `requirepeer`, or `gssencmode`, stops kortopi too ([Verify the server](#verify-the-server)). `PGLOADBALANCEHOSTS`, `PGKRBSRVNAME`, `PGGSSLIB`, `PGGSSDELEGATION`, and `PGSSLCOMPRESSION` change nothing. Nor does `PGDATESTYLE`, which the driver does not read: give the `DateStyle` of the session in `PGOPTIONS` instead, as `-c DateStyle=ISO,DMY`.
 
 The password file holds a line `host:port:database:user:password` for each server, as for libpq ([The password file](https://www.postgresql.org/docs/current/libpq-pgpass.html)), and kortopi reads it as libpq does, but where this list says otherwise:
 
@@ -162,9 +163,9 @@ The password file holds a line `host:port:database:user:password` for each serve
 
 These rules are new in this version: before, the driver of kortopi read the file in its own way, and a file that worked then can give another password, or none, now. In an existing file, check a space or a tab after a password, which is now part of it; spaces before a host, which now make the line match no host; a backslash before a character other than a colon or a backslash, which is now dropped; and a colon in a password that no backslash escapes, which now ends the password. With a list of hosts, check which line each later host matches, as below.
 
-A setting in `PGOPTIONS` does not change a setting that kortopi pins ([How values are compared](comparison.md#the-settings-of-the-session)).
+A setting in `PGOPTIONS` or `PGTZ` does not change a setting that kortopi pins ([How values are compared](comparison.md#the-settings-of-the-session)).
 kortopi pins them inside its transaction, after the session has started, so `-c TimeZone=Asia/Tokyo` or `-c search_path=app` changes nothing in a plan.
-An apply reads and compares in the pinned settings too, but writes with the settings of the session, those of `PGOPTIONS` included ([kortopi apply](apply.md#the-settings-of-the-writes)).
+An apply reads and compares in the pinned settings too, but writes with the settings of the session, those of `PGOPTIONS` and `PGTZ` included ([kortopi apply](apply.md#the-settings-of-the-writes)).
 
 `PGHOST` may name several hosts, separated by commas, and `PGPORT` one port for all of them, or one for each, in the same order.
 kortopi tries the hosts in turn, and keeps the first server that accepts the connection and is of the kind that `PGTARGETSESSIONATTRS` names:
@@ -179,7 +180,8 @@ kortopi apply --dir data
 - Each host of the list, with its port, gets the password of its own line of the password file, as in libpq, also the hosts and the ports of a service. A password in `PGPASSWORD`, or in the service, goes to every host. Before, the line of the first host gave its password to every host: a password file that holds that line alone gives no password to a later host now, and a later host takes whatever line matches it, a line with `*`, an outdated line, or a line of another port, so a wrong password there fails the authentication where the run connected before. Write a line for each host, or one with `*` for the host, with the password of that server.
 - When the server refuses the authentication of a host that got no password, the line of that attempt says that no password was given; a host that got a wrong one gets no such ending.
 
-Behind a connection pooler in transaction mode, the start-up parameters of a connection, such as `PGOPTIONS`, do not reach the server: the pooler refuses them, and the run cannot connect, or drops them without a word.
+Behind a connection pooler in transaction mode, a start-up parameter of a connection, such as a setting of `PGOPTIONS` or `PGTZ`, reaches the session only when the pooler passes it on.
+One pooler set `TimeZone`, `DateStyle`, and `search_path` from them again for each client, and refused `extra_float_digits`, so that the run could not connect. As its settings choose, a pooler can also drop such a parameter without a word.
 The settings of a session in general do not hold there, because each transaction may run on another server connection.
 What kortopi sets itself is local to each of its transactions, so it holds there: the pinned settings, and the lock timeout of `--lock-timeout`.
 A setting of the role, `ALTER ROLE ... SET`, reaches the server connections that the pooler opens after it, for every session of the role.
@@ -187,7 +189,7 @@ Outside a transaction, the pooler can hand the server connection to another clie
 
 The connect timeout bounds the connection to what kortopi reaches, which behind a connection pooler is the pooler.
 A connection pooler can accept the start of a session while the server behind it is down, as one did that held the parameters of the server from an earlier server connection.
-The run then waits at its first statement for a server connection of the pool, prints the line of a wait after 5 seconds, and stops at the limit of the pooler on that wait, which was 120 seconds by default in a test ([A wait for the database, and an error that did not come from PostgreSQL](#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
+The run then waits at its first statement, the start of its transaction, for a server connection of the pool, prints the line of a wait after 5 seconds, and stops at the limit of the pooler on that wait, which was 120 seconds by default in a test ([A wait for the database, and an error that did not come from PostgreSQL](#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 Right after the server is back, such a pooler can still refuse a run with the failure that it kept.
 A pooler that holds no parameters of the server makes the start of the session wait instead, until the connect timeout ends the attempt.
 
@@ -206,7 +208,7 @@ A step of the opening of a run that has had no answer from the database for 5 se
 kortopi: still waiting for database "app" to answer the start of the transaction of the plan, after 5s: behind a connection pooler, this is the wait for a server connection of its pool
 ```
 
-- The steps are the start of the session, from the first connection that reaches the host, and the start of the transaction of a plan, an export, or an apply. An apply has two more: the read of the settings of its session, its first statement, which runs before its transaction, and the start of the transaction in which it waits for another apply ([kortopi apply](apply.md#two-applies-at-once)). The second connection of an apply that deletes has its own ([kortopi apply](apply.md#what-an-apply-needs)).
+- The steps are the start of the session, from the first connection that reaches the host, and the start of the transaction of a plan, an export, or an apply. The start of the transaction of an apply is its first statement, which also reads the settings of its session ([kortopi apply](apply.md#the-settings-of-the-writes)). An apply has one more step: the start of the transaction in which it waits for another apply ([kortopi apply](apply.md#two-applies-at-once)). The second connection of an apply that deletes has its own ([kortopi apply](apply.md#what-an-apply-needs)).
 - Behind a connection pooler in transaction mode, these steps wait for a server connection of the pool while every one is in use, and the pooler does not tell kortopi so: the line says what the wait is there. The line of the start of a session says `this can be the wait`, as that step also waits for the authentication. A server that is slow to answer gets the line too, and so does a run whose pooler accepted the start of its session while the server is down ([Connection settings](#connection-settings)).
 - The line is no error: the run goes on, and the line changes neither the exit status nor the last line of standard error. It never comes after the step has its answer or has failed, nor after an interrupt ([Run kortopi from scripts](automation.md#what-a-script-can-rely-on)).
 
@@ -360,7 +362,7 @@ Most failures get one such read. A deletion that a foreign key of a declared tab
 
 ### A schema change during a run
 
-A plan, an apply, and an export take their snapshot with the first statement of their transaction, and read every table in it.
+A plan, an apply, and an export take their snapshot with the first query of their transaction, and read every table in it. The `SHOW` statements with which an apply begins its transaction take none ([kortopi apply](apply.md#the-settings-of-the-writes)).
 They take no lock on a declared table until they read it, after they have read the catalogs.
 A schema change that another session commits in between is seen by the read, and not by the snapshot.
 A change that gives the table new storage, as the forms of `ALTER TABLE` that rewrite a table, such as `ALTER COLUMN ... TYPE`, and `TRUNCATE` do, makes the table look empty to a transaction whose snapshot predates it: PostgreSQL calls these commands not MVCC-safe.
