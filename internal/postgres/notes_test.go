@@ -8,6 +8,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// raised is the routine of PostgreSQL that sends a warning of RAISE in
+// PL/pgSQL, which names it, as each notice of PostgreSQL names where in its
+// source it was raised.
+const raised = "exec_stmt_raise"
+
 // The two warnings of a wait for a synchronous standby that ends early, as
 // PostgreSQL sends them: after a cancel, and after an end of the session or
 // a fast shutdown, which closes the connection next.
@@ -28,15 +33,18 @@ var (
 // function that sent it, in any language. A notice below WARNING is left out.
 // A notice without the field of its severity that PostgreSQL never
 // translates, as something between kortopi and the server can send, has its
-// severity in the other field (severity, ADR-0072).
+// severity in the other field (severity, ADR-0072), and a warning that names
+// no place in the source of PostgreSQL says that it came from something
+// between, also during a commit (warner, ADR-0070).
 func TestServerNotes(t *testing.T) {
 	var b strings.Builder
 	n := &serverNotes{w: &b}
 	n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "NOTICE", Message: "relation exists, skipping"})
-	n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Code: "01000", Message: "the trigger warns", Detail: "two\nlines", Hint: "h"})
+	n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Code: "01000", Message: "the trigger warns", Detail: "two\nlines", Hint: "h", Routine: raised})
 	n.receive(nil, &pgconn.Notice{Severity: "NOTICE", Message: "a notice from something between"})
 	n.receive(nil, &pgconn.Notice{Severity: "WARNING", Message: "a warning from something between"})
-	if want := "note: the server warned: the trigger warns (detail: two lines) (hint: h)\nnote: the server warned: a warning from something between\n"; b.String() != want {
+	if want := "note: the server warned: the trigger warns (detail: two lines) (hint: h)\n" +
+		"note: something between kortopi and the server, such as a connection pooler, warned: a warning from something between\n"; b.String() != want {
 		t.Errorf("notes =\n%s\nwant\n%s", b.String(), want)
 	}
 	b.Reset()
@@ -74,12 +82,29 @@ func TestServerNotes(t *testing.T) {
 	// with the words of the warning of the wait.
 	b.Reset()
 	n.startCommit()
-	n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Code: "01000", Message: "canceling wait for synchronous replication, says a trigger"})
+	n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Code: "01000", Message: "canceling wait for synchronous replication, says a trigger", Routine: raised})
 	if n.endCommit(true) {
 		t.Error("endCommit reported a warning of a trigger as one of the wait for a synchronous standby")
 	}
 	if want := "note: the commit was made, and the server warned during it: canceling wait for synchronous replication, says a trigger\n"; b.String() != want {
 		t.Errorf("notes of another warning of the commit =\n%s\nwant\n%s", b.String(), want)
+	}
+	// A warning of the commit from something between says so, whether the
+	// commit was made or not.
+	between := &pgconn.Notice{Severity: "WARNING", Message: "the pool pauses"}
+	for _, committed := range []bool{true, false} {
+		b.Reset()
+		n = &serverNotes{w: &b}
+		n.startCommit()
+		n.receive(nil, between)
+		n.endCommit(committed)
+		want := "note: something between kortopi and the server, such as a connection pooler, warned: the pool pauses\n"
+		if committed {
+			want = "note: the commit was made, and something between kortopi and the server, such as a connection pooler, warned during it: the pool pauses\n"
+		}
+		if b.String() != want {
+			t.Errorf("notes of a warning from something between during a commit, made %v =\n%s\nwant\n%s", committed, b.String(), want)
+		}
 	}
 	// A commit that got no answer says no more than the warning, and reports
 	// it, for the error of the commit.
@@ -118,7 +143,7 @@ func TestServerNotesBound(t *testing.T) {
 	n := &serverNotes{w: &b}
 	var want strings.Builder
 	for i := range maxNotes + 3 {
-		warning := &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: fmt.Sprintf("row %d written", i)}
+		warning := &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: fmt.Sprintf("row %d written", i), Routine: raised}
 		n.receive(nil, warning)
 		n.receive(nil, warning)
 		if i < maxNotes {
@@ -129,7 +154,7 @@ func TestServerNotesBound(t *testing.T) {
 	// text that was shown before the commit, or after the first maxNotes.
 	n.startCommit()
 	for _, text := range []string{"row 0 written", "row 12 written", "row 12 written"} {
-		n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: text})
+		n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: text, Routine: raised})
 	}
 	n.receive(nil, standbyCancelled)
 	n.endCommit(true)
@@ -177,7 +202,7 @@ func TestServerNotesOfTheCommit(t *testing.T) {
 	n := &serverNotes{w: &b}
 	n.startCommit()
 	for i := range 2000 {
-		n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: fmt.Sprintf("row %d checked", i)})
+		n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: fmt.Sprintf("row %d checked", i), Routine: raised})
 	}
 	n.receive(nil, standbyCancelled)
 	if len(n.held) != maxNotes+1 {
@@ -199,7 +224,7 @@ func TestServerNotesOfTheCommit(t *testing.T) {
 
 	b.Reset()
 	n = &serverNotes{w: &b}
-	audited := &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: "box rows are audited"}
+	audited := &pgconn.Notice{SeverityUnlocalized: "WARNING", Message: "box rows are audited", Routine: raised}
 	n.receive(nil, audited)
 	n.startCommit()
 	n.receive(nil, audited)

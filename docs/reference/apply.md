@@ -606,6 +606,14 @@ It changes no exit status.
 - Each warning that the server sends during the run, as a trigger can with `RAISE WARNING`, gets a note on standard error as it comes: `note: the server warned: ...`, with its detail and its hint.
   A run shows the text of a warning once, and the first 10 different warnings. When its session closes, before the apply prints what it wrote, a note then says how many more the server sent: `note: the server sent 16 more warnings, which kortopi did not show: 10 that repeated a warning above, and 6 after the first 10 different ones`.
   A warning of the commit waits until the outcome of the commit is known. The warnings of the commit have a bound of their own, the first 10 different ones, and the warning of the wait for a synchronous standby is always shown. When the commit was made, each is a note that says so, also with a text that came before the commit; when it was not, it is shown as the other warnings are. It comes after the line of an interrupt that came during the commit.
+
+  A warning that names no place in the source of PostgreSQL, as one of a connection pooler, did not come from the server, and its note says so, also during a commit that was made:
+
+  ```text
+  note: something between kortopi and the server, such as a connection pooler, warned: ...
+  note: the commit was made, and something between kortopi and the server, such as a connection pooler, warned during it: ...
+  ```
+
 - When the wait of the commit for a synchronous standby ends before the standby confirms the commit, the server has made the commit, and warns. kortopi tells this warning by the function of PostgreSQL that sends it, which the server names in any language, and always shows it.
   When another session cancels the wait, as `pg_cancel_backend` does, the server answers the commit, and the apply exits with 0, but the standby may not have the changes, and the note says what to check:
 
