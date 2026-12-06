@@ -262,7 +262,7 @@ A plan of each declaration below ran in a container with the memory limit of the
 
 ### Connections
 
-- Set `PGCONNECT_TIMEOUT`, such as to 10 seconds. Without it, an attempt to a host that answers nothing waits as long as the operating system lets it, about 150 seconds in a test ([Connection settings](plan.md#connection-settings)).
+- Set `PGCONNECT_TIMEOUT`, such as to 10 seconds. Without it, an attempt to a host that answers nothing waits as long as the operating system lets it, about 150 seconds in a test ([Connection settings](plan.md#connection-settings)). Behind a connection pooler, it bounds the connection to the pooler: when the server is down, a pooler that accepts the start of the session makes the run wait at its first statement until the limit of the pooler on the wait for a server connection.
 - With a list of hosts in `PGHOST`, set `PGTARGETSESSIONATTRS=read-write` for a plan and an apply, which need the primary ([Connection settings](plan.md#connection-settings)).
 - An apply that deletes opens a second connection after its deletions, so count two connection slots for it, within `max_connections` and the connection limit of its role. In the pool of a connection pooler in transaction mode, count two server connections for the apply that runs, and one for each apply that waits for it: the second connection waits for a free one 10 seconds at most, or `connect_timeout` when that is shorter, and the apply then stops, and changes nothing ([kortopi apply](apply.md#what-an-apply-needs)).
 - Behind a connection pooler, a run that waits for a server connection of the pool says so after 5 seconds, and goes on waiting ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
@@ -272,7 +272,7 @@ A plan of each declaration below ran in a container with the memory limit of the
 - `--lock-timeout` limits each wait of a run for a lock that another session holds, the wait for another apply among them. Give it to every run that a deployment waits for ([Wait for a lock](plan.md#wait-for-a-lock)).
 - `statement_timeout` of the session, of its role, or of the server ends a statement that runs too long, for whatever reason. kortopi has no flag for it, and its error says when it ended a statement ([Wait for a lock](plan.md#wait-for-a-lock)).
 - `idle_in_transaction_session_timeout` ends a session that waits too long for its client inside a transaction, as the session of a run that broke off does ([A run that breaks off](#a-run-that-breaks-off)).
-- A connection pooler can have limits of its own, on the time of a query and on the wait for a server connection of its pool. The error message of such a limit did not come from PostgreSQL, and kortopi says so, and names both limits, also when the pooler closes the connection right after the message, which kortopi then says too ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
+- A connection pooler can have limits of its own, on the time of a query and on the wait for a server connection of its pool. The error message of such a limit did not come from PostgreSQL, and kortopi says so, and names both limits. A pooler closes the connection right after such a message: one of severity `FATAL` says itself that the session ended, and after one of severity `ERROR`, kortopi says that the connection was lost ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 
 ### A run that breaks off
 

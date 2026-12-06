@@ -183,6 +183,13 @@ Behind a connection pooler in transaction mode, the start-up parameters of a con
 The settings of a session in general do not hold there, because each transaction may run on another server connection.
 What kortopi sets itself is local to each of its transactions, so it holds there: the pinned settings, and the lock timeout of `--lock-timeout`.
 A setting of the role, `ALTER ROLE ... SET`, reaches the server connections that the pooler opens after it, for every session of the role.
+Outside a transaction, the pooler can hand the server connection to another client at the end of each round trip, and send statements of its own on it, so kortopi sends each of its statements outside a transaction in one round trip ([ADR-0072](../adr/ADR-0072-send-each-statement-outside-a-transaction-in-one-round-trip-and-read-the-severity-that-a-pooler-sends.md)).
+
+The connect timeout bounds the connection to what kortopi reaches, which behind a connection pooler is the pooler.
+A connection pooler can accept the start of a session while the server behind it is down, as one did that held the parameters of the server from an earlier server connection.
+The run then waits at its first statement for a server connection of the pool, prints the line of a wait after 5 seconds, and stops at the limit of the pooler on that wait, which was 120 seconds by default in a test ([A wait for the database, and an error that did not come from PostgreSQL](#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
+Right after the server is back, such a pooler can still refuse a run with the failure that it kept.
+A pooler that holds no parameters of the server makes the start of the session wait instead, until the connect timeout ends the attempt.
 
 kortopi probes an idle connection after 10 seconds, every 5 seconds, and drops it after 4 probes without an answer, so it notices a host that no longer answers, or a network that is cut, after about 30 seconds of silence, also while it waits for the answer of a commit.
 The error of the step then says that the connection to the server was lost ([A wait for the database, and an error that did not come from PostgreSQL](#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
@@ -200,7 +207,7 @@ kortopi: still waiting for database "app" to answer the start of the transaction
 ```
 
 - The steps are the start of the session, from the first connection that reaches the host, and the start of the transaction of a plan, an export, or an apply. An apply has two more: the read of the settings of its session, its first statement, which runs before its transaction, and the start of the transaction in which it waits for another apply ([kortopi apply](apply.md#two-applies-at-once)). The second connection of an apply that deletes has its own ([kortopi apply](apply.md#what-an-apply-needs)).
-- Behind a connection pooler in transaction mode, these steps wait for a server connection of the pool while every one is in use, and the pooler does not tell kortopi so: the line says what the wait is there. The line of the start of a session says `this can be the wait`, as that step also waits for the authentication. A server that is slow to answer gets the line too.
+- Behind a connection pooler in transaction mode, these steps wait for a server connection of the pool while every one is in use, and the pooler does not tell kortopi so: the line says what the wait is there. The line of the start of a session says `this can be the wait`, as that step also waits for the authentication. A server that is slow to answer gets the line too, and so does a run whose pooler accepted the start of its session while the server is down ([Connection settings](#connection-settings)).
 - The line is no error: the run goes on, and the line changes neither the exit status nor the last line of standard error. It never comes after the step has its answer or has failed, nor after an interrupt ([Run kortopi from scripts](automation.md#what-a-script-can-rely-on)).
 
 A connection pooler, or anything else between kortopi and the server, can end a run with an error message of its own, as at a limit on the time of a query or on the wait for a server connection.
@@ -211,10 +218,19 @@ kortopi tells it apart so, and gives it this advice in place of the advice of it
 kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
 ```
 
+A message of severity `FATAL` ends the session, as one of PostgreSQL does, so kortopi gives it as it came, with the advice, and says nothing of a lost connection.
+PostgreSQL sends the severity twice: in the language of the server, and in a field that it never translates, from PostgreSQL 9.6 on, which kortopi reads.
+A pooler can send the first alone, as one did with its `FATAL`, and kortopi then reads that one ([ADR-0072](../adr/ADR-0072-send-each-statement-outside-a-transaction-in-one-round-trip-and-read-the-severity-that-a-pooler-sends.md)).
+The error of a write gives the message without its severity and its SQLSTATE, as it gives an error of PostgreSQL:
+
+```text
+kortopi: update table m.status: query timeout: the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
+```
+
 A pooler can also send a message whose severity is `ERROR`, and then close the connection.
 The driver of kortopi then loses the message in the answer to a statement in the simple protocol, to a batch, to `COPY`, and to the parse of a statement: it reads on for the end of the answer, and returns the error of that read in its place, such as `unexpected EOF`.
 Once a statement in the extended protocol has run, as every query of kortopi that returns rows, with or without parameters, the driver returns the message itself, after the connection has closed.
-kortopi keeps the error message that came last before the connection was lost, and gives it in place of the error of the driver; a message that the driver returned on a closed connection is that message too. kortopi then says that the connection was lost after the message, and last, where to look: the advice above when the message did not come from PostgreSQL ([ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md)):
+kortopi keeps the error message that came last before the connection was lost, and gives it in place of the error of the driver; a message that the driver returned on a closed connection is that message too. kortopi then says that the connection was lost after the message, and last, where to look: the advice above when the message did not come from PostgreSQL, once, also for the error of a write, which gives it right after the message otherwise ([ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md)):
 
 ```text
 kortopi: update table m.status: ERROR: query timeout (SQLSTATE 08P01): the connection to the server was lost after this error message, before the end of the answer: the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
@@ -227,7 +243,7 @@ kortopi: update table m.status: conn closed: the connection to the server was lo
 ```
 
 - kortopi takes an error message for the one before the loss only when no other message began after it, so that it is part of the answer that was in progress. A message that came with the end of its answer was the error of its statement already, also when a later statement of the step, as a read for the advice of a failed write, found the connection closed: the step gives that error with its advice, and says nothing of the loss. A message longer than 64 KiB is not kept; those of PostgreSQL hold a few hundred bytes.
-- A statement that kortopi did not send, as one meant for a connection that had already closed, gets the error of the driver alone, and so do an interrupt and a bound of kortopi, which keep their own errors. Such a statement, as the rollback to the savepoint in which kortopi runs a step, adds no line after the step that lost the connection. A message whose severity is `FATAL` reaches kortopi as before. So does an error of kortopi's own side after which the driver closes the connection, as a write of `kortopi export` to a disk that is full.
+- A statement that kortopi did not send, as one meant for a connection that had already closed, gets the error of the driver alone, and so do an interrupt and a bound of kortopi, which keep their own errors. Such a statement, as the rollback to the savepoint in which kortopi runs a step, adds no line after the step that lost the connection. A message whose severity is `FATAL` says why the session ended, and kortopi gives it as above. So does an error of kortopi's own side after which the driver closes the connection, as a write of `kortopi export` to a disk that is full.
 - No step goes on from an error message after which the connection closed, as from an answer: the read of a sequence that the role may not read, or that finds no row, as for a sequence that another session dropped, and the read right before the commit of an apply that the server refuses, go on only while the connection is open, and say the loss otherwise.
 - An error of a write that is no error message of PostgreSQL names the write as a whole, such as `update table m.status`, and not a statement of its batch, since the answers that came do not tell which statement failed.
 - An apply before its commit still ends with `kortopi: nothing was changed`. An error message so kept in answer to the commit is the answer of the commit, and a commit whose connection was lost without one has an outcome that is not known ([kortopi apply](apply.md#read-the-output)). A commit that kortopi did not send, because the connection had closed before it, changed nothing.
