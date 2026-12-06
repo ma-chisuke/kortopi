@@ -268,7 +268,7 @@ func (s *Session) countUndeclared(ctx context.Context, tx pgx.Tx, table declarat
 		return 0, "", fmt.Errorf("%s: %w", what, err)
 	}
 	if rbErr := sp.Rollback(ctx); rbErr != nil {
-		return 0, "", fmt.Errorf("%s: %w", what, errors.Join(err, rbErr))
+		return 0, "", fmt.Errorf("%s: %w", what, rolledBack(err, rbErr))
 	}
 	return 0, s.uncounted(pgErr), nil
 }
@@ -535,6 +535,10 @@ func (s *Session) nextTemp() string {
 // them for a transaction. The savepoints are kortopi's own, named after a
 // count of the session, rather than those of the driver, whose rollback
 // does not release them.
+//
+// When the connection closed during f, the rollback is not sent, and the
+// error of f alone says what happened: the error of the rollback is no
+// second finding (rolledBack).
 func (s *Session) savepoint(ctx context.Context, keep bool, f func(tx pgx.Tx) error) error {
 	if s.closed || s.committed {
 		return errors.New("the session has ended")
@@ -552,9 +556,21 @@ func (s *Session) savepoint(ctx context.Context, keep bool, f func(tx pgx.Tx) er
 		return nil
 	}
 	if _, err := s.tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+name+"; RELEASE SAVEPOINT "+name); err != nil {
-		return errors.Join(ferr, fmt.Errorf("roll back to the savepoint: %w", err))
+		return rolledBack(ferr, fmt.Errorf("roll back to the savepoint: %w", err))
 	}
 	return ferr
+}
+
+// rolledBack returns the error of a step, err, whose rollback to a savepoint
+// failed with rbErr: err alone when err is not nil and the driver did not
+// send the rollback, because the connection had closed during the step
+// (notSent), and both otherwise. The step, which lost the connection, says
+// so (Session.lost).
+func rolledBack(err, rbErr error) error {
+	if err != nil && notSent(rbErr) {
+		return err
+	}
+	return errors.Join(err, rbErr)
 }
 
 // create runs the statement that creates the temporary table of table.

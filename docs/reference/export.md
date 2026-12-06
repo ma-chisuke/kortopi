@@ -443,7 +443,6 @@ In the same test, with the setting at `1s`, the export failed, wrote no file, an
 
 ```text
 kortopi: export table bulk.many into data/bulk/many.csv: read the rows of table bulk.many: FATAL: terminating connection due to conflict with recovery (SQLSTATE 40001)
-kortopi: roll back to the savepoint: conn closed
 kortopi: no file was written
 ```
 

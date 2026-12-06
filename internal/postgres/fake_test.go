@@ -2,9 +2,11 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,6 +69,81 @@ func isSync(m pgproto3.FrontendMessage) bool {
 	return ok
 }
 
+// copyIn returns the answer that takes a COPY FROM STDIN: it answers the
+// statement with CopyInResponse, sends the error message end, when it is
+// not nil, after the first row, and ends the connection at the end of the
+// rows, CopyDone or CopyFail, without the rest of the answer. Before, it
+// answers as endAt does.
+func copyIn(end *pgproto3.ErrorResponse) fakeAnswer {
+	sent := false
+	before := endAt(func(pgproto3.FrontendMessage) bool { return false }, nil)
+	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		switch m := m.(type) {
+		case *pgproto3.Query:
+			if !strings.HasPrefix(m.String, "COPY ") {
+				return before(be, m)
+			}
+			be.Send(&pgproto3.CopyInResponse{})
+			_ = be.Flush()
+		case *pgproto3.CopyData:
+			if end != nil && !sent {
+				sent = true
+				be.Send(end)
+				_ = be.Flush()
+			}
+		case *pgproto3.CopyDone, *pgproto3.CopyFail:
+			return false
+		}
+		return true
+	}
+}
+
+// breakWrites returns an option of fakeSession whose connection fails every
+// write from the first one that begins with the byte kind, the kind of a
+// message, as when the network breaks then: the write fails before any of
+// its bytes leave. The socket stays open until the test ends, so that the
+// driver finds the break in a write, not in a read.
+func breakWrites(t *testing.T, kind byte) func(*pgx.ConnConfig) {
+	t.Helper()
+	return func(cfg *pgx.ConnConfig) {
+		cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			return &brokenWrites{Conn: conn, kind: kind}, nil
+		}
+	}
+}
+
+// errBrokenWrite is the error of a write of brokenWrites.
+var errBrokenWrite = errors.New("the network broke")
+
+// brokenWrites is a connection whose writes fail from the first one that
+// begins with kind (breakWrites).
+type brokenWrites struct {
+	net.Conn
+	kind   byte
+	broken atomic.Bool
+}
+
+func (c *brokenWrites) Write(p []byte) (int, error) {
+	if len(p) > 0 && p[0] == c.kind {
+		c.broken.Store(true)
+	}
+	if c.broken.Load() {
+		return 0, errBrokenWrite
+	}
+	return c.Conn.Write(p)
+}
+
+// Close leaves the socket open, so that a read of the driver goes on
+// waiting.
+func (c *brokenWrites) Close() error {
+	return nil
+}
+
 // startFake starts a fake server, which serves each client: it starts the
 // session, and hands each message to answer. It stops when the test ends.
 func startFake(t *testing.T, answer fakeAnswer) string {
@@ -119,12 +196,16 @@ func serveFake(conn net.Conn, answer fakeAnswer) {
 
 // fakeSession connects a session of an apply to the fake server at addr,
 // as Connect does, with the notes of the warnings of the server, which it
-// drops, and begins its transaction.
-func fakeSession(t *testing.T, addr string) *Session {
+// drops, and begins its transaction. Each option changes the configuration
+// of the connection first.
+func fakeSession(t *testing.T, addr string, options ...func(*pgx.ConnConfig)) *Session {
 	t.Helper()
 	cfg, err := pgx.ParseConfig("postgres://kortopi@" + addr + "/app?sslmode=disable&connect_timeout=10")
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, o := range options {
+		o(cfg)
 	}
 	g := &guard{wait: time.Second}
 	cfg.BuildFrontend = g.frontend()

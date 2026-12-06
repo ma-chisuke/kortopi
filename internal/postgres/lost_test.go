@@ -8,51 +8,136 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
+	"github.com/ma-chisuke/kortopi/internal/declaration"
+)
+
+// wantLost checks that err is the error of the step that names itself with
+// step, and whose connection was lost: said says what happened before the
+// error that the driver returned.
+func wantLost(t *testing.T, err error, step, said string) {
+	t.Helper()
+	var lost *lostError
+	if !errors.As(err, &lost) {
+		t.Fatalf("the error of the step = %v, want a lost connection", err)
+	}
+	driver := driverError(lost.err).Error()
+	if want := step + ": " + said + ": " + driver; err.Error() != want {
+		t.Errorf("the error of the step =\n%v\nwant\n%s", err, want)
+	}
+	// The error of the driver is one error, of the step, and joins none of a
+	// later statement.
+	if driver == "" || strings.Contains(driver, step) || strings.Contains(driver, "\n") {
+		t.Errorf("the error of the driver is %q", driver)
+	}
+}
+
+// The texts that a lost connection says with the error messages of the fake
+// server.
+var (
+	saidBetween = "ERROR: query timeout (SQLSTATE 08P01): " + betweenAdvice + ": " + lostAfter
+	saidServer  = "ERROR: canceling statement due to statement timeout (SQLSTATE 57014): " + lostAfter
 )
 
 // A step whose connection is lost says so, before the error that the driver
 // returned: with the error message that came last before, and with the
 // advice of an error message that did not come from PostgreSQL when it did
-// not (ADR-0070). A message that came with its whole answer, or the end of a
-// connection that had closed before the statement, goes with no later
+// not (ADR-0070). A step in a savepoint says it once, without the rollback
+// to the savepoint, which found the connection closed; so does a COPY, and
+// a statement whose last write fails, which the driver calls safe to retry
+// although it sent the statement before. A message that came with its whole
+// answer, the end of a connection that had closed before the statement, or
+// an error after the step that lost the connection goes with no later
 // error.
 func TestLostConnection(t *testing.T) {
+	const name = "read the rows of table s.t"
 	step := func(t *testing.T, s *Session, sql string) error {
 		t.Helper()
 		_, err := s.tx.Exec(t.Context(), sql)
-		err = fmt.Errorf("read the rows of table s.t: %w", err)
+		err = fmt.Errorf("%s: %w", name, err)
 		s.explain(t.Context(), &err, false)
 		return err
 	}
-	wantLost := func(t *testing.T, err error, said string) {
-		t.Helper()
-		var lost *lostError
-		if !errors.As(err, &lost) {
-			t.Fatalf("the error of the step = %v, want a lost connection", err)
-		}
-		driver := driverError(lost.err).Error()
-		if want := "read the rows of table s.t: " + said + ": " + driver; err.Error() != want {
-			t.Errorf("the error of the step =\n%v\nwant\n%s", err, want)
-		}
-		if driver == "" || strings.Contains(driver, "read the rows") {
-			t.Errorf("the error of the driver is %q", driver)
-		}
-	}
 	t.Run("no error message", func(t *testing.T) {
 		s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), nil)))
-		wantLost(t, step(t, s, "SELECT 1"), lostWithout)
+		wantLost(t, step(t, s, "SELECT 1"), name, lostWithout)
 	})
 	t.Run("an error message of something between", func(t *testing.T) {
 		s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), poolerTimeout)))
-		wantLost(t, step(t, s, "SELECT 1"), "ERROR: query timeout (SQLSTATE 08P01): "+betweenAdvice+": "+lostAfter)
+		wantLost(t, step(t, s, "SELECT 1"), name, saidBetween)
 	})
 	t.Run("an error message of PostgreSQL", func(t *testing.T) {
 		s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), serverTimeout)))
-		wantLost(t, step(t, s, "SELECT 1"), "ERROR: canceling statement due to statement timeout (SQLSTATE 57014): "+lostAfter)
+		wantLost(t, step(t, s, "SELECT 1"), name, saidServer)
+	})
+	for _, tt := range []struct {
+		before string
+		end    *pgproto3.ErrorResponse
+		said   string
+	}{{"no error message", nil, lostWithout}, {"an error message", poolerTimeout, saidBetween}} {
+		t.Run("a step in a savepoint, with "+tt.before, func(t *testing.T) {
+			s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), tt.end)))
+			err := s.savepoint(t.Context(), true, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(t.Context(), "SELECT 1"); err != nil {
+					return fmt.Errorf("%s: %w", name, err)
+				}
+				return nil
+			})
+			s.explain(t.Context(), &err, false)
+			wantLost(t, err, name, tt.said)
+		})
+		t.Run("a COPY, with "+tt.before, func(t *testing.T) {
+			s := fakeSession(t, startFake(t, copyIn(tt.end)))
+			_, err := s.tx.Conn().PgConn().CopyFrom(t.Context(), strings.NewReader("1\n"), "COPY s.t FROM STDIN")
+			err = fmt.Errorf("%s: %w", name, err)
+			s.explain(t.Context(), &err, false)
+			wantLost(t, err, name, tt.said)
+		})
+	}
+	t.Run("a step in a savepoint, ended by FATAL", func(t *testing.T) {
+		// The driver returns the error message, and closes the connection,
+		// as a standby does when its replay conflicts with a read.
+		conflict := &pgproto3.ErrorResponse{
+			Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "40001", Message: "terminating connection due to conflict with recovery",
+			File: "postgres.c", Line: 3100, Routine: "ProcessInterrupts",
+		}
+		s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), conflict)))
+		err := s.savepoint(t.Context(), true, func(tx pgx.Tx) error {
+			_, err := tx.Exec(t.Context(), "SELECT 1")
+			return fmt.Errorf("%s: %w", name, err)
+		})
+		s.explain(t.Context(), &err, false)
+		if want := name + ": FATAL: terminating connection due to conflict with recovery (SQLSTATE 40001)"; err == nil || err.Error() != want {
+			t.Errorf("the error of the step =\n%v\nwant\n%s", err, want)
+		}
+	})
+	t.Run("a COPY whose last write fails", func(t *testing.T) {
+		// The first row fails to leave, and so does the CopyFail that ends
+		// the COPY: the driver calls that error safe to retry, as none of
+		// the bytes of its write left, but it sent the statement before.
+		s := fakeSession(t, startFake(t, copyIn(nil)), breakWrites(t, 'd'))
+		_, err := s.tx.Conn().PgConn().CopyFrom(t.Context(), strings.NewReader("1\n"), "COPY s.t FROM STDIN")
+		if !errors.Is(err, errBrokenWrite) || !pgconn.SafeToRetry(err) {
+			t.Fatalf("CopyFrom = %v, safe to retry %v, want the error of the write, safe to retry", err, pgconn.SafeToRetry(err))
+		}
+		err = fmt.Errorf("%s: %w", name, err)
+		s.explain(t.Context(), &err, false)
+		wantLost(t, err, name, lostWithout)
+	})
+	t.Run("an error after the step that lost the connection", func(t *testing.T) {
+		s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), poolerTimeout)))
+		wantLost(t, step(t, s, "SELECT 1"), name, saidBetween)
+		other := errors.New("cannot scan")
+		if err := s.lost(t.Context(), other); !errors.Is(err, other) || errors.As(err, new(*lostError)) {
+			t.Errorf("lost after the step that lost the connection = %v, want %v", err, other)
+		}
+		if err := step(t, s, "SELECT 2"); errors.As(err, new(*lostError)) {
+			t.Errorf("a step after the connection closed = %v, want the error of the driver alone", err)
+		}
 	})
 	t.Run("an error message with its whole answer, before", func(t *testing.T) {
 		addr := startFake(t, func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
@@ -71,7 +156,7 @@ func TestLostConnection(t *testing.T) {
 		if err := step(t, s, "SELECT 1"); !strings.Contains(err.Error(), "query timeout") || errors.As(err, new(*lostError)) {
 			t.Fatalf("the first step = %v, want the error message alone", err)
 		}
-		wantLost(t, step(t, s, "SELECT 2"), lostWithout)
+		wantLost(t, step(t, s, "SELECT 2"), name, lostWithout)
 	})
 	t.Run("an error message that the driver returned", func(t *testing.T) {
 		// The reader of a statement of the extended protocol with its
@@ -105,6 +190,40 @@ func TestLostConnection(t *testing.T) {
 			t.Errorf("lost after an interrupt = %v, want %v", got, err)
 		}
 	})
+}
+
+// The read of the identity of the commit, in a savepoint, before the commit,
+// says that the connection was lost, once: the rollback to its savepoint
+// found the connection closed (ADR-0069, ADR-0071).
+func TestLostReadBeforeCommit(t *testing.T) {
+	for _, tt := range []struct {
+		end  *pgproto3.ErrorResponse
+		said string
+	}{{nil, lostWithout}, {poolerTimeout, saidBetween}} {
+		// The read is a statement of the extended protocol, which a Sync
+		// ends.
+		s := fakeSession(t, startFake(t, endAt(isSync, tt.end)))
+		err := s.PrepareCommit(t.Context())
+		wantLost(t, err, "commit the apply: read the ID of the transaction before the commit", tt.said)
+	}
+}
+
+// A count of the stored rows that the declaration lacks whose statement
+// failed with an error message, after which the connection closed, gives
+// that error alone: the rollback to its savepoint found the connection
+// closed, and is no second finding.
+func TestCountAfterTheConnectionClosed(t *testing.T) {
+	s := fakeSession(t, startFake(t, endAt(isSync, poolerTimeout)))
+	s.beforeCount = func(ctx context.Context, tx pgx.Tx) error {
+		// The reader of a statement of the extended protocol with its
+		// parameters returns the error message, and the driver closes the
+		// connection.
+		return tx.Conn().PgConn().ExecParams(ctx, "SELECT $1::integer", [][]byte{[]byte("1")}, nil, nil, nil).Read().Err
+	}
+	_, _, err := s.countUndeclared(t.Context(), s.tx, declaration.TableName{Schema: "s", Name: "t"}, nil)
+	if want := "count the stored rows of table s.t that the declaration lacks: ERROR: query timeout (SQLSTATE 08P01)"; err == nil || err.Error() != want {
+		t.Errorf("countUndeclared = %v, want %s", err, want)
+	}
 }
 
 // A commit whose connection is lost after an error message has that message
@@ -161,7 +280,9 @@ func TestLostCommit(t *testing.T) {
 }
 
 // The watch keeps an error message that comes last, in any pieces, and
-// forgets it once a byte of another message comes, or once it was taken.
+// forgets it once a byte of another message comes. The first step that takes
+// the close of the connection takes the message too, and a later step takes
+// neither.
 func TestMessageWatch(t *testing.T) {
 	encode := func(msgs ...pgproto3.BackendMessage) []byte {
 		var buf []byte
@@ -192,14 +313,15 @@ func TestMessageWatch(t *testing.T) {
 				w.watch(b[:min(size, len(b))])
 			}
 			got := ""
-			if m := w.take(); m != nil {
+			first, m := w.takeClose()
+			if m != nil {
 				got = m.Error()
 			}
-			if got != tt.want {
-				t.Errorf("%s, in pieces of %d bytes: the last error message is %q, want %q", tt.name, size, got, tt.want)
+			if !first || got != tt.want {
+				t.Errorf("%s, in pieces of %d bytes: the first take is %v, with the last error message %q, want true, with %q", tt.name, size, first, got, tt.want)
 			}
-			if again := w.take(); again != nil {
-				t.Errorf("%s: a second take = %v, want nothing", tt.name, again)
+			if again, m := w.takeClose(); again || m != nil {
+				t.Errorf("%s: a second take = %v, %v, want false and nothing", tt.name, again, m)
 			}
 		}
 	}

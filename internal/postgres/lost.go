@@ -63,6 +63,9 @@ type messageWatch struct {
 	// last is the error message that came last, while no byte of another
 	// message has come after it, and nil otherwise.
 	last *pgconn.PgError
+	// ended is true once a step took that the driver had closed the
+	// connection (takeClose).
+	ended bool
 }
 
 // Read reads the bytes of the connection for the driver, as they came, and
@@ -139,27 +142,34 @@ func (g *guard) frontend() pgconn.BuildFrontendFunc {
 	}
 }
 
-// lastMessage returns the error message that came last on the connection
-// (messageWatch.take).
-func (g *guard) lastMessage() *pgconn.PgError {
+// takeClose takes that the driver has closed the connection
+// (messageWatch.takeClose).
+func (g *guard) takeClose() (bool, *pgconn.PgError) {
 	g.mu.Lock()
 	watch := g.messages
 	g.mu.Unlock()
-	return watch.take()
+	return watch.takeClose()
 }
 
-// take returns the error message that came last on the connection, when no
-// byte of another message came after it, and forgets it, so that it goes
-// with one error alone; or nil.
-func (w *messageWatch) take() *pgconn.PgError {
+// takeClose takes that the driver has closed the connection. The first time,
+// it returns true, with the error message that came last on the connection
+// when no byte of another message came after it, or nil; after that, it
+// returns false and nil. The driver closes a connection during one step,
+// whose error says so: every later step finds it closed, and sends nothing.
+// Without a watch, each time is the first.
+func (w *messageWatch) takeClose() (bool, *pgconn.PgError) {
 	if w == nil {
-		return nil
+		return true, nil
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.ended {
+		return false, nil
+	}
+	w.ended = true
 	last := w.last
 	w.last = nil
-	return last
+	return true, last
 }
 
 // lostError is the error of a statement whose connection to the server was
@@ -230,23 +240,50 @@ func kortopiWraps(err error) bool {
 
 // lost returns err, the error of a step of the session under ctx, as a
 // *lostError when the connection to the server was lost before the answer of
-// its statement came: err is no error message, nor the error of a bound of
-// kortopi, of an interrupt, or of a statement that was not sent, as on a
-// connection that had closed before, and the driver has closed the
-// connection. Any other err is returned as it is.
+// its statement came: the driver has closed the connection, and err is the
+// first error that the session takes after it closed (messageWatch.takeClose).
+// err is no error message, nor the error of a bound of kortopi or of an
+// interrupt, nor the error of a statement that the driver did not send
+// (notSent). Any other err is returned as it is.
+//
+// A step that calls lost gives it its own error, and not one that joins it
+// to the error of a later statement, such as the rollback to a savepoint
+// after it: that statement finds the connection closed, and is no second
+// finding (Session.savepoint).
 func (s *Session) lost(ctx context.Context, err error) error {
+	if err == nil || s.conn == nil || !s.conn.IsClosed() {
+		return err
+	}
+	first, message := true, (*pgconn.PgError)(nil)
+	if s.guard != nil {
+		first, message = s.guard.takeClose()
+	}
 	var pgErr *pgconn.PgError
 	var said *lostError
 	switch {
-	case err == nil, s.conn == nil, !s.conn.IsClosed(), ctx.Err() != nil,
+	case !first, ctx.Err() != nil, notSent(err),
 		errors.As(err, &pgErr), errors.As(err, &said), errors.Is(err, apply.ErrUnknownOutcome), errors.Is(err, errGaveUp),
-		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, os.ErrDeadlineExceeded),
-		pgconn.SafeToRetry(err):
+		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, os.ErrDeadlineExceeded):
 		return err
 	}
-	var message *pgconn.PgError
-	if s.guard != nil {
-		message = s.guard.lastMessage()
-	}
 	return &lostError{err: err, message: message}
+}
+
+// notSent reports whether err, the error of a step, is the error with which
+// the driver refuses a statement on a connection that it had closed before:
+// it cannot take the connection, before it sends anything, and that error
+// alone wraps pgconn.ErrConnClosed with nothing between and says that it is
+// safe to retry. Other errors that the driver calls safe to retry can come
+// after a statement was sent, as the error of the last write of COPY FROM,
+// and the driver wraps pgconn.ErrConnClosed, as not safe to retry, for a
+// connection that closed during a statement. The test follows the chain of
+// err alone, not the errors that err joins, which are of other statements.
+func notSent(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		retry, ok := err.(interface{ SafeToRetry() bool })
+		if ok && retry.SafeToRetry() && errors.Unwrap(err) == pgconn.ErrConnClosed { //nolint:errorlint // the error that this link wraps, not one deeper in its chain
+			return true
+		}
+	}
+	return false
 }

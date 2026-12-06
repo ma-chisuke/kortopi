@@ -167,6 +167,56 @@ func TestLimitsOfAPooler(t *testing.T) {
 	}
 }
 
+// TestLimitOfAPoolerInASavepoint runs a plan and an apply through a pool
+// whose limit on a query ends the first step of the comparison, which runs
+// in a savepoint, while another session holds a lock on the table: with an
+// ERROR, which the driver loses as the close follows, or with the close
+// alone. The error says once that the connection was lost, with the message
+// that came before, and says nothing of the rollback to the savepoint, which
+// found the connection closed (ADR-0071).
+func TestLimitOfAPoolerInASavepoint(t *testing.T) {
+	const step = "kortopi: create the temporary table of table m.status: "
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, tt := range []struct {
+				name string
+				end  *pgproto3.ErrorResponse
+				want string
+			}{
+				{
+					name: "an ERROR",
+					end:  &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"},
+					want: step + "ERROR: query timeout (SQLSTATE 08P01): " + fromBetween + ": " + lostAfter + ": unexpected EOF",
+				},
+				{name: "no message", want: step + lostWithout + ": conn closed"},
+			} {
+				for _, command := range []string{"plan", "apply"} {
+					t.Run(command+", with "+tt.name, func(t *testing.T) {
+						t.Parallel()
+						db := srv.Database(t)
+						db.Exec(t, statusSchema)
+						// The temporary table names the columns of the table,
+						// and waits for the lock, until the limit of the pooler
+						// ends it.
+						lockHolder(t, db, "LOCK TABLE m.status IN ACCESS EXCLUSIVE MODE")
+						p := startPool(t, db, 2, queryLimit(3*time.Second), queryEndsWith(tt.end))
+						dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+						code, stdout, stderr := connect(t, db).through(p).command(t, command, "--dir", dir)
+						want := lines(tt.want)
+						if command == "apply" {
+							want += lines("kortopi: nothing was changed")
+						}
+						if code != exitError || stdout != "" || stderr != want {
+							t.Errorf("kortopi %s = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", command, code, stdout, stderr, exitError, want)
+						}
+					})
+				}
+			}
+		})
+	}
+}
+
 // TestWaitInAPool runs kortopi through a pool whose one server connection
 // another client holds. A step that has had no answer for 5s, the start of
 // a session, a statement before the transaction of an apply, or the start of
