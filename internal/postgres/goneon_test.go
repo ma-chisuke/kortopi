@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/ma-chisuke/kortopi/internal/dialect"
@@ -156,7 +157,8 @@ func TestSessionThatMayGoOn(t *testing.T) {
 // FATAL or PANIC, or with the warning of a crash or of an immediate shutdown;
 // when the driver closed the connection after an error of kortopi's own side
 // while the server sent rows; when no transaction was open, as after the
-// rollback of a failed write; and when the server answered the rollback.
+// rollback of a failed write; when the server answered the rollback; and
+// when the second session of an apply had the answer of its read.
 func TestSessionThatEnded(t *testing.T) {
 	crash := &pgproto3.ErrorResponse{
 		Severity: "WARNING", SeverityUnlocalized: "WARNING", Code: "57P02", Message: "terminating connection because of crash of another server process",
@@ -217,6 +219,16 @@ func TestSessionThatEnded(t *testing.T) {
 		{
 			name: "a rollback that the server answered", answer: endAt(func(pgproto3.FrontendMessage) bool { return false }, nil),
 			step: func(*testing.T, *Session) error { return nil },
+		},
+		{
+			// The second session of an apply whose read got its answer runs
+			// nothing, idle in its read-only transaction, when the rollback of
+			// its close gets no answer.
+			name: "a rollback of the second session after its read", answer: endAt(isQuery("rollback"), nil),
+			step: func(_ *testing.T, s *Session) error {
+				s.newest, s.readEnded = true, true
+				return nil
+			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -283,6 +295,57 @@ func TestGoneOnNamesTheSession(t *testing.T) {
 		if got := goneOnLine(tt.s.goneOn()); got != tt.want {
 			t.Errorf("%s: goneOn() =\n%s\nwant\n%s", tt.name, got, tt.want)
 		}
+	}
+}
+
+// The transaction that waits for another apply holds nothing of the run,
+// whether its commit ran or not: a connection that closes at that commit
+// leaves no session that may go on, although kortopi read the process ID of
+// the transaction.
+func TestWaitForAnotherApplyWhoseCommitGetsNoAnswer(t *testing.T) {
+	fields := map[string][]pgproto3.FieldDescription{
+		"pg_backend_pid": {
+			{Name: []byte("pg_backend_pid"), DataTypeOID: 23, DataTypeSize: 4, TypeModifier: -1},
+			{Name: []byte("transaction_timestamp"), DataTypeOID: 1184, DataTypeSize: 8, TypeModifier: -1},
+		},
+		"pg_advisory_xact_lock": {{Name: []byte("pg_advisory_xact_lock"), DataTypeOID: 2278, DataTypeSize: 4, TypeModifier: -1}},
+	}
+	rows := map[string][][]byte{
+		"pg_backend_pid":        {[]byte("386"), []byte("2026-12-05 14:05:10.604455+00")},
+		"pg_advisory_xact_lock": {[]byte("")},
+	}
+	before := endAt(isQuery("commit"), nil)
+	answer := func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		if q, ok := m.(*pgproto3.Query); ok {
+			if q.String == "BEGIN" {
+				// The simple protocol of the driver needs the settings, which
+				// PostgreSQL reports as the session starts.
+				be.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})
+				be.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
+			}
+			for name, row := range rows {
+				if strings.Contains(q.String, name) {
+					be.Send(&pgproto3.RowDescription{Fields: fields[name]})
+					be.Send(&pgproto3.DataRow{Values: row})
+					be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+					be.Send(&pgproto3.ReadyForQuery{TxStatus: 'T'})
+					_ = be.Flush()
+					return true
+				}
+			}
+		}
+		return before(be, m)
+	}
+	s := fakeSession(t, startFake(t, answer), func(cfg *pgx.ConnConfig) { cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol })
+	s.application = "kortopi"
+	if err := s.waitForLock(t.Context(), "app"); err == nil {
+		t.Fatal("the wait for another apply succeeded, want the error of its commit")
+	}
+	if s.pid != 386 {
+		t.Fatalf("the process ID of the wait = %d, want 386, as the transaction read it", s.pid)
+	}
+	if got := goneOnLine(s.closeOwn(t.Context())); got != "" {
+		t.Errorf("Close after the commit of the wait for another apply says that the session may go on:\n%s", got)
 	}
 }
 

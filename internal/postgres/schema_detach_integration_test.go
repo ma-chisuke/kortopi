@@ -606,6 +606,56 @@ func TestCheckWhoseConnectionClosesAfterItsBegin(t *testing.T) {
 	}
 }
 
+// A second session of the check whose connection closes after its read had
+// its answer, here as kortopi closes the socket before the close of the
+// session, runs nothing on the server, idle in its read-only transaction,
+// which the server ends as it reads the closed connection: the check passes,
+// the apply commits, and its close says nothing of the second session
+// (ADR-0075).
+func TestCheckWhoseConnectionClosesAfterItsRead(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, schemaCheckSchema)
+			s := db.applySession(t, db.Config, writeFiles(t, map[string]string{"m/plan.csv": "id,code\n1,basic\n"}))
+			var checkPID int32
+			s.beforeNewestClose = func(peek *Session) {
+				checkPID = peek.pid
+				if err := peek.conn.PgConn().Conn().Close(); err != nil {
+					t.Error(err)
+				}
+			}
+			req := request(t, s, csvTable("m", "plan", "id", "code"), []string{"code"}, config.ModeSync)
+			if _, err := s.Diff(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Effects(t.Context(), []declaration.TableName{req.Table.Name}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Delete(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			before := db.Query(t, schemaCheckRows)
+			if err := s.checkEffect(t.Context()); err != nil {
+				t.Fatalf("check: %v", err)
+			}
+			if checkPID == 0 {
+				t.Fatal("the second session did not read its process ID")
+			}
+			if err := s.Commit(t.Context()); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+			if err := s.Close(t.Context()); err != nil {
+				t.Errorf("Close = %v, want nothing of the second session", err)
+			}
+			if got := db.Query(t, schemaCheckRows); slices.EqualFunc(got, before, slices.Equal) {
+				t.Errorf("rows after the commit: %v, want the deletion", got)
+			}
+			waitGone(t, db, checkPID)
+		})
+	}
+}
+
 // A second session of the check that a server, here one that never answers,
 // does not let start within its bound stops the apply, with an error that
 // names the bound; the line of its attempt names no setting, since the bound

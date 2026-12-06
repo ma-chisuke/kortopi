@@ -305,6 +305,19 @@ type Session struct {
 	// localClose is true when the driver closed the connection itself after
 	// an error of kortopi's own side, while the server sent rows (lost).
 	localClose bool
+	// waitEnding is true while the commit of the transaction that waits for
+	// another apply has gone to the server without its answer (waitForLock).
+	// That transaction holds nothing of the run, whether the commit ran or
+	// not, so a connection that closes then leaves no session that may go on
+	// (ADR-0075).
+	waitEnding bool
+	// readEnded is true once the read of the second session of an apply got
+	// its answer: the session then runs nothing, idle in its read-only
+	// transaction, and the server ends it as it reads the connection that
+	// closed, so Close says nothing of a session that may go on, as of one
+	// whose connection closed before or during the read (readNewestSchema,
+	// ADR-0075).
+	readEnded bool
 	// commitID is the identity of the commit, which PrepareCommit reads
 	// before the commit: zero until then.
 	commitID commitIdentity
@@ -1131,9 +1144,11 @@ func (s *Session) waitForLock(ctx context.Context, database string) error {
 		}
 		return s.waitForLockError(database, err)
 	}
+	s.waitEnding = true
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("wait for another apply on database %q: %w", database, err)
 	}
+	s.waitEnding = false
 	s.pid, s.xactStart = 0, time.Time{}
 	return nil
 }
@@ -1303,7 +1318,7 @@ func (s *Session) closeOwn(ctx context.Context) error {
 	case s.commitSent || answered:
 	case interrupted:
 		return s.notEnded()
-	case began && !s.localClose && !s.guard.serverEnded():
+	case began && !s.localClose && !s.waitEnding && !s.readEnded && !s.guard.serverEnded():
 		// The connection closed with a transaction open, with no word of
 		// PostgreSQL that the session ended (ADR-0075).
 		return errors.Join(append(errs, s.goneOn())...)

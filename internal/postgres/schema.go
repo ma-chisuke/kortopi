@@ -464,6 +464,10 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 	// answer of its read came is told before its close, which closes the
 	// connection anyway (ADR-0071).
 	r.err = peek.lost(ctx, r.err)
+	// A read that ended with its connection open got its answer, an error
+	// included: the second session runs nothing after it, and a connection
+	// that closes from now on leaves nothing that may go on (ADR-0075).
+	peek.readEnded = !peek.conn.IsClosed()
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
 	defer cancel()
 	if s.beforeNewestClose != nil {
@@ -471,8 +475,9 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 	}
 	// The second session only read the catalogs: what its close says
 	// changes nothing, but that the server did not confirm its end after an
-	// interrupt, which the close of the session of the apply says after its
-	// own line.
+	// interrupt, or that its query may still run after its connection closed
+	// during the read, which the close of the session of the apply says after
+	// its own line.
 	var notEnded *dialect.NotEndedError
 	if errors.As(peek.Close(closeCtx), &notEnded) {
 		s.newestNotEnded = notEnded
