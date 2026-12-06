@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"testing"
 	"time"
 
@@ -33,6 +34,42 @@ const (
 	lostWithout = "the connection to the server was lost before the answer came, and no error message said why: " +
 		"look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler"
 )
+
+// goneOnLine is the line of a session of work, as apply, whose connection
+// closed with its transaction open before PostgreSQL said that the session
+// ended, for the process pid whose transaction began at start, as the line
+// prints them (ADR-0075).
+func goneOnLine(work, pid, start string) string {
+	return lines("kortopi: the connection closed before PostgreSQL said that the session of the " + work + " ended: " +
+		"its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, " +
+		"although its transaction can no longer commit: " +
+		`find the session in pg_stat_activity, where application_name is "kortopi" and pid is ` + pid + ", and end it with " + endStatement(pid, start) +
+		", or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: " +
+		"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, " +
+		"and a statement that returns no row ended nothing")
+}
+
+// endStatement is the statement that the line of a session that may go on
+// gives to end the process pid, whose transaction began at start.
+func endStatement(pid, start string) string {
+	return "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = " + pid + " AND xact_start = '" + start + "'"
+}
+
+// endStatementPattern finds the statement of endStatement in what kortopi
+// printed.
+var endStatementPattern = regexp.MustCompile(`SELECT pg_cancel_backend\(pid\) FROM pg_stat_activity WHERE pid = (\d+) AND xact_start = '([^']+)'`)
+
+// printedSession returns the process ID and the start of the transaction of
+// the session that the line in stderr names, and fails the test unless
+// stderr names one session to end.
+func printedSession(t *testing.T, stderr string) (pid, start string) {
+	t.Helper()
+	found := endStatementPattern.FindAllStringSubmatch(stderr, -1)
+	if len(found) != 1 {
+		t.Fatalf("kortopi names %d sessions to end, want one; stderr:\n%s", len(found), stderr)
+	}
+	return found[0][1], found[0][2]
+}
 
 // stillWaiting is the line of a step of a run on db that has waited 5s for
 // the database to do what, behind a connection pooler for a server
@@ -84,7 +121,11 @@ var (
 // two limits; the apply changes nothing. A limit on a query that ends it
 // with an ERROR, which the driver loses as the close follows, or with the
 // close alone, says that the connection was lost, with the message that came
-// before, and names the write as a whole (ADR-0071).
+// before, and names the write as a whole (ADR-0071). After the limit on a
+// query, the session on the server may go on: kortopi says so, and names it
+// by the process ID and the start of its transaction. A limit on the wait,
+// before the transaction began, leaves no session, and kortopi names none
+// (ADR-0075).
 func TestLimitsOfAPooler(t *testing.T) {
 	const statusRows = "SELECT string_agg(code || '=' || label, ' ' ORDER BY code) FROM m.status"
 	for _, srv := range eachServer(t) {
@@ -115,7 +156,8 @@ func TestLimitsOfAPooler(t *testing.T) {
 					p := startPool(t, db, 2, queryLimit(time.Second, "UPDATE "), queryEndsWith(tt.end))
 					dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 					code, stdout, stderr := connect(t, db).through(p).command(t, "apply", "--dir", dir)
-					want := lines(tt.want, "kortopi: nothing was changed")
+					pid, start := printedSession(t, stderr)
+					want := lines(tt.want) + goneOnLine("apply", pid, start) + lines("kortopi: nothing was changed")
 					if code != exitError || stdout != statusPlan || stderr != want {
 						t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, statusPlan, want)
 					}
@@ -176,7 +218,8 @@ func TestLimitsOfAPooler(t *testing.T) {
 // loses as the close follows; or with the close alone. The error says once
 // that the connection was lost, with the message that came before, after an
 // ERROR or nothing, and says nothing of the rollback to the savepoint, which
-// found the connection closed (ADR-0071, ADR-0072).
+// found the connection closed (ADR-0071, ADR-0072). The line after the
+// error says that the session may go on on the server (ADR-0075).
 func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 	const step = "kortopi: create the temporary table of table m.status: "
 	for _, srv := range eachServer(t) {
@@ -207,7 +250,8 @@ func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 						p := startPool(t, db, 2, queryLimit(time.Second, "CREATE TEMPORARY TABLE"), queryEndsWith(tt.end))
 						dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 						code, stdout, stderr := connect(t, db).through(p).command(t, command, "--dir", dir)
-						want := lines(tt.want)
+						pid, start := printedSession(t, stderr)
+						want := lines(tt.want) + goneOnLine(command, pid, start)
 						if command == "apply" {
 							want += lines("kortopi: nothing was changed")
 						}

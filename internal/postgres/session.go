@@ -302,6 +302,9 @@ type Session struct {
 	xactStart   time.Time
 	// commitSent is true once the commit has gone to the server.
 	commitSent bool
+	// localClose is true when the driver closed the connection itself after
+	// an error of kortopi's own side, while the server sent rows (lost).
+	localClose bool
 	// commitID is the identity of the commit, which PrepareCommit reads
 	// before the commit: zero until then.
 	commitID commitIdentity
@@ -1198,6 +1201,16 @@ func (s *Session) needs() string {
 // *dialect.NotEndedError that says how to find and end it; a session whose
 // commit was sent never does, because its outcome is the error of Commit.
 //
+// Without an interrupt, a connection that has closed while the transaction
+// was open, or that closes as the rollback gets no answer, leaves the session
+// to the server: Close returns a *dialect.NotEndedError too, after the other
+// errors of the close, unless PostgreSQL said that the session ended
+// (sessionEnded), or the driver closed the connection after an error of
+// kortopi's own side, while the server sent rows (localError). Something
+// between kortopi and the server, as a connection pooler at its limit on the
+// time of a query, can close the server connection with no cancel request,
+// and the statement then runs on, with its locks, until it ends (ADR-0075).
+//
 // An apply whose check after the deletions was interrupted while its second
 // session read the catalogs closes that session after its own, each with a
 // wait of its own, and names the second session in a line of its own after
@@ -1246,6 +1259,10 @@ func (s *Session) closeOwn(ctx context.Context) error {
 		defer cancel()
 	}
 	answered := !s.conn.IsClosed()
+	// The driver keeps the status of the transaction that the last answer of
+	// the server gave, also after the connection closed: a transaction had
+	// begun on the server unless it is idle.
+	began := s.conn.PgConn().TxStatus() != 'I'
 	var errs []error
 	if s.tx != nil {
 		var pgErr *pgconn.PgError
@@ -1282,8 +1299,14 @@ func (s *Session) closeOwn(ctx context.Context) error {
 		s.stopWatch()
 		close(s.interrupt.closed)
 	}
-	if interrupted && !answered && !s.commitSent {
+	switch {
+	case s.commitSent || answered:
+	case interrupted:
 		return s.notEnded()
+	case began && !s.localClose && !s.guard.serverEnded():
+		// The connection closed with a transaction open, with no word of
+		// PostgreSQL that the session ended (ADR-0075).
+		return errors.Join(append(errs, s.goneOn())...)
 	}
 	return errors.Join(errs...)
 }

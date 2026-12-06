@@ -1,0 +1,320 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgproto3"
+
+	"github.com/ma-chisuke/kortopi/internal/dialect"
+)
+
+// The tests of this file close a session whose connection closed without an
+// interrupt, and check whether Close says that the session may go on on the
+// server (ADR-0075).
+
+// goneOnBegan is the start of the transaction of the sessions of these tests.
+var goneOnBegan = time.Date(2026, 12, 5, 23, 5, 10, 604455000, time.FixedZone("JST", 9*60*60))
+
+// goneOnEnding is what the line says after the statement that ends the
+// session, as after an interrupt.
+const goneOnEnding = ", or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: " +
+	"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, " +
+	"and a statement that returns no row ended nothing"
+
+// goneOnApply is the line of the session of an apply that may go on, as
+// process 386, whose transaction began at goneOnBegan.
+const goneOnApply = "the connection closed before PostgreSQL said that the session of the apply ended: " +
+	"its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, " +
+	"although its transaction can no longer commit: " +
+	`find the session in pg_stat_activity, where application_name is "kortopi" and pid is 386, and end it with ` +
+	"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 14:05:10.604455+00'" + goneOnEnding
+
+// named gives s the name, the process ID, and the start of the transaction
+// that kortopi reads as the transaction of a session begins, and returns s.
+func named(s *Session) *Session {
+	s.application, s.pid, s.xactStart = "kortopi", 386, goneOnBegan
+	return s
+}
+
+// goneOnLine returns the message of the *dialect.NotEndedError that err
+// holds, or "" for none.
+func goneOnLine(err error) string {
+	var notEnded *dialect.NotEndedError
+	if !errors.As(err, &notEnded) {
+		return ""
+	}
+	return notEnded.Message
+}
+
+// noticeThenEnd returns the answer that ends the connection at the simple
+// query SELECT 1 with the notice w before, and no error message after it, as
+// quickdie of PostgreSQL does. Before, it answers as endAt does.
+func noticeThenEnd(w *pgproto3.ErrorResponse) fakeAnswer {
+	before := endAt(func(pgproto3.FrontendMessage) bool { return false }, nil)
+	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		if isQuery("SELECT 1")(m) {
+			notice := pgproto3.NoticeResponse(*w)
+			be.Send(&notice)
+			_ = be.Flush()
+			return false
+		}
+		return before(be, m)
+	}
+}
+
+// neverAnswers returns the answer that takes the simple query sql and never
+// answers it, and answers as endAt does otherwise.
+func neverAnswers(sql string) fakeAnswer {
+	before := endAt(func(pgproto3.FrontendMessage) bool { return false }, nil)
+	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		if isQuery(sql)(m) {
+			return true
+		}
+		return before(be, m)
+	}
+}
+
+// A session whose connection closed with its transaction open, with no word
+// of PostgreSQL that the session ended, may go on on the server: Close says
+// so after the other errors of the close, with the statement that ends it,
+// whatever closed the connection: an error message of FATAL or ERROR that did
+// not come from PostgreSQL, a close without a message, also after a warning
+// of PostgreSQL that does not end the session, a write that failed, a
+// deadline of kortopi that the server did not answer, or a rollback that got
+// no answer.
+func TestSessionThatMayGoOn(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		answer fakeAnswer
+		// failWrites makes every write of the connection fail once the
+		// transaction has begun.
+		failWrites bool
+		// step runs what loses the connection, from a context that it may
+		// bound.
+		step func(ctx context.Context, s *Session) error
+	}{
+		{name: "a FATAL of something between", answer: endAt(isQuery("SELECT 1"), poolerFatal)},
+		{name: "an ERROR of something between, and the close", answer: endAt(isQuery("SELECT 1"), poolerTimeout)},
+		{name: "a close without a message", answer: endAt(isQuery("SELECT 1"), nil)},
+		{
+			// A warning of a trigger says nothing of the end of the session.
+			name: "a close without a message, after a warning of PostgreSQL",
+			answer: noticeThenEnd(&pgproto3.ErrorResponse{
+				Severity: "WARNING", SeverityUnlocalized: "WARNING", Code: "01000", Message: "the row is old",
+				File: "pl_exec.c", Line: 3921, Routine: "exec_stmt_raise",
+			}),
+		},
+		{name: "a write that failed", answer: endAt(func(pgproto3.FrontendMessage) bool { return false }, nil), failWrites: true},
+		{
+			name: "a deadline of kortopi that the server did not answer", answer: neverAnswers("SELECT 1"),
+			step: func(ctx context.Context, s *Session) error {
+				bounded, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+				defer cancel()
+				_, err := s.tx.Exec(bounded, "SELECT 1")
+				return err
+			},
+		},
+		{
+			// The rollback of Close is the statement that gets no answer.
+			name: "a rollback that got no answer", answer: endAt(isQuery("rollback"), nil),
+			step: func(context.Context, *Session) error { return errors.New("the step failed") },
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := &failingConn{err: errBrokenWrite}
+			s := named(fakeSession(t, startFake(t, tt.answer), conn.dial))
+			conn.failing.Store(tt.failWrites)
+			step := tt.step
+			if step == nil {
+				step = func(ctx context.Context, s *Session) error {
+					_, err := s.tx.Exec(ctx, "SELECT 1")
+					return err
+				}
+			}
+			if err := step(t.Context(), s); err == nil {
+				t.Fatal("the step succeeded, want the error of a lost connection")
+			}
+			err := s.closeOwn(t.Context())
+			if got := goneOnLine(err); got != goneOnApply {
+				t.Errorf("Close =\n%v\nwant the line\n%s", err, goneOnApply)
+			}
+			// The line comes last, after the error of the rollback.
+			if !strings.HasSuffix(err.Error(), goneOnApply) || strings.Count(err.Error(), "SELECT pg_cancel_backend") != 1 {
+				t.Errorf("Close =\n%v\nwant the line once, last", err)
+			}
+		})
+	}
+}
+
+// A session whose connection closed says nothing of a session that may go
+// on when PostgreSQL said that the session ended, with an error message of
+// FATAL or PANIC, or with the warning of a crash or of an immediate shutdown;
+// when the driver closed the connection after an error of kortopi's own side
+// while the server sent rows; when no transaction was open, as after the
+// rollback of a failed write; and when the server answered the rollback.
+func TestSessionThatEnded(t *testing.T) {
+	crash := &pgproto3.ErrorResponse{
+		Severity: "WARNING", SeverityUnlocalized: "WARNING", Code: "57P02", Message: "terminating connection because of crash of another server process",
+		File: "postgres.c", Line: 2895, Routine: "quickdie",
+	}
+	stop := &pgproto3.ErrorResponse{
+		Severity: "WARNING", SeverityUnlocalized: "WARNING", Code: "57P01", Message: "terminating connection due to immediate shutdown command",
+		File: "postgres.c", Line: 2907, Routine: "quickdie",
+	}
+	panicked := &pgproto3.ErrorResponse{
+		Severity: "PANIC", SeverityUnlocalized: "PANIC", Code: "XX000", Message: "could not write to file",
+		File: "xlog.c", Line: 2200, Routine: "XLogWrite",
+	}
+	for _, tt := range []struct {
+		name   string
+		answer fakeAnswer
+		step   func(t *testing.T, s *Session) error
+	}{
+		{name: "a FATAL of PostgreSQL", answer: endAt(isQuery("SELECT 1"), adminShutdown)},
+		{name: "a PANIC of PostgreSQL", answer: endAt(isQuery("SELECT 1"), panicked)},
+		{name: "the warning of a crash of another server process", answer: noticeThenEnd(crash)},
+		{name: "the warning of an immediate shutdown", answer: noticeThenEnd(stop)},
+		{
+			name: "an error of the writer of COPY TO", answer: copyOut("1\n", "2\n"),
+			step: func(t *testing.T, s *Session) error {
+				t.Helper()
+				_, err := s.tx.Conn().PgConn().CopyTo(t.Context(), &localWriter{w: failedWriter{err: errors.New("no space left on device")}}, "COPY s.t TO STDOUT")
+				err = fmt.Errorf("write table s.t: %w", err)
+				s.explain(t.Context(), &err, false)
+				return err
+			},
+		},
+		{
+			// The transaction of a failed write is rolled back for the reads
+			// of its cause, which run outside a transaction.
+			name: "a read after the rollback of a failed write",
+			answer: func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+				switch {
+				case isQuery("SELECT 1")(m):
+					return false
+				case isQuery("rollback")(m):
+					be.Send(&pgproto3.CommandComplete{CommandTag: []byte("ROLLBACK")})
+					be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+					_ = be.Flush()
+					return true
+				}
+				return endAt(func(pgproto3.FrontendMessage) bool { return false }, nil)(be, m)
+			},
+			step: func(t *testing.T, s *Session) error {
+				t.Helper()
+				if !s.endFailed(t.Context()) {
+					t.Fatal("the rollback of the failed write failed")
+				}
+				_, err := s.conn.Exec(t.Context(), "SELECT 1")
+				return err
+			},
+		},
+		{
+			name: "a rollback that the server answered", answer: endAt(func(pgproto3.FrontendMessage) bool { return false }, nil),
+			step: func(*testing.T, *Session) error { return nil },
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := named(fakeSession(t, startFake(t, tt.answer)))
+			step := tt.step
+			if step == nil {
+				step = func(t *testing.T, s *Session) error {
+					t.Helper()
+					_, err := s.tx.Exec(t.Context(), "SELECT 1")
+					return err
+				}
+			}
+			_ = step(t, s)
+			if got := goneOnLine(s.closeOwn(t.Context())); got != "" {
+				t.Errorf("Close says that the session may go on:\n%s", got)
+			}
+		})
+	}
+}
+
+// The line names the session by its work, and by the start of its
+// transaction too when kortopi read it, as the line of an interrupt does; a
+// session whose transaction began before kortopi read its process ID
+// reached the server, so the line does not say that it may never have.
+func TestGoneOnNamesTheSession(t *testing.T) {
+	t.Parallel()
+
+	ofCatalogs := "its query may still run on the server, and hold or wait for a lock on a system catalog, " +
+		"until it ends and the server notices that the connection has closed"
+	for _, tt := range []struct {
+		name string
+		s    *Session
+		want string
+	}{
+		{name: "an apply", s: named(&Session{apply: true}), want: goneOnApply},
+		{
+			name: "the second session of an apply", s: named(&Session{newest: true}),
+			want: "the connection closed before PostgreSQL said that the read-only session of the check after the deletions ended: " + ofCatalogs + ": " +
+				`find the session in pg_stat_activity, where application_name is "kortopi" and pid is 386, and end it with ` +
+				"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 14:05:10.604455+00'" + goneOnEnding,
+		},
+		{
+			// The statement that takes the lock of kortopi reads the process
+			// ID: the session may hold the lock.
+			name: "an apply before its process ID was read", s: &Session{apply: true, application: "deploy-rows"},
+			want: "the connection closed before PostgreSQL said that the session of the apply ended: kortopi does not know the process ID of the session: " +
+				"its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, " +
+				"although its transaction can no longer commit: " +
+				`a session in pg_stat_activity where application_name is "deploy-rows" may also be of another run: ` +
+				"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), " +
+				"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: " +
+				"one idle in transaction (aborted) that shows no xact_start holds no lock, " +
+				"and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the apply",
+		},
+		{
+			name: "an export", s: named(&Session{export: true}),
+			want: strings.Replace(goneOnApply, "the session of the apply", "the session of the export", 1),
+		},
+		{
+			name: "a plan", s: named(&Session{}),
+			want: strings.Replace(goneOnApply, "the session of the apply", "the session of the plan", 1),
+		},
+	} {
+		if got := goneOnLine(tt.s.goneOn()); got != tt.want {
+			t.Errorf("%s: goneOn() =\n%s\nwant\n%s", tt.name, got, tt.want)
+		}
+	}
+}
+
+// After an interrupt, a session whose connection closed has the line of the
+// interrupt alone, which says the same, and a session whose commit was sent
+// has none: the error of the commit names the session (ADR-0043, ADR-0069).
+func TestGoneOnAfterAnInterruptOrACommit(t *testing.T) {
+	t.Run("an interrupt", func(t *testing.T) {
+		s := named(fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), poolerFatal))))
+		if _, err := s.tx.Exec(t.Context(), "SELECT 1"); err == nil {
+			t.Fatal("the step succeeded, want the error of the pooler")
+		}
+		run, stop := context.WithCancel(t.Context())
+		stop()
+		s.run = run
+		got := goneOnLine(s.closeOwn(t.Context()))
+		if !strings.HasPrefix(got, "the server did not confirm within 1s that the session of the apply ended") || strings.Contains(got, "the connection closed before") {
+			t.Errorf("Close after an interrupt =\n%s\nwant the line of the interrupt alone", got)
+		}
+	})
+	t.Run("a commit that got no answer", func(t *testing.T) {
+		s := named(fakeSession(t, startFake(t, endAt(isQuery("COMMIT"), nil))))
+		s.commitID = testIdentity
+		s.statusHook = func(context.Context, string) (askedStatus, error) {
+			t.Error("the session asked what became of the transaction on a closed connection")
+			return askedStatus{}, nil
+		}
+		if err := s.Commit(t.Context()); err == nil {
+			t.Fatal("Commit succeeded, want an outcome that is not known")
+		}
+		if got := goneOnLine(s.closeOwn(t.Context())); got != "" {
+			t.Errorf("Close after a commit that got no answer says that the session may go on:\n%s", got)
+		}
+	})
+}

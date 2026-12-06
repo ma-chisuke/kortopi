@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
@@ -551,6 +552,55 @@ func TestCheckThatReachesAnotherDatabase(t *testing.T) {
 			}
 			if got := db.Query(t, schemaCheckRows); !slices.EqualFunc(got, before, slices.Equal) {
 				t.Errorf("rows after the failed apply: %v, want %v", got, before)
+			}
+		})
+	}
+}
+
+// A second session of the check whose connection closes once its transaction
+// has begun, here at a server that answers the start of the transaction and
+// closes the connection at the next statement, before kortopi read its
+// process ID, stops the apply; the session may go on on the server, so the
+// close of the apply names it in a line of its own after the error of the
+// check, and not in that error (ADR-0075).
+func TestCheckWhoseConnectionClosesAfterItsBegin(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, schemaCheckSchema)
+			closes := startFake(t, endAt(func(m pgproto3.FrontendMessage) bool {
+				_, ok := m.(*pgproto3.Parse)
+				return ok
+			}, nil))
+			s, err := ConnectConfig(t.Context(), db.Config, Options{Dir: writeFiles(t, map[string]string{"m/plan.csv": "id,code\n1,basic\n"}), Apply: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
+			s.adjustNewest = func(*pgx.ConnConfig, string) string { return closes }
+			req := request(t, s, csvTable("m", "plan", "id", "code"), []string{"code"}, config.ModeSync)
+			if _, err := s.Diff(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Effects(t.Context(), []declaration.TableName{req.Table.Name}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Delete(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			err = s.checkEffect(t.Context())
+			const start = "the check after the deletions, which reads the schema of the tables that they reach through a second connection, " +
+				"could not open it, so the apply stops, and nothing was changed: set the settings of the session: "
+			if err == nil || !strings.HasPrefix(err.Error(), start) || strings.Contains(err.Error(), "\n") || errors.As(err, new(*dialect.NotEndedError)) {
+				t.Errorf("check = %v\nwant one line that starts with\n%s", err, start)
+			}
+			want := "the connection closed before PostgreSQL said that the read-only session of the check after the deletions ended: " +
+				"kortopi does not know the process ID of the session: its query may still run on the server, and hold or wait for a lock on a system catalog, " +
+				"until it ends and the server notices that the connection has closed: " +
+				`a session in pg_stat_activity where application_name is "kortopi" may also be of another run: `
+			var notEnded *dialect.NotEndedError
+			if err := s.Close(t.Context()); !errors.As(err, &notEnded) || !strings.HasPrefix(notEnded.Message, want) || strings.Contains(notEnded.Message, "\n") {
+				t.Errorf("Close = %v\nwant the line of the second session alone, which starts with\n%s", err, want)
 			}
 		})
 	}

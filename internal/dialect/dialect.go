@@ -135,18 +135,20 @@ type Session interface {
 	DatabaseName() string
 
 	// Close rolls back the transaction of the session, unless it was
-	// committed, and closes it. After an interrupt, when the database did not
-	// confirm that the work of the session ended, its error holds a
-	// *NotEndedError.
+	// committed, and closes it. When the database did not confirm that the
+	// work of the session ended, after an interrupt, or as the connection
+	// closed with the transaction open, its error holds a *NotEndedError.
 	Close(ctx context.Context) error
 }
 
-// NotEndedError is the error of a session that an interrupt stopped before
-// its commit, when the database did not confirm in time that the work of the
-// session ended: its statement may still run, and hold its locks, although
-// its transaction can no longer commit. Open and Close return it, also
-// joined to the error that ended the session. The message says how to find
-// the session in the database and how to end it (ADR-0043).
+// NotEndedError is the error of a session whose work the database did not
+// confirm the end of before its commit: an interrupt stopped the session, and
+// the database did not confirm the end in time (ADR-0043), or the connection
+// closed with the transaction open, before the database said that the
+// session ended (ADR-0075). Its statement may still run, and hold its locks,
+// although its transaction can no longer commit. Open and Close return it,
+// also joined to the error that ended the session. The message says how to
+// find the session in the database and how to end it.
 type NotEndedError struct {
 	Message string
 }

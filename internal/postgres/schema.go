@@ -415,6 +415,14 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 	lock, connect := s.newestBounds()
 	peek, err := s.openNewest(ctx)
 	if err != nil {
+		// A second session whose connection closed with its transaction open
+		// is named in a line of its own after the session of the apply, as
+		// after an interrupt, and not in the error of the check (ADR-0075).
+		var notEnded *dialect.NotEndedError
+		if ctx.Err() == nil && errors.As(err, &notEnded) {
+			s.newestNotEnded = notEnded
+			err = withoutNotEnded(err)
+		}
 		if ctx.Err() != nil {
 			// The second session closed itself, as a session that its
 			// connection does not complete does.
