@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -39,18 +40,34 @@ import (
 // The driver encodes each argument in text, as its mode QueryExecModeExec
 // does, and the server takes the type of each parameter from the query, so a
 // query names the type of each parameter with a cast, such as
-// $1::pg_catalog.oid, unless an operator gives it. The rows come in the
-// binary format, as the session reads them in a transaction, so a value does
-// not depend on settings of the session that kortopi does not pin outside a
-// transaction, such as DateStyle for a timestamp: every column must be of a
-// type that the driver reads in binary, as every type of PostgreSQL itself
-// is.
+// $1::pg_catalog.oid, unless an operator gives it. The server reads a
+// parameter in text under the settings of the session, which kortopi does
+// not pin outside a transaction: DateStyle reads a date, and a nil element
+// of an array, which the driver writes as NULL without quotes, is the text
+// NULL where array_nulls is off. No statement of today sends either.
+//
+// The rows come in the binary format, as the session reads them in a
+// transaction, so a value does not depend on those settings, such as
+// DateStyle for a timestamp. The driver reads in binary only the types that
+// it knows: it knows no type of some columns of PostgreSQL, such as
+// regclass, pg_lsn, and oidvector, whose bytes it hands on as they came, and
+// aclitem has no binary output at all. A query casts such a column to text,
+// and queryOutside refuses a column of a type that the driver does not
+// know, with an error that says so.
 func (s *Session) queryOutside(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	var params pgx.ExtendedQueryBuilder
 	if err := params.Build(s.conn.TypeMap(), nil, args); err != nil {
 		return nil, err
 	}
 	reader := s.conn.PgConn().ExecParams(ctx, sql, params.ParamValues, nil, params.ParamFormats, []int16{pgx.BinaryFormatCode})
+	for _, f := range reader.FieldDescriptions() {
+		if _, ok := s.conn.TypeMap().TypeForOID(f.DataTypeOID); !ok {
+			// The answer is read to its end, so the connection can take the
+			// next statement.
+			_, _ = reader.Close()
+			return nil, fmt.Errorf("column %s of the query is of a type that the driver of kortopi does not read, with OID %d: cast it to text in the query", f.Name, f.DataTypeOID)
+		}
+	}
 	return pgx.RowsFromResultReader(s.conn.TypeMap(), reader), nil
 }
 
