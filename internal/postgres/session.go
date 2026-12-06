@@ -963,7 +963,9 @@ func (s *Session) beginTx(ctx context.Context, begin string, read bool) (pgx.Tx,
 			return nil, err
 		}
 		// The transaction has begun, and holds nothing yet: the connection
-		// ends it as Close closes the connection.
+		// ends it as Close closes the connection. The driver would break
+		// the connection at a done context instead, and Close could not tell
+		// that the server ended the session.
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

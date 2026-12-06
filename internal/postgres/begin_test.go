@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -11,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
+
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 )
 
 // showAnswer returns the answer of a fake server to simple queries, which
@@ -243,5 +246,42 @@ func TestBeginWithoutATransaction(t *testing.T) {
 				t.Errorf("after the error, the connection is closed, and Close cannot end it")
 			}
 		})
+	}
+}
+
+// An interrupt that comes while the server answers the first message of
+// the begin of an apply leaves the answer whole, and the begin stops before
+// the second message. The transaction that began holds nothing, and Close
+// ends it as it closes the connection. The driver would break the
+// connection at the done context instead, and Close would report a session
+// whose end the server did not confirm, without its process ID, for an
+// apply that held nothing.
+func TestInterruptBetweenTheMessagesOfTheBegin(t *testing.T) {
+	t.Parallel()
+
+	values, _, read := fakeValues()
+	ctx, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	var sent queries
+	answer := showAnswer(values, nil, "", &sent)
+	addr := startFake(t, func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		if q, ok := m.(*pgproto3.Query); ok && q.String == read {
+			interrupt()
+		}
+		return answer(be, m)
+	})
+	cfg, err := pgx.ParseConfig("postgres://kortopi@" + addr + "/app?sslmode=disable&connect_timeout=10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ConnectConfig(ctx, cfg, Options{Apply: true, Wait: io.Discard, Notes: io.Discard})
+	if want := "begin the transaction of the apply: context canceled"; err == nil || err.Error() != want {
+		t.Errorf("ConnectConfig() =\n%v\nwant\n%s", err, want)
+	}
+	if notEnded := (*dialect.NotEndedError)(nil); errors.As(err, &notEnded) {
+		t.Errorf("ConnectConfig() = %v, which says that the server did not confirm the end of the session", err)
+	}
+	if got, want := sent.get(), []string{read}; !slices.Equal(got, want) {
+		t.Errorf("the session sent\n%q\nwant\n%q", got, want)
 	}
 }
