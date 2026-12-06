@@ -183,7 +183,7 @@ func TestLimitsOfAPooler(t *testing.T) {
 					// limit holds from the batch of the update on, which no
 					// earlier statement of the apply sends.
 					lockHolder(t, db, "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE")
-					p := startPool(t, db, 2, queryLimit(time.Second, "UPDATE "), queryEndsWith(tt.end))
+					p := startPool(t, db, 2, queryLimit("UPDATE "), queryEndsWith(tt.end))
 					dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 					code, stdout, stderr := connect(t, db).through(p).command(t, "apply", "--dir", dir)
 					pid, start := printedSession(t, stderr)
@@ -281,7 +281,7 @@ func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 						// and waits for the lock, until the limit of the pooler
 						// ends it. The limit holds from that statement on.
 						lockHolder(t, db, "LOCK TABLE m.status IN ACCESS EXCLUSIVE MODE")
-						p := startPool(t, db, 2, queryLimit(time.Second, "CREATE TEMPORARY TABLE"), queryEndsWith(tt.end))
+						p := startPool(t, db, 2, queryLimit("CREATE TEMPORARY TABLE"), queryEndsWith(tt.end))
 						dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 						code, stdout, stderr := connect(t, db).through(p).command(t, command, "--dir", dir)
 						pid, start := printedSession(t, stderr)
@@ -339,7 +339,7 @@ func TestSessionAfterTheLimitOfAPooler(t *testing.T) {
 						db.Exec(t, "ALTER ROLE CURRENT_USER IN DATABASE "+pgx.Identifier{db.Name}.Sanitize()+" SET client_connection_check_interval = '1s'")
 					}
 					holder := lockHolder(t, db, "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE")
-					p := startPool(t, db, 2, queryLimit(time.Second, "UPDATE "))
+					p := startPool(t, db, 2, queryLimit("UPDATE "))
 					dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 					code, stdout, stderr := connect(t, db).through(p).command(t, "apply", "--dir", dir)
 					pid, start := printedSession(t, stderr)

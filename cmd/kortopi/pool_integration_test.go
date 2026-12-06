@@ -181,13 +181,14 @@ func startPool(t *testing.T, db *pgtest.DB, size int, options ...func(*poolStand
 }
 
 // waitLimit, queryLimit, queryEndsWith, loginWaits, and inTurn are the
-// options of startPool.
+// options of startPool. queryLimit limits the time of a query to one second,
+// from the first one whose text starts with from on.
 func waitLimit(d time.Duration) func(*poolStandIn) {
 	return func(p *poolStandIn) { p.waitLimit = d }
 }
 
-func queryLimit(d time.Duration, from string) func(*poolStandIn) {
-	return func(p *poolStandIn) { p.queryLimit, p.limitFrom = d, []byte(from) }
+func queryLimit(from string) func(*poolStandIn) {
+	return func(p *poolStandIn) { p.queryLimit, p.limitFrom = time.Second, []byte(from) }
 }
 
 func queryEndsWith(m *pgproto3.ErrorResponse) func(*poolStandIn) {
