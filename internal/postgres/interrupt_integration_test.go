@@ -357,7 +357,7 @@ func TestInterruptWithoutAnAnswer(t *testing.T) {
 					}
 					why := "the server did not confirm within 1s that the session of the apply ended"
 					if gaveUp {
-						why = "kortopi stopped waiting for the server to end the session of the apply"
+						why = "a second interrupt gave up the wait for the server to end the session of the apply"
 					}
 					wantError(t, err, why+": its statement may still run on the server and hold its locks",
 						fmt.Sprintf(`where application_name is "kortopi" and pid is %d, and end it with `+

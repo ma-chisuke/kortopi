@@ -391,7 +391,7 @@ func (s *Session) notEnded() error {
 	}
 	why := fmt.Sprintf("the server did not confirm within %s that %s ended", s.guard.wait, session)
 	if s.gaveUp() {
-		why = fmt.Sprintf("kortopi stopped waiting for the server to end %s", session)
+		why = fmt.Sprintf("a second interrupt gave up the wait for the server to end %s", session)
 	}
 	if s.pid == 0 {
 		return &dialect.NotEndedError{Message: fmt.Sprintf("%s: kortopi does not know the process ID of the session, and %s may never have reached the server, "+

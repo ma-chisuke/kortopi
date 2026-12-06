@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,7 +158,9 @@ func TestBeginForgetsTheProcessID(t *testing.T) {
 // the start of its transaction only when kortopi read them in the
 // transaction, in a statement that ends the process only while its
 // xact_start is that start, written as PostgreSQL prints it in UTC
-// (ADR-0071).
+// (ADR-0071). After the second interrupt, it says that the interrupt gave up
+// the wait; the command prints it after "kortopi: ", so it does not start
+// with the name of kortopi again (ADR-0072).
 func TestNotEnded(t *testing.T) {
 	t.Parallel()
 
@@ -200,7 +203,7 @@ func TestNotEnded(t *testing.T) {
 		{
 			name: "the second session of an apply before its process ID was read, after the second interrupt",
 			s:    &Session{newest: true, guard: &guard{wait: 5 * time.Second}, application: "kortopi", interrupt: interruption{gaveUp: true}},
-			want: "kortopi stopped waiting for the server to end the read-only session of the check after the deletions: " +
+			want: "a second interrupt gave up the wait for the server to end the read-only session of the check after the deletions: " +
 				"kortopi does not know the process ID of the session, " +
 				"and the check after the deletions may never have reached the server, as when it waits in a connection pooler for a server connection: " +
 				"if it did, its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: " +
@@ -217,10 +220,13 @@ func TestNotEnded(t *testing.T) {
 		if !errors.As(err, &notEnded) || err.Error() != tt.want {
 			t.Errorf("%s: notEnded() =\n%v\nwant\n%s", tt.name, err, tt.want)
 		}
+		if strings.HasPrefix(err.Error(), "kortopi ") {
+			t.Errorf("%s: notEnded() starts with the name of kortopi, which the command prints before it: %v", tt.name, err)
+		}
 	}
 	s := &Session{export: true, guard: &guard{wait: time.Second}, application: "kortopi", pid: 7, xactStart: began.Add(-604455 * time.Microsecond)}
 	s.interrupt.gaveUp = true
-	if want := "kortopi stopped waiting for the server to end the session of the export" + tail +
+	if want := "a second interrupt gave up the wait for the server to end the session of the export" + tail +
 		`application_name is "kortopi" and pid is 7, and end it with ` +
 		"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 7 AND xact_start = '2026-12-05 14:05:10+00'" + ending; s.notEnded().Error() != want {
 		t.Errorf("notEnded() after the second interrupt =\n%v\nwant\n%s", s.notEnded(), want)

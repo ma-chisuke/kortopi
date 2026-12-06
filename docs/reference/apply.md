@@ -656,7 +656,7 @@ A statement that returns no row ended nothing. No row means one of these:
 - The role that asks cannot see `xact_start` of the session. A role sees `xact_start` and `state` of a session of another role only with the privileges of `pg_read_all_stats`, or of that role: ask as such a role, which also needs the privileges of `pg_signal_backend`, or of that role, to end the session.
 - `track_activities` is off for the session. `pg_stat_activity` then shows its `state` as `disabled`, and no `xact_start`, while the session holds its locks, and only the pid names it.
 
-A second interrupt ends the wait at once, and the line then starts with `kortopi stopped waiting for the server to end the session of the apply`.
+A second interrupt ends the wait at once, and the line then starts with `kortopi: a second interrupt gave up the wait for the server to end the session of the apply`.
 
 kortopi reads the process ID of its session once its transaction has begun.
 Before that, as while an apply waits in a connection pooler for a server connection, the line says that the apply may never have reached the server, and that a session with its `application_name` may be of another run, such as another apply of the same deployment that has a server connection of the pool:

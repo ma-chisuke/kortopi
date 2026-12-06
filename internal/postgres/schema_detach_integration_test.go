@@ -420,7 +420,7 @@ func TestInterruptDuringTheCheck(t *testing.T) {
 			case <-time.After(time.Minute):
 				t.Fatal("Close did not return")
 			}
-			want := fmt.Sprintf("kortopi stopped waiting for the server to end the read-only session of the check after the deletions: "+
+			want := fmt.Sprintf("a second interrupt gave up the wait for the server to end the read-only session of the check after the deletions: "+
 				"its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: "+
 				`find the session in pg_stat_activity, where application_name is "kortopi" and pid is %d, `+
 				"and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = %d AND xact_start = '",
@@ -496,7 +496,7 @@ func TestInterruptAsTheCheckClosesItsSession(t *testing.T) {
 				t.Fatal("the check went on after the interrupt")
 			}
 			err = s.Close(context.Background())
-			check := fmt.Sprintf("kortopi stopped waiting for the server to end the read-only session of the check after the deletions: "+
+			check := fmt.Sprintf("a second interrupt gave up the wait for the server to end the read-only session of the check after the deletions: "+
 				"its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: "+
 				`find the session in pg_stat_activity, where application_name is "kortopi" and pid is %d, `+
 				"and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = %d AND xact_start = '%s', "+
@@ -504,7 +504,7 @@ func TestInterruptAsTheCheckClosesItsSession(t *testing.T) {
 				"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, "+
 				"and a statement that returns no row ended nothing", checkPID, checkPID, serverTime(checkStart))
 			var notEnded *dialect.NotEndedError
-			if !errors.As(err, &notEnded) || !strings.HasPrefix(notEnded.Message, "kortopi stopped waiting for the server to end the session of the apply: ") ||
+			if !errors.As(err, &notEnded) || !strings.HasPrefix(notEnded.Message, "a second interrupt gave up the wait for the server to end the session of the apply: ") ||
 				!strings.HasSuffix(notEnded.Message, "\n"+check) {
 				t.Errorf("Close = %v\nwant the line of the apply, then\n%s", err, check)
 			}
