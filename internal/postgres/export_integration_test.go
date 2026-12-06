@@ -586,7 +586,7 @@ func TestExportWhoseWriteFails(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			t.Parallel()
-			db := testDB{srv.Database(t)}
+			db := newDatabase(t, srv)
 			db.Exec(t, `CREATE SCHEMA app; CREATE TABLE app.t (id integer PRIMARY KEY, v text); INSERT INTO app.t SELECT i, 'v' || i FROM generate_series(1, 100) AS i;`)
 			for _, tt := range []struct {
 				format declaration.Format

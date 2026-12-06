@@ -278,6 +278,8 @@ type proxySession struct {
 	lateOpen bool
 	idle     bool
 	handing  int
+	// trips follows the round trips of the client (tripCheck).
+	trips tripCheck
 }
 
 // connect connects to the server as the client asked, with the password of
@@ -478,8 +480,15 @@ func (s *proxySession) relay() {
 // the statement of the proxy when the server is idle outside a transaction
 // (handOverQuery).
 func (s *proxySession) toServer(msg pgproto3.FrontendMessage) error {
+	buf, err := msg.Encode(nil)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	up := s.up
+	if why := s.trips.see(buf[0], s.idle); why != "" {
+		s.p.t.Errorf("the proxy got %s", why)
+	}
 	if s.idle {
 		s.idle = false
 		s.handing++

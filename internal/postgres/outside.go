@@ -28,7 +28,9 @@ import (
 // queryRowOutside, which send it in one round trip: Parse, Bind, Describe,
 // Execute, and Sync together. TestStatementsOutsideATransaction checks that
 // no other code of the package sends a statement on the connection of a
-// session but in a transaction.
+// session but in a transaction, and the guard of the tests (tripGuard)
+// fails a test whose session sends a statement in two round trips while no
+// transaction is open on the server.
 
 // queryOutside runs the query sql with args on the connection of the session
 // while no transaction is open on it, in one round trip (ADR-0072), and

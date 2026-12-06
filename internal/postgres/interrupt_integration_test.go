@@ -747,7 +747,9 @@ func TestLockTimeoutEndsWithTheTransaction(t *testing.T) {
 				t.Fatal(err)
 			}
 			var after string
-			if err := s.conn.QueryRow(t.Context(), "SELECT current_setting('lock_timeout')").Scan(&after); err != nil || after != "0" {
+			// No transaction is open, so the read goes in one round trip, as
+			// the guard of the tests asks (ADR-0072).
+			if err := s.queryRowOutside(t.Context(), "SELECT pg_catalog.current_setting('lock_timeout')").Scan(&after); err != nil || after != "0" {
 				t.Errorf("lock_timeout after the transaction = %q, %v, want 0, the value of the session", after, err)
 			}
 			if strings.Contains(s.beginSQL(false), "SESSION") {

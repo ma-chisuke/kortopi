@@ -143,8 +143,8 @@ type execEnd struct {
 
 // extended returns the answer that serves statements of the extended
 // protocol, as a query of a session sends them: it describes each statement
-// with a parameter of type bigint for each $1, $2, and so on of its text, and
-// with columns columns of type bigint, in the formats of the last Bind when
+// with a parameter for each $1, $2, and so on of its text, of the type of its
+// cast (paramType), and with columns columns of type bigint, in the formats of the last Bind when
 // it describes a portal, as PostgreSQL does, and answers each Execute with a
 // row whose values are 1, but the Execute that ends names, counted from 1, as
 // its execEnd says. After an error message that does not end the connection, it
@@ -163,7 +163,7 @@ func extended(columns int, ends map[int]execEnd, simple ...fakeAnswer) fakeAnswe
 	// are those formats.
 	var values [][]byte
 	formats := make([]int16, columns)
-	executes, failed, params := 0, false, 0
+	executes, failed, params, query := 0, false, 0, ""
 	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
 		switch m := m.(type) {
 		case *pgproto3.Query:
@@ -183,7 +183,7 @@ func extended(columns int, ends map[int]execEnd, simple ...fakeAnswer) fakeAnswe
 		}
 		switch m := m.(type) {
 		case *pgproto3.Parse:
-			params = 0
+			params, query = 0, m.Query
 			for strings.Contains(m.Query, "$"+strconv.Itoa(params+1)) {
 				params++
 			}
@@ -192,7 +192,7 @@ func extended(columns int, ends map[int]execEnd, simple ...fakeAnswer) fakeAnswe
 			if m.ObjectType == 'S' {
 				oids := make([]uint32, params)
 				for i := range oids {
-					oids[i] = 20
+					oids[i] = paramType(query, i+1)
 				}
 				be.Send(&pgproto3.ParameterDescription{ParameterOIDs: oids})
 			}
@@ -234,6 +234,27 @@ func extended(columns int, ends map[int]execEnd, simple ...fakeAnswer) fakeAnswe
 	}
 }
 
+// paramType returns the OID of the type of the parameter $n of query, as
+// PostgreSQL takes it from a cast of the parameter to a type of pg_catalog,
+// or int8, the type of the column of extended, without one.
+func paramType(query string, n int) uint32 {
+	cast := "$" + strconv.Itoa(n) + "::pg_catalog."
+	at := strings.Index(query, cast)
+	if at < 0 {
+		return 20
+	}
+	name := query[at+len(cast):]
+	for _, t := range []struct {
+		name string
+		oid  uint32
+	}{{"text[]", 1009}, {"text", 25}, {"oid", 26}, {"int4", 23}} {
+		if strings.HasPrefix(name, t.name) {
+			return t.oid
+		}
+	}
+	return 20
+}
+
 // unnamedDropped is the error message of PostgreSQL for a Bind of the
 // unnamed statement when there is none.
 var unnamedDropped = &pgproto3.ErrorResponse{
@@ -252,21 +273,19 @@ type roundTrips struct {
 // pooler in transaction mode can when the server is idle outside a
 // transaction (ADR-0072): a Bind of the unnamed statement that no Parse of
 // its own round trip prepared gets the error message of PostgreSQL for it,
-// and the messages until the Sync are dropped. It counts in counts the
-// statements that it passed on to answer, by their Execute, and the Binds
-// that it refused.
+// and the messages until the Sync are dropped. Each Sync gets a
+// ReadyForQuery that says that no transaction is open, as outside one. It
+// counts in counts the statements that it passed on to answer, by their
+// Execute, and the Binds that it refused.
 func dropsUnnamed(answer fakeAnswer, counts *roundTrips) fakeAnswer {
 	parsed, refusing := false, false
 	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
 		switch m := m.(type) {
 		case *pgproto3.Sync:
-			parsed = false
-			if refusing {
-				refusing = false
-				be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
-				_ = be.Flush()
-				return true
-			}
+			parsed, refusing = false, false
+			be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+			_ = be.Flush()
+			return true
 		case *pgproto3.Parse:
 			parsed = parsed || m.Name == ""
 		case *pgproto3.Bind:

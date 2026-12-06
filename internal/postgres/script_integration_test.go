@@ -137,7 +137,7 @@ func TestScriptLikeAnApply(t *testing.T) {
 					dir := writeFiles(t, scriptFiles())
 					byScript := database(t, srv)
 					tables := setUpScript(t, byScript)
-					byApply := testDB{srv.Database(t)}
+					byApply := newDatabase(t, srv)
 					setUpScript(t, byApply)
 
 					s := byScript.session(t, dir)

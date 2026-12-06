@@ -46,11 +46,21 @@ type testDB struct {
 }
 
 // database marks the subtest of a server as parallel, and creates a
-// database for it.
+// database for it (newDatabase).
 func database(t *testing.T, srv *pgtest.Server) testDB {
 	t.Helper()
 	t.Parallel()
-	return testDB{srv.Database(t)}
+	return newDatabase(t, srv)
+}
+
+// newDatabase creates a database for t, whose configuration, and so each
+// copy of it, gives each session the guard against a statement in two round
+// trips while no transaction is open (guardTrips).
+func newDatabase(t *testing.T, srv *pgtest.Server) testDB {
+	t.Helper()
+	db := testDB{srv.Database(t)}
+	guardTrips(t, db.Config)
+	return db
 }
 
 // session connects a session to the database as the superuser, and closes

@@ -7,9 +7,13 @@ import (
 	"go/token"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
 
 // A statement outside a transaction takes one round trip, which a fake
@@ -18,10 +22,28 @@ import (
 // settings of the session, the question of what became of a commit, and the
 // reads after a failed write. A query in the mode of the session in a
 // transaction, which describes it in a round trip of its own, gets the error
-// of PostgreSQL for the statement that is gone (ADR-0072).
+// of PostgreSQL for the statement that is gone, and the guard of the tests
+// reports both of its round trips (ADR-0072). The fake server describes each
+// parameter by its cast, so that such a query fails for the statement that is
+// gone, and not because its arguments do not fit the types.
 func TestQueryOutsideInOneRoundTrip(t *testing.T) {
 	var counts roundTrips
-	s := fakeSession(t, startFake(t, dropsUnnamed(extended(1, nil), &counts)))
+	var mu sync.Mutex
+	var reported []string
+	guard := func(cfg *pgx.ConnConfig) {
+		cfg.Tracer = tripGuard{report: func(trip string) {
+			mu.Lock()
+			defer mu.Unlock()
+			reported = append(reported, trip)
+		}}
+	}
+	s := fakeSession(t, startFake(t, dropsUnnamed(extended(1, nil), &counts)), guard)
+	// The table of a failed write whose match key, the primary key t_pkey,
+	// refused it.
+	table := &loadedTable{
+		meta: &tableMeta{name: declaration.TableName{Schema: "s", Name: "t"}, oid: 16384, keyIndexes: map[string][]string{"t_pkey": {"id"}}},
+		c:    &comparison{key: []column{{name: "id"}}},
+	}
 	var n int64
 	if err := s.queryRowOutside(t.Context(), "SELECT $1::pg_catalog.int8", 1).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("queryRowOutside = %d, %v, want 1", n, err)
@@ -34,6 +56,9 @@ func TestQueryOutsideInOneRoundTrip(t *testing.T) {
 	}{
 		{"the read of the settings of the session", func() { _ = s.readSessionSettings(t.Context()) }},
 		{"the question of what became of a commit", func() { _, _ = s.askStatus(t.Context(), "1") }},
+		{"the read of the triggers after a write that the match key refused", func() {
+			s.failureFacts(t.Context(), table, "update", true, &pgconn.PgError{Code: uniqueViolation, SchemaName: "s", TableName: "t", ConstraintName: "t_pkey"})
+		}},
 		{"the read of a unique key after a failed write", func() {
 			s.failureFacts(t.Context(), &loadedTable{}, "update", false, &pgconn.PgError{Code: uniqueViolation})
 		}},
@@ -51,11 +76,22 @@ func TestQueryOutsideInOneRoundTrip(t *testing.T) {
 			t.Errorf("%s: %d statements ran, and %d found the unnamed statement gone, want one statement in one round trip", r.name, ran, gone)
 		}
 	}
+	mu.Lock()
+	if len(reported) != 0 {
+		t.Errorf("the guard reported %q, want nothing of a statement in one round trip", reported)
+	}
+	reported = nil
+	mu.Unlock()
 	refused := counts.refused.Load()
 	err := s.conn.QueryRow(t.Context(), "SELECT $1::pg_catalog.int8", 1).Scan(&n)
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "26000" || counts.refused.Load() != refused+1 {
 		t.Errorf("a query in two round trips = %v, want the error of the unnamed statement that is gone", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reported) != 2 || !strings.Contains(reported[0], "the first of two") || !strings.Contains(reported[1], "the second of two") {
+		t.Errorf("the guard reported %q, want both round trips of the query", reported)
 	}
 }
 

@@ -31,7 +31,8 @@ import (
 // use. Each time it gives a client a server connection, it first sends a
 // statement of its own on it, as a pooler does (handOverQuery): a statement
 // outside a transaction that takes two round trips fails then, as it fails
-// behind a pooler (ADR-0072). Its limits answer as a pooler does, with error
+// behind a pooler, and the stand-in fails the test on it too (tripCheck),
+// also when kortopi takes that failure for something else (ADR-0072). Its limits answer as a pooler does, with error
 // messages that carry a severity, a SQLSTATE, and a message, and no field
 // that PostgreSQL adds: one on the wait of a client for a server
 // connection, and one on the time of a query.
@@ -399,6 +400,50 @@ func (p *poolStandIn) cancel(m *pgproto3.CancelRequest) {
 	sendCancel(p.db, &pgproto3.CancelRequest{ProcessID: srv.PID, SecretKey: srv.SecretKey})
 }
 
+// tripCheck follows the extended messages that a client sends from one Sync
+// to the next, a round trip, and tells half of a statement in two round
+// trips while the server is idle outside a transaction: a round trip that
+// parses or describes a statement and runs none, or that runs a statement
+// that an earlier round trip parsed. Something between kortopi and the
+// server can hand the server connection over between the two, so kortopi
+// sends each statement outside a transaction in one round trip (ADR-0072).
+type tripCheck struct {
+	open, idle, parsed, described, executed, bound bool
+}
+
+// see takes the kind of a message of the client, and whether the server was
+// idle outside a transaction when it came, and returns what is wrong with
+// the round trip that a Sync ends, or nothing.
+func (c *tripCheck) see(kind byte, idle bool) string {
+	switch kind {
+	case 'P', 'B', 'D', 'E', 'C':
+		if !c.open {
+			*c = tripCheck{open: true, idle: idle}
+		}
+	}
+	switch kind {
+	case 'P':
+		c.parsed = true
+	case 'B':
+		c.bound = c.bound || !c.parsed
+	case 'D':
+		c.described = true
+	case 'E':
+		c.executed = true
+	case 'S':
+		trip := *c
+		*c = tripCheck{}
+		switch {
+		case !trip.open || !trip.idle:
+		case (trip.parsed || trip.described) && !trip.executed:
+			return "a round trip that describes a statement and runs none while no transaction is open, the first of two: kortopi sends each statement outside a transaction in one round trip (ADR-0072)"
+		case trip.bound:
+			return "a round trip that runs a statement that an earlier round trip parsed while no transaction is open, the second of two: kortopi sends each statement outside a transaction in one round trip (ADR-0072)"
+		}
+	}
+	return ""
+}
+
 // clientMessage is a message of a client, as it came.
 type clientMessage struct {
 	buf []byte
@@ -422,6 +467,8 @@ type poolClient struct {
 	gone chan struct{}
 	// queued is true while the client waits for a server connection.
 	queued atomic.Bool
+	// trips follows the round trips of the client.
+	trips tripCheck
 
 	sendMu sync.Mutex
 	// mu guards server, the server connection of the client, or nil;
@@ -544,6 +591,9 @@ func (c *poolClient) dispatch() {
 		c.mu.Lock()
 		srv := c.server
 		c.mu.Unlock()
+		if why := c.trips.see(m.kind(), srv == nil); why != "" {
+			c.p.t.Errorf("the stand-in for a pooler got %s", why)
+		}
 		if srv == nil {
 			var err error
 			if srv, err = c.p.acquire(c); err != nil {
