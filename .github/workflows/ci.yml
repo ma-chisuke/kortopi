@@ -39,7 +39,7 @@ env:
   MISE_VERSION: 2026.11.10
 
 jobs:
-  # `make check` over every file, within its time budget.
+  # `make check` over every file, within its time budget on a pull request.
   fast:
     name: fast
     runs-on: ubuntu-24.04
@@ -80,6 +80,17 @@ jobs:
           # Every file is in scope; the base is the first parent
           # (tools/scripts/merge-base.sh).
           CHECK_BASE: HEAD^1
+          # The budget of the Makefile, 60 seconds, holds on a pull request and
+          # on the machine of a developer. Every commit of main passed it on
+          # its pull request, since the ruleset requires `check`. A push to
+          # main checks the same change again, from the same kind of cache:
+          # the one that the last run of main saved, which lacks the builds of
+          # the packages that the change touched. Its time differs from that
+          # of the pull request mostly by the speed of the runner, so a push to
+          # main, and the daily run, which checks the last commit again for
+          # what changed outside the repository, run without a budget (0); the
+          # summary still gives the time (ADR-0073).
+          CHECK_BUDGET: ${{ github.event_name == 'pull_request' && '60' || '0' }}
       # The title becomes the commit message on main; report it even when
       # `make check` failed. The author is the login that GitHub gives the
       # account that opened the pull request, which nobody else can take; a

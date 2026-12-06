@@ -1025,7 +1025,8 @@ EOF
 
 # A run of `make check` in which every check passed fails when it takes longer
 # than its budget, and its message names a slow check and the machine as the
-# causes (ADR-0004, ADR-0061). Without a budget, the same run passes.
+# causes (ADR-0004, ADR-0061). Without a budget, as CI runs it outside a pull
+# request (ADR-0073), the same run passes and its summary still gives the time.
 case_check__budget() {
   TARGET=check
   put make/selftest-budget.mk << 'EOF'
@@ -1042,6 +1043,9 @@ EOF
   (cd "$COPY" && "$make_cmd" --no-print-directory check CHECK_TARGETS=budget-slow CHECK_BUDGET=0) > "$OUT" 2>&1 \
     || report "expected $LAST to pass, but it failed"
   omits 'over the time budget'
+  omits '(budget'
+  grep -qE '^check: 1 passed, 0 failed in [0-9]+s$' "$OUT" \
+    || report "expected the output of $LAST to end its summary with the time"
 }
 
 # A check that passes shows its note under its line, and nothing else of its
