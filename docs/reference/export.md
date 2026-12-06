@@ -466,6 +466,7 @@ A failure before step 4 leaves the data directory as it was.
 A mistake of step 1 or 2 ends the export with its errors alone, before the export has created anything.
 A failure in step 3 removes the temporary files, and the directories that the export created, and the last line is `kortopi: no file was written`.
 When the connection closed with the transaction open, before PostgreSQL said that the session ended, a line before that one says that the session of the export may still run on the server, and how to end it ([kortopi apply](apply.md#a-session-that-may-still-run-on-the-server)).
+When it closed so in step 2, as the export found its tables, that line comes after the error, and is the last line.
 Only a failure in step 4 can leave some files replaced, and the error names those that are in place.
 A new file is linked to its name, so a file that appeared in its place while the export ran is not replaced:
 

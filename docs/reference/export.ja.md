@@ -466,6 +466,7 @@ kortopi は次の順に進み、最後の手順の前までがすべて通るま
 手順 1 か 2 の誤りでは、書き出しは何も作らないうちに、そのエラーだけを出して終わる。
 手順 3 の失敗では、一時ファイルと、書き出しが作ったディレクトリを消し、最後の行は `kortopi: no file was written` になる。
 トランザクションが開いたまま、セッションが終わったと PostgreSQL が言う前に接続が閉じたときは、`kortopi: no file was written` の前の行が伝える。書き出しのセッションがまだサーバーで動いているかもしれないことと、その終わらせ方である（[kortopi apply](apply.ja.md#サーバーでまだ動いているかもしれないセッション)）。
+手順 2 で、テーブルを見つけている間にそう閉じたときは、その行がエラーのあとに来て、最後の行になる。
 一部のファイルが置き換わったまま残りうるのは、手順 4 での失敗だけである。そのときは、エラーが所定の場所にあるファイルを示す。
 新しいファイルはその名前へリンクするので、書き出しの間にその場所へ現れたファイルは置き換えない。
 
@@ -595,4 +596,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:44a82e73424dda4dc7ba4df0e66debb484e376d3e9874a98d93a8a510fd08097 -->
+<!-- i18n-source: export.md sha256:bc52b2baf6fd146400c14686c5fd7bda420bcfe7e5f9b5d16e3f1d0787aaaad0 -->
