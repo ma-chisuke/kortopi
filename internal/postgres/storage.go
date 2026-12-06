@@ -16,13 +16,14 @@ import (
 // that its snapshot shows (ADR-0047).
 //
 // A session takes its snapshot with its first query after the begin of its
-// transaction, before it holds a lock on any table that it reads. A schema change that
-// rewrites a table, such as ALTER TABLE ... ALTER COLUMN ... TYPE, or
-// TRUNCATE, can commit in between: the session waits for its lock, and then
-// reads the new storage of the table with its older snapshot, which shows
-// none of the rows that the change wrote, so the table looks empty. Once the
-// session has read the table, it holds a lock that keeps such a change out
-// until its transaction ends, so a check after the first read is final.
+// transaction, before it holds a lock on any table that it reads. A schema
+// change that rewrites a table, such as ALTER TABLE ... ALTER COLUMN ...
+// TYPE, or TRUNCATE, can commit in between: the session waits for its lock,
+// and then reads the new storage of the table with its older snapshot, which
+// shows none of the rows that the change wrote, so the table looks empty.
+// Once the session has read the table, it holds a lock that keeps such a
+// change out until its transaction ends, so a check after the first read is
+// final.
 
 // readTable is a table that a session read: by the OID that the catalogs of
 // its snapshot give it, and by the name with which its statements named it.

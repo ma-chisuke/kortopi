@@ -225,9 +225,10 @@ func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 // another client holds. A step that has had no answer for 5s, the start of
 // a session, or the start of the transaction of an apply, a plan, or an
 // export, says once that it waits, and the run goes on when the server
-// connection comes free; a run that waits less says nothing. An interrupt of an apply that waits, which never reached the
-// server, does not send the operator to end a session of another run, and
-// the cancel request that it sends stays in the pool (ADR-0043, ADR-0070).
+// connection comes free; a run that waits less says nothing. An interrupt
+// of an apply that waits, which never reached the server, does not send the
+// operator to end a session of another run, and the cancel request that it
+// sends stays in the pool (ADR-0043, ADR-0070).
 func TestWaitInAPool(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
