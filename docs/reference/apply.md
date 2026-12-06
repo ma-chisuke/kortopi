@@ -290,7 +290,7 @@ What an apply does not move:
 An apply reads and compares in the settings that a plan pins ([How values are compared](comparison.md#the-settings-of-the-session)), so the declared values and the values of `on_insert` mean the same in every environment.
 Its inserts, updates, and deletions, and its commit, run with the settings that the session had before kortopi pinned them, but `client_encoding`: what the server, `ALTER DATABASE ... SET`, `ALTER ROLE ... SET`, and `PGOPTIONS` set.
 With `--lock-timeout`, `lock_timeout` is the value of the flag there too.
-So the defaults, the triggers, the actions of the foreign keys, and the deferred checks that the writes fire see what the statements of your application see:
+So the defaults, the triggers, the actions of the foreign keys, and the deferred checks that the writes fire see what the statements of your application see, but behind a connection pooler in transaction mode, below:
 
 - A default `now()` into a `timestamp` column, or `current_date`, gives the time and the date of the database's `TimeZone`, and a default that turns a value into text gives the form of its `DateStyle` and `IntervalStyle`.
 - A trigger that names a table without its schema finds it through the search path of the role.
@@ -298,6 +298,9 @@ So the defaults, the triggers, the actions of the foreign keys, and the deferred
 
 Which rows to write, and which columns of a row to update, is decided just before each write, in the pinned settings, with the comparisons of the plan; the write then takes those rows, the stored ones by their match key, and compares no other value.
 Each setting is local to the transaction, so the connection has its own settings again after the apply, also through a connection pooler.
+Behind a connection pooler in transaction mode, a session holds a server connection only during a transaction. The read of the settings, the first statement of an apply, runs outside a transaction, so it gives the values of whichever server connection answered it, which another client of the pool can have changed with a `SET` of its session. The writes then run with those values, on the server connection that the transaction of the apply holds.
+By hand, the writes of an apply ran with the `extra_float_digits` and the `bytea_output` that another client had set on another server connection, and, on PostgreSQL 15, with its `search_path` ([ADR-0072](../adr/ADR-0072-send-each-statement-outside-a-transaction-in-one-round-trip-and-read-the-severity-that-a-pooler-sends.md)).
+kortopi leaves no setting on a server connection. Through such a pool, give a setting that the writes need to the role or the database, not to a session with `SET`, or run the apply on a connection that does not go through the pool.
 A trigger that fails in the settings of your application fails the apply too, with the error of PostgreSQL, and nothing is changed.
 
 ### In the database
