@@ -14,6 +14,7 @@ import (
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 )
 
 // wantLost checks that err is the error of the step that names itself with
@@ -283,6 +284,27 @@ func TestLostSecondReadBeforeCommit(t *testing.T) {
 	}
 	s := fakeSession(t, startFake(t, extended(4, map[int]execEnd{1: {err: denied}, 2: {err: poolerTimeout, close: true}})))
 	wantLost(t, s.PrepareCommit(t.Context()), "commit the apply: read the ID of the transaction before the commit", saidBetween)
+}
+
+// A commit that the driver did not send, on a connection that had closed
+// before, changed nothing, and says so, as an outcome that is known
+// (ADR-0071).
+func TestCommitNotSent(t *testing.T) {
+	s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), nil)))
+	if _, err := s.tx.Exec(t.Context(), "SELECT 1"); err == nil || !s.conn.IsClosed() {
+		t.Fatalf("Exec = %v, closed %v, want an error and a closed connection", err, s.conn.IsClosed())
+	}
+	s.commitID = testIdentity
+	s.statusHook = func(context.Context, string) (askedStatus, error) {
+		t.Error("the session asked what became of a transaction whose commit it did not send")
+		return askedStatus{}, io.ErrUnexpectedEOF
+	}
+	answered := false
+	err := s.Commit(dialect.WithCommitAnswered(t.Context(), func() { answered = true }))
+	want := "commit the apply: the connection to the server had closed, so kortopi did not send the commit, and nothing was changed: conn closed"
+	if err == nil || err.Error() != want || errors.Is(err, apply.ErrUnknownOutcome) || !answered {
+		t.Errorf("Commit = %v, answered %v, want\n%s, answered", err, answered, want)
+	}
 }
 
 // After the connection closed, a statement on a sequence that an error

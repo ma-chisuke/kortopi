@@ -491,6 +491,11 @@ func sortedNames(loaded map[declaration.TableName]*loadedTable) []declaration.Ta
 // (askCommit, ADR-0069). Once the outcome is known, whether PostgreSQL
 // committed or refused, Commit says so through dialect.CommitAnswered,
 // before it reads anything after a refused commit.
+//
+// A commit that the driver did not send, as it sends nothing on a connection
+// that it had closed before (notSent), has an outcome that is known: no byte
+// of it left kortopi, so the transaction cannot commit, and nothing was
+// changed (ADR-0071).
 func (s *Session) Commit(ctx context.Context) (err error) {
 	switch {
 	case !s.apply:
@@ -519,6 +524,12 @@ func (s *Session) Commit(ctx context.Context) (err error) {
 		dialect.CommitAnswered(ctx)
 		s.committed = true
 		return nil
+	}
+	if notSent(err) {
+		s.commitSent = false
+		s.notes.endCommit(false)
+		dialect.CommitAnswered(ctx)
+		return fmt.Errorf("commit the apply: the connection to the server had closed, so kortopi did not send the commit, and nothing was changed: %w", err)
 	}
 	var pgErr *pgconn.PgError
 	if s.gaveUp() && !errors.As(err, &pgErr) && !errors.Is(err, pgx.ErrTxCommitRollback) {
