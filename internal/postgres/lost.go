@@ -198,12 +198,9 @@ const lostWhere = "look for the cause in the server, in the network, and in anyt
 // came, takes the place of that error, unless the driver returned the
 // message itself, which the error of the step holds already. Where to look
 // is betweenAdvice after an error message that did not come from PostgreSQL
-// (ADR-0070), and lostWhere otherwise.
-//
-// The line gives an advice once: the error of a step that holds the message
-// can give betweenAdvice after it already, as the error of a write does
-// (writeError), and the advice then moves to the end of the line, after
-// the loss (ADR-0072).
+// (ADR-0070), and lostWhere otherwise. The line gives an advice once: the
+// error of a write that it wraps leaves betweenAdvice to it (Session.lost,
+// ADR-0072).
 func (e *lostError) Error() string {
 	text := e.err.Error()
 	if e.message == nil {
@@ -221,7 +218,6 @@ func (e *lostError) Error() string {
 	default:
 		text += ": " + e.message.Error()
 	}
-	text = strings.Replace(text, ": "+where, "", 1)
 	return text + ": " + lostAfter + ": " + where
 }
 
@@ -315,6 +311,14 @@ func (s *Session) lost(ctx context.Context, err error) error {
 		message = pgErr
 	case errors.As(err, &pgErr) && fatal(pgErr):
 		return err
+	}
+	// The line gives an advice once, at its end: the error of a write that
+	// gives betweenAdvice after its message leaves it to the line of the
+	// loss, which gives it after an error message that did not come from
+	// PostgreSQL (ADR-0072).
+	var we *writeError
+	if message != nil && !fromPostgreSQL(message) && errors.As(err, &we) {
+		we.adviceAfterLoss = true
 	}
 	return &lostError{err: err, message: message}
 }

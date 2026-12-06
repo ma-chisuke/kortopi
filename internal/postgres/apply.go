@@ -1127,6 +1127,10 @@ type writeError struct {
 	// refers is true for a foreign key that refuses a row that the write
 	// gives a reference (refersToMissing).
 	refers bool
+	// adviceAfterLoss is true when the error of a lost connection wraps
+	// this one and gives betweenAdvice at the end of its line, so this one
+	// leaves it out (Session.lost, ADR-0072).
+	adviceAfterLoss bool
 }
 
 // refersToMissing reports whether err is a foreign key that refuses a row
@@ -1143,7 +1147,8 @@ func (lt *loadedTable) refersToMissing(err *pgconn.PgError, verb string) bool {
 // detail of a deadlock names each process on a line of its own, has its
 // lines joined with spaces. An error message that did not come from
 // PostgreSQL gets betweenAdvice in place of the advice, which reads it as
-// one of PostgreSQL by its SQLSTATE (ADR-0070).
+// one of PostgreSQL by its SQLSTATE (ADR-0070), unless the error of a lost
+// connection gives it after the loss (adviceAfterLoss).
 func (e *writeError) Error() string {
 	var b strings.Builder
 	b.WriteString(e.statement + ": " + e.err.Message)
@@ -1157,7 +1162,11 @@ func (e *writeError) Error() string {
 		b.WriteString(" (constraint: " + e.err.ConstraintName + ")")
 	}
 	advice := e.advice
-	if !fromPostgreSQL(e.err) {
+	switch {
+	case fromPostgreSQL(e.err):
+	case e.adviceAfterLoss:
+		advice = ""
+	default:
 		advice = betweenAdvice
 	}
 	if advice != "" {
