@@ -175,10 +175,11 @@ func (e *refusedReadError) Unwrap() error {
 
 // readInSavepoint runs the query sql, which returns one row, in a savepoint,
 // and scans the row into dest. It returns errFailedTransaction for a
-// transaction that had failed before, and a *refusedReadError for a query
-// that failed with an error message that is not FATAL, once the savepoint has
-// rolled the transaction back to where it was. Any other error, as of a
-// connection that broke, or after an interrupt, is returned as it is.
+// transaction that had failed before, as PostgreSQL says with 25P02, and a
+// *refusedReadError for a query that failed with an error message that is
+// not FATAL, once the savepoint has rolled the transaction back to where it
+// was. Any other error, as of a connection that broke, or after an
+// interrupt, is returned as it is.
 func (s *Session) readInSavepoint(ctx context.Context, sql string, dest ...any) error {
 	var readErr error
 	err := s.savepoint(ctx, true, func(tx pgx.Tx) error {
@@ -189,7 +190,8 @@ func (s *Session) readInSavepoint(ctx context.Context, sql string, dest ...any) 
 	switch {
 	case err == nil || ctx.Err() != nil:
 		return err
-	case errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction:
+	case errors.As(err, &pgErr) && pgErr.Code == inFailedTransaction && fromPostgreSQL(pgErr):
+		// Only PostgreSQL says that the transaction had failed (ADR-0070).
 		return errFailedTransaction
 	case readErr != nil && errors.As(readErr, &pgErr) && !fatal(pgErr) && s.conn.PgConn().TxStatus() == 'T':
 		return &refusedReadError{err: err}
