@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -202,6 +204,23 @@ func TestLostConnection(t *testing.T) {
 			t.Errorf("the error of the step =\n%v\nwant\n%s", err, want)
 		}
 	})
+	t.Run("an error message that the driver returned, in a step whose error goes on after it", func(t *testing.T) {
+		// The error of the step holds the message, and the words that come
+		// after it stay in their place, once.
+		missing := &pgproto3.ErrorResponse{
+			Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: undefinedColumn, Message: `column "v" does not exist`,
+			File: "parse_relation.c", Line: 3716, Routine: "errorMissingColumn",
+		}
+		s := fakeSession(t, startFake(t, extended(1, map[int]execEnd{1: {err: missing, close: true}})))
+		var n int64
+		table := declaration.TableName{Schema: "s", Name: "t"}
+		err := s.columnChange(table, fmt.Errorf("create the temporary table of table %s: %w", table, s.tx.QueryRow(t.Context(), "SELECT 1").Scan(&n)))
+		want := err.Error() + ": " + lostAfter + ": " + lostWhere
+		s.explain(t.Context(), &err, false)
+		if err.Error() != want || !errors.As(err, new(*lostError)) {
+			t.Errorf("the error of the step =\n%v\nwant\n%s", err, want)
+		}
+	})
 	t.Run("an error message whose answer ended, before a later statement lost the connection", func(t *testing.T) {
 		// The message is the whole answer of the statement of the step, with
 		// its own advice; a later statement, whose error the step drops,
@@ -377,6 +396,69 @@ func TestCommitNotSent(t *testing.T) {
 	if err == nil || err.Error() != want || errors.Is(err, apply.ErrUnknownOutcome) || !answered {
 		t.Errorf("Commit = %v, answered %v, want\n%s, answered", err, answered, want)
 	}
+	// The commit did not reach the server, so after an interrupt the
+	// session is one whose end the server did not confirm, as before the
+	// commit (ADR-0043): it may still hold its locks there.
+	run, stop := context.WithCancel(t.Context())
+	stop()
+	s.run = run
+	if err := s.closeOwn(t.Context()); err == nil || !strings.HasPrefix(err.Error(), "the server did not confirm within 1s that the session of the apply ended") {
+		t.Errorf("Close after an interrupt = %v, want the line of a session whose end the server did not confirm", err)
+	}
+}
+
+// A commit whose write to the connection failed, before any byte of it left
+// kortopi or after some did, has an outcome that is not known: the driver
+// says that the first is safe to retry, but kortopi does not tell it from a
+// commit that left, and only a commit that the driver refused to send on a
+// connection that it had closed before changed nothing (ADR-0069, ADR-0071).
+func TestCommitWhoseWriteFails(t *testing.T) {
+	broken := errors.New("write: broken pipe")
+	for _, tt := range []struct {
+		name    string
+		written int
+	}{{"no byte written", 0}, {"some bytes written", 3}} {
+		conn := &failingConn{err: broken, written: tt.written}
+		s := fakeSession(t, startFake(t, endAt(func(pgproto3.FrontendMessage) bool { return false }, nil)), conn.dial)
+		s.commitID = testIdentity
+		conn.failing.Store(true)
+		answered := false
+		err := s.Commit(dialect.WithCommitAnswered(t.Context(), func() { answered = true }))
+		if !errors.Is(err, apply.ErrUnknownOutcome) || !errors.Is(err, broken) || answered {
+			t.Errorf("%s: Commit = %v, answered %v, want an outcome that is not known", tt.name, err, answered)
+		}
+	}
+}
+
+// failingConn is a connection whose writes fail with err once failing is
+// true, after they wrote the first written bytes.
+type failingConn struct {
+	net.Conn
+	err     error
+	written int
+	failing atomic.Bool
+	dialed  atomic.Bool
+}
+
+// dial makes the first connection of the driver through c
+// (pgx.ConnConfig); a later one, as of a cancel request, is a plain one.
+func (c *failingConn) dial(cfg *pgx.ConnConfig) {
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil || !c.dialed.CompareAndSwap(false, true) {
+			return conn, err
+		}
+		c.Conn = conn
+		return c, nil
+	}
+}
+
+func (c *failingConn) Write(p []byte) (int, error) {
+	if !c.failing.Load() {
+		return c.Conn.Write(p)
+	}
+	n, _ := c.Conn.Write(p[:min(c.written, len(p))])
+	return n, c.err
 }
 
 // A read of a sequence whose connection closed stops the run, whatever
