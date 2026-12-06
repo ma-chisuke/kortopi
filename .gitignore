@@ -11,8 +11,10 @@ dist/
 coverage/
 *.out
 
-# Caches written by the tooling
+# Caches written by the tooling. lychee writes its cache into the directory it
+# runs in, the root, while lint-links-remote runs (ADR-0073).
 .cache/
+/.lycheecache
 
 # Local-only configuration and secrets
 .env

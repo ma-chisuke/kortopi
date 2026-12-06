@@ -492,6 +492,17 @@ EOF
   passes
 }
 
+case_test_links_remote() {
+  # A script that asks for each link once must fail its tests.
+  put tools/scripts/links-remote.sh << 'EOF'
+#!/usr/bin/env bash
+exec lychee --include-fragments --no-progress --format compact "$@"
+EOF
+  fails 'links-remote/test'
+  run git checkout -q -- tools/scripts/links-remote.sh
+  passes
+}
+
 # Go files outside a module are not checked. The fixtures live in the root
 # module, which holds kortopi itself, unless a case names another directory;
 # the tools module (tools/) is checked the same way.
