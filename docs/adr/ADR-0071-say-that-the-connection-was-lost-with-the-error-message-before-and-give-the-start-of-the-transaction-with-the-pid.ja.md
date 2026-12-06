@@ -50,7 +50,7 @@ ADR-0070 のページは、セッションを終わらせるのは `xact_start` 
 
 ## 決定
 
-採用：「ドライバーの読み取り側の下での、サーバーのメッセージの監視」。接続が切れる直前のエラーメッセージ、つまり進行中の答えの一部だったメッセージを特定でき、しかもドライバーを変えずに済むからである。もう1つは「トランザクションの開始時刻（プロセス ID とともに読み、`xact_start` がこれと等しいことを求める）」である。開始時刻は、サーバーの時計で、プロセスの1つのトランザクションを指す。そのため、1つの文でセッションを確かめると同時に終わらせられる。そのプロセスであとから始まったトランザクションは、開始時刻があとになるので、この確かめを通らない。
+採用：「ドライバーの読み取り側の下での、サーバーのメッセージの監視」。接続が切れる直前のエラーメッセージ、つまり進行中の答えの一部だったメッセージを特定でき、しかもドライバーを変えずに済むからである。もう1つは「トランザクションの開始時刻（プロセス ID とともに読み、`xact_start` がこれと等しいことを求める）」である。開始時刻は、サーバーの時計で、プロセスの1つのトランザクションを指すからである。そのため、1つの文でセッションを確かめると同時に終わらせられる。そのプロセスであとから始まったトランザクションは、開始時刻があとになるので、この確かめを通らない。
 
 決まりは次のとおりである。
 
@@ -70,14 +70,14 @@ ADR-0070 のページは、セッションを終わらせるのは `xact_start` 
   - kortopi の上限、割り込み、待つのをやめたコミットのエラー
   - 前に閉じた接続の上の文を、ドライバーが断るときのエラー
 
-- kortopi は、その断りをエラーだけで見分ける。ドライバーはそれを再試行しても安全なエラーとし、閉じた接続のエラーを、間に何も挟まずに包む。ドライバーは、文を送ったあとのエラーにも、再試行しても安全とするものがある。`COPY ... FROM` の最後の書き込みのエラーがその例である。そのため、再試行しても安全なことだけでは、送られなかった文のエラーとはみなさない。
+- kortopi は、その断りをエラーだけで見分ける。ドライバーはそれを再試行しても安全なエラーとし、閉じた接続のエラーを、間に何も挟まずに包む。文を送ったあとのエラーにも、ドライバーが再試行しても安全とするものがある。`COPY ... FROM` の最後の書き込みのエラーがその例である。そのため、再試行しても安全なことだけでは、送られなかった文のエラーとはみなさない。
 - エラーは、[メッセージのガイド](../guides/messages.ja.md)が定める順に並ぶ。まず手順を置く。次に、切れる前に来たエラーメッセージをドライバーのエラーの代わりに置き、メッセージがなければドライバーのエラーを置く。続いて、接続が切れたことを置き、最後に、どこを見ればよいかを置く。PostgreSQL から来なかったメッセージのあとでは、どこを見ればよいかは ADR-0070 の助言であり、それを1回だけ置く。
 
   ```text
   kortopi: update table m.status: ERROR: query timeout (SQLSTATE 08P01): the connection to the server was lost after this error message, before the end of the answer: the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
   ```
 
-  PostgreSQL のメッセージのあとと、メッセージがないときは、サーバー、ネットワーク、その間にあるものを見るよう伝える。
+  PostgreSQL のメッセージのあとと、メッセージがないときは、サーバー・ネットワーク・kortopi とサーバーの間にあるものを見るよう伝える。
 
   ```text
   kortopi: update table m.status: conn closed: the connection to the server was lost before the answer came, and no error message said why: look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler
@@ -108,9 +108,9 @@ ADR-0070 のページは、セッションを終わらせるのは `xact_start` 
   ```
 
 - 開始時刻は、UTC でマイクロ秒まで、オフセットを付けて書く。PostgreSQL が、タイムゾーン UTC のもとで、`timestamp with time zone` を `ISO` の形式で書くのと同じ形である。そのため条件は、文を動かすセッションの `TimeZone` と `DateStyle` がどうであっても成り立つ。
-- 文が行を返さないときの原因は、いくつかある。そのため、行はどの原因も挙げず、ページがすべてを挙げる。
+- 文が行を返さないときの原因は、いくつかある。そのため、終わらなかったセッションの行はどの原因も挙げず、ページがすべてを挙げる。
 
-  - セッションが終わった。別のトランザクションに使われている。セーブポイントの外のエラーのあとで、ロックを持っていない。
+  - セッションが終わったか、別のトランザクションに使われているか、セーブポイントの外のエラーのあとでロックを持っていない。
   - 文を動かすロールが、`pg_read_all_stats` の権限もセッションのロールの権限も持たず、`xact_start` が見えない。
   - セッションの `track_activities` がオフである。このとき `pg_stat_activity` は、ロックを持っている間も、そのセッションを `state` が `disabled` で `xact_start` のないものとして示す。そのため、セッションを指すのはプロセス ID だけである。
 
@@ -194,7 +194,7 @@ ADR-0070 のページは、セッションを終わらせるのは `xact_start` 
 
 - 良い点：サーバーからほかに何も要らない。
 - 悪い点：割り込みの時刻はサーバーではなくジョブの時計のものであり、kortopi はそれを出さない。
-- 悪い点：ADR-0070 のページは、`xact_start` を示さない `idle in transaction (aborted)` のセッションについて `query_start` で決めた。この決まりは、実行のロックを持たないセッションを終わらせるよう運用者に伝える。セーブポイントの外のエラーは、セッションに `xact_start` もロックも残さないからである。セーブポイントの中のエラーは、セッションを同じ状態にするが、`xact_start` とロックを残すので、`xact_start` による決まりが当てはまる。開始時刻と等しいことを求める条件は、状態についての決まりなしに、両方に合う。あとの場合にはセッションを終わらせ、前の場合には終わらせるものを見つけない。
+- 悪い点：ADR-0070 のページは、`xact_start` を示さない `idle in transaction (aborted)` のセッションについて `query_start` で決めた。この決まりは、実行のロックを持たないセッションを終わらせるよう運用者に伝える。セーブポイントの外のエラーは、セッションに `xact_start` もロックも残さないからである。セーブポイントの中のエラーは、セッションを同じ状態にするが、`xact_start` とロックを残すので、`xact_start` による決まりが当てはまる。開始時刻と等しいことを求める条件は、状態についての決まりなしに、両方の場合を正しく扱う。あとの場合にはセッションを終わらせ、前の場合には終わらせるものを見つけない。
 
 ### `backend_xid` が示すトランザクション ID
 
@@ -207,4 +207,4 @@ ADR-0070 のページは、セッションを終わらせるのは `xact_start` 
 - ADR-0019、ADR-0043、ADR-0056、ADR-0068、ADR-0069、ADR-0070。
 - PostgreSQL の文書の [`pg_stat_activity`](https://www.postgresql.org/docs/current/monitoring-stats.html#MONITORING-PG-STAT-ACTIVITY-VIEW) と、プロトコルの [message flow](https://www.postgresql.org/docs/current/protocol-flow.html)。
 
-<!-- i18n-source: ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md sha256:679c12b845f51e74d97f05911a85d1e0055282a93700b4053f6bdd104c3ef0bb -->
+<!-- i18n-source: ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md sha256:313e090a75b95a738010f64ba56f42c3d41f0b968bf274f24f2f12e14ad802f0 -->

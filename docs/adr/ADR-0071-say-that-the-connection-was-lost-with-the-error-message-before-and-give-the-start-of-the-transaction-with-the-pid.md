@@ -32,7 +32,7 @@ What does kortopi say of a connection that was lost before the answer came, and 
 - What a pipeline reads stays: the exit statuses, the last line, `kortopi: nothing was changed` after a failure before the commit, the first words of the line of a commit whose outcome is not known, and the first words of the line of a session not ended ([the reference for automation](../reference/automation.md)).
 - A rule for something between kortopi and the server holds for any such thing, and names none (ADR-0070).
 - Every function of kortopi that the driver runs recovers its panics (ADR-0068).
-- The tests start PostgreSQL and nothing else (ADR-0019): the stand-in for a connection pooler and the proxy in front of the commit stand for what is between.
+- The tests start PostgreSQL and nothing else (ADR-0019): the stand-in for a connection pooler, and the proxy in front of the server in the tests of the commit, stand for what is between.
 
 ## Considered Options
 
