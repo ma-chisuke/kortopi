@@ -479,6 +479,9 @@ func TestInterruptAsTheCheckClosesItsSession(t *testing.T) {
 			var checkStart time.Time
 			s.beforeNewestClose = func(peek *Session) {
 				checkPID, checkStart = peek.pid, peek.xactStart
+				// The start that the line gives is the xact_start of the
+				// process while its transaction is open, before it closes.
+				wantSession(t, db, checkPID, fmt.Sprintf("pid = %d AND xact_start = '%s'", checkPID, serverTime(checkStart)))
 				interrupt()
 				close(giveUp)
 				// Both sessions notice the second interrupt in the background.
