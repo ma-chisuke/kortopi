@@ -250,7 +250,9 @@ func kortopiWraps(err error) bool {
 // first error that the session takes after it closed (messageWatch.takeClose).
 // err is no error message, nor the error of a bound of kortopi or of an
 // interrupt, nor the error of a statement that the driver did not send
-// (notSent). Any other err is returned as it is.
+// (notSent), nor an error of kortopi's own side, after which the driver
+// closed the connection itself (localError). Any other err is returned as it
+// is.
 //
 // A step that calls lost gives it its own error, and not one that joins it
 // to the error of a later statement, such as the rollback to a savepoint
@@ -267,7 +269,7 @@ func (s *Session) lost(ctx context.Context, err error) error {
 	var pgErr *pgconn.PgError
 	var said *lostError
 	switch {
-	case !first, ctx.Err() != nil, notSent(err),
+	case !first, ctx.Err() != nil, notSent(err), errors.As(err, new(*localError)),
 		errors.As(err, &pgErr), errors.As(err, &said), errors.Is(err, apply.ErrUnknownOutcome), errors.Is(err, errGaveUp),
 		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, os.ErrDeadlineExceeded):
 		return err
@@ -292,4 +294,35 @@ func notSent(err error) bool {
 		}
 	}
 	return false
+}
+
+// localError is an error of kortopi's own side of a statement, as of the
+// writer into which COPY TO writes the rows. The driver closes the connection
+// after such an error, as it cannot read on in the middle of the answer, but
+// the connection was not lost: the error says what happened by itself
+// (Session.lost).
+type localError struct {
+	err error
+}
+
+func (e *localError) Error() string {
+	return e.err.Error()
+}
+
+func (e *localError) Unwrap() error {
+	return e.err
+}
+
+// localWriter is a writer whose errors are localErrors, for the rows that a
+// statement writes on kortopi's side.
+type localWriter struct {
+	w io.Writer
+}
+
+func (l *localWriter) Write(p []byte) (int, error) {
+	n, err := l.w.Write(p)
+	if err != nil {
+		err = &localError{err: err}
+	}
+	return n, err
 }

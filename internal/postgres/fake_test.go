@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -96,6 +97,37 @@ func copyIn(end *pgproto3.ErrorResponse) fakeAnswer {
 		}
 		return true
 	}
+}
+
+// copyOut returns the answer that takes a COPY TO STDOUT: it sends each row
+// of rows in a message of its own, and the whole answer. Before, it answers
+// as endAt does.
+func copyOut(rows ...string) fakeAnswer {
+	before := endAt(func(pgproto3.FrontendMessage) bool { return false }, nil)
+	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		q, ok := m.(*pgproto3.Query)
+		if !ok || !strings.HasPrefix(q.String, "COPY ") {
+			return before(be, m)
+		}
+		be.Send(&pgproto3.CopyOutResponse{})
+		for _, row := range rows {
+			be.Send(&pgproto3.CopyData{Data: []byte(row)})
+		}
+		be.Send(&pgproto3.CopyDone{})
+		be.Send(&pgproto3.CommandComplete{CommandTag: []byte("COPY " + strconv.Itoa(len(rows)))})
+		be.Send(&pgproto3.ReadyForQuery{TxStatus: 'T'})
+		_ = be.Flush()
+		return true
+	}
+}
+
+// failedWriter is a writer whose every write fails with err.
+type failedWriter struct {
+	err error
+}
+
+func (w failedWriter) Write([]byte) (int, error) {
+	return 0, w.err
 }
 
 // breakWrites returns an option of fakeSession whose connection fails every

@@ -187,6 +187,24 @@ func TestLostConnection(t *testing.T) {
 			t.Errorf("lost on an open connection = %v", err)
 		}
 	})
+	t.Run("an error of the writer of COPY TO", func(t *testing.T) {
+		// The driver closes the connection after the error of the writer,
+		// in the middle of the answer, and returns that error; the rollback
+		// to the savepoint is not sent.
+		s := fakeSession(t, startFake(t, copyOut("1\n", "2\n")))
+		full := errors.New("no space left on device")
+		err := s.savepoint(t.Context(), true, func(tx pgx.Tx) error {
+			_, err := tx.Conn().PgConn().CopyTo(t.Context(), &localWriter{w: failedWriter{err: full}}, "COPY s.t TO STDOUT")
+			return fmt.Errorf("%s: %w", name, err)
+		})
+		if !s.conn.IsClosed() {
+			t.Fatal("the driver left the connection open after the error of the writer")
+		}
+		s.explain(t.Context(), &err, false)
+		if want := name + ": no space left on device"; err == nil || err.Error() != want || !errors.Is(err, full) {
+			t.Errorf("the error of the step =\n%v\nwant\n%s", err, want)
+		}
+	})
 	t.Run("an interrupt", func(t *testing.T) {
 		s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), poolerTimeout)))
 		_, err := s.tx.Exec(t.Context(), "SELECT 1")
