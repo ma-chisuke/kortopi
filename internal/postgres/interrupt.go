@@ -394,7 +394,7 @@ func (s *Session) notEnded(began bool) error {
 	if s.gaveUp() {
 		why = fmt.Sprintf("a second interrupt gave up the wait for the server to end %s", s.sessionName())
 	}
-	return s.endSession(why, still, began)
+	return s.endSession(why, still, began, false)
 }
 
 // goneOn returns the error of a session whose connection closed, with no
@@ -404,10 +404,11 @@ func (s *Session) notEnded(began bool) error {
 // connection without a cancel request, and the statement then runs on, with
 // its locks, until it ends and the server finds the connection closed; a
 // network that was cut leaves the server to notice later still. It names the
-// session and says how to end it as notEnded does, with the process ID and
-// the start of its transaction when kortopi read them. The transaction has
-// begun on the server, as its answer said, so the session reached the server
-// (ADR-0075).
+// session as notEnded does, with the process ID and the start of its
+// transaction when kortopi read them. The transaction has begun on the
+// server, as its answer said, so the session reached the server. The client
+// of the session has gone, so the error ends it with pg_terminate_backend
+// alone (endSession, ADR-0075).
 func (s *Session) goneOn() error {
 	still := "its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, " +
 		"although its transaction can no longer commit"
@@ -415,7 +416,7 @@ func (s *Session) goneOn() error {
 		still = "its query may still run on the server, and hold or wait for a lock on a system catalog, " +
 			"until it ends and the server notices that the connection has closed"
 	}
-	return s.endSession(fmt.Sprintf("the connection closed before PostgreSQL said that %s ended", s.sessionName()), still, true)
+	return s.endSession(fmt.Sprintf("the connection closed before PostgreSQL said that %s ended", s.sessionName()), still, true, true)
 }
 
 // sessionName names the session in the error of a session whose end the
@@ -429,29 +430,45 @@ func (s *Session) sessionName() string {
 
 // endSession returns the error of a session whose end the server did not
 // confirm, which says why, what the session may still do, still, and how to
-// find and end it, as notEnded says. reached is true when the transaction of
+// find and end it, as notEnded says. began is true when the transaction of
 // the session has begun on the server: the session did reach it then.
-func (s *Session) endSession(why, still string, reached bool) error {
+//
+// gone is true when the connection of the session has closed, before
+// PostgreSQL said that the session ended (goneOn): the client of the session
+// has gone, so pg_cancel_backend has nothing gentler to offer than
+// pg_terminate_backend, as it ends the statement and leaves the session idle
+// in its transaction, with its locks, and to a session that is idle there it
+// does nothing, and still returns true. The error then ends the session with
+// pg_terminate_backend alone. After an interrupt, the error offers
+// pg_cancel_backend first, as ADR-0043 and ADR-0071 decided (ADR-0075).
+func (s *Session) endSession(why, still string, began, gone bool) error {
 	if s.pid == 0 {
 		where := fmt.Sprintf("kortopi does not know the process ID of the session, and %s may never have reached the server, "+
 			"as when it waits in a connection pooler for a server connection: if it did, %s", s.of(), still)
-		if reached {
+		if began {
 			where = "kortopi does not know the process ID of the session: " + still
+		}
+		end := "with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end"
+		if gone {
+			end = "with pg_terminate_backend(pid)"
 		}
 		return &dialect.NotEndedError{Message: fmt.Sprintf("%s: %s: "+
 			"a session in pg_stat_activity where application_name is %q may also be of another run: "+
 			"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), "+
-			"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: "+
-			"one idle in transaction (aborted) that shows no xact_start holds no lock, "+
+			"%s: one idle in transaction (aborted) that shows no xact_start holds no lock, "+
 			"and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of %s",
-			why, where, s.application, s.of())}
+			why, where, s.application, end, s.of())}
+	}
+	end := fmt.Sprintf("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = %d AND xact_start = '%s', "+
+		"or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend", s.pid, serverTime(s.xactStart))
+	if gone {
+		end = fmt.Sprintf("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = %d AND xact_start = '%s'", s.pid, serverTime(s.xactStart))
 	}
 	return &dialect.NotEndedError{Message: fmt.Sprintf("%s: %s: find the session in pg_stat_activity, where application_name is %q and pid is %d, "+
-		"and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = %d AND xact_start = '%s', "+
-		"or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: "+
+		"and end it with %s: "+
 		"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, "+
 		"and a statement that returns no row ended nothing",
-		why, still, s.application, s.pid, s.pid, serverTime(s.xactStart))}
+		why, still, s.application, s.pid, end)}
 }
 
 // serverTime returns t as PostgreSQL prints a timestamp with time zone in

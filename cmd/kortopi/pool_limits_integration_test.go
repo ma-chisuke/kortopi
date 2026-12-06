@@ -44,8 +44,7 @@ func goneOnLine(work, pid, start string) string {
 	return lines("kortopi: the connection closed before PostgreSQL said that the session of the " + work + " ended: " +
 		"its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, " +
 		"although its transaction can no longer commit: " +
-		`find the session in pg_stat_activity, where application_name is "kortopi" and pid is ` + pid + ", and end it with " + endStatement(pid, start) +
-		", or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: " +
+		`find the session in pg_stat_activity, where application_name is "kortopi" and pid is ` + pid + ", and end it with " + endStatement(pid, start) + ": " +
 		"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, " +
 		"and a statement that returns no row ended nothing")
 }
@@ -53,12 +52,12 @@ func goneOnLine(work, pid, start string) string {
 // endStatement is the statement that the line of a session that may go on
 // gives to end the process pid, whose transaction began at start.
 func endStatement(pid, start string) string {
-	return "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = " + pid + " AND xact_start = '" + start + "'"
+	return "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = " + pid + " AND xact_start = '" + start + "'"
 }
 
 // endStatementPattern finds the statement of endStatement in what kortopi
 // printed.
-var endStatementPattern = regexp.MustCompile(`SELECT pg_cancel_backend\(pid\) FROM pg_stat_activity WHERE pid = (\d+) AND xact_start = '([^']+)'`)
+var endStatementPattern = regexp.MustCompile(`SELECT pg_terminate_backend\(pid\) FROM pg_stat_activity WHERE pid = (\d+) AND xact_start = '([^']+)'`)
 
 // printedSession returns the process ID and the start of the transaction of
 // the session that the line in stderr names, and fails the test unless

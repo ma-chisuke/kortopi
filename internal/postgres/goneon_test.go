@@ -23,8 +23,7 @@ var goneOnBegan = time.Date(2026, 12, 5, 23, 5, 10, 604455000, time.FixedZone("J
 
 // goneOnEnding is what the line says after the statement that ends the
 // session, as after an interrupt.
-const goneOnEnding = ", or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: " +
-	"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, " +
+const goneOnEnding = ": the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, " +
 	"and a statement that returns no row ended nothing"
 
 // goneOnApply is the line of the session of an apply that may go on, as
@@ -33,7 +32,7 @@ const goneOnApply = "the connection closed before PostgreSQL said that the sessi
 	"its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, " +
 	"although its transaction can no longer commit: " +
 	`find the session in pg_stat_activity, where application_name is "kortopi" and pid is 386, and end it with ` +
-	"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 14:05:10.604455+00'" + goneOnEnding
+	"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 14:05:10.604455+00'" + goneOnEnding
 
 // named gives s the name, the process ID, and the start of the transaction
 // that kortopi reads as the transaction of a session begins, and returns s.
@@ -145,7 +144,7 @@ func TestSessionThatMayGoOn(t *testing.T) {
 				t.Errorf("Close =\n%v\nwant the line\n%s", err, goneOnApply)
 			}
 			// The line comes last, after the error of the rollback.
-			if !strings.HasSuffix(err.Error(), goneOnApply) || strings.Count(err.Error(), "SELECT pg_cancel_backend") != 1 {
+			if !strings.HasSuffix(err.Error(), goneOnApply) || strings.Count(err.Error(), "SELECT pg_terminate_backend") != 1 {
 				t.Errorf("Close =\n%v\nwant the line once, last", err)
 			}
 		})
@@ -268,7 +267,7 @@ func TestGoneOnNamesTheSession(t *testing.T) {
 			name: "the second session of an apply", s: named(&Session{newest: true}),
 			want: "the connection closed before PostgreSQL said that the read-only session of the check after the deletions ended: " + ofCatalogs + ": " +
 				`find the session in pg_stat_activity, where application_name is "kortopi" and pid is 386, and end it with ` +
-				"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 14:05:10.604455+00'" + goneOnEnding,
+				"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 14:05:10.604455+00'" + goneOnEnding,
 		},
 		{
 			// The statement that takes the lock of kortopi reads the process
@@ -279,7 +278,7 @@ func TestGoneOnNamesTheSession(t *testing.T) {
 				"although its transaction can no longer commit: " +
 				`a session in pg_stat_activity where application_name is "deploy-rows" may also be of another run: ` +
 				"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), " +
-				"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: " +
+				"with pg_terminate_backend(pid): " +
 				"one idle in transaction (aborted) that shows no xact_start holds no lock, " +
 				"and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the apply",
 		},
