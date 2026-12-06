@@ -328,7 +328,7 @@ func TestCommitNotSent(t *testing.T) {
 	}
 	answered := false
 	err := s.Commit(dialect.WithCommitAnswered(t.Context(), func() { answered = true }))
-	want := "commit the apply: the connection to the server had closed, so kortopi did not send the commit, and nothing was changed: conn closed"
+	want := "commit the apply: conn closed: the connection to the server had closed before the commit, so kortopi did not send it: " + lostWhere
 	if err == nil || err.Error() != want || errors.Is(err, apply.ErrUnknownOutcome) || !answered {
 		t.Errorf("Commit = %v, answered %v, want\n%s, answered", err, answered, want)
 	}

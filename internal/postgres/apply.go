@@ -495,7 +495,8 @@ func sortedNames(loaded map[declaration.TableName]*loadedTable) []declaration.Ta
 // A commit that the driver did not send, as it sends nothing on a connection
 // that it had closed before (notSent), has an outcome that is known: no byte
 // of it left kortopi, so the transaction cannot commit, and nothing was
-// changed (ADR-0071).
+// changed. Its error says so, and where to look for the cause of the close,
+// which no step before it said (ADR-0071).
 func (s *Session) Commit(ctx context.Context) (err error) {
 	switch {
 	case !s.apply:
@@ -529,7 +530,7 @@ func (s *Session) Commit(ctx context.Context) (err error) {
 		s.commitSent = false
 		s.notes.endCommit(false)
 		dialect.CommitAnswered(ctx)
-		return fmt.Errorf("commit the apply: the connection to the server had closed, so kortopi did not send the commit, and nothing was changed: %w", err)
+		return fmt.Errorf("commit the apply: %w: the connection to the server had closed before the commit, so kortopi did not send it: %s", err, lostWhere)
 	}
 	var pgErr *pgconn.PgError
 	if s.gaveUp() && !errors.As(err, &pgErr) && !errors.Is(err, pgx.ErrTxCommitRollback) {
