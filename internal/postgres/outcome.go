@@ -203,9 +203,28 @@ func (s *Session) readInSavepoint(ctx context.Context, sql string, dest ...any) 
 }
 
 // fatal reports whether err is an error message that ends the session:
-// FATAL or PANIC.
+// FATAL or PANIC (severity).
 func fatal(err *pgconn.PgError) bool {
-	return err.SeverityUnlocalized == "FATAL" || err.SeverityUnlocalized == "PANIC"
+	switch severity(err) {
+	case "FATAL", "PANIC":
+		return true
+	}
+	return false
+}
+
+// severity returns the severity of err, an error message or a notice, such
+// as ERROR, FATAL, or WARNING. PostgreSQL sends it twice: in the language of
+// the server, and in English, in a field that it never translates, from
+// PostgreSQL 9.6 on, which is the one to read. Something between kortopi and
+// the server, such as a connection pooler, can send the first field alone,
+// in English, as one did with FATAL before it closed the connection: the
+// severity is that field then (ADR-0072). Every reading of a severity in
+// the package goes through severity.
+func severity(err *pgconn.PgError) string {
+	if err.SeverityUnlocalized != "" {
+		return err.SeverityUnlocalized
+	}
+	return err.Severity
 }
 
 // askedStatus is what the server answered when the session asked what became

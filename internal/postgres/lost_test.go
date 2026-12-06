@@ -204,6 +204,31 @@ func TestLostConnection(t *testing.T) {
 			t.Errorf("the error of the step =\n%v\nwant\n%s", err, want)
 		}
 	})
+	t.Run("an error message of FATAL without the field that PostgreSQL never translates", func(t *testing.T) {
+		// A connection pooler sent it before it closed the connection: the
+		// message says why the session ended, as a FATAL of PostgreSQL does,
+		// with the advice of a message that did not come from PostgreSQL
+		// (ADR-0072).
+		for _, simple := range []bool{false, true} {
+			answer := extended(1, map[int]execEnd{1: {err: poolerFatal, close: true}})
+			if simple {
+				answer = endAt(isQuery("SELECT 1"), poolerFatal)
+			}
+			s := fakeSession(t, startFake(t, answer))
+			var err error
+			if simple {
+				_, err = s.tx.Exec(t.Context(), "SELECT 1")
+			} else {
+				var n int64
+				err = s.tx.QueryRow(t.Context(), "SELECT $1::pg_catalog.int8", 1).Scan(&n)
+			}
+			err = fmt.Errorf("%s: %w", name, err)
+			s.explain(t.Context(), &err, false)
+			if want := name + ": FATAL: query timeout (SQLSTATE 08P01): " + betweenAdvice; err == nil || err.Error() != want || errors.As(err, new(*lostError)) {
+				t.Errorf("simple %v: the error of the step =\n%v\nwant\n%s", simple, err, want)
+			}
+		}
+	})
 	t.Run("an error message that the driver returned, in a step whose error goes on after it", func(t *testing.T) {
 		// The error of the step holds the message, and the words that come
 		// after it stay in their place, once.
@@ -326,6 +351,39 @@ func TestLostConnection(t *testing.T) {
 			t.Errorf("lost after an interrupt = %v, want %v", got, err)
 		}
 	})
+}
+
+// The error of a write whose error message did not come from PostgreSQL
+// gives the advice of such a message once: at the end, after the loss of the
+// connection when the connection was lost after the message, and without it
+// after a FATAL, which says why the session ended, with or without the field
+// that PostgreSQL never translates (ADR-0070, ADR-0072).
+func TestLostWriteGivesItsAdviceOnce(t *testing.T) {
+	const statement = "update table s.t"
+	fatalOfPostgreSQL := *poolerFatal
+	fatalOfPostgreSQL.SeverityUnlocalized = "FATAL"
+	for _, tt := range []struct {
+		name string
+		end  *pgproto3.ErrorResponse
+		want string
+	}{
+		{"an ERROR", poolerTimeout, statement + ": query timeout: " + lostAfter + ": " + betweenAdvice},
+		{"a FATAL without the field that PostgreSQL never translates", poolerFatal, statement + ": query timeout: " + betweenAdvice},
+		{"a FATAL with it", &fatalOfPostgreSQL, statement + ": query timeout: " + betweenAdvice},
+	} {
+		s := fakeSession(t, startFake(t, extended(1, map[int]execEnd{1: {err: tt.end, close: true}})))
+		var n int64
+		read := s.tx.QueryRow(t.Context(), "SELECT 1").Scan(&n)
+		var pgErr *pgconn.PgError
+		if !errors.As(read, &pgErr) || !s.conn.IsClosed() {
+			t.Fatalf("%s: QueryRow = %v, closed %v, want the error message and a closed connection", tt.name, read, s.conn.IsClosed())
+		}
+		var err error = &writeError{statement: statement, err: pgErr, advice: "the advice of PostgreSQL's own error"}
+		s.explain(t.Context(), &err, false)
+		if err.Error() != tt.want || strings.Count(err.Error(), betweenAdvice) != 1 {
+			t.Errorf("%s: the error of the write =\n%v\nwant\n%s", tt.name, err, tt.want)
+		}
+	}
 }
 
 // The read of the identity of the commit, in a savepoint, before the commit,
@@ -525,7 +583,9 @@ func TestCountAfterTheConnectionClosed(t *testing.T) {
 // A commit whose connection is lost after an error message has that message
 // for its answer, and its outcome is not known, as the session cannot ask
 // the server; without a message, the cause says that the connection was
-// lost (ADR-0069, ADR-0071).
+// lost. A FATAL, also without the field that PostgreSQL never translates,
+// says why the session ended, and the session asks nothing (ADR-0069,
+// ADR-0071, ADR-0072).
 func TestLostCommit(t *testing.T) {
 	unknown := "commit the apply: the commit got no answer from the database, so it is not known whether the changes were made: " + testAdvice
 	for _, tt := range []struct {
@@ -534,6 +594,7 @@ func TestLostCommit(t *testing.T) {
 	}{
 		{end: poolerTimeout, cause: "ERROR: query timeout (SQLSTATE 08P01), " + betweenCause +
 			", and then the connection had closed, so the session could not ask the server what became of the transaction"},
+		{end: poolerFatal, cause: "FATAL: query timeout (SQLSTATE 08P01), " + betweenCause + ")"},
 		{cause: "conn closed: " + saidWithout + ")"},
 	} {
 		s := fakeSession(t, startFake(t, endAt(isQuery("COMMIT"), tt.end)))

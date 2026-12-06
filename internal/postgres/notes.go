@@ -51,7 +51,7 @@ const maxNotes = 10
 // A warning of the commit is held, also without a writer, since the error of
 // a commit that got no answer depends on it (endCommit).
 func (n *serverNotes) receive(_ *pgconn.PgConn, notice *pgconn.Notice) {
-	if n == nil || notice.SeverityUnlocalized != "WARNING" {
+	if n == nil || severity((*pgconn.PgError)(notice)) != "WARNING" {
 		return
 	}
 	n.mu.Lock()

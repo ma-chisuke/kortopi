@@ -26,12 +26,17 @@ var (
 // the outcome of the commit is known, which a commit that was made names; a
 // warning of the wait for a synchronous standby says what to check, by the
 // function that sent it, in any language. A notice below WARNING is left out.
+// A notice without the field of its severity that PostgreSQL never
+// translates, as something between kortopi and the server can send, has its
+// severity in the other field (severity, ADR-0072).
 func TestServerNotes(t *testing.T) {
 	var b strings.Builder
 	n := &serverNotes{w: &b}
 	n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "NOTICE", Message: "relation exists, skipping"})
 	n.receive(nil, &pgconn.Notice{SeverityUnlocalized: "WARNING", Code: "01000", Message: "the trigger warns", Detail: "two\nlines", Hint: "h"})
-	if want := "note: the server warned: the trigger warns (detail: two lines) (hint: h)\n"; b.String() != want {
+	n.receive(nil, &pgconn.Notice{Severity: "NOTICE", Message: "a notice from something between"})
+	n.receive(nil, &pgconn.Notice{Severity: "WARNING", Message: "a warning from something between"})
+	if want := "note: the server warned: the trigger warns (detail: two lines) (hint: h)\nnote: the server warned: a warning from something between\n"; b.String() != want {
 		t.Errorf("notes =\n%s\nwant\n%s", b.String(), want)
 	}
 	b.Reset()

@@ -37,15 +37,16 @@ import (
 // connection, and one on the time of a query.
 
 // The error messages of the limits of the stand-in. Both close the
-// connection of the client, so both are FATAL, as the issue that recorded
-// the message of the limit on a query recorded it. The limit on a query can
-// also end it with an ERROR before the close, or with the close alone
+// connection of the client, so both are FATAL, as a pooler sent them, with
+// the severity only in the field that PostgreSQL translates, and not in the
+// one that it never translates (ADR-0072). The limit on a query can also end
+// it with an ERROR before the close, or with the close alone
 // (queryEndsWith): the reader of the driver for a statement of the simple
 // protocol, or for a batch, loses an ERROR that the close follows, and
 // kortopi says what it lost (ADR-0070, ADR-0071).
 var (
-	poolWaitEnded = &pgproto3.ErrorResponse{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "08P01", Message: "query_wait_timeout"}
-	queryTimedOut = &pgproto3.ErrorResponse{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "08P01", Message: "query timeout"}
+	poolWaitEnded = &pgproto3.ErrorResponse{Severity: "FATAL", Code: "08P01", Message: "query_wait_timeout"}
+	queryTimedOut = &pgproto3.ErrorResponse{Severity: "FATAL", Code: "08P01", Message: "query timeout"}
 )
 
 // poolStandIn is the stand-in for a connection pooler in transaction mode in

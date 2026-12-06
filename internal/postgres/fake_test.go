@@ -24,9 +24,13 @@ import (
 // poolerTimeout is an error message of something between kortopi and the
 // server, which names no place in the source of PostgreSQL (ADR-0070), and
 // serverTimeout one of PostgreSQL, which does. adminShutdown is the FATAL
-// message of PostgreSQL that ends a session.
+// message of PostgreSQL that ends a session. poolerFatal is the message with
+// which a connection pooler ended a query at its limit, before it closed
+// the connection: FATAL, with its severity only in the field that
+// PostgreSQL localizes (ADR-0072).
 var (
 	poolerTimeout = &pgproto3.ErrorResponse{Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "08P01", Message: "query timeout"}
+	poolerFatal   = &pgproto3.ErrorResponse{Severity: "FATAL", Code: "08P01", Message: "query timeout"}
 	serverTimeout = &pgproto3.ErrorResponse{
 		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: "57014", Message: "canceling statement due to statement timeout",
 		File: "postgres.c", Line: 3370, Routine: "ProcessInterrupts",

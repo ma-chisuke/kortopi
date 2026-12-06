@@ -377,7 +377,7 @@ func (s *Session) statementFailure(ctx context.Context, err error, bound int64) 
 // statement, in milliseconds.
 func (s *Session) sequenceError(ctx context.Context, err error, bound int64) (why, code string, ok bool) {
 	var pgErr *pgconn.PgError
-	if ctx.Err() != nil || s.conn.IsClosed() || !errors.As(err, &pgErr) || pgErr.SeverityUnlocalized == "FATAL" || pgErr.SeverityUnlocalized == "PANIC" {
+	if ctx.Err() != nil || s.conn.IsClosed() || !errors.As(err, &pgErr) || fatal(pgErr) {
 		return "", "", false
 	}
 	why = pgErr.Error()
@@ -578,7 +578,7 @@ func (s *Session) checkDeferred(ctx context.Context) error {
 	queueSettings(b, pinnedForWrites())
 	if _, err := s.tx.Conn().PgConn().ExecBatch(ctx, b).ReadAll(); err != nil {
 		var pgErr *pgconn.PgError
-		if ctx.Err() == nil && errors.As(err, &pgErr) && pgErr.SeverityUnlocalized != "FATAL" && pgErr.SeverityUnlocalized != "PANIC" {
+		if ctx.Err() == nil && errors.As(err, &pgErr) && !fatal(pgErr) {
 			// A foreign key that fails is held to what another session
 			// changed after the snapshot, as at the commit, and its error
 			// stays the error of the apply when an interrupt comes during
