@@ -194,7 +194,8 @@ func TestNotEnded(t *testing.T) {
 				`a session in pg_stat_activity where application_name is "deploy-rows" may also be of another run: ` +
 				"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), " +
 				"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: " +
-				"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the plan",
+				"one idle in transaction (aborted) that shows no xact_start holds no lock, " +
+				"and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the plan",
 		},
 		{
 			name: "the second session of an apply before its process ID was read, after the second interrupt",
@@ -206,7 +207,8 @@ func TestNotEnded(t *testing.T) {
 				`a session in pg_stat_activity where application_name is "kortopi" may also be of another run: ` +
 				"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), " +
 				"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: " +
-				"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the check after the deletions",
+				"one idle in transaction (aborted) that shows no xact_start holds no lock, " +
+				"and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the check after the deletions",
 		},
 	}
 	for _, tt := range tests {

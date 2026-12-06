@@ -375,7 +375,10 @@ func (s *Session) gaveUp() bool {
 // progress, nothing in pg_stat_activity tells its session from this one: its
 // state, its query, and when it began can all be those of this one. The
 // error says to end a session found by the name only when no other run with
-// the name is in progress, and names none to end (ADR-0070).
+// the name is in progress, and names none to end (ADR-0070). A session idle
+// in transaction (aborted) that shows no xact_start, after an error or a
+// cancel outside a savepoint, holds no lock, as the experiments of ADR-0071
+// found, and the error says so.
 func (s *Session) notEnded() error {
 	session := "the session of the " + s.work()
 	still := "its statement may still run on the server and hold its locks until the server notices that kortopi has gone, " +
@@ -396,7 +399,8 @@ func (s *Session) notEnded() error {
 			"a session in pg_stat_activity where application_name is %q may also be of another run: "+
 			"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), "+
 			"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: "+
-			"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of %s",
+			"one idle in transaction (aborted) that shows no xact_start holds no lock, "+
+			"and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of %s",
 			why, s.of(), still, s.application, s.of())}
 	}
 	return &dialect.NotEndedError{Message: fmt.Sprintf("%s: %s: find the session in pg_stat_activity, where application_name is %q and pid is %d, "+

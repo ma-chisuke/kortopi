@@ -320,7 +320,8 @@ func TestWaitInAPool(t *testing.T) {
 						`a session in pg_stat_activity where application_name is "kortopi-deploy" may also be of another run: `+
 						"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), "+
 						"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: "+
-						"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the apply",
+						"one idle in transaction (aborted) that shows no xact_start holds no lock, "+
+						"and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the apply",
 					"kortopi: nothing was changed",
 				)
 				if code != exitError || r.stdout.String() != "" || r.stderr.String() != want {
@@ -420,7 +421,8 @@ func TestSecondConnectionInAPool(t *testing.T) {
 						`a session in pg_stat_activity where application_name is "kortopi" may also be of another run: `+
 						"end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), "+
 						"with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: "+
-						"while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the check after the deletions",
+						"one idle in transaction (aborted) that shows no xact_start holds no lock, "+
+						"and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the check after the deletions",
 					"kortopi: nothing was changed")
 				if code != exitError || r.stdout.String() != deletingPlan || r.stderr.String() != want {
 					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, r.stdout.String(), r.stderr.String(), exitError, deletingPlan, want)
