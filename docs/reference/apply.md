@@ -288,7 +288,7 @@ What an apply does not move:
 ### The settings of the writes
 
 An apply reads and compares in the settings that a plan pins ([How values are compared](comparison.md#the-settings-of-the-session)), so the declared values and the values of `on_insert` mean the same in every environment.
-Its inserts, updates, and deletions, and its commit, run with the settings that the session had before kortopi pinned them, but `client_encoding`: what the server, `ALTER DATABASE ... SET`, `ALTER ROLE ... SET`, and `PGOPTIONS` set.
+Its inserts, updates, and deletions, and its commit, run with the settings that the session had before kortopi pinned them, but `client_encoding`: what the server, `ALTER DATABASE ... SET`, `ALTER ROLE ... SET`, `PGOPTIONS`, and `PGTZ` set.
 With `--lock-timeout`, `lock_timeout` is the value of the flag there too.
 So the defaults, the triggers, the actions of the foreign keys, and the deferred checks that the writes fire see what the statements of your application see on the same server connection:
 
