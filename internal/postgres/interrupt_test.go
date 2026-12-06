@@ -153,17 +153,20 @@ func TestBeginForgetsTheProcessID(t *testing.T) {
 }
 
 // The error of a session whose end the server did not confirm says why, and
-// names the session by what pg_stat_activity shows, its process ID and the
-// start of its transaction only when kortopi read them in the transaction,
-// with the start as PostgreSQL prints it in UTC (ADR-0071).
+// names the session by what pg_stat_activity shows: with its process ID and
+// the start of its transaction only when kortopi read them in the
+// transaction, in a statement that ends the process only while its
+// xact_start is that start, written as PostgreSQL prints it in UTC
+// (ADR-0071).
 func TestNotEnded(t *testing.T) {
 	t.Parallel()
 
 	began := time.Date(2026, 12, 5, 23, 5, 10, 604455000, time.FixedZone("JST", 9*60*60))
-	// onlyWhile is what the line says after the functions that end the
+	// ending is what the line says after the statement that ends the
 	// session.
-	onlyWhile := ", only while its xact_start is 2026-12-05 14:05:10.604455+00, when its transaction began: " +
-		"with another xact_start, or none, the session holds no lock of that transaction and runs none of its statements"
+	ending := ", or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: " +
+		"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, " +
+		"and a statement that returns no row ended nothing"
 
 	tail := ": its statement may still run on the server and hold its locks until the server notices that kortopi has gone, " +
 		"although its transaction can no longer commit: find the session in pg_stat_activity, where "
@@ -175,7 +178,8 @@ func TestNotEnded(t *testing.T) {
 		{
 			name: "an apply with its process ID", s: &Session{apply: true, guard: &guard{wait: 5 * time.Second}, application: "kortopi", pid: 386, xactStart: began},
 			want: "the server did not confirm within 5s that the session of the apply ended" + tail +
-				`application_name is "kortopi" and pid is 386, and end it with pg_cancel_backend(386), or with pg_terminate_backend(386) if it does not end` + onlyWhile,
+				`application_name is "kortopi" and pid is 386, and end it with ` +
+				"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 14:05:10.604455+00'" + ending,
 		},
 		{
 			// The plan may never have reached the server, as while it waits
@@ -215,9 +219,8 @@ func TestNotEnded(t *testing.T) {
 	s := &Session{export: true, guard: &guard{wait: time.Second}, application: "kortopi", pid: 7, xactStart: began.Add(-604455 * time.Microsecond)}
 	s.interrupt.gaveUp = true
 	if want := "kortopi stopped waiting for the server to end the session of the export" + tail +
-		`application_name is "kortopi" and pid is 7, and end it with pg_cancel_backend(7), or with pg_terminate_backend(7) if it does not end, ` +
-		"only while its xact_start is 2026-12-05 14:05:10+00, when its transaction began: " +
-		"with another xact_start, or none, the session holds no lock of that transaction and runs none of its statements"; s.notEnded().Error() != want {
+		`application_name is "kortopi" and pid is 7, and end it with ` +
+		"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 7 AND xact_start = '2026-12-05 14:05:10+00'" + ending; s.notEnded().Error() != want {
 		t.Errorf("notEnded() after the second interrupt =\n%v\nwant\n%s", s.notEnded(), want)
 	}
 }

@@ -639,15 +639,22 @@ When the server does not, because it is out of reach or the statement does not s
 
 ```text
 kortopi: interrupted: the apply was stopped
-kortopi: the server did not confirm within 5s that the session of the apply ended: its statement may still run on the server and hold its locks until the server notices that kortopi has gone, although its transaction can no longer commit: find the session in pg_stat_activity, where application_name is "kortopi" and pid is 386, and end it with pg_cancel_backend(386), or with pg_terminate_backend(386) if it does not end, only while its xact_start is 2026-12-05 23:05:10.604455+00, when its transaction began: with another xact_start, or none, the session holds no lock of that transaction and runs none of its statements
+kortopi: the server did not confirm within 5s that the session of the apply ended: its statement may still run on the server and hold its locks until the server notices that kortopi has gone, although its transaction can no longer commit: find the session in pg_stat_activity, where application_name is "kortopi" and pid is 386, and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 23:05:10.604455+00', or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, and a statement that returns no row ended nothing
 kortopi: nothing was changed
 ```
 
 Nothing was changed all the same: the transaction never committed, and the server rolls it back when the session ends.
-The line gives when the transaction of the session began, which kortopi reads with the pid, in UTC, as `xact_start` in `pg_stat_activity` shows it: compare it as a time, such as `WHERE pid = 386 AND xact_start = '2026-12-05 23:05:10.604455+00'`, which holds whatever the time zone of your session.
-The session holds the locks of that transaction, and runs its statements, only while its `xact_start` is that time: PostgreSQL clears `xact_start` once the transaction has ended, and once an error or a cancel has ended its statement outside a savepoint, which leaves it `idle in transaction (aborted)` without its locks ([ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md)).
-After that, the pid can name another session, or, behind a connection pooler in transaction mode, the server connection that the apply had, in a transaction of another client, which began later and keeps the `application_name` of the apply.
-A role sees `xact_start` and `state` of a session of another role only with the privileges of `pg_read_all_stats`, or of that role: look as such a role.
+The line gives a statement that finds the session and ends it at once.
+Its condition names the pid, and the time at which the transaction of the session began, `xact_start` in `pg_stat_activity`, which kortopi reads with the pid. kortopi writes the time in UTC, with its offset, so the condition holds whatever `TimeZone` and `DateStyle` your session has ([ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md)).
+After the transaction, the pid can name another session, or, behind a connection pooler in transaction mode, the server connection that the apply had, in a transaction of another client, which began later and keeps the `application_name` of the apply: the condition keeps the statement from ending either.
+`pg_cancel_backend` ends the statement that runs, and leaves a session that is `idle in transaction` with its locks; `pg_terminate_backend` ends the session.
+
+A statement that returns no row ended nothing. No row means one of these:
+
+- The session holds no lock of the transaction of the apply: it has ended, it serves another transaction, or an error or a cancel ended its statement outside a savepoint, which leaves it `idle in transaction (aborted)` with no `xact_start` and no lock. Inside a savepoint, such a session keeps both, and the statement ends it.
+- The role that asks cannot see `xact_start` of the session. A role sees `xact_start` and `state` of a session of another role only with the privileges of `pg_read_all_stats`, or of that role: ask as such a role, which also needs the privileges of `pg_signal_backend`, or of that role, to end the session.
+- `track_activities` is off for the session. `pg_stat_activity` then shows its `state` as `disabled`, and no `xact_start`, while the session holds its locks, and only the pid names it.
+
 A second interrupt ends the wait at once, and the line then starts with `kortopi stopped waiting for the server to end the session of the apply`.
 
 kortopi reads the process ID of its session once its transaction has begun.
@@ -665,7 +672,7 @@ The session of the apply is named first when the server did not confirm its end,
 
 ```text
 kortopi: interrupted: the apply was stopped
-kortopi: the server did not confirm within 5s that the read-only session of the check after the deletions ended: its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: find the session in pg_stat_activity, where application_name is "kortopi" and pid is 391, and end it with pg_cancel_backend(391), or with pg_terminate_backend(391) if it does not end, only while its xact_start is 2026-12-05 23:05:11.018734+00, when its transaction began: with another xact_start, or none, the session holds no lock of that transaction and runs none of its statements
+kortopi: the server did not confirm within 5s that the read-only session of the check after the deletions ended: its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: find the session in pg_stat_activity, where application_name is "kortopi" and pid is 391, and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 391 AND xact_start = '2026-12-05 23:05:11.018734+00', or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, and a statement that returns no row ended nothing
 kortopi: nothing was changed
 ```
 

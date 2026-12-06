@@ -69,22 +69,35 @@ func waitForBackend(t *testing.T, db testDB, cond string) int32 {
 	return 0
 }
 
-// wantXactStart checks the condition of the line of a session whose end the
-// server did not confirm, message, on the server process pid of that session,
-// which still runs: the start of its transaction that the line gives, as
+// endAsTheLineSays ends the server process pid of a session whose end the
+// server did not confirm, which still runs, with the statement of the line
+// of that session, message, with pg_terminate_backend in place of
+// pg_cancel_backend, as the line says. The condition of the statement finds
+// that process, as the start of its transaction that the line gives, as
 // PostgreSQL prints it in UTC, is the xact_start of that process, to the
-// microsecond (ADR-0071).
-func wantXactStart(t *testing.T, db testDB, pid int32, message string) {
+// microsecond, and the statement ends it (ADR-0071).
+func endAsTheLineSays(t *testing.T, db testDB, pid int32, message string) {
 	t.Helper()
-	_, rest, found := strings.Cut(message, "only while its xact_start is ")
-	start, _, ended := strings.Cut(rest, ", when its transaction began: ")
+	const end = "end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE "
+	_, rest, found := strings.Cut(message, end)
+	cond, _, ended := strings.Cut(rest, ", or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: ")
 	if !found || !ended {
-		t.Errorf("the line names no start of the transaction: %s", message)
+		t.Errorf("the line gives no statement that ends the session: %s", message)
 		return
 	}
-	query := fmt.Sprintf("SELECT pid FROM pg_stat_activity WHERE pid = %d AND xact_start = '%s'::timestamptz AND state = 'active'", pid, start)
-	if got := db.Query(t, query); len(got) != 1 {
-		t.Errorf("no session in pg_stat_activity with pid %d and xact_start %s: %v", pid, start,
+	wantSession(t, db, pid, cond)
+	if got := db.Query(t, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE "+cond); fmt.Sprint(got) != "[[t]]" {
+		t.Errorf("the statement of the line, with pg_terminate_backend, returned %v, want one row, true", got)
+	}
+	waitGone(t, db, pid)
+}
+
+// wantSession checks that the condition cond on pg_stat_activity finds the
+// server process pid, and no other.
+func wantSession(t *testing.T, db testDB, pid int32, cond string) {
+	t.Helper()
+	if got := db.Query(t, "SELECT pid FROM pg_stat_activity WHERE "+cond); len(got) != 1 || got[0][0] != fmt.Sprint(pid) {
+		t.Errorf("the sessions in pg_stat_activity where %s are %v, want the one of pid %d: %v", cond, got, pid,
 			db.Query(t, fmt.Sprintf("SELECT state, xact_start AT TIME ZONE 'UTC' FROM pg_stat_activity WHERE pid = %d", pid)))
 	}
 }
@@ -347,15 +360,15 @@ func TestInterruptWithoutAnAnswer(t *testing.T) {
 						why = "kortopi stopped waiting for the server to end the session of the apply"
 					}
 					wantError(t, err, why+": its statement may still run on the server and hold its locks",
-						fmt.Sprintf(`where application_name is "kortopi" and pid is %d, and end it with pg_cancel_backend(%d), or with pg_terminate_backend(%d) if it does not end, `+
-							"only while its xact_start is %s, when its transaction began: "+
-							"with another xact_start, or none, the session holds no lock of that transaction and runs none of its statements", pid, pid, pid, serverTime(s.xactStart)))
+						fmt.Sprintf(`where application_name is "kortopi" and pid is %d, and end it with `+
+							"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = %d AND xact_start = '%s', "+
+							"or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: "+
+							"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, "+
+							"and a statement that returns no row ended nothing", pid, pid, serverTime(s.xactStart)))
 					// It still runs, as the error says, until someone ends it,
 					// in the transaction that the error names.
 					waitForBackend(t, db, fmt.Sprintf("pid = %d AND state = 'active'", pid))
-					wantXactStart(t, db, pid, err.Error())
-					db.Query(t, fmt.Sprintf("SELECT pg_terminate_backend(%d)", pid))
-					waitGone(t, db, pid)
+					endAsTheLineSays(t, db, pid, err.Error())
 				})
 			}
 		})

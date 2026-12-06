@@ -357,16 +357,16 @@ func (s *Session) gaveUp() bool {
 // shows it, by its application_name and, when kortopi read it in the
 // transaction, its process ID, and the start of the transaction, xact_start.
 //
-// The session holds the locks of its transaction, or runs a statement of
-// it, only while pg_stat_activity shows that start: PostgreSQL clears
-// xact_start once the transaction has ended, and when an error or a cancel
-// ends a statement outside a savepoint, which leaves the transaction failed
-// without a lock, as the experiments of ADR-0071 found on PostgreSQL 15 and
-// 18. A statement that ends in a savepoint leaves the start and the locks.
+// With the process ID, the error gives a statement that checks the session
+// and ends it at once: it signals the process only while pg_stat_activity
+// shows the start of the transaction of the session as its xact_start.
 // After the transaction, the process ID can name another session, or, behind
 // a connection pooler in transaction mode, the same server connection in a
 // transaction of another client, which begins later, so its xact_start is
-// another.
+// another. A statement that returns no row ended nothing, and the pages say
+// what no row can mean: the session has ended or serves another
+// transaction, the role that asks cannot see xact_start, or the session does
+// not report its activity (ADR-0071).
 //
 // Without the process ID, the session may never have reached the server, as
 // when it waits in a connection pooler for a server connection of the pool,
@@ -400,15 +400,18 @@ func (s *Session) notEnded() error {
 			why, s.of(), still, s.application, s.of())}
 	}
 	return &dialect.NotEndedError{Message: fmt.Sprintf("%s: %s: find the session in pg_stat_activity, where application_name is %q and pid is %d, "+
-		"and end it with pg_cancel_backend(%d), or with pg_terminate_backend(%d) if it does not end, only while its xact_start is %s, when its transaction began: "+
-		"with another xact_start, or none, the session holds no lock of that transaction and runs none of its statements",
-		why, still, s.application, s.pid, s.pid, s.pid, serverTime(s.xactStart))}
+		"and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = %d AND xact_start = '%s', "+
+		"or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: "+
+		"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, "+
+		"and a statement that returns no row ended nothing",
+		why, still, s.application, s.pid, s.pid, serverTime(s.xactStart))}
 }
 
 // serverTime returns t as PostgreSQL prints a timestamp with time zone in
 // the ISO style, in UTC, to the microsecond, such as 2026-12-05
-// 23:05:10.604455+00: a condition on xact_start takes it whatever the time
-// zone of the session that reads pg_stat_activity.
+// 23:05:10.604455+00. With its offset, a condition on xact_start reads it as
+// the same time whatever the time zone and the date style of the session
+// that reads pg_stat_activity, as the experiments of ADR-0071 found.
 func serverTime(t time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04:05.999999") + "+00"
 }

@@ -669,15 +669,22 @@ kortopi は、これを済ませたというサーバーの応答を、割り込
 
 ```text
 kortopi: interrupted: the apply was stopped
-kortopi: the server did not confirm within 5s that the session of the apply ended: its statement may still run on the server and hold its locks until the server notices that kortopi has gone, although its transaction can no longer commit: find the session in pg_stat_activity, where application_name is "kortopi" and pid is 386, and end it with pg_cancel_backend(386), or with pg_terminate_backend(386) if it does not end, only while its xact_start is 2026-12-05 23:05:10.604455+00, when its transaction began: with another xact_start, or none, the session holds no lock of that transaction and runs none of its statements
+kortopi: the server did not confirm within 5s that the session of the apply ended: its statement may still run on the server and hold its locks until the server notices that kortopi has gone, although its transaction can no longer commit: find the session in pg_stat_activity, where application_name is "kortopi" and pid is 386, and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 23:05:10.604455+00', or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, and a statement that returns no row ended nothing
 kortopi: nothing was changed
 ```
 
 それでも何も変わっていない。トランザクションはコミットしておらず、セッションが終わるときにサーバーがロールバックする。
-行は、セッションのトランザクションが始まった時刻を、`pg_stat_activity` の `xact_start` が示すとおり UTC で挙げる。kortopi はこれを pid と一緒に読む。`WHERE pid = 386 AND xact_start = '2026-12-05 23:05:10.604455+00'` のように時刻として比べれば、自分のセッションのタイムゾーンがどうであっても成り立つ。
-セッションがそのトランザクションのロックを持ち、その文を動かしているのは、`xact_start` がその時刻である間に限る。トランザクションが終わったとき、そしてエラーかキャンセルがセーブポイントの外で文を終わらせたとき、PostgreSQL は `xact_start` を消す。後者のセッションは `idle in transaction (aborted)` になり、ロックを持たない（[ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.ja.md)）。
-そのあとは、pid が別のセッションを指すことがある。トランザクションモードのコネクションプーラーの後ろでは、apply が持っていたサーバー接続が、あとから始まった別のクライアントのトランザクションに使われ、apply の `application_name` を保っていることもある。
-別のロールのセッションの `xact_start` と `state` が見えるのは、`pg_read_all_stats` の権限か、そのロールの権限を持つロールだけである。そうしたロールで見る。
+行は、セッションを見つけてその場で終わらせる文を示す。
+その条件は、pid と、セッションのトランザクションが始まった時刻、つまり `pg_stat_activity` の `xact_start` を挙げる。kortopi はこの時刻を pid と一緒に読む。kortopi は時刻をオフセット付きの UTC で書くので、自分のセッションの `TimeZone` と `DateStyle` がどうであっても、条件は成り立つ（[ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.ja.md)）。
+トランザクションが終わったあとは、pid が別のセッションを指すことがある。トランザクションモードのコネクションプーラーの後ろでは、apply が持っていたサーバー接続が、あとから始まった別のクライアントのトランザクションに使われ、apply の `application_name` を保っていることもある。条件があるので、文はそのどちらも終わらせない。
+`pg_cancel_backend` は動いている文を終わらせるが、`idle in transaction` のセッションは、ロックを持ったまま残す。`pg_terminate_backend` はセッションを終わらせる。
+
+行を返さない文は、何も終わらせていない。行がないのは、次のどれかのときである。
+
+- セッションが、apply のトランザクションのロックを持たないとき。セッションが終わったとき、別のトランザクションに使われているとき、エラーかキャンセルがセーブポイントの外で文を終わらせたときがそうである。最後の場合、セッションは `idle in transaction (aborted)` になり、`xact_start` もロックも持たない。セーブポイントの中では、そうしたセッションは両方を保ち、文はそれを終わらせる。
+- 尋ねるロールが、そのセッションの `xact_start` を見られないとき。別のロールのセッションの `xact_start` と `state` が見えるのは、`pg_read_all_stats` の権限か、そのロールの権限を持つロールだけである。そうしたロールで尋ねる。セッションを終わらせるには、そのロールに `pg_signal_backend` の権限か、セッションのロールの権限も要る。
+- そのセッションで `track_activities` がオフのとき。このとき `pg_stat_activity` は、セッションがロックを持っている間も、その `state` を `disabled` と示し、`xact_start` を示さない。そのセッションを指すのは pid だけである。
+
 2度目の割り込みは待つのをその場で終え、そのとき行は `kortopi stopped waiting for the server to end the session of the apply` で始まる。
 
 kortopi は、セッションのプロセス ID をトランザクションが始まってから読む。
@@ -695,7 +702,7 @@ kortopi: the server did not confirm within 5s that the session of the apply ende
 
 ```text
 kortopi: interrupted: the apply was stopped
-kortopi: the server did not confirm within 5s that the read-only session of the check after the deletions ended: its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: find the session in pg_stat_activity, where application_name is "kortopi" and pid is 391, and end it with pg_cancel_backend(391), or with pg_terminate_backend(391) if it does not end, only while its xact_start is 2026-12-05 23:05:11.018734+00, when its transaction began: with another xact_start, or none, the session holds no lock of that transaction and runs none of its statements
+kortopi: the server did not confirm within 5s that the read-only session of the check after the deletions ended: its query may still run on the server, and hold or wait for a lock on a system catalog, until the server notices that kortopi has gone: find the session in pg_stat_activity, where application_name is "kortopi" and pid is 391, and end it with SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 391 AND xact_start = '2026-12-05 23:05:11.018734+00', or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, and a statement that returns no row ended nothing
 kortopi: nothing was changed
 ```
 
@@ -1536,4 +1543,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:0d0cf83bc72e373c5d4795c8f2df1bdcf26d3da1f320b9cb175263ba16f7209d -->
+<!-- i18n-source: apply.md sha256:6fcb58fb79c6695c15b2c41774d9a27c905feb0b6be545497a367aed1ed5cd08 -->
