@@ -107,16 +107,19 @@ func TestKeepAliveFromTheServiceFile(t *testing.T) {
 }
 
 // Each transaction starts with the lock timeout of --lock-timeout, in whole
-// milliseconds, and none without the flag (ADR-0044).
+// milliseconds, and none without the flag (ADR-0044). The transaction of an
+// apply has begun in the message that read the settings of the session, and
+// gets its mode with SET TRANSACTION (ADR-0074).
 func TestBeginSQL(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		timeout  time.Duration
 		readOnly bool
-		// newest is the second session of an apply (ADR-0048).
-		newest bool
-		want   string
+		// newest is the second session of an apply (ADR-0048), and begun a
+		// transaction that has begun.
+		newest, begun bool
+		want          string
 	}{
 		{want: "BEGIN ISOLATION LEVEL REPEATABLE READ"},
 		{readOnly: true, want: "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"},
@@ -125,11 +128,13 @@ func TestBeginSQL(t *testing.T) {
 		{timeout: 1999 * time.Microsecond, want: "BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL lock_timeout = 1"},
 		{newest: true, readOnly: true, want: "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"},
 		{newest: true, readOnly: true, timeout: time.Second, want: "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; SET LOCAL lock_timeout = 1000"},
+		{begun: true, want: "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"},
+		{begun: true, timeout: 10 * time.Second, want: "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL lock_timeout = 10000"},
 	}
 	for _, tt := range tests {
 		s := &Session{lockTimeout: tt.timeout, newest: tt.newest}
-		if got := s.beginSQL(tt.readOnly); got != tt.want {
-			t.Errorf("beginSQL(%v) with --lock-timeout %v = %q, want %q", tt.readOnly, tt.timeout, got, tt.want)
+		if got := s.beginSQL(tt.readOnly, tt.begun); got != tt.want {
+			t.Errorf("beginSQL(%v, %v) with --lock-timeout %v = %q, want %q", tt.readOnly, tt.begun, tt.timeout, got, tt.want)
 		}
 	}
 }
@@ -145,7 +150,7 @@ func TestBeginForgetsTheProcessID(t *testing.T) {
 	done, cancel := context.WithCancel(t.Context())
 	cancel()
 	s := &Session{pid: 386, xactStart: time.Now()}
-	if _, err := s.beginTx(done, "BEGIN", ""); err == nil {
+	if _, err := s.beginTx(done, "BEGIN", false); err == nil {
 		t.Fatal("beginTx with a done context = nil, want its error")
 	}
 	if s.pid != 0 || !s.xactStart.IsZero() {

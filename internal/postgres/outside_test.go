@@ -18,9 +18,8 @@ import (
 
 // A statement outside a transaction takes one round trip, which a fake
 // server that drops the unnamed statement at the end of each round trip, as
-// a connection pooler in transaction mode can, answers: the read of the
-// settings of the session, the question of what became of a commit, and the
-// reads after a failed write. A query in the mode of the session in a
+// a connection pooler in transaction mode can, answers: the question of what
+// became of a commit, and the reads after a failed write. A query in the mode of the session in a
 // transaction, which describes it in a round trip of its own, gets the error
 // of PostgreSQL for the statement that is gone, and the guard of the tests
 // reports both of its round trips (ADR-0072). The fake server describes each
@@ -54,7 +53,6 @@ func TestQueryOutsideInOneRoundTrip(t *testing.T) {
 		name string
 		read func()
 	}{
-		{"the read of the settings of the session", func() { _ = s.readSessionSettings(t.Context()) }},
 		{"the question of what became of a commit", func() { _, _ = s.askStatus(t.Context(), "1") }},
 		{"the read of the triggers after a write that the match key refused", func() {
 			s.failureFacts(t.Context(), table, "update", true, &pgconn.PgError{Code: uniqueViolation, SchemaName: "s", TableName: "t", ConstraintName: "t_pkey"})

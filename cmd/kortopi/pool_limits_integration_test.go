@@ -132,10 +132,10 @@ func TestLimitsOfAPooler(t *testing.T) {
 				p.hold(t)
 				e := connect(t, db).through(p)
 				dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
-				// The first statement of an apply reads the settings of its
-				// session, before its transaction.
+				// The first statement of an apply begins its transaction, and
+				// reads the settings of its session in it.
 				code, stdout, stderr := e.command(t, "apply", "--dir", dir)
-				want := lines("kortopi: read the settings of the session: FATAL: query_wait_timeout (SQLSTATE 08P01): "+fromBetween, "kortopi: nothing was changed")
+				want := lines("kortopi: begin the transaction of the apply: FATAL: query_wait_timeout (SQLSTATE 08P01): "+fromBetween, "kortopi: nothing was changed")
 				if code != exitError || stdout != "" || stderr != want {
 					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", code, stdout, stderr, exitError, want)
 				}
@@ -223,10 +223,9 @@ func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 
 // TestWaitInAPool runs kortopi through a pool whose one server connection
 // another client holds. A step that has had no answer for 5s, the start of
-// a session, a statement before the transaction of an apply, or the start of
-// the transaction of a plan or an export, says once that it waits, and the
-// run goes on when the server connection comes free; a run that waits less
-// says nothing. An interrupt of an apply that waits, which never reached the
+// a session, or the start of the transaction of an apply, a plan, or an
+// export, says once that it waits, and the run goes on when the server
+// connection comes free; a run that waits less says nothing. An interrupt of an apply that waits, which never reached the
 // server, does not send the operator to end a session of another run, and
 // the cancel request that it sends stays in the pool (ADR-0043, ADR-0070).
 func TestWaitInAPool(t *testing.T) {
@@ -242,7 +241,7 @@ func TestWaitInAPool(t *testing.T) {
 				options []func(*poolStandIn)
 			}{
 				{
-					name: "an apply", args: []string{"apply"}, what: "answer the read of the settings of the session of the apply",
+					name: "an apply", args: []string{"apply"}, what: "answer the start of the transaction of the apply",
 					stdout: func(string) string { return statusApplied },
 				},
 				{
@@ -311,7 +310,7 @@ func TestWaitInAPool(t *testing.T) {
 				e := connect(t, db).through(p)
 				e.settings["application_name"] = "kortopi-deploy"
 				r, interrupt := e.start(t, nil, "apply", "--dir", dir)
-				waiting := stillWaiting(db, "answer the read of the settings of the session of the apply", false)
+				waiting := stillWaiting(db, "answer the start of the transaction of the apply", false)
 				r.stderr.waitFor(t, waiting)
 				interrupt()
 				code := r.wait(t)

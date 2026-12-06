@@ -61,9 +61,9 @@ func TestFromBetween(t *testing.T) {
 
 	advice := ": the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: " +
 		"read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool"
-	wrapped := fmt.Errorf("read the settings of the session: %w", poolWaitEnded)
+	wrapped := fmt.Errorf("begin the transaction of the apply: %w", poolWaitEnded)
 	got := fromBetween(wrapped)
-	if want := "read the settings of the session: FATAL: query_wait_timeout (SQLSTATE 08P01)" + advice; got.Error() != want {
+	if want := "begin the transaction of the apply: FATAL: query_wait_timeout (SQLSTATE 08P01)" + advice; got.Error() != want {
 		t.Errorf("fromBetween =\n%s\nwant\n%s", got, want)
 	}
 	if !errors.Is(got, poolWaitEnded) {

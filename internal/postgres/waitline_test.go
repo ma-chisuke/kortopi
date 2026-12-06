@@ -131,7 +131,7 @@ func TestOpeningBound(t *testing.T) {
 	t.Parallel()
 
 	s := &Session{newest: true, openBy: time.Now().Add(-time.Millisecond), opening: 10 * time.Second}
-	_, err := s.beginWaiting(t.Context(), "the transaction of the check after the deletions", "BEGIN", "")
+	_, err := s.beginWaiting(t.Context(), "the transaction of the check after the deletions", "BEGIN", false)
 	var opening *openingError
 	if !errors.As(err, &opening) || opening.bound != 10*time.Second || !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("beginWaiting after the bound = %v, want the error of the bound of 10s", err)
@@ -147,7 +147,7 @@ func TestOpeningBound(t *testing.T) {
 	done, cancel := context.WithCancel(t.Context())
 	cancel()
 	s = &Session{newest: true, openBy: time.Now().Add(time.Hour), opening: 10 * time.Second}
-	if _, err := s.beginWaiting(done, "the transaction of the check after the deletions", "BEGIN", ""); !errors.Is(err, context.Canceled) || errors.As(err, &opening) {
+	if _, err := s.beginWaiting(done, "the transaction of the check after the deletions", "BEGIN", false); !errors.Is(err, context.Canceled) || errors.As(err, &opening) {
 		t.Errorf("beginWaiting after an interrupt = %v, want the error of the interrupt alone", err)
 	}
 }

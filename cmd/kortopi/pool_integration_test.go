@@ -74,6 +74,11 @@ type poolStandIn struct {
 	// login makes the start of each session wait for a server connection
 	// too, as a pooler that checks the password with one.
 	login bool
+	// inTurn hands out the idle server connection that came back to the pool
+	// first, rather than last, so that two round trips of a client in a row
+	// outside a transaction get two server connections of a pool of two in
+	// turn, as a pooler can hand them out.
+	inTurn bool
 	// statuses are the parameters of the server that the stand-in reports
 	// at the start of each session.
 	statuses map[string]string
@@ -172,8 +177,8 @@ func startPool(t *testing.T, db *pgtest.DB, size int, options ...func(*poolStand
 	return p
 }
 
-// waitLimit, queryLimit, queryEndsWith, and loginWaits are the options of
-// startPool.
+// waitLimit, queryLimit, queryEndsWith, loginWaits, and inTurn are the
+// options of startPool.
 func waitLimit(d time.Duration) func(*poolStandIn) {
 	return func(p *poolStandIn) { p.waitLimit = d }
 }
@@ -188,6 +193,10 @@ func queryEndsWith(m *pgproto3.ErrorResponse) func(*poolStandIn) {
 
 func loginWaits(p *poolStandIn) {
 	p.login = true
+}
+
+func inTurn(p *poolStandIn) {
+	p.inTurn = true
 }
 
 // address returns the address where the stand-in listens.
@@ -206,10 +215,9 @@ func (p *poolStandIn) keep(c net.Conn) {
 	p.conns = append(p.conns, c)
 }
 
-// hold connects to the stand-in as a client of its own, and holds a server
-// connection of the pool in a transaction until the test calls the function
-// that it returns, or ends.
-func (p *poolStandIn) hold(t *testing.T) (release func()) {
+// client connects to the stand-in as a client of its own, as the role of
+// the test, and closes the connection when the test ends.
+func (p *poolStandIn) client(t *testing.T) *pgconn.PgConn {
 	t.Helper()
 	addr := p.address()
 	cfg := p.db.Config.Config.Copy()
@@ -225,6 +233,17 @@ func (p *poolStandIn) hold(t *testing.T) (release func()) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	return conn
+}
+
+// hold connects to the stand-in as a client of its own, and holds a server
+// connection of the pool in a transaction until the test calls the function
+// that it returns, or ends.
+func (p *poolStandIn) hold(t *testing.T) (release func()) {
+	t.Helper()
+	conn := p.client(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
 	if _, err := conn.Exec(ctx, "BEGIN; SELECT 1").ReadAll(); err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +298,11 @@ func (p *poolStandIn) acquire(c *poolClient) (*pgconn.HijackedConn, error) {
 	}
 	p.mu.Lock()
 	var srv *pgconn.HijackedConn
-	if n := len(p.idle); n > 0 {
+	switch n := len(p.idle); {
+	case n > 0 && p.inTurn:
+		srv = p.idle[0]
+		p.idle = p.idle[1:]
+	case n > 0:
 		srv = p.idle[n-1]
 		p.idle = p.idle[:n-1]
 	}

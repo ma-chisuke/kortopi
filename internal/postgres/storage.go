@@ -15,8 +15,8 @@ import (
 // This file holds the check that a table that a session read is the table
 // that its snapshot shows (ADR-0047).
 //
-// A session takes its snapshot with the first statement of its transaction,
-// before it holds a lock on any table that it reads. A schema change that
+// A session takes its snapshot with its first query after the begin of its
+// transaction, before it holds a lock on any table that it reads. A schema change that
 // rewrites a table, such as ALTER TABLE ... ALTER COLUMN ... TYPE, or
 // TRUNCATE, can commit in between: the session waits for its lock, and then
 // reads the new storage of the table with its older snapshot, which shows
