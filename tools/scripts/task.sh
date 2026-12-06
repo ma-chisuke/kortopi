@@ -4,11 +4,17 @@
 #
 # Usage: task.sh <name> <shell command>
 #
+# A check that passes can still have something to say, such as a link that
+# passed only when it was asked for again (ADR-0073). It writes those few
+# lines to the file that CHECK_NOTE names, and they are shown under its line.
+# A check that fails shows its whole output instead, which holds them too.
+#
 # The command runs with `bash -euo pipefail -c`. Its output is kept in
-# <name>.log, and its result in <name>.status, in the directory of the run
-# (CHECK_STATE_DIR) that tools/scripts/check.sh made, counts, and removes. A
-# target that runs on its own (`make <target>`) is part of no such run: it
-# keeps both in a directory of its own, and removes it at the end.
+# <name>.log, its note in <name>.note, and its result in <name>.status, in the
+# directory of the run (CHECK_STATE_DIR) that tools/scripts/check.sh made,
+# counts, and removes. A target that runs on its own (`make <target>`) is part
+# of no such run: it keeps them in a directory of its own, and removes it at
+# the end.
 set -uo pipefail
 
 name="$1"
@@ -29,13 +35,15 @@ else
   lock=.cache/check/.print.lock
 fi
 log="$state_dir/$name.log"
+note="$state_dir/$name.note"
+rm -f "$note"
 
 start=$(date +%s)
 # A path in CHECK_FILES that names no file would leave the command nothing to
 # look at, and it would pass, so the check fails first. `make check` stops
 # before any check runs (check.sh); this covers a target that runs on its own.
 if "$(dirname "$0")/files.sh" --verify > "$log" 2>&1 \
-  && bash -euo pipefail -c "$command" >> "$log" 2>&1; then
+  && CHECK_NOTE="$note" bash -euo pipefail -c "$command" >> "$log" 2>&1; then
   status=ok
   code=0
 else
@@ -56,6 +64,8 @@ done
 printf '%-5s %-22s %ss\n' "$status" "$name" "$elapsed"
 if [ "$status" = FAIL ] || [ "${VERBOSE:-0}" = 1 ]; then
   cat "$log"
+elif [ -s "$note" ]; then
+  cat "$note"
 fi
 rmdir "$lock" 2> /dev/null || true
 

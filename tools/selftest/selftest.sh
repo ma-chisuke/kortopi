@@ -1033,6 +1033,21 @@ EOF
   omits 'over the time budget'
 }
 
+# A check that passes shows its note under its line, and nothing else of its
+# output, such as the links that lint-links-remote asked for twice (ADR-0073).
+case_check__note() {
+  TARGET=check
+  put make/selftest-note.mk << 'EOF'
+.PHONY: note-pass
+note-pass: ; @$(TASK) $@ 'echo the output; echo the note > "$$CHECK_NOTE"'
+EOF
+  LAST='make check with a check that passes and leaves a note'
+  (cd "$COPY" && "$make_cmd" --no-print-directory check CHECK_TARGETS=note-pass CHECK_BUDGET=0) > "$OUT" 2>&1 \
+    || report "expected $LAST to pass, but it failed"
+  prints 'the note'
+  omits 'the output'
+}
+
 # The license rule of scan-deps (make check-all): a dependency that ships
 # under a forbidden license fails, and one under a weak copyleft license
 # passes. Trivy reads the license of an npm package from node_modules.
