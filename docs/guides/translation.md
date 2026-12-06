@@ -328,8 +328,8 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | source (of an error message: the file, the line, and the routine of PostgreSQL that raised it) | 発生箇所 |
 | line of a wait (that kortopi prints when a step has had no answer from the database for a while) | 待ちの行 |
 | step (of a run, that waits for an answer of the database) | 手順 |
-| answer (of the database, to a statement), end of the answer (the `ReadyForQuery` of the protocol) | 答え、答えの終わり |
+| answer (of the database, to a statement), end of the answer (the `ReadyForQuery` of the protocol); 応答 stays for the answer to a commit in the messages and passages that already use it | 答え、答えの終わり |
 | lose (the connection to the server), a lost connection | 接続が切れる、切れた接続 |
 | watch (of the messages of the server, that keeps the error message before a lost connection) | 監視 |
-| reader (of the driver, that reads the messages of the server) | リーダー |
+| reader (of the driver, that reads the messages of the server) | 読み取り側 |
 | start of a transaction (`xact_start` of `pg_stat_activity`, `transaction_timestamp()`) | トランザクションの開始時刻 |

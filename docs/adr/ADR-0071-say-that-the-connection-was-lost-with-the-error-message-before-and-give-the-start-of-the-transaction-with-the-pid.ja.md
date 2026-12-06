@@ -32,57 +32,59 @@ ADR-0070 のページは、セッションを終わらせるのは `xact_start` 
 - パイプラインが読むものは変えない。終了コード、最後の行、コミットの前の失敗のあとの `kortopi: nothing was changed`、結果が分からないコミットの行の最初の言葉、終わらなかったセッションの行の最初の言葉である（[自動化のリファレンス](../reference/automation.ja.md)）。
 - kortopi とサーバーの間にあるものについての決まりは、そうしたものすべてに当てはまり、どれも名指ししない（ADR-0070）。
 - ドライバーが動かす kortopi の関数は、どれもパニックを回復する（ADR-0068）。
-- テストは PostgreSQL 以外を起動しない（ADR-0019）。間にあるものの代わりには、コネクションプーラーの代役とコミットの前に置くプロキシを使う。
+- テストは PostgreSQL 以外を起動しない（ADR-0019）。間にあるものの代わりには、コネクションプーラーの代役と、コミットのテストでサーバーの前に置くプロキシを使う。
 
 ## 検討した選択肢
 
 ドライバーが失ったエラーメッセージを kortopi が得る方法：
 
-- ドライバーのリーダーの下での、サーバーのメッセージの監視
+- ドライバーの読み取り側の下での、サーバーのメッセージの監視
 - エラーメッセージごとに呼ばれるドライバーのハンドラー
 - エラーメッセージを得ず、接続が切れたことだけを伝える
 
 終わらなかったセッションの行が実行のセッションを見分けさせる方法：
 
-- プロセス ID とともに読み、`xact_start` がそれと等しいことを求めるトランザクションの開始時刻
-- `xact_start` か `query_start` がそれより前であることを求める割り込みの時刻
+- トランザクションの開始時刻（プロセス ID とともに読み、`xact_start` がこれと等しいことを求める）
+- 割り込みの時刻（`xact_start` か `query_start` がこれより前であることを求める）
 - `backend_xid` が示すトランザクション ID
 
 ## 決定
 
-採用：「ドライバーのリーダーの下での、サーバーのメッセージの監視」。接続が切れる直前のエラーメッセージ、つまり進行中の答えの一部だったメッセージを特定でき、しかもドライバーを変えずに済むからである。もう1つは「プロセス ID とともに読み、`xact_start` がそれと等しいことを求めるトランザクションの開始時刻」である。下の実験が確かめたとおり、セッションがトランザクションのロックを持ち、その文を動かしているのは、`pg_stat_activity` がその開始時刻を示している間に限る。また、開始時刻はサーバーの時計で読める。
+採用：「ドライバーの読み取り側の下での、サーバーのメッセージの監視」。接続が切れる直前のエラーメッセージ、つまり進行中の答えの一部だったメッセージを特定でき、しかもドライバーを変えずに済むからである。もう1つは「トランザクションの開始時刻（プロセス ID とともに読み、`xact_start` がこれと等しいことを求める）」である。開始時刻は、サーバーの時計で、プロセスの1つのトランザクションを指す。そのため、1つの文でセッションを確かめると同時に終わらせられる。そのプロセスであとから始まったトランザクションは、開始時刻があとになるので、この確かめを通らない。
 
 決まりは次のとおりである。
 
 監視：
 
-- ドライバーは、読む接続の上に、サーバーのメッセージのリーダーを組み立てる（`BuildFrontend`）。kortopi はそこに、バイトを届いたとおりに渡しながら、その中のメッセージを追うリーダーを与える。このリーダーは、最後のメッセージがエラーメッセージならそれを保ち、別のメッセージの最初のバイトが来たら手放す。
+- ドライバーは、読む接続の上に、サーバーのメッセージの読み取り側を組み立てる（`BuildFrontend`）。kortopi はそこに、バイトを届いたとおりに渡しながら、その中のメッセージを追う読み取り側を与える。この読み取り側は、最後のメッセージがエラーメッセージならそれを保ち、別のメッセージの最初のバイトが来たら手放す。
 - PostgreSQL はどの答えも `ReadyForQuery` で締めくくる。そのため、接続が切れた時点で最後のメッセージであるエラーメッセージは、進行中だった答えの一部である。一方、答えの終わりと一緒に来たエラーメッセージの答えは、すでに終わっている。ドライバーはそちらを、その文のエラーとして返している。
-- 保つエラーメッセージは 64 KiB までである。PostgreSQL のエラーメッセージは数百バイトである。それより長いものは捨て、メッセージがなかったものとして扱う。
-- `COPY ... FROM` の間、ドライバーは自分のゴルーチンで読むので、リーダーはパニックを回復する（ADR-0068）。
-- kortopi はメッセージを1回だけ取り出す。メッセージは1つの手順のエラーにだけ付く。
+- 保つエラーメッセージは 64 KiB までとし、それより長いものは捨てて、メッセージがなかったものとして扱う。PostgreSQL のエラーメッセージは数百バイトである。
+- `COPY ... FROM` の間、ドライバーは自分のゴルーチンで読むので、読み取り側はパニックを回復する（ADR-0068）。
+- kortopi は、接続が閉じたことと一緒にメッセージを1回だけ取り出し、閉じたあとで最初に受け取るエラーへ付ける。そのため、メッセージは1つの手順のエラーにだけ付く。
 
 接続が切れたときのエラー：
 
-- 手順のエラーが次のどれでもなく、しかもドライバーが接続を閉じているとき、その手順は、サーバーへの接続が切れたことを伝える。
+- ドライバーが接続を閉じていて、手順のエラーが閉じたあとでセッションが最初に受け取るエラーであるとき、その手順はサーバーへの接続が切れたことを伝える。ただし、そのエラーは次のどれでもないものに限る。
 
   - エラーメッセージ
   - kortopi の上限、割り込み、待つのをやめたコミットのエラー
-  - 前に接続が閉じていたためにドライバーが送らなかった文のエラー
+  - 前に閉じた接続の上の文を、ドライバーが断るときのエラー
 
-  言葉はドライバーのエラーの前に置き、ドライバーのエラーは行の終わりに残る。エラーメッセージのあとで切れたときは、PostgreSQL から来なかったメッセージに ADR-0070 の助言が続く。
+- kortopi は、その断りをエラーだけで見分ける。ドライバーはそれを再試行しても安全なエラーとし、閉じた接続のエラーを、間に何も挟まずに包む。ドライバーは、文を送ったあとのエラーにも、再試行しても安全とするものがある。`COPY ... FROM` の最後の書き込みのエラーがその例である。そのため、再試行しても安全なことだけでは、送られなかった文のエラーとはみなさない。
+- エラーは、[メッセージのガイド](../guides/messages.ja.md)が定める順に並ぶ。まず手順を置く。次に、切れる前に来たエラーメッセージをドライバーのエラーの代わりに置き、メッセージがなければドライバーのエラーを置く。続いて、接続が切れたことを置き、最後に、どこを見ればよいかを置く。PostgreSQL から来なかったメッセージのあとでは、どこを見ればよいかは ADR-0070 の助言であり、それを1回だけ置く。
 
   ```text
-  kortopi: update table m.status: ERROR: query timeout (SQLSTATE 08P01): the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool: the connection to the server was lost after this error message, before the end of the answer: unexpected EOF
+  kortopi: update table m.status: ERROR: query timeout (SQLSTATE 08P01): the connection to the server was lost after this error message, before the end of the answer: the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
   ```
 
-  エラーメッセージがないとき：
+  PostgreSQL のメッセージのあとと、メッセージがないときは、サーバー、ネットワーク、その間にあるものを見るよう伝える。
 
   ```text
-  kortopi: update table m.status: the connection to the server was lost before the answer came, and no error message said why: look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler: conn closed
+  kortopi: update table m.status: conn closed: the connection to the server was lost before the answer came, and no error message said why: look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler
   ```
 
 - これは、セッションが始まったあとの計画・apply・書き出しの各手順に当てはまる。apply のセッションの設定の読み取り、トランザクションの開始、テーブルを読み書きする手順、コミットの前の読み取り、コミット、ロールバック、削除のあとの検査の読み取りである。セッションを始める試みは、自分の行を保つ（ADR-0056）。
+- セーブポイントの中の手順も、それを1回だけ伝える。比較の各手順、書き出しの読み取り、コミットの前の読み取りがその例である。ドライバーは閉じた接続にセーブポイントへのロールバックを送らないので、ロールバックは2つめのエラーを足さない。ドライバーが接続を閉じる、重大度 `FATAL` のメッセージで終わった手順のあとも同じである。
 - kortopi にとって、このメッセージは文の答えではない。そのため、ロック待ちの上限の助言のような、SQLSTATE による助言は続かない。
 - コミットの前の apply は、今までどおり `kortopi: nothing was changed` で終わる。
 
@@ -90,7 +92,7 @@ ADR-0070 のページは、セッションを終わらせるのは `xact_start` 
 
 - コミットに答えたメッセージを監視が保ったときは、ドライバーが返すメッセージと同じくそれをコミットの答えとし、ADR-0069 の判断にかける。接続は閉じているので、セッションはトランザクションがどうなったかをサーバーに問い合わせられず、結果は分からない。原因はメッセージを挙げ、PostgreSQL から来なかったものならそのことを足す。そして `and then the connection had closed, so the session could not ask the server what became of the transaction` で終わる。
 - メッセージなしに接続が切れたコミットの結果は分からず、その原因は上の、接続が切れたときのエラーである。ただし、コミットの同期スタンバイの待ちが終わったという警告のあとでは、原因は ADR-0056 が決めたとおり、ドライバーのエラーだけのままである。接続が閉じた理由は、その警告が伝えている。
-- SQLSTATE `25P02`（コミットの前に失敗していたトランザクション）のエラーメッセージを、PostgreSQL のロールバック（何も変わらなかったもの）とみなすのは、それが PostgreSQL から来たときに限る。間にあるものから来たものは、重大度 `ERROR` のほかのエラーメッセージと同じく、ADR-0069 の問い合わせにかける。その SQLSTATE は、トランザクションについて何も伝えないからである（ADR-0070）。前は、何が送ったかにかかわらず、ロールバックとみなしていた。
+- SQLSTATE `25P02`（コミットの前に失敗していたトランザクション）のエラーメッセージを、PostgreSQL のロールバック（何も変わらなかったもの）とみなすのは、それが PostgreSQL から来たときに限る。間にあるものから来たものは、重大度 `ERROR` のほかのエラーメッセージと同じく、ADR-0069 の問い合わせにかける。その SQLSTATE は、トランザクションについて何も伝えないからである（ADR-0070）。前は、何が送ったかにかかわらず、ロールバックとみなしていた。コミットの前のトランザクション ID の読み取りも、同じように扱う。間にあるものから来たものは、読み取りのセーブポイントの中に収まったエラーメッセージであり、そのあと読み取りは ADR-0069 が決めたとおりに進む。
 
 書き込み：
 
@@ -99,61 +101,72 @@ ADR-0070 のページは、セッションを終わらせるのは `xact_start` 
 終わらなかったセッションの行：
 
 - トランザクションの中でセッションのプロセス ID を読む文は、一緒に `transaction_timestamp()` を読む。これはトランザクションの開始時刻であり、`pg_stat_activity` はそれを `xact_start` として示す。kortopi は、トランザクションが終わると両方を一緒に忘れる。
-- 行は最初の言葉を保ち、`if it does not end` のあとに次を足す。
+- 行は `and end it with` までの最初の言葉を保つ。そのあとに、セッションを確かめると同時に終わらせる1つの文と、`pg_terminate_backend` を使う同じ文を示す。
 
   ```text
-  , only while its xact_start is 2026-12-05 23:05:10.604455+00, when its transaction began: with another xact_start, or none, the session holds no lock of that transaction and runs none of its statements
+  SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 23:05:10.604455+00', or, if it does not end, with the same statement with pg_terminate_backend in place of pg_cancel_backend: the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, and a statement that returns no row ended nothing
   ```
 
-- 開始時刻は UTC でマイクロ秒まで書く。PostgreSQL が、タイムゾーン UTC のもとで、`timestamp with time zone` を `ISO` の形式で書くのと同じ形である。そのため、`xact_start = '2026-12-05 23:05:10.604455+00'` のような条件は、`pg_stat_activity` を読むセッションのタイムゾーンがどうであっても成り立つ。
-- kortopi がプロセス ID を知らないセッションの行は、ADR-0070 が決めたとおりのままである。
+- 開始時刻は、UTC でマイクロ秒まで、オフセットを付けて書く。PostgreSQL が、タイムゾーン UTC のもとで、`timestamp with time zone` を `ISO` の形式で書くのと同じ形である。そのため条件は、文を動かすセッションの `TimeZone` と `DateStyle` がどうであっても成り立つ。
+- 文が行を返さないときの原因は、いくつかある。そのため、行はどの原因も挙げず、ページがすべてを挙げる。
+
+  - セッションが終わった。別のトランザクションに使われている。セーブポイントの外のエラーのあとで、ロックを持っていない。
+  - 文を動かすロールが、`pg_read_all_stats` の権限もセッションのロールの権限も持たず、`xact_start` が見えない。
+  - セッションの `track_activities` がオフである。このとき `pg_stat_activity` は、ロックを持っている間も、そのセッションを `state` が `disabled` で `xact_start` のないものとして示す。そのため、セッションを指すのはプロセス ID だけである。
+
+- kortopi がプロセス ID を知らないセッションの行は、ADR-0070 の助言を保ち、`xact_start` を示さない `idle in transaction (aborted)` のセッションはロックを持たないことを足す。
 
 実験：
 
 - コンテナの PostgreSQL 15.20 と 18.7 で、トランザクションの中の `transaction_timestamp()` は `now()` と等しかった。`pg_stat_activity` にあるそのセッションの行の `xact_start` とも等しかった。`xact_start` は、そのセッションから読んでも、別のセッションから読んでも同じだった。
 - エラーかキャンセルがセーブポイントの外で文を終わらせると、セッションは `idle in transaction (aborted)` になった。そのとき `xact_start` と `backend_xid` はなく、`pg_locks` で許可されたロックもなかった。セーブポイントの中では、セッションは同じ状態になったが、`xact_start`・`backend_xid`・ロックを保った。
 - `pg_signal_backend` を持ち `pg_read_all_stats` を持たないロールには、別のロールのセッションの `xact_start` も `state` も見えなかった。`pg_read_all_stats` を持たせると、両方が見えた。
-- 手作業で、コンテナで動かす Linux 用のバイナリを、別のコンテナの PostgreSQL 18.7 に対して、専用の Docker ネットワークの上で動かした。apply が、別のセッションが持つ行を待っている間に、`docker network disconnect` でクライアントを切り離した。この変更の前、apply は `kortopi: pick the rows to update in table m.status: unexpected EOF` と `kortopi: nothing was changed` を出した。切り離しの 31 秒後に、終了コード 1 で終わった。変更のあとは次を出した。
+- PostgreSQL 15.20 と 18.7 で、`pg_signal_backend` と `pg_read_all_stats` を持つロールが、行の文を動かした。開始時刻には、別のロールのセッションが `transaction_timestamp()` で読んだものを使った。そのセッションは `idle in transaction` で、ロックを持っていた。2つのバージョンを合わせて、条件がそのセッションを見つけた `TimeZone` は、`Asia/Tokyo`・`America/Los_Angeles`・`America/St_Johns`・`Pacific/Chatham`・`UTC` である。`DateStyle` は、`SQL, DMY`・`German`・`Postgres, MDY`・`ISO, DMY`・`ISO, MDY` である。18.7 では、1マイクロ秒ずれた開始時刻は何も見つけなかった。`pg_cancel_backend` は true を返したが、セッションは `idle in transaction` のまま残り、18.7 ではロックも残った。`pg_terminate_backend` は true を返してセッションを終わらせ、そのあとの同じ文は行を返さなかった。`pg_signal_backend` だけを持つロールは、`xact_start` が NULL なので行を得られず、何も終わらせなかった。
+- セッションのロールに、`ALTER ROLE ... SET` で `track_activities` をオフにした。すると `pg_stat_activity` は、そのセッションがロックを持っている間も、`state` を `disabled` とし、`xact_start` を示さなかった。どちらのバージョンでも同じだった。
+- 手作業で、コンテナで動かす Linux 用のバイナリを、別のコンテナの PostgreSQL 18.7 に対して、専用の Docker ネットワークの上で動かした。別のセッションが持つ行を apply が待っている間に、`docker network disconnect` でクライアントを切り離した。この変更の前、apply は `kortopi: pick the rows to update in table m.status: unexpected EOF` と `kortopi: nothing was changed` を出した。切り離しの 31 秒後に、終了コード 1 で終わった。変更のあとは次を出した。
 
   ```text
-  kortopi: update table m.status: the connection to the server was lost before the answer came, and no error message said why: look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler: unexpected EOF
+  kortopi: update table m.status: unexpected EOF: the connection to the server was lost before the answer came, and no error message said why: look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler
   kortopi: nothing was changed
   ```
 
   終了コードは 1 で、切り離しの 31 秒後に終わった。
 - プロトコルを話す偽物のサーバーに対して、kortopi のドライバー v5.13.0 で、実験のために書いたテストで確かめた。接続を閉じる直前の重大度 `ERROR` のエラーメッセージは、パラメータを持つ文が実行に入ってからの答えでは kortopi に届いた。単純プロトコル、文の解析、バッチ、`COPY ... TO` では失われた。エラーメッセージごとに呼ばれるドライバーのハンドラーは、どの場合にもメッセージを受け取った。
+- テストの偽物のサーバーに対して確かめた。セーブポイントの中の手順で接続が切れたあと、ドライバーは、前に閉じた接続の上の文を断るエラーで、セーブポイントへのロールバックを断った。ドライバーはそのエラーを、再試行しても安全とする。文を送ったあとで行を送れなかった `COPY ... FROM` は、書き込みのエラーで終わり、ドライバーはそれも再試行しても安全とした。メッセージなしに閉じた接続は `conn closed` を返し、ドライバーはそれを再試行しても安全とはしなかった。メッセージのあとで閉じた接続は `unexpected EOF` を返した。
 
 動かしていないもの：本物のコネクションプーラー、この変更のもとでのコミット中のネットワークの切断、Windows での監視、PostgreSQL 16 と 17 での `xact_start` の手作業の実験。最後のものは、行の結合テストが 15 から 18 で確かめている。
 
 この決定は、4つの記録を細かくする。
 
-- ADR-0043：プロセス ID があるときの、サーバーがセッションの終わりを確かめなかったときの行は、トランザクションの開始時刻を添え、`xact_start` がその時刻である間に限ってセッションを終わらせるよう伝える。
+- ADR-0043：サーバーがセッションの終わりを確かめなかったときの、プロセス ID を挙げる行は、`xact_start` がトランザクションの開始時刻である間に限ってセッションを終わらせる、1つの文を示す。
 - ADR-0056：エラーメッセージなしに接続が閉じたコミットの原因は、接続が切れたときのエラーである。ただし、同期スタンバイの待ちが終わったという警告のあとでは、ADR-0056 が決めたとおりのままである。
-- ADR-0069：監視が保ったエラーメッセージは、コミットの答えである。`25P02` のエラーメッセージが問い合わせを省くのは、それが PostgreSQL から来たときに限る。
+- ADR-0069：監視が保ったエラーメッセージは、コミットの答えである。`25P02` のエラーメッセージが問い合わせを省くのは、それが PostgreSQL から来たときに限る。コミットの前の読み取りがそれを失敗したトランザクションとみなすのも、そのときに限る。
 - ADR-0070：接続を閉じる直前の `ERROR` のエラーメッセージが `unexpected EOF` として kortopi に届くという悪い点は、もう当てはまらない。書き込みのエラーは、PostgreSQL のエラーメッセージではないどのエラーでも、書き込みそのものを挙げる。ページは、終わらせるセッションについて、割り込みの時刻も `query_start` も使わなくなる。
 
 ### 結果
 
-- 良い点：接続を閉じる直前のプーラーのエラーメッセージは、kortopi が文を動かすどこでも、ADR-0070 の助言とともに運用者に届く。
-- 良い点：切れたネットワーク、去ったサーバー、何も言わずに接続を閉じたプーラーは、接続が切れたことと、どこを見ればよいかを伝える。前は `unexpected EOF` や `conn closed` だけだった。ドライバーのエラーは行の終わりに残るので、それを探していたスクリプトは今も見つけられる。
+- 良い点：接続を閉じる直前のプーラーのエラーメッセージは、セッションが始まったあとのどの手順でも、ADR-0070 の助言とともに運用者に届く。セーブポイントの中の手順もそうである。
+- 良い点：ネットワークが切れたとき、サーバーがいなくなったとき、プーラーが何も言わずに接続を閉じたときは、エラーが、接続が切れたことと、どこを見ればよいかを伝える。前は `unexpected EOF` や `conn closed` だけだった。
 - 良い点：間にあるものから来た `25P02` のエラーメッセージは、何も変わらなかったコミットとして読まれなくなる。
-- 良い点：終わらなかったセッションの行は、同じプロセスであとから始まったセッションと実行のセッションを、ジョブの時計なしに見分ける条件を示す。実行の何も持たないセッションは、その条件を満たさない。
-- 悪い点：監視は、リーダーを組み立てるドライバーの仕組み（`BuildFrontend`）に頼る。ドライバーの将来のバージョンがそれを変えることがある。各手順のテストが結果を固定する。
+- 良い点：終わらなかったセッションの行は、実行のセッションを終わらせ、同じプロセスのあとのトランザクションは終わらせない1つの文を、ジョブの時計なしに示す。そして、行を返さない文は何も終わらせなかったと伝える。
+- 悪い点：ドライバーのエラーは、もう行の終わりにない。終わりに `unexpected EOF` や `conn closed` を探していたスクリプトは、そこに助言を見つける。エラーメッセージのあとでは、行はドライバーのエラーの代わりにメッセージを持つ。
+- 悪い点：監視は、読み取り側を組み立てるドライバーの仕組み（`BuildFrontend`）に頼る。ドライバーの将来のバージョンがそれを変えることがある。各手順のテストが結果を固定する。
+- 悪い点：kortopi は、ドライバーが送らなかった文を、ドライバーのエラーの形で見分ける。将来のバージョンがそれを変えることがある。テストがそれを固定する。
 - 悪い点：メッセージを保つのは、それが最後のメッセージであるときに限る。プーラーがエラーメッセージのあとに通知のような別のメッセージを送れば、エラーはメッセージなしで伝わる。
 - 悪い点：監視は、サーバーが送るどのバイトも見て、エラーメッセージのバイトを写す。そのコストは測っていない。
 - 悪い点：終わらなかったセッションの行が長くなる。
-- 悪い点：`pg_read_all_stats` の権限も実行のロールの権限も持たないロールには、セッションの `xact_start` が見えず、条件を使えない。ページはそのことを伝える。
+- 悪い点：`pg_read_all_stats` の権限も実行のロールの権限も持たないロールには、セッションの `xact_start` が見えない。サーバーが活動を追わないセッション（`track_activities`）は、どのロールにも `xact_start` を示さない。どちらでも文は行を返さず、セッションを指すのはプロセス ID だけである。ページはそのことを伝える。
 - 悪い点：「look for the cause in the server, in the network, and in anything between kortopi and the server」は一般的な言葉である。kortopi にはそれらを見分けられない。
 
 ### 確認の方法
 
-- `internal/postgres` では、`TestMessageWatch` が、分かれて届くメッセージに対する監視を固定する。`TestLostConnection` は手順のエラーを固定する。対象は、間にあるもののエラーメッセージと PostgreSQL のエラーメッセージのあと、メッセージなし、答えの終わりと一緒に来たメッセージのあと、ドライバーが返したメッセージのあとである。接続とは関係のないエラーと割り込みのあとには付かないことも固定する。`TestLostWrite` は書き込みの名前を、`TestLostCommit` は、メッセージのあと、メッセージなし、スタンバイの警告のあとのコミットの原因を固定する。`TestCommitOutcome` は、間にあるものから来た `25P02` のあとの問い合わせを固定する。`TestNotEnded` と `TestBeginForgetsTheProcessID` は、行と開始時刻を固定する。
-- PostgreSQL の各バージョンに対して、次の3つが行を固定し、行の条件で `pg_stat_activity` のセッションを見つける。`TestInterruptWithoutAnAnswer`・`TestInterruptDuringTheCheck`・`TestInterruptAsTheCheckClosesItsSession` である。`TestApplyCommitWhoseStandbyWaitEnds` は、警告のあとの原因を固定する。
-- `cmd/kortopi` では、代役を通して、`TestLimitsOfAPooler` が出力の全体を固定する。対象は、問い合わせを `ERROR` と接続の終わりで終わらせる制限と、接続の終わりだけで終わらせる制限である。`TestCommitQuestionThroughAPooler` はプロキシを通して、メッセージのあとで接続が切れたコミットと、メッセージなしに切れたコミットの分からない結果を固定する。`TestApplyWhoseSessionEndsDuringTheWaitForAStandby` は警告のあとの原因を固定する。`TestEveryGoroutineRecovers` は、リーダーがパニックを回復することを確かめる。
+- `internal/postgres` では、`TestMessageWatch` が、分かれて届くメッセージに対する監視と、接続が閉じたあとの最初の手順だけがメッセージを取り出すことを固定する。`TestLostConnection` は手順のエラーを固定する。対象は、間にあるもののエラーメッセージと PostgreSQL のエラーメッセージのあと、メッセージなし、答えの終わりと一緒に来たメッセージのあと、ドライバーが返したメッセージのあとである。セーブポイントの中（メッセージあり、なし、`FATAL` のあと）も対象であり、`COPY ... FROM` の中と最後の書き込みが失敗したあとも対象である。接続とは関係のないエラー、接続が切れた手順のあとのエラー、割り込みのあとには付かないことも固定する。`TestLostReadBeforeCommit` はコミットの前の読み取りを、`TestCountAfterTheConnectionClosed` は宣言にない行の数え上げを固定する。`TestLostWrite` は書き込みの名前を、`TestLostCommit` は、メッセージのあと、メッセージなし、スタンバイの警告のあとのコミットの原因を固定する。`TestCommitOutcome` は、間にあるものから来た `25P02` のあとの問い合わせを、`TestReadBeforeTheCommitAfter25P02` はそのあとのコミットの前の読み取りを固定する。`TestNotEnded` と `TestBeginForgetsTheProcessID` は、行と開始時刻を固定する。
+- PostgreSQL の各バージョンに対して、次の3つが行を固定する。`TestInterruptWithoutAnAnswer`・`TestInterruptDuringTheCheck`・`TestInterruptAsTheCheckClosesItsSession` である。最初の2つは、行の文を `pg_terminate_backend` で動かしてセッションを終わらせる。3つめは、トランザクションが開いている間に、行の条件で `pg_stat_activity` のセッションを見つける。`TestApplyCommitWhoseStandbyWaitEnds` は、警告のあとの原因を固定する。
+- `cmd/kortopi` では、代役を通して、`TestLimitsOfAPooler` が出力の全体を固定する。対象は、問い合わせを `ERROR` と接続の終わりで終わらせる制限と、接続の終わりだけで終わらせる制限である。`TestLimitOfAPoolerInASavepoint` は、セーブポイントの中の最初の手順を制限が終わらせた計画と apply の出力を固定する。`TestCommitQuestionThroughAPooler` はプロキシを通して、メッセージのあとで接続が切れたコミットと、メッセージなしに切れたコミットの分からない結果を固定する。`TestApplyWhoseSessionEndsDuringTheWaitForAStandby` は警告のあとの原因を固定する。`TestEveryGoroutineRecovers` は、読み取り側がパニックを回復することを確かめる。
 
 ## 選択肢の長所と短所
 
-### ドライバーのリーダーの下での、サーバーのメッセージの監視
+### ドライバーの読み取り側の下での、サーバーのメッセージの監視
 
 - 良い点：プロトコルが各メッセージの区切りを示すので、どのメッセージが最後に来たかと、その答えが終わっていたかが分かる。
 - 良い点：ドライバーを変えずに済む。
@@ -163,24 +176,25 @@ ADR-0070 のページは、セッションを終わらせるのは `xact_start` 
 
 - 良い点：実験のどの場合にも、ドライバーはエラーメッセージのたびにこれを呼んだ。
 - 悪い点：ほかのメッセージは見えない。そのため、答えが終わったメッセージと失われたメッセージを見分けられず、前の文のメッセージと失敗した文のメッセージも見分けられない。
-- 悪い点：その既定のふるまいは `FATAL` のあとで接続を閉じる。kortopi のハンドラーは、それをやり直さなければならない。
+- 悪い点：その既定のふるまいは `FATAL` のあとで接続を閉じる。kortopi のハンドラーは、それを自分でも行わなければならない。
 
 ### エラーメッセージを得ず、接続が切れたことだけを伝える
 
 - 良い点：最も単純である。
 - 悪い点：運用者が必要とする原因であるプーラーのメッセージは、失われたままである。
 
-### プロセス ID とともに読み、`xact_start` がそれと等しいことを求めるトランザクションの開始時刻
+### トランザクションの開始時刻（プロセス ID とともに読み、`xact_start` がこれと等しいことを求める）
 
 - 良い点：どちらもサーバーから、1つの文で得られる。
-- 良い点：トランザクションのロックを持たず、その文を動かしていないセッションは、別の `xact_start` を持つか、何も持たない。
-- 悪い点：セッションの `xact_start` が見えないロールは、これを使えない。
+- 良い点：プロセスの1つのトランザクションを指す。コネクションプーラーの後ろのように、そのプロセスのあとのトランザクションは、開始時刻があとになる。
+- 良い点：1つの文がセッションを確かめて終わらせるので、確かめと終わらせることの間に何も挟まらない。
+- 悪い点：セッションの `xact_start` が見えないロールは、これを使えない。サーバーが活動を追わないセッションには、どのロールも使えない。
 
-### `xact_start` か `query_start` がそれより前であることを求める割り込みの時刻
+### 割り込みの時刻（`xact_start` か `query_start` がこれより前であることを求める）
 
 - 良い点：サーバーからほかに何も要らない。
 - 悪い点：割り込みの時刻はサーバーではなくジョブの時計のものであり、kortopi はそれを出さない。
-- 悪い点：運用者は、実行のロックを持たない `idle in transaction (aborted)` のセッションまで終わらせてしまう。
+- 悪い点：ADR-0070 のページは、`xact_start` を示さない `idle in transaction (aborted)` のセッションについて `query_start` で決めた。この決まりは、実行のロックを持たないセッションを終わらせるよう運用者に伝える。セーブポイントの外のエラーは、セッションに `xact_start` もロックも残さないからである。セーブポイントの中のエラーは、セッションを同じ状態にするが、`xact_start` とロックを残すので、`xact_start` による決まりが当てはまる。開始時刻と等しいことを求める条件は、状態についての決まりなしに、両方に合う。あとの場合にはセッションを終わらせ、前の場合には終わらせるものを見つけない。
 
 ### `backend_xid` が示すトランザクション ID
 
@@ -193,4 +207,4 @@ ADR-0070 のページは、セッションを終わらせるのは `xact_start` 
 - ADR-0019、ADR-0043、ADR-0056、ADR-0068、ADR-0069、ADR-0070。
 - PostgreSQL の文書の [`pg_stat_activity`](https://www.postgresql.org/docs/current/monitoring-stats.html#MONITORING-PG-STAT-ACTIVITY-VIEW) と、プロトコルの [message flow](https://www.postgresql.org/docs/current/protocol-flow.html)。
 
-<!-- i18n-source: ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md sha256:2998a863319a1bca2f2be3c0d0f87c57cc87c65b9d6319f5d9d6925fc531a50a -->
+<!-- i18n-source: ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.md sha256:679c12b845f51e74d97f05911a85d1e0055282a93700b4053f6bdd104c3ef0bb -->
