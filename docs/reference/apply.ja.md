@@ -688,9 +688,16 @@ kortopi: nothing was changed
 
 - 行が出るのは、トランザクションを開いたまま次のように接続が閉じたときである。PostgreSQL から来なかったエラーメッセージのあと、エラーメッセージなし（リセットや、kortopi のプローブが気付いた切れたネットワークなど）、失敗した書き込み、サーバーが答えなかった文に対する kortopi の期限である。失敗した実行のロールバックに答えがなかったときも出る。
   コミットの前に閉じたときも出る。kortopi はそのコミットを送らず、コミットのエラーがそう伝える。
+- apply が別の apply を待つトランザクションは、2つの apply を分けておくロックを、取ってからコミットまで持つ。
+  そのコミットに答えのないまま接続が閉じると、セッションはロックを持ったまま、そのトランザクションで待機し続けうる。サーバーが閉じた接続に気付くまでであり、次の apply はそれを待つ。
+  このとき行は、文がまだ動いているかもしれないとは言わず、このことを伝える。トランザクションがもうコミットできないとも言わない。コミットは送られており、動いたかどうかによらず、そのトランザクションに宣言のものは何もない。
+
+  ```text
+  the commit of its transaction that waited for another apply, which had taken the lock of kortopi, got no answer: the session may still hold that lock on the server until the server notices that the connection has closed, and if the commit ran, the session holds nothing, and the statement returns no row
+  ```
+
 - セッションが終わったと PostgreSQL が言ったときは、行は出ない。重大度 `FATAL` か `PANIC` の PostgreSQL のエラーメッセージや、すぐに終わるサーバープロセスが送る警告のあとである。この警告は、別のサーバープロセスのクラッシュや即時の停止のときに来る。
-  kortopi の側のエラーのあとも、行は出ない。いっぱいのディスクへの `kortopi export` の書き込みがその例である。トランザクションの開始に答えが来る前のように、トランザクションが開いていなかったときも出ない。割り込みのあとは、割り込みの行が同じことを伝えるので出ない。コミットが始まったあとは、その結果が分からないので出ない（[出力の読み方](#出力の読み方)）。
-  別の apply を待つだけのトランザクションのコミットでも出ない。このトランザクションは実行のものを何も持たない。
+  kortopi の側のエラーのあとも、行は出ない。いっぱいのディスクへの `kortopi export` の書き込みがその例である。トランザクションの開始に答えが来る前のように、トランザクションが開いていなかったときも出ない。割り込みのあとは、割り込みの行が同じことを伝えるので出ない。apply のコミットが始まったあとは、その結果が分からないので出ない（[出力の読み方](#出力の読み方)）。
 - 行は「may」と言う。サーバー接続を閉じるときにキャンセル要求を送るプーラーの後ろのように、セッションがもう終わっていることがある。そのとき、文は行を返さない。
 - 行は `kortopi: nothing was changed` の前に来る。`kortopi: nothing was changed` は最後の行のままである。
 - 削除のあとの検査の2つ目の接続には、独立した行が出る。その行は、問い合わせがシステムカタログのロックを持つか待つかもしれないと伝える。
@@ -1599,4 +1606,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:c168247a4717e818d01996fd2f920812bd9c9d28ef1a308905ab5788f1a3e646 -->
+<!-- i18n-source: apply.md sha256:935b596f46c02b604c8628588c9a829c6441456f2ae6e2e8fe299d5f91c160cd -->

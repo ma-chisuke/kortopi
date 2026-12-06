@@ -408,13 +408,25 @@ func (s *Session) notEnded(began bool) error {
 // transaction when kortopi read them. The transaction has begun on the
 // server, as its answer said, so the session reached the server. The client
 // of the session has gone, so the error ends it with pg_terminate_backend
-// alone (endSession, ADR-0075).
+// alone (endSession, ADR-0075). What the session may still do differs for
+// the second session of an apply, which only reads the catalogs, and for the
+// transaction that waits for another apply, whose commit got no answer after
+// it took the lock of kortopi (waitEnding).
 func (s *Session) goneOn() error {
 	still := "its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, " +
 		"although its transaction can no longer commit"
-	if s.newest {
+	switch {
+	case s.newest:
 		still = "its query may still run on the server, and hold or wait for a lock on a system catalog, " +
 			"until it ends and the server notices that the connection has closed"
+	case s.waitEnding:
+		// The transaction that waits for another apply holds the lock of
+		// kortopi from the moment that pg_advisory_xact_lock returns until
+		// its commit, which got no answer: it holds nothing of the
+		// declaration, and its commit may have run.
+		still = "the commit of its transaction that waited for another apply, which had taken the lock of kortopi, got no answer: " +
+			"the session may still hold that lock on the server until the server notices that the connection has closed, " +
+			"and if the commit ran, the session holds nothing, and the statement returns no row"
 	}
 	return s.endSession(fmt.Sprintf("the connection closed before PostgreSQL said that %s ended", s.sessionName()), still, true, true)
 }

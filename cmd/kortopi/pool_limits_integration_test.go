@@ -430,6 +430,60 @@ func TestSessionAfterTheLimitOfAPooler(t *testing.T) {
 	}
 }
 
+// TestWaitForAnotherApplyAfterTheLimitOfAPooler runs two applies through
+// pools whose limit on the time of a query ends them: the first while its
+// update waits for a row that another session holds, which leaves its session
+// on the server with the lock of kortopi, and the second, without
+// --lock-timeout, while it waits for that lock. Each prints a line of its
+// own: the session of the second is active on the server, waiting for the
+// advisory lock, without it. The statement of the line of the second ends
+// the second session alone, and the first still holds the lock of kortopi
+// until the statement of its own line ends it (ADR-0075).
+func TestWaitForAnotherApplyAfterTheLimitOfAPooler(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, statusSchema)
+			lockHolder(t, db, "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE")
+			dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+			_, _, stderr := connect(t, db).through(startPool(t, db, 2, queryLimit("UPDATE "))).command(t, "apply", "--dir", dir)
+			firstPID, firstStart := printedSession(t, stderr)
+			if got := goneOnState(t, db, firstPID, firstStart); got != "[active Lock t]" {
+				t.Fatalf("the session of the first apply: %s, want it active, waiting for the row, with the lock of kortopi", got)
+			}
+			code, stdout, stderr := connect(t, db).through(startPool(t, db, 2, queryLimit("pg_catalog.pg_advisory_xact_lock"))).command(t, "apply", "--dir", dir)
+			pid, start := printedSession(t, stderr)
+			want := lines(
+				fmt.Sprintf("kortopi: waiting for another apply on database %q to finish", db.Name),
+				fmt.Sprintf("kortopi: wait for another apply on database %q: FATAL: query timeout (SQLSTATE 08P01): %s", db.Name, fromBetween),
+			) +
+				goneOnLine("apply", pid, start) + lines("kortopi: nothing was changed")
+			if code != exitError || stdout != "" || stderr != want {
+				t.Errorf("the second kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, no stdout, stderr\n%s", code, stdout, stderr, exitError, want)
+			}
+			if pid == firstPID {
+				t.Fatalf("the second apply names the session %s of the first", pid)
+			}
+			waits := fmt.Sprintf("SELECT wait_event FROM pg_stat_activity WHERE pid = %s AND xact_start = '%s'", pid, start)
+			if got, event := goneOnState(t, db, pid, start), db.Query(t, waits); got != "[active Lock f]" || fmt.Sprint(event) != "[[advisory]]" {
+				t.Errorf("the session of the second apply: %s, waiting for %v, want it active, waiting for the advisory lock, without it", got, event)
+			}
+			if got := db.Query(t, endStatement(pid, start)); fmt.Sprint(got) != "[[t]]" {
+				t.Errorf("the statement of the line of the second apply returned %v, want one row, true", got)
+			}
+			waitForGone(t, db, pid)
+			if got := goneOnState(t, db, firstPID, firstStart); got != "[active Lock t]" {
+				t.Errorf("after the statement of the line of the second apply, the session of the first: %s, want it active, waiting for the row, with the lock of kortopi", got)
+			}
+			if got := db.Query(t, endStatement(firstPID, firstStart)); fmt.Sprint(got) != "[[t]]" {
+				t.Errorf("the statement of the line of the first apply returned %v, want one row, true", got)
+			}
+			waitForGone(t, db, firstPID)
+		})
+	}
+}
+
 // TestWaitInAPool runs kortopi through a pool whose one server connection
 // another client holds. A step that has had no answer for 5s, the start of
 // a session, or the start of the transaction of an apply, a plan, or an

@@ -297,11 +297,11 @@ func TestGoneOnNamesTheSession(t *testing.T) {
 	}
 }
 
-// The transaction that waits for another apply holds nothing of the run,
-// whether its commit ran or not: a connection that closes at that commit
-// leaves no session that may go on, although kortopi read the process ID of
-// the transaction.
-func TestWaitForAnotherApplyWhoseCommitGetsNoAnswer(t *testing.T) {
+// waitAnswer returns the answer of a fake server to the transaction that
+// waits for another apply: it gives the process ID 386 and the lock of
+// kortopi, answers the commit when commit is true, and then answers as endAt
+// does, which closes the connection at the simple query end.
+func waitAnswer(commit bool, end string) fakeAnswer {
 	fields := map[string][]pgproto3.FieldDescription{
 		"pg_backend_pid": {
 			{Name: []byte("pg_backend_pid"), DataTypeOID: 23, DataTypeSize: 4, TypeModifier: -1},
@@ -313,15 +313,22 @@ func TestWaitForAnotherApplyWhoseCommitGetsNoAnswer(t *testing.T) {
 		"pg_backend_pid":        {[]byte("386"), []byte("2026-12-05 14:05:10.604455+00")},
 		"pg_advisory_xact_lock": {[]byte("")},
 	}
-	before := endAt(isQuery("commit"), nil)
-	answer := func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
-		if q, ok := m.(*pgproto3.Query); ok {
-			if q.String == "BEGIN" {
-				// The simple protocol of the driver needs the settings, which
-				// PostgreSQL reports as the session starts.
-				be.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})
-				be.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
-			}
+	before := endAt(isQuery(end), nil)
+	return func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+		q, ok := m.(*pgproto3.Query)
+		switch {
+		case !ok:
+		case q.String == "BEGIN":
+			// The simple protocol of the driver needs the settings, which
+			// PostgreSQL reports as the session starts.
+			be.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})
+			be.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
+		case q.String == "commit" && commit:
+			be.Send(&pgproto3.CommandComplete{CommandTag: []byte("COMMIT")})
+			be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+			_ = be.Flush()
+			return true
+		default:
 			for name, row := range rows {
 				if strings.Contains(q.String, name) {
 					be.Send(&pgproto3.RowDescription{Fields: fields[name]})
@@ -335,17 +342,53 @@ func TestWaitForAnotherApplyWhoseCommitGetsNoAnswer(t *testing.T) {
 		}
 		return before(be, m)
 	}
-	s := fakeSession(t, startFake(t, answer), func(cfg *pgx.ConnConfig) { cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol })
-	s.application = "kortopi"
-	if err := s.waitForLock(t.Context(), "app"); err == nil {
-		t.Fatal("the wait for another apply succeeded, want the error of its commit")
-	}
-	if s.pid != 386 {
-		t.Fatalf("the process ID of the wait = %d, want 386, as the transaction read it", s.pid)
-	}
-	if got := goneOnLine(s.closeOwn(t.Context())); got != "" {
-		t.Errorf("Close after the commit of the wait for another apply says that the session may go on:\n%s", got)
-	}
+}
+
+// The transaction that waits for another apply holds the lock of kortopi
+// from the moment that it took it until its commit: a connection that closes
+// as that commit gets no answer may leave the session with the lock, or the
+// commit may have run, and the line says both, with the process ID of the
+// transaction, and not that the transaction can no longer commit. Once the
+// commit had its answer, a connection that closes in the transaction of the
+// apply gives the line of that transaction (ADR-0075).
+func TestWaitForAnotherApply(t *testing.T) {
+	simple := func(cfg *pgx.ConnConfig) { cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol }
+	t.Run("a commit that gets no answer", func(t *testing.T) {
+		s := fakeSession(t, startFake(t, waitAnswer(false, "commit")), simple)
+		s.application = "kortopi"
+		if err := s.waitForLock(t.Context(), "app"); err == nil {
+			t.Fatal("the wait for another apply succeeded, want the error of its commit")
+		}
+		want := "the connection closed before PostgreSQL said that the session of the apply ended: " +
+			"the commit of its transaction that waited for another apply, which had taken the lock of kortopi, got no answer: " +
+			"the session may still hold that lock on the server until the server notices that the connection has closed, " +
+			"and if the commit ran, the session holds nothing, and the statement returns no row: " +
+			`find the session in pg_stat_activity, where application_name is "kortopi" and pid is 386, and end it with ` +
+			"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 14:05:10.604455+00'" + goneOnEnding
+		if got := goneOnLine(s.closeOwn(t.Context())); got != want {
+			t.Errorf("Close after the commit of the wait for another apply =\n%s\nwant\n%s", got, want)
+		}
+	})
+	t.Run("a connection that closes in the transaction of the apply after the wait", func(t *testing.T) {
+		s := fakeSession(t, startFake(t, waitAnswer(true, "SELECT 1")), simple)
+		s.application = "kortopi"
+		if err := s.waitForLock(t.Context(), "app"); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if s.tx, err = s.conn.BeginTx(t.Context(), pgx.TxOptions{BeginQuery: "BEGIN", CommitQuery: "COMMIT"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.tx.Exec(t.Context(), "SELECT 1"); err == nil {
+			t.Fatal("the step succeeded, want the error of a lost connection")
+		}
+		want := "the connection closed before PostgreSQL said that the session of the apply ended: kortopi does not know the process ID of the session: " +
+			"its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, " +
+			"although its transaction can no longer commit: "
+		if got := goneOnLine(s.closeOwn(t.Context())); !strings.HasPrefix(got, want) {
+			t.Errorf("Close in the transaction of the apply after the wait =\n%s\nwant a line that starts with\n%s", got, want)
+		}
+	})
 }
 
 // After an interrupt, a session whose connection closed has the line of the

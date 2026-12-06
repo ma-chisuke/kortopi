@@ -45,10 +45,11 @@ When the line comes:
 
 - The close of a session, without an interrupt, finds the connection closed, or the rollback of the close gets no answer of PostgreSQL, as one that the connection loses or one that a deadline of kortopi ends.
 - A transaction was open as the connection closed: the status of the transaction that the last answer of the server gave, which the driver keeps after the close, is not idle.
-- No commit was sent: the error of a commit that was sent names the session itself, and says that its outcome is not known (ADR-0069).
-- The session may still run something of the run.
-  The transaction that only waits for another apply holds nothing of the run, whether the commit that ends it ran or not, so a connection that closes at that commit gives no line.
-  Nor does the close of the second session of an apply once its read had its answer, an error included: that session then runs nothing, idle in its read-only transaction, and the server ends it as it reads the closed connection. Before this decision, the close of the second session said nothing there either.
+- No commit of the apply was sent: the error of that commit names the session itself, and says that its outcome is not known (ADR-0069).
+- The session may still run something of the run, or hold the lock of kortopi.
+  The transaction that waits for another apply holds the lock of kortopi from the moment that `pg_advisory_xact_lock` returns until its commit.
+  When the connection closes as that commit gets no answer, the session may stay idle in that transaction, with the lock, until the server notices that the connection has closed, and the next apply waits for it: the line names that session, with words of its own (below).
+  The close of the second session of an apply gives no line once its read had its answer, an error included: that session then runs nothing, idle in its read-only transaction, and the server ends it as it reads the closed connection. Before this decision, the close of the second session said nothing there either.
 - PostgreSQL did not say that the session ended.
   An error message of PostgreSQL of severity `FATAL` or `PANIC` says so, and so does the warning that a server process sends to its client alone as it exits at once, in a crash of another server process or an immediate shutdown, with no error message after it (`quickdie` in the source of PostgreSQL, the name that the warning carries as its routine).
   The watch of the messages of the server (ADR-0071) keeps whether such a message came.
@@ -70,7 +71,7 @@ The endings of a run, and what kortopi says:
 | after an interrupt | no | the line of the interrupt, when the server did not confirm the end (ADR-0043) |
 | during the commit | no | the outcome that is not known, which names the session (ADR-0069) |
 | before the commit, which the driver then did not send | yes | the error of the commit, which says that it was not sent (ADR-0071) |
-| at the commit of the transaction that only waits for another apply | no | the error of that commit |
+| as the commit of the transaction that waits for another apply, which holds the lock of kortopi, got no answer | yes, with what that session may still do | the error of that commit |
 | for the second session of an apply, before or during its read | yes | the error of the check |
 | for the second session of an apply, after its read had its answer | no | none of the close: the error of the read, if it failed, or else the check goes on, and the apply can commit |
 
@@ -83,6 +84,12 @@ The line:
   ```
 
 - It names the session by its work: the session of the plan, of the export, or of the apply, or the read-only session of the check after the deletions, whose query "may still run on the server, and hold or wait for a lock on a system catalog, until it ends and the server notices that the connection has closed".
+- After the commit of the transaction that waits for another apply got no answer, it says what that session may still do, and not that its transaction can no longer commit: that commit was sent, and whether it ran or not, nothing of the declaration is in that transaction.
+
+  ```text
+  the commit of its transaction that waited for another apply, which had taken the lock of kortopi, got no answer: the session may still hold that lock on the server until the server notices that the connection has closed, and if the commit ran, the session holds nothing, and the statement returns no row
+  ```
+
 - Everything after what the session may still do is the line of ADR-0071, from the same code: the process ID, the start of the transaction, the statement that ends the session, and what a statement that returns no row means.
 - The statement is `pg_terminate_backend` alone, with the same conditions on the process ID and `xact_start`.
   The client of the session has gone, so `pg_cancel_backend` has nothing gentler to offer: it ends the statement alone, and to a session that is idle in its transaction, as one whose server connection something between keeps open, it does nothing, and still returns `true`, next to "a statement that returns no row ended nothing".
@@ -101,7 +108,7 @@ The line:
 `kortopi: nothing was changed` stays true.
 The transaction of a run is explicit, and PostgreSQL commits it only at `COMMIT`.
 The one message of kortopi that holds `COMMIT` is the commit of an apply, which sets the settings of the session again and commits (ADR-0074), and the session marks the commit as sent before it sends it.
-The batch of a write holds the picks of its rows, the settings of the session, and the write, and no `COMMIT`; the wait for another apply commits a transaction that only takes the lock of kortopi and lets it go.
+The batch of a write holds the picks of its rows, the settings of the session, and the write, and no `COMMIT`; the wait for another apply commits a transaction that only takes the lock of kortopi and lets it go, so whether that commit ran or not, nothing of the declaration is in it.
 A session whose connection closed before its commit gets no `COMMIT` from kortopi, and PostgreSQL rolls its transaction back as the session ends, however it ends: at the end of its statement, by the statement of the line, or by `client_connection_check_interval`.
 
 The stand-in for a pooler:
@@ -177,13 +184,14 @@ And it corrects the reference for automation: a run that kortopi stops on an err
 
 ### Consequences
 
-- Good, because the operator learns at once that the session of the run may still hold the lock of kortopi and the locks of its transaction, and gets the statement that ends it, where only the lock timeout of the next apply said so.
+- Good, because the operator learns at once that the session of the run may still hold the lock of kortopi and the locks of its transaction, and gets the statement that ends it, where only the lock timeout of the next apply said so, also when the connection closes at the commit of the wait for another apply.
 - Good, because the line reuses the words of ADR-0071 and the conditions of its statement, and the tests run the statement of the line against PostgreSQL 15 to 18.
 - Good, because a `FATAL` of PostgreSQL, an error of kortopi's own side, a run with no transaction open, and a session that holds nothing of the run and runs nothing add no line, and an interrupt and a commit keep their own lines.
 - Good, because the stand-in now does what the pooler did at its limit, so the tests pin the session that goes on.
 - Good, because the last line of a failed export says its outcome, as the reference for automation says of every run, also after the line of an interrupt.
 - Bad, because the line says "may": a session that the server has already ended, as behind a pooler that sent a cancel request, after a network reset that the server noticed, or by `client_connection_check_interval`, gets the line too, and its statement returns no row.
 - Bad, because the line also comes, with "may", where the session holds nothing of the run: a connection that closes between the two messages that begin the transaction of an apply (ADR-0074) leaves a session that has run nothing in it, and one that closes during `COPY ... FROM` leaves a session that the server ends at its next read of the connection.
+  The same holds for the commit of the wait for another apply when that commit ran, and for the rollback of the transaction that tried to take the lock of kortopi and did not get it: that transaction holds nothing, and its rollback that gets no answer gives the line all the same.
 - Bad, because the line is long, and a pipeline that compares the whole standard error of a failure before the commit finds a new line before `kortopi: nothing was changed`.
 - Bad, because a pipeline that took the line of an interrupt that the server did not confirm as the last line of a failed export finds it before the line of the outcome now.
 - Bad, because the session goes on until the operator acts, its statement ends, or a setting of the server ends it: kortopi itself ends nothing.
@@ -193,10 +201,10 @@ And it corrects the reference for automation: a run that kortopi stops on an err
 
 ### Confirmation
 
-- In `internal/postgres`, `TestSessionThatMayGoOn` pins the line after a `FATAL` and an `ERROR` of something between, a close without a message, also after a warning of PostgreSQL, a failed write, a deadline of kortopi, and a rollback that got no answer; `TestSessionThatEnded` its absence after a `FATAL` and a `PANIC` of PostgreSQL, the warnings of a crash and of an immediate shutdown, an error of the writer of `COPY ... TO`, a read after the rollback of a failed write, a rollback that the server answered, and the close of a second session whose read had its answer; `TestWaitForAnotherApplyWhoseCommitGetsNoAnswer` its absence after the commit of the wait for another apply; `TestGoneOnNamesTheSession` the words for each work, and without the process ID; `TestGoneOnAfterAnInterruptOrACommit` the line of the interrupt alone, its words without the process ID before and after the start of the transaction, and no line after a commit that got no answer; `TestCommitNotSent` the line after a commit that the driver did not send; `TestMessageWatch` what the watch keeps of the end of the session.
+- In `internal/postgres`, `TestSessionThatMayGoOn` pins the line after a `FATAL` and an `ERROR` of something between, a close without a message, also after a warning of PostgreSQL, a failed write, a deadline of kortopi, and a rollback that got no answer; `TestSessionThatEnded` its absence after a `FATAL` and a `PANIC` of PostgreSQL, the warnings of a crash and of an immediate shutdown, an error of the writer of `COPY ... TO`, a read after the rollback of a failed write, a rollback that the server answered, and the close of a second session whose read had its answer; `TestWaitForAnotherApply` the line with the words of the commit of the wait for another apply after that commit got no answer, and the line of the transaction of the apply after a wait that succeeded; `TestGoneOnNamesTheSession` the words for each work, and without the process ID; `TestGoneOnAfterAnInterruptOrACommit` the line of the interrupt alone, its words without the process ID before and after the start of the transaction, and no line after a commit that got no answer; `TestCommitNotSent` the line after a commit that the driver did not send; `TestMessageWatch` what the watch keeps of the end of the session.
 - Against each version of PostgreSQL, `TestCheckWhoseConnectionClosesAfterItsBegin` pins the line of a second session whose connection closed after its begin, out of the error of the check, and `TestCheckWhoseConnectionClosesAfterItsRead` no line, and the commit, when the connection of the second session closes after its read.
 - In `cmd/kortopi`, `TestGoneOnLineBeforeTheOutcome` pins the order of the lines of a plan, of an apply with one line and with two, of an apply whose commit was not sent, of an export that failed in its writes, and of one that failed before; `TestInterruptedSessionNotEnded` the line of an interrupt before the outcome of an export.
-- In `cmd/kortopi`, through the stand-in, against each version of PostgreSQL: `TestSessionAfterTheLimitOfAPooler` pins the whole output and the exit status of the case of issue 182, the session that goes on, `active`, waiting, with the lock of kortopi, its end by the statement of the line while the row is still held and the second apply after it, its end once the row is free with the rows unchanged, and its end by `client_connection_check_interval` within a bound of the interval; `TestLimitsOfAPooler` and `TestLimitOfAPoolerInASavepoint` pin the line, and the session that goes on, after each end of a query at the limit, and no line after a limit on the wait for a server connection; `TestExportAfterTheLimitOfAPooler` the order of the lines of an export and its session that goes on.
+- In `cmd/kortopi`, through the stand-in, against each version of PostgreSQL: `TestSessionAfterTheLimitOfAPooler` pins the whole output and the exit status of the case of issue 182, the session that goes on, `active`, waiting, with the lock of kortopi, its end by the statement of the line while the row is still held and the second apply after it, its end once the row is free with the rows unchanged, and its end by `client_connection_check_interval` within a bound of the interval; `TestLimitsOfAPooler` and `TestLimitOfAPoolerInASavepoint` pin the line, and the session that goes on, after each end of a query at the limit, and no line after a limit on the wait for a server connection; `TestExportAfterTheLimitOfAPooler` the order of the lines of an export and its session that goes on; `TestWaitForAnotherApplyAfterTheLimitOfAPooler` the line of a second apply that the limit ends as it waits for the lock of kortopi, its session, `active`, waiting for the advisory lock, without it, and the statement of each line, which ends its own session alone.
 
 ## Pros and Cons of the Options
 
