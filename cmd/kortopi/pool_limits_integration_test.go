@@ -345,7 +345,7 @@ func TestExportAfterTheLimitOfAPooler(t *testing.T) {
 // and a second apply then runs. Without it, the session ends by itself once
 // the row is free, and changed nothing. With client_connection_check_interval
 // for the role of the apply, the server ends the session while the row is
-// still held (ADR-0075).
+// still held, within the interval (ADR-0075).
 func TestSessionAfterTheLimitOfAPooler(t *testing.T) {
 	const statusRows = "SELECT string_agg(code || '=' || label, ' ' ORDER BY code) FROM m.status"
 	const (
@@ -353,6 +353,14 @@ func TestSessionAfterTheLimitOfAPooler(t *testing.T) {
 		byItself    = "the end of its statement"
 		byInterval  = "client_connection_check_interval"
 	)
+	// interval is the check interval of the case of the setting. The server
+	// starts the clock of the check as an earlier statement of the apply
+	// starts, and checks at that interval while its statements run, so the
+	// check after the limit can come at any moment within it: an
+	// interval of seconds leaves the test the time to see the session before
+	// the check ends it, also on a slow machine. A session that the check
+	// never ends goes on until the row is free, after the test.
+	const interval = 5 * time.Second
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			t.Parallel()
@@ -365,7 +373,8 @@ func TestSessionAfterTheLimitOfAPooler(t *testing.T) {
 						// The server connections of the pool are sessions of the
 						// role in the database, which take the setting as they
 						// start.
-						db.Exec(t, "ALTER ROLE CURRENT_USER IN DATABASE "+pgx.Identifier{db.Name}.Sanitize()+" SET client_connection_check_interval = '1s'")
+						db.Exec(t, fmt.Sprintf("ALTER ROLE CURRENT_USER IN DATABASE %s SET client_connection_check_interval = '%dms'",
+							pgx.Identifier{db.Name}.Sanitize(), interval.Milliseconds()))
 					}
 					holder := lockHolder(t, db, "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE")
 					p := startPool(t, db, 2, queryLimit("UPDATE "))
@@ -376,20 +385,17 @@ func TestSessionAfterTheLimitOfAPooler(t *testing.T) {
 					if code != exitError || stdout != statusPlan || stderr != want {
 						t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, statusPlan, want)
 					}
+					if got := goneOnState(t, db, pid, start); got != "[active Lock t]" {
+						t.Fatalf("the session that kortopi names: %s, want it active, waiting for the row, with the lock of kortopi", got)
+					}
 					switch ending {
 					case byStatement:
-						if got := goneOnState(t, db, pid, start); got != "[active Lock t]" {
-							t.Fatalf("the session that kortopi names: %s, want it active, waiting for the row, with the lock of kortopi", got)
-						}
 						if got := db.Query(t, endStatement(pid, start)); fmt.Sprint(got) != "[[t]]" {
 							t.Errorf("the printed statement returned %v, want one row, true", got)
 						}
 						took := waitForGone(t, db, pid)
 						t.Logf("the session ended %v after the printed statement, with the row still held", took)
 					case byItself:
-						if got := goneOnState(t, db, pid, start); got != "[active Lock t]" {
-							t.Fatalf("the session that kortopi names: %s, want it active, waiting for the row, with the lock of kortopi", got)
-						}
 						if err := holder.Rollback(t.Context()); err != nil {
 							t.Fatal(err)
 						}
@@ -398,6 +404,9 @@ func TestSessionAfterTheLimitOfAPooler(t *testing.T) {
 					case byInterval:
 						took := waitForGone(t, db, pid)
 						t.Logf("the session ended %v after kortopi exited, with the row still held", took)
+						if took > 6*interval {
+							t.Errorf("the session ended %v after kortopi exited, want it within the check interval of %v, with a margin for a slow machine", took, interval)
+						}
 					}
 					// The session ended without a commit: the rows are as they
 					// were, with the row still held or not.
