@@ -201,6 +201,33 @@ func TestLostConnection(t *testing.T) {
 			t.Errorf("the error of the step =\n%v\nwant\n%s", err, want)
 		}
 	})
+	t.Run("a rollback to a savepoint that lost the connection", func(t *testing.T) {
+		// The step in the savepoint succeeded, or failed with an error of
+		// its own; the rollback after it is the statement whose connection
+		// was lost, and the error keeps its step.
+		const rollback = "ROLLBACK TO SAVEPOINT kortopi_1; RELEASE SAVEPOINT kortopi_1"
+		for _, tt := range []struct {
+			name string
+			f    error
+			want string
+		}{
+			{"after a step that succeeded", nil, name + ": roll back to the savepoint: " + saidBetween},
+			{"after a step that failed", errors.New("cannot scan"), name + ": cannot scan\nroll back to the savepoint: " + saidBetween},
+		} {
+			s := fakeSession(t, startFake(t, endAt(isQuery(rollback), poolerTimeout)))
+			err := s.savepoint(t.Context(), false, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(t.Context(), "SELECT 1"); err != nil {
+					return err
+				}
+				return tt.f
+			})
+			err = fmt.Errorf("%s: %w", name, err)
+			s.explain(t.Context(), &err, false)
+			if err.Error() != tt.want || !errors.As(err, new(*lostError)) {
+				t.Errorf("%s: the error of the step =\n%v\nwant\n%s", tt.name, err, tt.want)
+			}
+		}
+	})
 	t.Run("an error that is not of the connection", func(t *testing.T) {
 		s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), nil)))
 		other := errors.New("cannot scan")

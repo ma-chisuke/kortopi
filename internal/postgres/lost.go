@@ -228,9 +228,18 @@ func (e *lostError) Unwrap() error {
 }
 
 // driverError returns the error that the driver returned in err: the first
-// one of its chain that neither fmt nor kortopi made.
+// one of its chain that neither fmt nor kortopi made. In an error that joins
+// others, it follows the last one, whose text ends the text of the join.
 func driverError(err error) error {
 	for {
+		if join, ok := err.(interface{ Unwrap() []error }); ok {
+			errs := join.Unwrap()
+			if len(errs) == 0 {
+				return err
+			}
+			err = errs[len(errs)-1]
+			continue
+		}
 		next := errors.Unwrap(err)
 		if next == nil || !kortopiWraps(err) {
 			return err
