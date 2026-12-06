@@ -889,10 +889,15 @@ func TestCommitQuestionThroughAPooler(t *testing.T) {
 				// The driver reads the answer of the commit, whose first
 				// statement returns a column for each setting that the
 				// commit sets again, as the answer of the question, which
-				// then fails: no answer is taken for another.
-				want := unknownLine(pid, xid, timeout+causeFromBetween+", and then the question of what became of the transaction failed: number of field descriptions must equal number of destinations, got 12 and 4")
-				if code != exitError || stdout != planned || stderr != want {
-					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, planned, want)
+				// then fails: no answer is taken for another. The words of
+				// the driver after "failed: " are its own, and its count of
+				// the columns follows the settings that kortopi pins, so
+				// the test pins the start of them alone.
+				const driver = "number of field descriptions must equal number of destinations"
+				before, after, _ := strings.Cut(unknownLine(pid, xid, timeout+causeFromBetween+", and then the question of what became of the transaction failed: \x00"), "\x00")
+				rest, starts := strings.CutPrefix(stderr, before)
+				if code != exitError || stdout != planned || !starts || !strings.HasPrefix(rest, driver) || !strings.HasSuffix(rest, after) {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s%s...%s", code, stdout, stderr, exitError, planned, before, driver, after)
 				}
 				if got := db.Query(t, rows); got[0][0] != changed {
 					t.Errorf("rows after the apply: %v, want the commit that the server made", got)
