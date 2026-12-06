@@ -14,6 +14,16 @@ import (
 // server connection over between two round trips, and drops the unnamed
 // statement then, so each read takes one round trip, and the error gives
 // the advice of what it read, as without the stand-in (ADR-0072).
+//
+// The rollback and the read after the failed write must end within
+// failureReadWait, 2 seconds, or the advice names every cause that the read
+// would have told apart. Through the stand-in, the rollback goes on the
+// server connection that the failed transaction holds, and the read takes
+// one of a pool of two that no other client uses, which the stand-in hands
+// over at once, after its own statement: three statements on the loopback
+// of the machine, which take milliseconds, also with the race detector on a
+// busy runner. A machine slow enough to miss the bound fails the test with
+// the advice of every cause in place of the expected one, not with a wait.
 func TestReadsAfterAFailedWriteInAPool(t *testing.T) {
 	const schema = `
 		CREATE SCHEMA m;
