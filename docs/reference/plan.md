@@ -221,6 +221,7 @@ kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 
 ```
 
 A message of severity `FATAL` ends the session, as one of PostgreSQL does, so kortopi gives it as it came, with the advice, and says nothing of a lost connection.
+Such a message from something between does not say that the session on the server ended: that session may go on with its statement and its locks, and when the transaction was open, a line after the error says so ([kortopi apply](apply.md#a-session-that-may-still-run-on-the-server)).
 PostgreSQL sends the severity twice: in the language of the server, and in a field that it never translates, from PostgreSQL 9.6 on, which kortopi reads.
 A pooler can send the first alone, as one did with its `FATAL`, and kortopi then reads that one ([ADR-0072](../adr/ADR-0072-send-each-statement-outside-a-transaction-in-one-round-trip-and-read-the-severity-that-a-pooler-sends.md)).
 The error of a write gives the message without its severity and its SQLSTATE, as it gives an error of PostgreSQL:
@@ -249,6 +250,7 @@ kortopi: update table m.status: conn closed: the connection to the server was lo
 - No step goes on from an error message after which the connection closed, as from an answer: the read of a sequence that the role may not read, or that finds no row, as for a sequence that another session dropped, and the read right before the commit of an apply that the server refuses, go on only while the connection is open, and say the loss otherwise.
 - An error of a write that is no error message of PostgreSQL names the write as a whole, such as `update table m.status`, and not a statement of its batch, since the answers that came do not tell which statement failed.
 - An apply before its commit still ends with `kortopi: nothing was changed`. An error message so kept in answer to the commit is the answer of the commit, and a commit whose connection was lost without one has an outcome that is not known ([kortopi apply](apply.md#read-the-output)). A commit that kortopi did not send, because the connection had closed before it, changed nothing.
+- A connection that closed while the transaction of the run was open, before PostgreSQL said that the session ended, leaves the session to the server, which may run its statement on, with its locks: a line after the error says so, and gives the statement that ends the session, for a plan, an export, and an apply, and an apply and an export print it before the line of their outcome ([kortopi apply](apply.md#a-session-that-may-still-run-on-the-server)).
 
 ### Verify the server
 

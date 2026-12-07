@@ -5,9 +5,11 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
@@ -33,6 +35,70 @@ const (
 	lostWithout = "the connection to the server was lost before the answer came, and no error message said why: " +
 		"look for the cause in the server, in the network, and in anything between kortopi and the server, such as a connection pooler"
 )
+
+// goneOnLine is the line of a session of work, as apply, whose connection
+// closed with its transaction open before PostgreSQL said that the session
+// ended, for the process pid whose transaction began at start, as the line
+// prints them (ADR-0075).
+func goneOnLine(work, pid, start string) string {
+	return lines("kortopi: the connection closed before PostgreSQL said that the session of the " + work + " ended: " +
+		"its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, " +
+		"although its transaction can no longer commit: " +
+		`find the session in pg_stat_activity, where application_name is "kortopi" and pid is ` + pid + ", and end it with " + endStatement(pid, start) + ": " +
+		"the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, " +
+		"and a statement that returns no row ended nothing")
+}
+
+// endStatement is the statement that the line of a session that may go on
+// gives to end the process pid, whose transaction began at start.
+func endStatement(pid, start string) string {
+	return "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = " + pid + " AND xact_start = '" + start + "'"
+}
+
+// endStatementPattern finds the statement of endStatement in what kortopi
+// printed.
+var endStatementPattern = regexp.MustCompile(`SELECT pg_terminate_backend\(pid\) FROM pg_stat_activity WHERE pid = (\d+) AND xact_start = '([^']+)'`)
+
+// printedSession returns the process ID and the start of the transaction of
+// the session that the line in stderr names, and fails the test unless
+// stderr names one session to end.
+func printedSession(t *testing.T, stderr string) (pid, start string) {
+	t.Helper()
+	found := endStatementPattern.FindAllStringSubmatch(stderr, -1)
+	if len(found) != 1 {
+		t.Fatalf("kortopi names %d sessions to end, want one; stderr:\n%s", len(found), stderr)
+	}
+	return found[0][1], found[0][2]
+}
+
+// goneOnState returns the state of the process pid of the server, whose
+// transaction began at start, as its state and the type of the event that
+// it waits for, and whether it holds the lock of kortopi, or "gone" when no
+// such process is there.
+func goneOnState(t *testing.T, db *pgtest.DB, pid, start string) string {
+	t.Helper()
+	rows := db.Query(t, fmt.Sprintf(`SELECT a.state, a.wait_event_type, EXISTS (SELECT FROM pg_locks AS l WHERE l.pid = a.pid AND l.granted
+		AND l.locktype = 'advisory' AND ((l.classid::bigint << 32) | l.objid::bigint) = %d AND l.objsubid = 1)
+		FROM pg_stat_activity AS a WHERE a.pid = %s AND a.xact_start = '%s'`, kortopiLock, pid, start))
+	if len(rows) == 0 {
+		return "gone"
+	}
+	return fmt.Sprint(rows[0])
+}
+
+// waitForGone waits until the process pid of the server has gone, and
+// returns how long it took, or fails the test after a minute.
+func waitForGone(t *testing.T, db *pgtest.DB, pid string) time.Duration {
+	t.Helper()
+	start := time.Now()
+	for deadline := start.Add(time.Minute); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if len(db.Query(t, "SELECT 1 FROM pg_stat_activity WHERE pid = "+pid)) == 0 {
+			return time.Since(start)
+		}
+	}
+	t.Fatalf("the process %s of the server is still there after a minute", pid)
+	return 0
+}
 
 // stillWaiting is the line of a step of a run on db that has waited 5s for
 // the database to do what, behind a connection pooler for a server
@@ -84,7 +150,12 @@ var (
 // two limits; the apply changes nothing. A limit on a query that ends it
 // with an ERROR, which the driver loses as the close follows, or with the
 // close alone, says that the connection was lost, with the message that came
-// before, and names the write as a whole (ADR-0071).
+// before, and names the write as a whole (ADR-0071). The limit on a query
+// closes the server connection with no cancel request, and the session on
+// the server goes on waiting for the row, with the lock of kortopi: kortopi
+// says so, and names it by the process ID and the start of its transaction.
+// A limit on the wait, before the transaction began, leaves no session, and
+// kortopi names none (ADR-0075).
 func TestLimitsOfAPooler(t *testing.T) {
 	const statusRows = "SELECT string_agg(code || '=' || label, ' ' ORDER BY code) FROM m.status"
 	for _, srv := range eachServer(t) {
@@ -112,12 +183,16 @@ func TestLimitsOfAPooler(t *testing.T) {
 					// limit holds from the batch of the update on, which no
 					// earlier statement of the apply sends.
 					lockHolder(t, db, "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE")
-					p := startPool(t, db, 2, queryLimit(time.Second, "UPDATE "), queryEndsWith(tt.end))
+					p := startPool(t, db, 2, queryLimit("UPDATE "), queryEndsWith(tt.end))
 					dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 					code, stdout, stderr := connect(t, db).through(p).command(t, "apply", "--dir", dir)
-					want := lines(tt.want, "kortopi: nothing was changed")
+					pid, start := printedSession(t, stderr)
+					want := lines(tt.want) + goneOnLine("apply", pid, start) + lines("kortopi: nothing was changed")
 					if code != exitError || stdout != statusPlan || stderr != want {
 						t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, statusPlan, want)
+					}
+					if got := goneOnState(t, db, pid, start); got != "[active Lock t]" {
+						t.Errorf("the session that kortopi names: %s, want it active, waiting for the row, with the lock of kortopi", got)
 					}
 					if got := db.Query(t, statusRows); got[0][0] != "open=Open paid=Paid" {
 						t.Errorf("rows after the apply: %v, want them unchanged", got)
@@ -176,7 +251,9 @@ func TestLimitsOfAPooler(t *testing.T) {
 // loses as the close follows; or with the close alone. The error says once
 // that the connection was lost, with the message that came before, after an
 // ERROR or nothing, and says nothing of the rollback to the savepoint, which
-// found the connection closed (ADR-0071, ADR-0072).
+// found the connection closed (ADR-0071, ADR-0072). The session goes on
+// waiting for the lock on the server, as the line after the error says
+// (ADR-0075).
 func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 	const step = "kortopi: create the temporary table of table m.status: "
 	for _, srv := range eachServer(t) {
@@ -204,19 +281,205 @@ func TestLimitOfAPoolerInASavepoint(t *testing.T) {
 						// and waits for the lock, until the limit of the pooler
 						// ends it. The limit holds from that statement on.
 						lockHolder(t, db, "LOCK TABLE m.status IN ACCESS EXCLUSIVE MODE")
-						p := startPool(t, db, 2, queryLimit(time.Second, "CREATE TEMPORARY TABLE"), queryEndsWith(tt.end))
+						p := startPool(t, db, 2, queryLimit("CREATE TEMPORARY TABLE"), queryEndsWith(tt.end))
 						dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 						code, stdout, stderr := connect(t, db).through(p).command(t, command, "--dir", dir)
-						want := lines(tt.want)
+						pid, start := printedSession(t, stderr)
+						want := lines(tt.want) + goneOnLine(command, pid, start)
 						if command == "apply" {
 							want += lines("kortopi: nothing was changed")
 						}
 						if code != exitError || stdout != "" || stderr != want {
 							t.Errorf("kortopi %s = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", command, code, stdout, stderr, exitError, want)
 						}
+						wantState := "[active Lock f]"
+						if command == "apply" {
+							wantState = "[active Lock t]"
+						}
+						if got := goneOnState(t, db, pid, start); got != wantState {
+							t.Errorf("the session that kortopi names: %s, want %s", got, wantState)
+						}
 					})
 				}
 			}
+		})
+	}
+}
+
+// TestExportAfterTheLimitOfAPooler runs an export through a pool whose limit
+// on the time of a query ends the read of the rows while it waits for a lock
+// on the table that another session holds. The session of the export goes on
+// waiting on the server, as the line after the error says, and the line
+// that says that no file was written stays the last line, as the outcome of
+// an apply does (ADR-0075).
+func TestExportAfterTheLimitOfAPooler(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, statusSchema)
+			lockHolder(t, db, "LOCK TABLE m.status IN ACCESS EXCLUSIVE MODE")
+			p := startPool(t, db, 2, queryLimit("COPY "))
+			out := filepath.Join(t.TempDir(), "out")
+			code, stdout, stderr := connect(t, db).through(p).command(t, "export", "--dir", out, "--table", "m.status")
+			pid, start := printedSession(t, stderr)
+			want := lines("kortopi: export table m.status into "+filepath.Join(out, "m", "status.csv")+": read the rows of table m.status: FATAL: query timeout (SQLSTATE 08P01): "+fromBetween) +
+				goneOnLine("export", pid, start) + lines("kortopi: no file was written")
+			if code != exitError || stdout != "" || stderr != want {
+				t.Errorf("kortopi export = %d, stdout\n%s\nstderr\n%s\nwant %d, stderr\n%s", code, stdout, stderr, exitError, want)
+			}
+			if got := goneOnState(t, db, pid, start); got != "[active Lock f]" {
+				t.Errorf("the session that kortopi names: %s, want it active, waiting for the lock on the table, without the lock of kortopi", got)
+			}
+		})
+	}
+}
+
+// TestSessionAfterTheLimitOfAPooler runs an apply through a pool whose limit
+// on the time of a query ends the update while it waits for a row that
+// another session holds. The pooler closes the server connection with no
+// cancel request, and the session of the apply runs on on the server, still
+// waiting, with the lock of kortopi. kortopi says that nothing was changed,
+// and that the session may go on, with the statement that ends it. The
+// statement, run as printed, ends the session while the row is still held,
+// and a second apply then runs. Without it, the session ends by itself once
+// the row is free, and changed nothing. With client_connection_check_interval
+// for the role of the apply, the server ends the session while the row is
+// still held, within the interval (ADR-0075).
+func TestSessionAfterTheLimitOfAPooler(t *testing.T) {
+	const statusRows = "SELECT string_agg(code || '=' || label, ' ' ORDER BY code) FROM m.status"
+	const (
+		byStatement = "the printed statement"
+		byItself    = "the end of its statement"
+		byInterval  = "client_connection_check_interval"
+	)
+	// interval is the check interval of the case of the setting. The server
+	// starts the clock of the check as an earlier statement of the apply
+	// starts, and checks at that interval while its statements run, so the
+	// check after the limit can come at any moment within it: an
+	// interval of seconds leaves the test the time to see the session before
+	// the check ends it, also on a slow machine. A session that the check
+	// never ends goes on until the row is free, after the test.
+	const interval = 5 * time.Second
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, ending := range []string{byStatement, byItself, byInterval} {
+				t.Run(ending, func(t *testing.T) {
+					t.Parallel()
+					db := srv.Database(t)
+					db.Exec(t, statusSchema)
+					if ending == byInterval {
+						// The server connections of the pool are sessions of the
+						// role in the database, which take the setting as they
+						// start.
+						db.Exec(t, fmt.Sprintf("ALTER ROLE CURRENT_USER IN DATABASE %s SET client_connection_check_interval = '%dms'",
+							pgx.Identifier{db.Name}.Sanitize(), interval.Milliseconds()))
+					}
+					holder := lockHolder(t, db, "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE")
+					p := startPool(t, db, 2, queryLimit("UPDATE "))
+					dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+					code, stdout, stderr := connect(t, db).through(p).command(t, "apply", "--dir", dir)
+					pid, start := printedSession(t, stderr)
+					want := lines("kortopi: update table m.status: query timeout: "+fromBetween) + goneOnLine("apply", pid, start) + lines("kortopi: nothing was changed")
+					if code != exitError || stdout != statusPlan || stderr != want {
+						t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, statusPlan, want)
+					}
+					if got := goneOnState(t, db, pid, start); got != "[active Lock t]" {
+						t.Fatalf("the session that kortopi names: %s, want it active, waiting for the row, with the lock of kortopi", got)
+					}
+					switch ending {
+					case byStatement:
+						if got := db.Query(t, endStatement(pid, start)); fmt.Sprint(got) != "[[t]]" {
+							t.Errorf("the printed statement returned %v, want one row, true", got)
+						}
+						took := waitForGone(t, db, pid)
+						t.Logf("the session ended %v after the printed statement, with the row still held", took)
+					case byItself:
+						if err := holder.Rollback(t.Context()); err != nil {
+							t.Fatal(err)
+						}
+						took := waitForGone(t, db, pid)
+						t.Logf("the session ended %v after the row was free", took)
+					case byInterval:
+						took := waitForGone(t, db, pid)
+						t.Logf("the session ended %v after kortopi exited, with the row still held", took)
+						if took > 6*interval {
+							t.Errorf("the session ended %v after kortopi exited, want it within the check interval of %v, with a margin for a slow machine", took, interval)
+						}
+					}
+					// The session ended without a commit: the rows are as they
+					// were, with the row still held or not.
+					if got := db.Query(t, statusRows); got[0][0] != "open=Open paid=Paid" {
+						t.Errorf("rows after the session ended: %v, want them unchanged", got)
+					}
+					if ending == byItself {
+						return
+					}
+					// The lock of kortopi is free: a second apply runs once the
+					// row is free.
+					if err := holder.Rollback(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if code, stdout, stderr := connect(t, db).command(t, "apply", "--dir", dir, "--lock-timeout", "10s"); code != exitOK || stdout != statusApplied || stderr != "" {
+						t.Errorf("the second kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nand no stderr", code, stdout, stderr, exitOK, statusApplied)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestWaitForAnotherApplyAfterTheLimitOfAPooler runs two applies through
+// pools whose limit on the time of a query ends them: the first while its
+// update waits for a row that another session holds, which leaves its session
+// on the server with the lock of kortopi, and the second, without
+// --lock-timeout, while it waits for that lock. Each prints a line of its
+// own: the session of the second is active on the server, waiting for the
+// advisory lock, without it. The statement of the line of the second ends
+// the second session alone, and the first still holds the lock of kortopi
+// until the statement of its own line ends it (ADR-0075).
+func TestWaitForAnotherApplyAfterTheLimitOfAPooler(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, statusSchema)
+			lockHolder(t, db, "SELECT 1 FROM m.status WHERE code = 'paid' FOR UPDATE")
+			dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+			_, _, stderr := connect(t, db).through(startPool(t, db, 2, queryLimit("UPDATE "))).command(t, "apply", "--dir", dir)
+			firstPID, firstStart := printedSession(t, stderr)
+			if got := goneOnState(t, db, firstPID, firstStart); got != "[active Lock t]" {
+				t.Fatalf("the session of the first apply: %s, want it active, waiting for the row, with the lock of kortopi", got)
+			}
+			code, stdout, stderr := connect(t, db).through(startPool(t, db, 2, queryLimit("pg_catalog.pg_advisory_xact_lock"))).command(t, "apply", "--dir", dir)
+			pid, start := printedSession(t, stderr)
+			want := lines(
+				fmt.Sprintf("kortopi: waiting for another apply on database %q to finish", db.Name),
+				fmt.Sprintf("kortopi: wait for another apply on database %q: FATAL: query timeout (SQLSTATE 08P01): %s", db.Name, fromBetween),
+			) +
+				goneOnLine("apply", pid, start) + lines("kortopi: nothing was changed")
+			if code != exitError || stdout != "" || stderr != want {
+				t.Errorf("the second kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, no stdout, stderr\n%s", code, stdout, stderr, exitError, want)
+			}
+			if pid == firstPID {
+				t.Fatalf("the second apply names the session %s of the first", pid)
+			}
+			waits := fmt.Sprintf("SELECT wait_event FROM pg_stat_activity WHERE pid = %s AND xact_start = '%s'", pid, start)
+			if got, event := goneOnState(t, db, pid, start), db.Query(t, waits); got != "[active Lock f]" || fmt.Sprint(event) != "[[advisory]]" {
+				t.Errorf("the session of the second apply: %s, waiting for %v, want it active, waiting for the advisory lock, without it", got, event)
+			}
+			if got := db.Query(t, endStatement(pid, start)); fmt.Sprint(got) != "[[t]]" {
+				t.Errorf("the statement of the line of the second apply returned %v, want one row, true", got)
+			}
+			waitForGone(t, db, pid)
+			if got := goneOnState(t, db, firstPID, firstStart); got != "[active Lock t]" {
+				t.Errorf("after the statement of the line of the second apply, the session of the first: %s, want it active, waiting for the row, with the lock of kortopi", got)
+			}
+			if got := db.Query(t, endStatement(firstPID, firstStart)); fmt.Sprint(got) != "[[t]]" {
+				t.Errorf("the statement of the line of the first apply returned %v, want one row, true", got)
+			}
+			waitForGone(t, db, firstPID)
 		})
 	}
 }

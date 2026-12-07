@@ -29,9 +29,10 @@ import (
 // as a connection pooler, can send such a message and close the connection,
 // and so can PostgreSQL itself, when the connection breaks after its message.
 
-// maxErrorBody is the most bytes of an error message that a messageWatch
-// keeps. An error message of PostgreSQL holds a few hundred; one that is
-// longer is not kept, and the connection is then lost without a message.
+// maxErrorBody is the most bytes of an error message, or of a notice, that a
+// messageWatch keeps. An error message of PostgreSQL holds a few hundred; one
+// that is longer is not kept, and the connection is then lost without a
+// message.
 const maxErrorBody = 64 << 10
 
 // messageWatch reads the messages of the server on a connection, for the
@@ -41,6 +42,10 @@ const maxErrorBody = 64 << 10
 // message that is the last message when the connection is lost is part of
 // the answer that was in progress, and none that came before it is: each of
 // those answers had ended, and the driver returned its error message.
+//
+// It also keeps whether PostgreSQL said that it ends the session
+// (sessionEnded), whatever came after: a session whose connection closed
+// without such a word may go on on the server (Session.closeOwn, ADR-0075).
 //
 // The driver reads the connection in the goroutine of the statement, and
 // during COPY FROM in a goroutine of its own, so Read recovers its panics
@@ -55,8 +60,8 @@ type messageWatch struct {
 	header [5]byte
 	got    int
 	// left counts the bytes of the body of that message that have not come
-	// yet. body holds those that came, for an error message, and long is
-	// true once it has more than maxErrorBody.
+	// yet. body holds those that came, for an error message or a notice, and
+	// long is true once it has more than maxErrorBody.
 	left int
 	body []byte
 	long bool
@@ -66,6 +71,9 @@ type messageWatch struct {
 	// ended is true once a step took that the driver had closed the
 	// connection (takeClose).
 	ended bool
+	// serverEnded is true once PostgreSQL said on the connection that it
+	// ends the session (sessionEnded).
+	serverEnded bool
 }
 
 // Read reads the bytes of the connection for the driver, as they came, and
@@ -100,7 +108,7 @@ func (w *messageWatch) watch(p []byte) {
 			w.body, w.long = w.body[:0], false
 		} else {
 			n := min(w.left, len(p))
-			if w.header[0] == 'E' && !w.long {
+			if kept(w.header[0]) && !w.long {
 				w.long = len(w.body)+n > maxErrorBody
 				if !w.long {
 					w.body = append(w.body, p[:n]...)
@@ -115,16 +123,47 @@ func (w *messageWatch) watch(p []byte) {
 	}
 }
 
+// kept reports whether the watch reads the body of a message of kind: an
+// error message, 'E', or a notice, 'N', which have the same fields.
+func kept(kind byte) bool {
+	return kind == 'E' || kind == 'N'
+}
+
 // end takes the end of a message.
 func (w *messageWatch) end() {
 	w.got = 0
-	if w.header[0] != 'E' || w.long {
+	kind := w.header[0]
+	if !kept(kind) || w.long {
 		return
 	}
 	var msg pgproto3.ErrorResponse
-	if msg.Decode(w.body) == nil {
-		w.last = pgconn.ErrorResponseToPgError(&msg)
+	if msg.Decode(w.body) != nil {
+		return
 	}
+	m := pgconn.ErrorResponseToPgError(&msg)
+	w.serverEnded = w.serverEnded || sessionEnded(kind, m)
+	if kind == 'E' {
+		w.last = m
+	}
+}
+
+// sessionEnded reports whether m, an error message for kind 'E' or a notice
+// for 'N', is the word of PostgreSQL that it ends the session: an error
+// message of severity FATAL or PANIC, after which the server process exits,
+// or the warning that a server process sends to its client alone as it
+// exits at once, in a crash of another server process or in an immediate
+// shutdown, with no error message after it (quickdie in the source of
+// PostgreSQL). A message that did not come from PostgreSQL, as one of a
+// connection pooler, says nothing of the session on the server (ADR-0070,
+// ADR-0075).
+func sessionEnded(kind byte, m *pgconn.PgError) bool {
+	switch {
+	case !fromPostgreSQL(m):
+		return false
+	case kind == 'E':
+		return fatal(m)
+	}
+	return m.Routine == "quickdie"
 }
 
 // frontend returns the builder of the frontend of the driver for the
@@ -170,6 +209,23 @@ func (w *messageWatch) takeClose() (bool, *pgconn.PgError) {
 	last := w.last
 	w.last = nil
 	return true, last
+}
+
+// serverEnded reports whether PostgreSQL said on the connection that it ends
+// the session (messageWatch.serverEnded).
+func (g *guard) serverEnded() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	watch := g.messages
+	g.mu.Unlock()
+	if watch == nil {
+		return false
+	}
+	watch.mu.Lock()
+	defer watch.mu.Unlock()
+	return watch.serverEnded
 }
 
 // lostError is the error of a statement whose connection to the server was
@@ -298,7 +354,15 @@ func (s *Session) lost(ctx context.Context, err error) error {
 	var pgErr *pgconn.PgError
 	var said *lostError
 	switch {
-	case !first, ctx.Err() != nil, notSent(err), errors.As(err, new(*localError)),
+	case errors.As(err, new(*localError)):
+		// The driver closed the connection itself, with a cancel request,
+		// while the server sent the rows of the statement: the server ends
+		// the session as it finds the connection closed, at the latest as it
+		// sends the next rows, and Close says nothing of a session that may go
+		// on (ADR-0075).
+		s.localClose = s.localClose || first
+		return err
+	case !first, ctx.Err() != nil, notSent(err),
 		errors.As(err, &said), errors.Is(err, apply.ErrUnknownOutcome), errors.Is(err, errGaveUp),
 		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, os.ErrDeadlineExceeded):
 		return err

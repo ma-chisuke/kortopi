@@ -586,7 +586,7 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
 
 - 違いがなければ、apply は空の計画の行だけを出す。その行は、`No changes. The database matches the declaration.` である。次のどれかのテーブルがあるときは、`No changes. There is nothing to apply.` と、そうしたテーブルを挙げる行になる（[kortopi plan](plan.ja.md#出力の読み方)）。モード `insert` のテーブル、宣言にない保存された行を持つテーブル、その行を数えられなかったテーブルである。
 - apply の計画は、計画と同じく、モード `upsert` と `insert` のテーブルが持ち宣言にない保存された行を数える。その行が伝えるのは、テーブルのモードがその行をどれも削除しないことだけである。apply の書き込みは、それでもそうした行を削除したり変えたりしうる（[kortopi plan](plan.ja.md#宣言にない保存された行)）。apply が行を削除するテーブルからの外部キーのカスケードはその例で、計画はそれをそのテーブルの下に示す（[削除がほかの行にすること](plan.ja.md#削除がほかの行にすること)）。apply が参照されるキーを更新する外部キーの `ON UPDATE` の動作や、トリガーもその例である。PostgreSQL が数えるのをエラーで終えたテーブルは数を持たず、apply は先へ進む。
-- 失敗したときは、エラーを標準エラー出力に出し、最後の行は `kortopi: nothing was changed` になる。エラーはその行の直前に来るので、最後の行だけを示すアラートには、エラーがどれも示されない（[スクリプトから kortopi を実行する](automation.ja.md#失敗の原因)）。apply がシーケンスを進めたあとでコミットが失敗したときは、その行に `but the sequences that the apply had moved before its commit, ...` が続く。そこに進めたシーケンスを挙げ、割り込みが進める作業を止めたシーケンスは、前に進んだかもしれないものとして挙げる。
+- 失敗したときは、エラーを標準エラー出力に出し、最後の行は `kortopi: nothing was changed` になる。エラーはその行の直前に来るので、最後の行だけを示すアラートには、エラーがどれも示されない（[スクリプトから kortopi を実行する](automation.ja.md#失敗の原因)）。apply がシーケンスを進めたあとでコミットが失敗したときは、その行に `but the sequences that the apply had moved before its commit, ...` が続く。そこに進めたシーケンスを挙げ、割り込みが進める作業を止めたシーケンスは、前に進んだかもしれないものとして挙げる。トランザクションを開いたまま接続が閉じていたときは、`kortopi: nothing was changed` の前に、セッションがまだサーバーで動いているかもしれないと伝える行が出る（[サーバーでまだ動いているかもしれないセッション](#サーバーでまだ動いているかもしれないセッション)）。
 - コミットの答えが届かないときは、変更がなされたかどうかを apply は知ることができず、何も変えなかったとは言わない。接続が切れたとき、タイムアウトしたとき、サーバーがセッションを終えたとき、2度目の割り込みが待ちをやめさせたときがそうである。エラーメッセージがコミットに答え、それがどうなったかをサーバーが確かめないときも同じである（後述）。
 
   ```text
@@ -666,6 +666,47 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
 
   警告のあとにエラーメッセージがコミットに答えたときは、apply は上と同じくサーバーに尋ねる。サーバーが確かめたコミットはなされたものであり、警告の注記とエラーの注記が出る。そうでなければ、エラーはこのエラーである。
 
+### サーバーでまだ動いているかもしれないセッション
+
+apply のトランザクションを開いたまま、PostgreSQL がセッションの終わりを伝える前に、接続は閉じうる。
+コネクションプーラーは、問い合わせの時間に対する制限でそうする。エラーメッセージを送って kortopi の接続を閉じ、キャンセル要求を送らずにサーバー接続を閉じる。
+apply のセッションは、そのあともサーバーで動き続ける。文とロックを持ったまま、文が終わり、接続が閉じたことにサーバーが気付くまでである。2つの apply を分けておくロックもその1つである。
+kortopi にはもうセッションが見えない。そこで、エラーのあとの行が、セッションがまだ動いているかもしれないことと、その終わらせ方を伝える。
+
+```text
+kortopi: update table m.status: query timeout: the error did not come from PostgreSQL but from something between kortopi and the server, such as a connection pooler: read it as an error of that thing, such as one of its limits on the time of a query or on the wait for a server connection of a pool
+kortopi: the connection closed before PostgreSQL said that the session of the apply ended: its statement may still run on the server, and hold its locks, until it ends and the server notices that the connection has closed, although its transaction can no longer commit: find the session in pg_stat_activity, where application_name is "kortopi" and pid is 386, and end it with SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = 386 AND xact_start = '2026-12-05 14:05:10.604455+00': the condition on xact_start, when the transaction of the session began, keeps the statement from ending a later transaction of the process, and a statement that returns no row ended nothing
+kortopi: nothing was changed
+```
+
+それでも何も変わっていない。kortopi は閉じた接続の上でコミットを送らない。セッションがどう終わっても、そのときにサーバーがトランザクションをロールバックする。
+行の文の条件は、サーバーが確かめなかった割り込みの行の文と同じであり、行を返さない文の意味も同じである（[apply に割り込む](#apply-に割り込む)）。
+この文は `pg_terminate_backend` だけでセッションを終わらせる。セッションのクライアントはもういない。`pg_cancel_backend` では文だけが終わり、トランザクションで待機しているセッションには何も起こらない。`pg_cancel_backend` はそのときも `true` を返す。
+セッションが終わるまでは、別の apply がそれを待ち、ロック待ちの上限で止まる。
+問い合わせの時間に対するプーラーの制限がその待ちより短いと、`--lock-timeout` のない2つ目の apply も、待っている間にプーラーが終わらせる。2つ目の apply は、ロックを待つ自分のセッションをサーバーに残し、そのセッションを独立した行が挙げる。制限より短い `--lock-timeout` を付ければ、2つ目の apply は代わりにロック待ちの上限で止まり、その助言を出す。
+`client_connection_check_interval` を設定すると、サーバーはそうしたセッションを早く終わらせる（[スクリプトから kortopi を実行する](automation.ja.md#途中で途切れた実行)）。
+
+- 行が出るのは、トランザクションを開いたまま次のように接続が閉じたときである。PostgreSQL から来なかったエラーメッセージのあと、エラーメッセージなし（リセットや、kortopi のプローブが気付いた切れたネットワークなど）、失敗した書き込み、サーバーが答えなかった文に対する kortopi の期限である。失敗した実行のロールバックに答えがなかったときも出る。
+  コミットの前に閉じたときも出る。kortopi はそのコミットを送らず、コミットのエラーがそう伝える。
+- apply が別の apply を待つトランザクションは、2つの apply を分けておくロックを、取ってからコミットまで持つ。
+  そのコミットに答えのないまま接続が閉じると、セッションはロックを持ったまま、そのトランザクションで待機し続けうる。サーバーが閉じた接続に気付くまでであり、次の apply はそれを待つ。
+  このとき行は、文がまだ動いているかもしれないとは言わず、このことを伝える。トランザクションがもうコミットできないとも言わない。コミットは送られており、動いたかどうかによらず、そのトランザクションに宣言のものは何もない。
+
+  ```text
+  the commit of its transaction that waited for another apply, which had taken the lock of kortopi, got no answer: the session may still hold that lock on the server until the server notices that the connection has closed, and if the commit ran, the session holds nothing, and the statement returns no row
+  ```
+
+- セッションが終わったと PostgreSQL が言ったときは、行は出ない。重大度 `FATAL` か `PANIC` の PostgreSQL のエラーメッセージや、すぐに終わるサーバープロセスが送る警告のあとである。この警告は、別のサーバープロセスのクラッシュや即時の停止のときに来る。
+  kortopi の側のエラーのあとも、行は出ない。いっぱいのディスクへの `kortopi export` の書き込みがその例である。トランザクションの開始に答えが来る前のように、トランザクションが開いていなかったときも出ない。割り込みのあとは、割り込みの行が同じことを伝えるので出ない。apply のコミットが始まったあとは、その結果が分からないので出ない（[出力の読み方](#出力の読み方)）。
+- 行は「may」と言う。サーバー接続を閉じるときにキャンセル要求を送るプーラーの後ろのように、セッションがもう終わっていることがある。そのとき、文は行を返さない。
+- 行は `kortopi: nothing was changed` の前に来る。`kortopi: nothing was changed` は最後の行のままである。
+- 削除のあとの検査の2つ目の接続には、独立した行が出る。その行は、問い合わせがシステムカタログのロックを持つか待つかもしれないと伝える。
+  この行が出るのは、検査の読み取りの前か読み取りの間に、その接続が閉じたときである。読み取りへのエラーメッセージが PostgreSQL から来なかったときや、kortopi の期限のあとも出る。apply の接続が開いていれば、検査のエラーのあとに来る。両方が閉じたときは、apply のセッションの行のあとに来る。
+  接続を開いたまま読み取りにサーバーの答えが来たら、そのセッションはもう何も動かさず、閉じても行を出さない。その答えは、エラーなし、PostgreSQL のエラーメッセージ、kortopi の側のエラーのどれかである。エラーがなければ apply は続く。
+  接続を閉じたことがサーバーに届くと、サーバーはそのセッションを終わらせる。切れたネットワークでは、サーバーが気付くまで、セッションはシステムカタログのロックを持ったまま待機し続ける。以前と同じである。
+- kortopi は、トランザクションの最初の文でプロセス ID を読む。2つの apply を分けておくロックを取る文がその例である。トランザクションの開始のあと、その読み取りの前に接続が閉じたときは、kortopi がプロセス ID を知らないことと、`application_name` でセッションを見つける方法を行が伝える。そのときの割り込みの行と同じである。ただし、apply がサーバーに届いていないかもしれないとは言わない。トランザクションはサーバーで始まっている。
+- 計画と書き出しも、それぞれのセッションについて同じ行を出す。ファイルを書くか移すときに失敗した書き出しは、書いたファイルを伝える行の前にこの行を出す。書いたファイルを伝える行が、最後の行のままである。計画にはそうした行がなく、この行で終わる。テーブルを見つけて確かめている間のように、書き始める前に失敗した書き出しも、この行で終わる（[kortopi export](export.ja.md#出力とエラー)）。
+
 ## apply に割り込む
 
 Ctrl-C や、ジョブの実行役がジョブをキャンセルするときに送る SIGTERM は、コミットの前の apply を止める。
@@ -702,10 +743,17 @@ kortopi: nothing was changed
 2度目の割り込みは待つのをその場で終える。そのときの行は `kortopi: a second interrupt gave up the wait for the server to end the session of the apply` で始まる。
 
 kortopi は、セッションのプロセス ID をトランザクションが始まってから読む。
-それより前、たとえば apply がコネクションプーラーでサーバー接続を待つ間は、行は次のことを伝える。apply はサーバーに届いていないかもしれないこと、そして、その `application_name` を持つセッションは別の実行のものかもしれないことである。同じデプロイの別の apply がプールのサーバー接続を持っている場合がそうである。
+トランザクションの開始にサーバーが答える前、たとえば apply がコネクションプーラーでサーバー接続を待つ間は、行は次のことを伝える。apply はサーバーに届いていないかもしれないこと、そして、その `application_name` を持つセッションは別の実行のものかもしれないことである。同じデプロイの別の apply がプールのサーバー接続を持っている場合がそうである。
 
 ```text
 kortopi: the server did not confirm within 5s that the session of the apply ended: kortopi does not know the process ID of the session, and the apply may never have reached the server, as when it waits in a connection pooler for a server connection: if it did, its statement may still run on the server and hold its locks until the server notices that kortopi has gone, although its transaction can no longer commit: a session in pg_stat_activity where application_name is "kortopi" may also be of another run: end one only when no other run with that application_name is in progress, and its state is active, idle in transaction, or idle in transaction (aborted), with pg_cancel_backend(pid), or with pg_terminate_backend(pid) if it does not end: one idle in transaction (aborted) that shows no xact_start holds no lock, and while another run with that application_name is in progress, pg_stat_activity cannot tell the session of that run from the one of the apply
+```
+
+トランザクションの開始にサーバーが答えたあと、kortopi がプロセス ID を読む前は、行は apply がサーバーに届いていないかもしれないとは言わない。トランザクションはサーバーで始まっている。
+行は次のように始まり、そのあとは上と同じである。
+
+```text
+kortopi: the server did not confirm within 5s that the session of the apply ended: kortopi does not know the process ID of the session: its statement may still run on the server
 ```
 
 同じ `application_name` を持つ別の実行が進んでいる間は、`pg_stat_activity` のどの列も、その実行のセッションを apply のセッションと見分けられない。`state` も `query` も始まった時刻も、apply のものと同じでありうる。その名前で見つけたセッションを終わらせるのは、その名前を持つ別の実行が進んでいないときに限る。しかも、`state` が `active`・`idle in transaction`・`idle in transaction (aborted)` のいずれかである間に限る。プールの `idle` のサーバー接続は、最後のクライアントの `application_name` を保つことがあるからである。そうしたサーバー接続は、名前を保ったまま、自分の `application_name` を設定しないクライアントのトランザクションに使われていることもある。終わらせる前に、その `query` も見る。実行ごとに別の `PGAPPNAME` を与えれば、名前がサーバーに届く限り、2つの実行のセッションを見分けられる。ジョブの ID を含む名前がその例である。`xact_start` を見られるロールから見て `xact_start` がない `idle in transaction (aborted)` のセッションは、ロックを持たない。エラーかキャンセルが、セーブポイントの外で文を終わらせたセッションである。
@@ -868,7 +916,7 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 - コミットのあと、PostgreSQL 自身の一時スキーマ `pg_temp_N` と `pg_toast_temp_N` が、空のままカタログに残る。これらは kortopi のオブジェクトではない。
 - コミットに答えるエラーメッセージを拒まれたコミットとみなすのは、トランザクションが中止されたとサーバーが言うときに限る。apply が答えを得られないときは、PostgreSQL が拒んだコミットでも、結果は分からない。2度目の割り込みのあと、メッセージのあとに接続が閉じたとき、アイドルを示さない `ReadyForQuery` のあとがそうである。プーラーが自身のメッセージのあとにコミットの遅れた答えを流したときと、トランザクション ID やサーバーの稼働を見分けるものを持たないときも同じである。コミットと問い合わせの間に `pg_stat_reset_shared` でサーバーのアーカイバの統計情報をリセットすると、サーバーはその別の稼働に見え、同じく結果は分からない。
 - 結果が分からないときのメッセージが挙げるプロセス ID とトランザクション ID が正しいのは、トランザクションを実行したサーバーの稼働の間に限る。再起動やフェイルオーバーのあとは、別のセッションと別のトランザクションを指しうる。トランザクションモードのコネクションプーラーの向こうでは、プロセス ID が apply のセッションを指すのは、その `query` が apply の `COMMIT` である間に限る（[出力の読み方](#出力の読み方)）。
-- テストしていないもの：スタンバイ、Aurora PostgreSQL、本物のコネクションプーラー。テストでは、PostgreSQL のプロトコルを話すプロキシが、プーラーと同じくコミットにエラーメッセージで答え、そこでプーラーの代わりになる。テストにはもう1つの代役もある。トランザクションモードのサーバー接続のプールを持ち、問い合わせの時間に対する制限と、サーバー接続の待ちに対する制限を持つ（[ADR-0070](../adr/ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.ja.md)）。どちらも、トランザクションの外で待機するサーバー接続には、クライアントの次のメッセージを渡す前に自分の文を送る。プーラーもそうする。代役は、プーラーと同じく、PostgreSQL が翻訳する欄にだけ重大度を入れて `FATAL` を送る。手作業では、1つのコネクションプーラーをトランザクションモード・セッションモード・文モードで試した。後ろには PostgreSQL 18.7 と 15.20 を置き、その構成で kortopi がしたことは [ADR-0072](../adr/ADR-0072-send-each-statement-outside-a-transaction-in-one-round-trip-and-read-the-severity-that-a-pooler-sends.ja.md) が記録している。そのプーラーを通して `--lock-timeout` はトランザクションモードで効き、サーバー接続を持つ実行のキャンセル要求はサーバーに届いた。ほかのプーラーと、データベースの提供者が動かすプロキシは試していない。本物のプーラーは、代役が模していないところで今も違いうる。TLS、認証、セッションのパラメータ、そして制限での問い合わせの終わらせ方である。制限では、代役はサーバーで文をキャンセルする。手作業で試したプーラーはサーバー接続を閉じるだけで、サーバーのセッションは、サーバーが気付くまで文とロックを持ったまま動き続けた。ネットワークを切るテストもない。手作業での切断は [ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.ja.md) が記録している。
+- テストしていないもの：スタンバイ、Aurora PostgreSQL、本物のコネクションプーラー。テストでは、PostgreSQL のプロトコルを話すプロキシが、プーラーと同じくコミットにエラーメッセージで答え、そこでプーラーの代わりになる。テストにはもう1つの代役もある。トランザクションモードのサーバー接続のプールを持ち、問い合わせの時間に対する制限と、サーバー接続の待ちに対する制限を持つ（[ADR-0070](../adr/ADR-0070-tell-an-error-that-did-not-come-from-postgresql-and-say-when-a-run-waits-behind-a-connection-pooler.ja.md)）。どちらも、トランザクションの外で待機するサーバー接続には、クライアントの次のメッセージを渡す前に自分の文を送る。プーラーもそうする。代役は、プーラーと同じく、PostgreSQL が翻訳する欄にだけ重大度を入れて `FATAL` を送る。手作業では、1つのコネクションプーラーをトランザクションモード・セッションモード・文モードで試した。後ろには PostgreSQL 18.7 と 15.20 を置き、その構成で kortopi がしたことは [ADR-0072](../adr/ADR-0072-send-each-statement-outside-a-transaction-in-one-round-trip-and-read-the-severity-that-a-pooler-sends.ja.md) が記録している。そのプーラーを通して `--lock-timeout` はトランザクションモードで効き、サーバー接続を持つ実行のキャンセル要求はサーバーに届いた。ほかのプーラーと、データベースの提供者が動かすプロキシは試していない。問い合わせの時間に対する制限では、代役は、手作業で試したプーラーと同じく、キャンセル要求を送らずにサーバー接続を閉じる。そのプーラーの後ろでは、サーバーのセッションが文とロックを持ったまま動き続けた（[サーバーでまだ動いているかもしれないセッション](#サーバーでまだ動いているかもしれないセッション)）。本物のプーラーは、代役が模していないところで今も違いうる。TLS、認証、セッションのパラメータである。ネットワークを切るテストもない。手作業での切断は [ADR-0071](../adr/ADR-0071-say-that-the-connection-was-lost-with-the-error-message-before-and-give-the-start-of-the-transaction-with-the-pid.ja.md) が記録している。
 - kortopi が、接続が切れる前に来たエラーメッセージを保つのは、そのあとに別のメッセージが始まっていないときに限る。エラーメッセージのあとに通知を送ってから接続を閉じたプーラーでは、エラーメッセージなしに接続が切れたときのエラーになる。64 KiB より長いメッセージも保たない。
 - PostgreSQL 18.7 とそのストリーミングのスタンバイに対して手作業で試すと、スタンバイでの計画と apply は、サーバーがスタンバイであるというエラーで止まり、書き出しはスタンバイを読んだ（[kortopi export](export.ja.md#スタンバイからの書き出し)）。
 
@@ -1559,4 +1607,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:d134615ab7f6a420f05c32f8d8784a9d2f1a648a6efcacead0eaefb677bacc2a -->
+<!-- i18n-source: apply.md sha256:94efd0545f4ecc05c712ed59eb1bc1fa981d0e1e1e4cdb286328b1cad9ffa1ca -->

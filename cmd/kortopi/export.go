@@ -161,9 +161,16 @@ func makeExport(ctx context.Context, o exportOptions, e env) (err error) {
 		return err
 	}
 	defer func() {
+		var failed *export.FailedError
 		switch closeErr := closeSession(ctx, db); {
 		case closeErr != nil && err == nil:
 			err = closeErr
+		case closeErr != nil && errors.As(err, &failed):
+			// The line of a session that the server did not confirm ended
+			// comes before the line that says which files were written, the
+			// outcome, as it comes before the outcome of an apply (ADR-0043,
+			// ADR-0075).
+			err = &export.FailedError{Err: withNotEnded(failed.Err, closeErr), Outcome: failed.Outcome}
 		case closeErr != nil:
 			err = withNotEnded(err, closeErr)
 		}

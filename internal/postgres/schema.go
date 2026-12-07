@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -415,6 +416,14 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 	lock, connect := s.newestBounds()
 	peek, err := s.openNewest(ctx)
 	if err != nil {
+		// A second session whose connection closed with its transaction open
+		// is named in a line of its own after the session of the apply, as
+		// after an interrupt, and not in the error of the check (ADR-0075).
+		var notEnded *dialect.NotEndedError
+		if ctx.Err() == nil && errors.As(err, &notEnded) {
+			s.newestNotEnded = notEnded
+			err = withoutNotEnded(err)
+		}
 		if ctx.Err() != nil {
 			// The second session closed itself, as a session that its
 			// connection does not complete does.
@@ -453,9 +462,10 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 		return schemaReading{}, &checkError{message: "the check after the deletions, which reads the schema of the tables that they reach through a second connection", err: ctx.Err()}
 	}
 	// Whether the connection of the second session was lost before the
-	// answer of its read came is told before its close, which closes the
-	// connection anyway (ADR-0071).
-	r.err = peek.lost(ctx, r.err)
+	// answer of its read came, and whether the read had that answer, are
+	// told before its close, which closes the connection anyway (ADR-0071,
+	// ADR-0075).
+	r.err = peek.endRead(ctx, r.err)
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
 	defer cancel()
 	if s.beforeNewestClose != nil {
@@ -463,8 +473,9 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 	}
 	// The second session only read the catalogs: what its close says
 	// changes nothing, but that the server did not confirm its end after an
-	// interrupt, which the close of the session of the apply says after its
-	// own line.
+	// interrupt, or that its query may still run after its connection closed
+	// during the read, which the close of the session of the apply says after
+	// its own line.
 	var notEnded *dialect.NotEndedError
 	if errors.As(peek.Close(closeCtx), &notEnded) {
 		s.newestNotEnded = notEnded
@@ -485,6 +496,30 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 		"so the apply stops, and nothing was changed: read the foreign keys, the triggers, the rules, and the partitions of the tables as they are now", err: fromBetween(err)}
 }
 
+// endRead returns err, the error of the read of the second session, with
+// what lost says of a connection that was lost before its answer came
+// (ADR-0071), and marks the read as ended when it had the answer of the
+// server with its connection open: no error, an error message of
+// PostgreSQL, or an error of kortopi's own side, as a value that it could
+// not scan. An error message that did not come from PostgreSQL may come
+// from something between that closed its server connection without a
+// cancel request, and a deadline of kortopi from a server that did not
+// answer: the query may run on after either, and Close says so (ADR-0075).
+func (s *Session) endRead(ctx context.Context, err error) error {
+	err = s.lost(ctx, err)
+	var pgErr *pgconn.PgError
+	switch {
+	case s.conn.IsClosed():
+	case err == nil:
+		s.readEnded = true
+	case errors.As(err, &pgErr):
+		s.readEnded = fromPostgreSQL(pgErr)
+	default:
+		s.readEnded = !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded)
+	}
+	return err
+}
+
 // newestOpenFailure returns the error of the check after the deletions when
 // the opening of its second session failed with err, which no interrupt
 // caused, and whose connection had the bound connect.
@@ -494,6 +529,7 @@ func (s *Session) readNewestSchema(ctx context.Context) (schemaReading, error) {
 // bound left no time to send it, and a start that was sent got no answer,
 // as behind a connection pooler that has no free server connection
 // (ADR-0070).
+
 func newestOpenFailure(err error, connect time.Duration) error {
 	var opening *openingError
 	var pgErr *pgconn.PgError

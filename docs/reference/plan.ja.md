@@ -221,6 +221,7 @@ kortopi: begin the transaction of the plan: FATAL: query_wait_timeout (SQLSTATE 
 ```
 
 重大度が `FATAL` のメッセージは、PostgreSQL のものと同じくセッションを終わらせる。そのため kortopi は、それを届いたとおりに助言とともに示し、接続が切れたことには触れない。
+間にあるものから来たそうしたメッセージは、サーバーのセッションが終わったことを伝えない。サーバーのセッションは、文とロックを持ったまま動き続けうる。トランザクションが開いていたときは、エラーのあとの行がそう伝える（[kortopi apply](apply.ja.md#サーバーでまだ動いているかもしれないセッション)）。
 PostgreSQL は重大度を2回送る。サーバーの言語のものと、PostgreSQL 9.6 から送る、決して翻訳しない欄のものであり、kortopi は後者を読む。
 プーラーは前者だけを送ることがあり、あるプーラーは `FATAL` をそう送った。そのとき kortopi は前者を読む（[ADR-0072](../adr/ADR-0072-send-each-statement-outside-a-transaction-in-one-round-trip-and-read-the-severity-that-a-pooler-sends.ja.md)）。
 書き込みのエラーは、PostgreSQL のエラーと同じく、重大度と SQLSTATE を除いたメッセージを示す。
@@ -249,6 +250,7 @@ kortopi: update table m.status: conn closed: the connection to the server was lo
 - 接続が閉じる前のエラーメッセージを、答えとみなして先へ進む手順はない。次の読み取りは、接続が開いているときだけ先へ進み、そうでなければ接続が切れたことを伝える。ロールが読めないシーケンスの読み取りと、行を見つけないシーケンスの読み取り（別のセッションがシーケンスを削除したときなど）である。apply のコミットの直前の読み取りでサーバーが拒んだものも同じである。
 - 書き込みのエラーが PostgreSQL のエラーメッセージでないときは、そのエラーはバッチの文ではなく、`update table m.status` のように書き込みそのものを挙げる。届いた答えからは、どの文が失敗したかが分からないからである。
 - コミットの前の apply は、今までどおり `kortopi: nothing was changed` で終わる。こうして保ったエラーメッセージがコミットに答えたものなら、それはコミットの答えである。エラーメッセージなしに接続が切れたコミットの結果は分からない（[kortopi apply](apply.ja.md#出力の読み方)）。コミットの前に接続が閉じていたために kortopi が送らなかったコミットは、何も変えていない。
+- 実行のトランザクションが開いたまま、セッションが終わったと PostgreSQL が言う前に接続が閉じたときは、セッションはサーバーに委ねられる。サーバーは、ロックを持ったまま文を動かし続けうる。エラーのあとの行がそのことを伝え、セッションを終わらせる文を示す。計画、書き出し、apply のどれでも同じである。apply と書き出しは、この行を結果の行の前に出す（[kortopi apply](apply.ja.md#サーバーでまだ動いているかもしれないセッション)）。
 
 ### サーバーの検証
 
@@ -1184,4 +1186,4 @@ esac
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:8e1d7349ad4157dd2164764af52d6a62b675fb41e6b5592e6066cb6cf4e813b2 -->
+<!-- i18n-source: plan.md sha256:666a6a853ed73d21a8f1e83b89c67fe1ae3697a88386f754aa481d1e310399b8 -->

@@ -439,29 +439,40 @@ func TestLostSecondReadBeforeCommit(t *testing.T) {
 // before, changed nothing, and says so, as an outcome that is known
 // (ADR-0071).
 func TestCommitNotSent(t *testing.T) {
-	s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), nil)))
-	if _, err := s.tx.Exec(t.Context(), "SELECT 1"); err == nil || !s.conn.IsClosed() {
-		t.Fatalf("Exec = %v, closed %v, want an error and a closed connection", err, s.conn.IsClosed())
-	}
-	s.commitID = testIdentity
-	s.statusHook = func(context.Context, string) (askedStatus, error) {
-		t.Error("the session asked what became of a transaction whose commit it did not send")
-		return askedStatus{}, io.ErrUnexpectedEOF
-	}
-	answered := false
-	err := s.Commit(dialect.WithCommitAnswered(t.Context(), func() { answered = true }))
-	want := "commit the apply: conn closed: the connection to the server had closed before the commit, so kortopi did not send it: " + lostWhere
-	if err == nil || err.Error() != want || errors.Is(err, apply.ErrUnknownOutcome) || !answered {
-		t.Errorf("Commit = %v, answered %v, want\n%s, answered", err, answered, want)
-	}
-	// The commit did not reach the server, so after an interrupt the
-	// session is one whose end the server did not confirm, as before the
-	// commit (ADR-0043): it may still hold its locks there.
-	run, stop := context.WithCancel(t.Context())
-	stop()
-	s.run = run
-	if err := s.closeOwn(t.Context()); err == nil || !strings.HasPrefix(err.Error(), "the server did not confirm within 1s that the session of the apply ended") {
-		t.Errorf("Close after an interrupt = %v, want the line of a session whose end the server did not confirm", err)
+	for _, interrupt := range []bool{false, true} {
+		s := fakeSession(t, startFake(t, endAt(isQuery("SELECT 1"), nil)))
+		s.application, s.pid, s.xactStart = "kortopi", 386, goneOnBegan
+		if _, err := s.tx.Exec(t.Context(), "SELECT 1"); err == nil || !s.conn.IsClosed() {
+			t.Fatalf("Exec = %v, closed %v, want an error and a closed connection", err, s.conn.IsClosed())
+		}
+		s.commitID = testIdentity
+		s.statusHook = func(context.Context, string) (askedStatus, error) {
+			t.Error("the session asked what became of a transaction whose commit it did not send")
+			return askedStatus{}, io.ErrUnexpectedEOF
+		}
+		answered := false
+		err := s.Commit(dialect.WithCommitAnswered(t.Context(), func() { answered = true }))
+		want := "commit the apply: conn closed: the connection to the server had closed before the commit, so kortopi did not send it: " + lostWhere
+		if err == nil || err.Error() != want || errors.Is(err, apply.ErrUnknownOutcome) || !answered {
+			t.Errorf("Commit = %v, answered %v, want\n%s, answered", err, answered, want)
+		}
+		if !interrupt {
+			// The commit did not reach the server, and the session may go on
+			// there, as before the commit (ADR-0075).
+			if got := goneOnLine(s.closeOwn(t.Context())); got != goneOnApply {
+				t.Errorf("Close =\n%s\nwant\n%s", got, goneOnApply)
+			}
+			continue
+		}
+		// After an interrupt, the session is one whose end the server did
+		// not confirm, as before the commit (ADR-0043): it may still hold its
+		// locks there.
+		run, stop := context.WithCancel(t.Context())
+		stop()
+		s.run = run
+		if err := s.closeOwn(t.Context()); err == nil || !strings.HasPrefix(err.Error(), "the server did not confirm within 1s that the session of the apply ended") {
+			t.Errorf("Close after an interrupt = %v, want the line of a session whose end the server did not confirm", err)
+		}
 	}
 }
 
@@ -679,6 +690,44 @@ func TestMessageWatch(t *testing.T) {
 			}
 			if again, m := w.takeClose(); again || m != nil {
 				t.Errorf("%s: a second take = %v, %v, want false and nothing", tt.name, again, m)
+			}
+		}
+	}
+
+	// The watch keeps whether PostgreSQL said that it ends the session, also
+	// after another message, and in any pieces: an error message of FATAL of
+	// PostgreSQL, or the warning of quickdie, and not a FATAL or a warning
+	// of something between, nor another warning of PostgreSQL (ADR-0075).
+	crash := pgproto3.NoticeResponse{
+		Severity: "WARNING", SeverityUnlocalized: "WARNING", Code: "57P02", Message: "terminating connection because of crash of another server process",
+		File: "postgres.c", Line: 2895, Routine: "quickdie",
+	}
+	between := crash
+	between.File, between.Line, between.Routine = "", 0, ""
+	other := crash
+	other.Code, other.Message, other.File, other.Line, other.Routine = "01000", "the row is old", "pl_exec.c", 3921, "exec_stmt_raise"
+	ready := &pgproto3.ReadyForQuery{TxStatus: 'I'}
+	for _, tt := range []struct {
+		name  string
+		bytes []byte
+		want  bool
+	}{
+		{"a FATAL of PostgreSQL", encode(adminShutdown), true},
+		{"a FATAL of PostgreSQL, and another message", encode(adminShutdown, ready), true},
+		{"the warning of quickdie", encode(&crash), true},
+		{"a FATAL of something between", encode(poolerFatal), false},
+		{"an ERROR of PostgreSQL", encode(serverTimeout, ready), false},
+		{"a warning of something between", encode(&between), false},
+		{"another warning of PostgreSQL", encode(&other, ready), false},
+	} {
+		for _, size := range []int{1, 3, len(tt.bytes)} {
+			w := &messageWatch{}
+			for b := tt.bytes; len(b) > 0; b = b[min(size, len(b)):] {
+				w.watch(b[:min(size, len(b))])
+			}
+			g := &guard{messages: w}
+			if got := g.serverEnded(); got != tt.want {
+				t.Errorf("%s, in pieces of %d bytes: the session ended %v, want %v", tt.name, size, got, tt.want)
 			}
 		}
 	}

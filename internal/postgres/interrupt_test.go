@@ -220,7 +220,7 @@ func TestNotEnded(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
-		err := tt.s.notEnded()
+		err := tt.s.notEnded(false)
 		var notEnded *dialect.NotEndedError
 		if !errors.As(err, &notEnded) || err.Error() != tt.want {
 			t.Errorf("%s: notEnded() =\n%v\nwant\n%s", tt.name, err, tt.want)
@@ -233,7 +233,7 @@ func TestNotEnded(t *testing.T) {
 	s.interrupt.gaveUp = true
 	if want := "a second interrupt gave up the wait for the server to end the session of the export" + tail +
 		`application_name is "kortopi" and pid is 7, and end it with ` +
-		"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 7 AND xact_start = '2026-12-05 14:05:10+00'" + ending; s.notEnded().Error() != want {
-		t.Errorf("notEnded() after the second interrupt =\n%v\nwant\n%s", s.notEnded(), want)
+		"SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = 7 AND xact_start = '2026-12-05 14:05:10+00'" + ending; s.notEnded(false).Error() != want {
+		t.Errorf("notEnded() after the second interrupt =\n%v\nwant\n%s", s.notEnded(false), want)
 	}
 }

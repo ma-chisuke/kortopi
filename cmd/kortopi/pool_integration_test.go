@@ -32,10 +32,13 @@ import (
 // statement of its own on it, as a pooler does (handOverQuery): a statement
 // outside a transaction that takes two round trips fails then, as it fails
 // behind a pooler, and the stand-in fails the test on it too (tripCheck),
-// also when kortopi takes that failure for something else (ADR-0072). Its limits answer as a pooler does, with error
-// messages that carry a severity, a SQLSTATE, and a message, and no field
-// that PostgreSQL adds: one on the wait of a client for a server
-// connection, and one on the time of a query.
+// also when kortopi takes that failure for something else (ADR-0072). Its
+// limits answer as a pooler does, with error messages that carry a severity,
+// a SQLSTATE, and a message, and no field that PostgreSQL adds: one on the
+// wait of a client for a server connection, and one on the time of a query,
+// which closes the server connection with no cancel request, as a pooler
+// did, so that the session on the server runs on with its statement and its
+// locks until the statement ends (ADR-0075).
 
 // The error messages of the limits of the stand-in. Both close the
 // connection of the client, so both are FATAL, as a pooler sent them, with
@@ -178,13 +181,14 @@ func startPool(t *testing.T, db *pgtest.DB, size int, options ...func(*poolStand
 }
 
 // waitLimit, queryLimit, queryEndsWith, loginWaits, and inTurn are the
-// options of startPool.
+// options of startPool. queryLimit limits the time of a query to one second,
+// from the first one whose text starts with from on.
 func waitLimit(d time.Duration) func(*poolStandIn) {
 	return func(p *poolStandIn) { p.waitLimit = d }
 }
 
-func queryLimit(d time.Duration, from string) func(*poolStandIn) {
-	return func(p *poolStandIn) { p.queryLimit, p.limitFrom = d, []byte(from) }
+func queryLimit(from string) func(*poolStandIn) {
+	return func(p *poolStandIn) { p.queryLimit, p.limitFrom = time.Second, []byte(from) }
 }
 
 func queryEndsWith(m *pgproto3.ErrorResponse) func(*poolStandIn) {
@@ -701,9 +705,15 @@ func (c *poolClient) fromServer(srv *pgconn.HijackedConn) {
 }
 
 // timedOut ends the statement of the client on the server connection srv
-// that ran longer than the limit: it cancels the statement on the server,
-// closes that connection, answers with the error message of the limit, if
-// it has one, and closes the connection of the client.
+// that ran longer than the limit, as a pooler did: it closes that
+// connection, with no cancel request, answers with the error message of the
+// limit, if it has one, and closes the connection of the client. The session
+// on the server runs on with its statement until the statement ends, and
+// notices the closed connection only then, unless client_connection_check_interval
+// of the session makes it look sooner (ADR-0075). A cancel request of the
+// client, which the driver sends as it drops a connection that closed
+// without an error message, is not passed on: the client has no server
+// connection any more.
 func (c *poolClient) timedOut(srv *pgconn.HijackedConn) {
 	c.mu.Lock()
 	if c.server != srv || c.pending == 0 {
@@ -712,7 +722,6 @@ func (c *poolClient) timedOut(srv *pgconn.HijackedConn) {
 	}
 	c.server, c.timer = nil, nil
 	c.mu.Unlock()
-	sendCancel(c.p.db, &pgproto3.CancelRequest{ProcessID: srv.PID, SecretKey: srv.SecretKey})
 	c.p.discard(srv)
 	if c.p.queryEnd != nil {
 		c.send(c.p.queryEnd)

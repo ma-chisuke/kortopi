@@ -206,8 +206,9 @@ func interrupted(ctx context.Context, err, instead error) error {
 }
 
 // withNotEnded returns err, and the error of closeErr that says that the
-// database did not confirm the end of the session after an interrupt, if it
-// holds one: the other errors of a close after a failure add nothing.
+// database did not confirm the end of the session, after an interrupt or as
+// the connection closed (ADR-0043, ADR-0075), if it holds one: the other
+// errors of a close after a failure add nothing.
 func withNotEnded(err, closeErr error) error {
 	var notEnded *dialect.NotEndedError
 	if errors.As(closeErr, &notEnded) {
