@@ -9,7 +9,7 @@ require (
 	github.com/pganalyze/pg_query_go/v6 v6.2.5
 	github.com/testcontainers/testcontainers-go v0.45.0
 	github.com/testcontainers/testcontainers-go/modules/postgres v0.45.0
-	github.com/wasilibs/go-pgquery v0.0.0-20261127020734-be0bec80c2a1
+	github.com/wasilibs/go-pgquery v0.0.0-20261201015026-6cf36888cb11
 	golang.org/x/text v0.44.0
 )
 
