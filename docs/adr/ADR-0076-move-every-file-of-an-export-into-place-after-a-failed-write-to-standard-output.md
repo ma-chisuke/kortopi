@@ -109,6 +109,7 @@ ADR-0065 holds too: the line that names the files is the last line.
 - In `internal/export`, `TestRunWriteErrors` pins that a failed read is not a failure in the moves, and `TestRunFileAppears` and `TestRunOutputFails` that a failed move and a failed write to standard output are.
 - In `cmd/kortopi`, `TestRunExportWhoseOutputFails` pins the status, standard error, and the files of the command.
   `TestRunExportAfterTheReads` pins standard error after a failed write to standard output: with the line of a session that may still run on the server, which comes between the error of the write and the last line; with a rollback that failed, whose error is left out; and with an interrupt at the first write, which adds no line of an interrupt. It pins the same absence after an interrupt and a failed move, whose other lines stay, and after an interrupt in an export that moved every file and whose close then failed, with the error of a rollback and with the line of a session that may still run, which stay.
+  With an interrupt, a failed write or a failed move, and a session that may still run, it pins that line between the cause and the last line, and no line of an interrupt.
   Against PostgreSQL 15 to 18, `TestExportWhoseStandardOutputFails` exports into a new directory, and refreshes files of old rows with `--overwrite`, with a standard output whose every write fails as on a device that is full, and pins the status, standard error, the files, and a plan of the directory that finds no difference.
 
 ## Pros and Cons of the Options

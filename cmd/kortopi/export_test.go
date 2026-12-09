@@ -375,6 +375,24 @@ func TestRunExportAfterTheReads(t *testing.T) {
 				"kortopi: these files were written before the error, and they stay as written: DIR/facility/rooms.csv\n",
 			wantFiles: map[string]string{"facility/rooms.csv": "rows of facility.rooms: id,name\n", "facility/types.csv": "someone else's\n"},
 		},
+		{
+			name:       "an interrupt, a failed write, and a session that may still run",
+			closeErr:   &dialect.NotEndedError{Message: unconfirmed},
+			interrupt:  true,
+			fail:       true,
+			wantStderr: writeErr + "kortopi: " + unconfirmed + "\n" + wroteAll,
+		},
+		{
+			name:       "an interrupt, a failed move, and a session that may still run",
+			closeErr:   &dialect.NotEndedError{Message: unconfirmed},
+			interrupt:  true,
+			appears:    true,
+			wantStdout: "wrote DIR/facility/rooms.csv (2 rows)\n",
+			wantStderr: "kortopi: DIR/facility/types.csv: a file appeared there while the export ran, and an export replaces only the file that declares a table: move the file, and export again\n" +
+				"kortopi: " + unconfirmed + "\n" +
+				"kortopi: these files were written before the error, and they stay as written: DIR/facility/rooms.csv\n",
+			wantFiles: map[string]string{"facility/rooms.csv": "rows of facility.rooms: id,name\n", "facility/types.csv": "someone else's\n"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

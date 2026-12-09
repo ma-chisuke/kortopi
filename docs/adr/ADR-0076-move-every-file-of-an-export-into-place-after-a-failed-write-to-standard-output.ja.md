@@ -110,6 +110,7 @@ ADR-0065 も成り立つ。ファイルを挙げる行は最後の行である�
 - `internal/export` の `TestRunWriteErrors` が、読み込みの失敗が移動の間の失敗ではないことを固定する。`TestRunFileAppears` と `TestRunOutputFails` は、移動の失敗と標準出力への書き込みの失敗がそれに当たることを固定する。
 - `cmd/kortopi` の `TestRunExportWhoseOutputFails` が、コマンドの終了コード・標準エラー出力・ファイルを固定する。
   `TestRunExportAfterTheReads` は、標準出力への書き込みが失敗したあとの標準エラー出力を、次の場合について固定する。サーバーでまだ動いているかもしれないセッションの行があり、それが書き込みのエラーと最後の行の間に来る場合。ロールバックが失敗し、そのエラーが出ない場合。最初の書き込みで割り込みが来て、割り込みの行が付かない場合である。割り込みのあとに移動が失敗した場合にも同じく行が付かず、ほかの行が残ることも固定する。すべてのファイルを移したあとにセッションの終わりが失敗した場合にも、割り込みの行が付かないことを固定する。ロールバックのエラーの場合と、サーバーでまだ動いているかもしれないセッションの行の場合であり、どちらの行も残る。
+  割り込みと、書き込みか移動の失敗と、サーバーでまだ動いているかもしれないセッションとが重なった場合には、その行が原因と最後の行の間に来て、割り込みの行が付かないことを固定する。
   PostgreSQL 15 から 18 に対しては、`TestExportWhoseStandardOutputFails` が、満杯のデバイスのようにどの書き込みも失敗する標準出力で2つの書き出しを行う。新しいディレクトリへの書き出しと、古い行を持つファイルの `--overwrite` での書き出し直しである。そして、終了コード・標準エラー出力・ファイルと、そのディレクトリの計画が差分を見つけないことを固定する。
 
 ## 選択肢の長所と短所
@@ -145,4 +146,4 @@ ADR-0065 も成り立つ。ファイルを挙げる行は最後の行である�
 - Go のパッケージ `os/signal` の文書の、SIGPIPE の節。標準出力か標準エラー出力で壊れたパイプに書き込むと、そのシグナルを受け取ると求めていないプログラムは SIGPIPE で終わる。
 - `kortopi export` のリファレンス：[出力とエラー](../reference/export.ja.md#出力とエラー)。自動化のリファレンス：[スクリプトが頼れること](../reference/automation.ja.md#スクリプトが頼れること)。
 
-<!-- i18n-source: ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.md sha256:1ca56900204d9148828e658c80312c349c1fea90541d3cc827c1ad0cb8f660ab -->
+<!-- i18n-source: ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.md sha256:06f438e3a3b5caefd5654b61cfb0272a5911da42922a41d0825fc3408320c939 -->
