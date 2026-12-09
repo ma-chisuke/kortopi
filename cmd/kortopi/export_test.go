@@ -250,6 +250,40 @@ func TestRunExportInterrupted(t *testing.T) {
 	}
 }
 
+// fullOutput is standard output on a device that is full: every write fails,
+// with the error that a write of the system gives.
+type fullOutput struct{}
+
+func (fullOutput) Write([]byte) (int, error) {
+	return 0, &fs.PathError{Op: "write", Path: "/dev/stdout", Err: errors.New("no space left on device")}
+}
+
+// An export whose standard output cannot be written moves every file into
+// place all the same, and its error says so and names every file, last
+// (ADR-0076).
+func TestRunExportWhoseOutputFails(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "data")
+	s := &fakeSession{exportable: []declaration.TableName{{Schema: "facility", Name: "rooms"}, {Schema: "facility", Name: "types"}}}
+	fd := &fakeDialect{session: s}
+	var stderr strings.Builder
+	code := run(t.Context(), []string{"export", "--dir", dir, "--schema", "facility"}, env{stdout: fullOutput{}, stderr: &stderr, dialects: fd.registry(t)})
+
+	want := "kortopi: write the lines of the export to standard output: no space left on device: the export wrote every file all the same\n" +
+		"kortopi: these files were written, and they stay as written: " + filepath.Join(dir, "facility", "rooms.csv") + ", " + filepath.Join(dir, "facility", "types.csv") + "\n"
+	if code != exitError || stderr.String() != want {
+		t.Errorf("kortopi export = %d, stderr\n%s\nwant %d, stderr\n%s", code, stderr.String(), exitError, want)
+	}
+	wantFiles := map[string]string{"facility/rooms.csv": "rows of facility.rooms: id,name\n", "facility/types.csv": "rows of facility.types: id,name\n"}
+	if got := listFiles(t, dir); !reflect.DeepEqual(got, wantFiles) {
+		t.Errorf("files = %v, want %v and no temporary file", got, wantFiles)
+	}
+	if !s.closed {
+		t.Error("kortopi export left the session open")
+	}
+}
+
 // listFiles lists every file under dir, by paths with forward slashes, with
 // its content.
 func listFiles(t *testing.T, dir string) map[string]string {

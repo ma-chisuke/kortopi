@@ -475,6 +475,17 @@ kortopi: data/facility/types.csv: a file appeared there while the export ran, an
 kortopi: these files were written before the error, and they stay as written: data/facility/room_types.csv, data/facility/rooms.csv
 ```
 
+標準出力は、ファイルが所定の場所へ移るたびに、そのファイルの行を受け取る。
+満杯のデバイスのように標準出力への書き込みが失敗したときは、書き出しは標準出力にもう何も書かず、それでもほかのファイルを所定の場所へ移す。1回の書き出しのファイルはすべて1つのスナップショットで読み、すべてがそろってはじめて同じ時点の行を表すからである。
+そのあと書き出しは、終了コード 1 と書き込みのエラーで終わり、最後の行がすべてのファイルを挙げる。
+
+```text
+kortopi: write the lines of the export to standard output: no space left on device: the export wrote every file all the same
+kortopi: these files were written, and they stay as written: data/app/a.csv, data/app/b.csv
+```
+
+そのあとに移動が失敗したときは、ほかの移動の失敗と同じく、移動はそこで止まる。書き込みのエラーは `the export went on without them` で終わり、移動のエラーがそのあとに続く。最後の行は、所定の場所にあるファイルを挙げる。
+
 最後の読み込みのあと、書き出しがロールバックする前にサーバーがセッションを終わらせることがある。書き出しがファイルを書いている間に `idle_in_transaction_session_timeout` が終わらせる場合などである。そのとき、どのファイルも所定の場所へ移ったうえで、書き出しは終了コード 1 と、ロールバックのエラーだけを出して終わる。そのエラーは、どのファイルも示さない。
 
 ```text
@@ -503,7 +514,7 @@ kortopi が報告できないクラッシュは、Go のランタイムの報告
 | 終了コード | 意味 |
 |---|---|
 | 0 | すべてのファイルを書いた。 |
-| 1 | 書き出しが失敗した。フラグの誤り、ファイルや設定の誤り、データベースのエラー、割り込み、kortopi が報告するクラッシュを含む。エラーは、それより前に書いたファイルを示す。ただし、クラッシュのときは、それを標準出力に任せ、1つのファイルの名前が出ないことがある。 |
+| 1 | 書き出しが失敗した。フラグの誤り、ファイルや設定の誤り、データベースのエラー、書けない標準出力、割り込み、kortopi が報告するクラッシュを含む。エラーは、書いたファイルを示す。ただし、クラッシュのときは、それを標準出力に任せ、1つのファイルの名前が出ないことがある。 |
 
 ### よくあるエラー
 
@@ -594,6 +605,6 @@ kortopi: invalid value for flag --table: write the table as <schema>.<table>, wi
 kortopi: invalid value for flag --format: give csv or sql
 ```
 
-この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
+この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:bc52b2baf6fd146400c14686c5fd7bda420bcfe7e5f9b5d16e3f1d0787aaaad0 -->
+<!-- i18n-source: export.md sha256:530a58e14162f88a8377b378c8f0a2a64b8c429a2dc7b10cfd704d30dab342d2 -->

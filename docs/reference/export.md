@@ -475,6 +475,17 @@ kortopi: data/facility/types.csv: a file appeared there while the export ran, an
 kortopi: these files were written before the error, and they stay as written: data/facility/room_types.csv, data/facility/rooms.csv
 ```
 
+Standard output gets the line of a file once the file is in place.
+When a write to standard output fails, as on a device that is full, the export writes nothing more to it, and moves the other files into place all the same: all files of one export are read in one snapshot, and only all of them together hold the rows of one moment.
+It then ends with status 1, the error of the write, and a last line that names every file:
+
+```text
+kortopi: write the lines of the export to standard output: no space left on device: the export wrote every file all the same
+kortopi: these files were written, and they stay as written: data/app/a.csv, data/app/b.csv
+```
+
+When a move fails after that, the moves stop there, as after any failed move: the error of the write ends with `the export went on without them`, the error of the move follows it, and the last line names the files that are in place.
+
 A session that the server ends after the last read, before the export rolls back, as `idle_in_transaction_session_timeout` can end it while the export writes its files, lets every file move into place, and then ends the export with status 1 and the error of its rollback alone, which names no file:
 
 ```text
@@ -503,7 +514,7 @@ A crash that kortopi cannot report prints the report of the runtime of Go alone,
 | Status | Meaning |
 |---|---|
 | 0 | Every file was written. |
-| 1 | The export failed: a wrong flag, a mistake in the files or the settings, a database error, an interrupt, or a crash that kortopi reports. The error names the files that were written before it, but after a crash, which leaves that to standard output, and may leave one file unnamed. |
+| 1 | The export failed: a wrong flag, a mistake in the files or the settings, a database error, a standard output that cannot be written, an interrupt, or a crash that kortopi reports. The error names the files that were written, but after a crash, which leaves that to standard output, and may leave one file unnamed. |
 
 ### Common errors
 
@@ -594,4 +605,4 @@ kortopi: invalid value for flag --table: write the table as <schema>.<table>, wi
 kortopi: invalid value for flag --format: give csv or sql
 ```
 
-The reasons for this behavior are in [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md), and [ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.md).
+The reasons for this behavior are in [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md), [ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.md), and [ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.md).

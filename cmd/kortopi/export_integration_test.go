@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -142,6 +143,65 @@ func TestExportCommand(t *testing.T) {
 			checkRun(t, code, stdout, stderr, exitError, "", "kortopi: ", "nowhere")
 			code, stdout, stderr = e.command(t, "export", "--dir", t.TempDir(), "--table", "facility.nothing")
 			checkRun(t, code, stdout, stderr, exitError, "", "kortopi: ", "facility.nothing")
+		})
+	}
+}
+
+// TestExportWhoseStandardOutputFails exports two tables, into a new directory
+// and as a refresh of files that hold old rows, with a standard output that
+// cannot be written, as one on a device that is full. Every file moves into
+// place all the same, no temporary file stays, standard error says so and
+// names every file, and a plan of the directory finds no difference
+// (ADR-0076).
+func TestExportWhoseStandardOutputFails(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, `CREATE SCHEMA app;
+				CREATE TABLE app.a (code text PRIMARY KEY);
+				INSERT INTO app.a VALUES ('new');
+				CREATE TABLE app.b (code text PRIMARY KEY);
+				INSERT INTO app.b VALUES ('new');`)
+			e := connect(t, db)
+			for _, tt := range []struct {
+				name  string
+				files map[string]string
+				args  []string
+			}{
+				{name: "new files", args: []string{"--schema", "app"}},
+				{
+					name:  "a refresh",
+					files: map[string]string{"app/a.csv": "code\nold\n", "app/b.csv": "code\nold\n"},
+					args:  []string{"--schema", "app", "--overwrite"},
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					dir := filepath.Join(t.TempDir(), "data")
+					if tt.files != nil {
+						dir = writeFiles(t, tt.files)
+					}
+					before := e.db.Objects(t)
+					var stderr strings.Builder
+					args := append(append([]string{"export", "--dir", dir}, tt.args...), e.conn...)
+					code := run(t.Context(), args, env{stdout: fullOutput{}, stderr: &stderr, dialects: e.dialects(t)})
+					if got := e.db.Objects(t); !slices.Equal(got, before) {
+						t.Errorf("kortopi %s left the catalogs changed:\n%s", strings.Join(args, " "), pgtest.Difference(before, got))
+					}
+
+					want := "kortopi: write the lines of the export to standard output: no space left on device: the export wrote every file all the same\n" +
+						"kortopi: these files were written, and they stay as written: " + filepath.Join(dir, "app", "a.csv") + ", " + filepath.Join(dir, "app", "b.csv") + "\n"
+					if code != exitError || stderr.String() != want {
+						t.Errorf("kortopi export %v: status %d, stderr:\n%s\nwant status %d and\n%s", tt.args, code, stderr.String(), exitError, want)
+					}
+					wantFiles := map[string]string{"app/a.csv": "code\nnew\n", "app/b.csv": "code\nnew\n"}
+					if got := listFiles(t, dir); !reflect.DeepEqual(got, wantFiles) {
+						t.Errorf("files = %v, want %v and no temporary file", got, wantFiles)
+					}
+					code, stdout, stderrOut := e.command(t, "plan", "--dir", dir, "--exit-code")
+					checkRun(t, code, stdout, stderrOut, exitOK, "No changes. The database matches the declaration.\n")
+				})
+			}
 		})
 	}
 }
