@@ -603,6 +603,13 @@ func (e *FailedError) Unwrap() []error {
 	return []error{e.Err, e.Outcome}
 }
 
+// NothingWritten returns the outcome of a failed export that wrote no file,
+// the last line of its error. The command ends with it the error of an
+// export that an interrupt stopped before its writes too (ADR-0077).
+func NothingWritten() error {
+	return written(&Result{}, false)
+}
+
 // written says which files a failed export wrote. After a failed write to
 // standard output, outputFailed, the export moved files into place after the
 // error of that write too, so the line does not say "before the error"

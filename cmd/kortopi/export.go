@@ -101,14 +101,27 @@ func runExport(ctx context.Context, args []string, e env) int {
 		var closed *closeError
 		if ctx.Err() != nil && !errors.As(err, &closed) && (!errors.As(err, &failed) || !failed.InMoves) {
 			printError(e.stderr, errExportInterrupted)
-			err = withoutUnsent(err)
+			err = afterInterrupt(err, failed)
 		}
-		if err != nil {
-			printError(e.stderr, err)
-		}
+		printError(e.stderr, err)
 		return exitError
 	}
 	return exitOK
+}
+
+// afterInterrupt returns err, the error of an export that an interrupt
+// stopped before its moves, as the lines that follow the line of the
+// interrupt: the cause, without the error of a step that ended at a
+// statement that the session did not send (withoutUnsent), the line of a
+// session not ended, and last the outcome, which says which files were
+// written, or that none was (ADR-0077). failed is the failure of the export
+// that err holds, if any: an error without one came before the writes, and
+// gets the outcome of an export that wrote no file.
+func afterInterrupt(err error, failed *export.FailedError) error {
+	if failed == nil {
+		err = &export.FailedError{Err: err, Outcome: export.NothingWritten()}
+	}
+	return withoutUnsent(err)
 }
 
 // withoutUnsent returns err, the error of an export that an interrupt
