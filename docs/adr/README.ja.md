@@ -81,5 +81,6 @@
 | [ADR-0073](ADR-0073-in-ci-hold-make-check-to-its-budget-on-a-pull-request-alone-and-ask-once-more-for-a-link-that-failed.ja.md) | CI で `make check` に時間の上限を課すのはプルリクエストだけとし、失敗したリンクは待ってからもう一度だけ問い合わせる | accepted | 2026-12-06 |
 | [ADR-0074](ADR-0074-read-the-settings-of-the-session-of-an-apply-in-the-message-that-begins-its-transaction.ja.md) | apply のセッションの設定は、そのトランザクションを始めるメッセージで読む | accepted | 2026-12-06 |
 | [ADR-0075](ADR-0075-say-that-a-session-may-go-on-after-its-connection-closed.ja.md) | トランザクションが開いたまま接続が閉じたとき、セッションがサーバーで動き続けているかもしれないと伝える | accepted | 2026-12-07 |
+| [ADR-0076](ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md) | 標準出力への書き込みが失敗しても書き出しのファイルをすべて所定の場所へ移し、エラーでそれらを挙げる | accepted | 2026-12-10 |
 
-<!-- i18n-source: README.md sha256:f67e74604e8e5d85475e77c8d1d13b7565dac1cb5b5dd43a403785ae91076246 -->
+<!-- i18n-source: README.md sha256:6611146c726fd698c4c2e8ce65aa2fdec0865b1644bd5eb80cab65e2eec9a5ed -->
