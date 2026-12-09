@@ -571,10 +571,14 @@ func (s *Session) savepoint(ctx context.Context, keep bool, f func(tx pgx.Tx) er
 // session sends nothing more under that context, and its close rolls the
 // whole transaction back under a context of its own (ADR-0043), so the
 // savepoint that stays leaves nothing behind. After a step that succeeded,
-// rbErr is the error, whatever kept the rollback back: the caller must not
+// rbErr alone is the error, whatever kept the rollback back, as it is, so
+// that what it says of the rollback stays on its chain: the caller must not
 // go on as if the rollback had run.
 func rolledBack(err, rbErr error) error {
-	if err != nil && (notSent(rbErr) || cancelledBefore(rbErr)) {
+	switch {
+	case err == nil:
+		return rbErr
+	case notSent(rbErr) || cancelledBefore(rbErr):
 		return err
 	}
 	return errors.Join(err, rbErr)

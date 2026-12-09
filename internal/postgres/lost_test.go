@@ -361,7 +361,9 @@ func TestLostConnection(t *testing.T) {
 // context that the interrupt cancelled, and the rollback is no second
 // finding. The rollback is still an error after a step that succeeded, on a
 // context whose deadline passed, when the driver sent it, and when its error
-// joins the refusal to other errors.
+// joins the refusal to other errors. After a step that succeeded, the error is
+// the refusal itself, which still says that the driver sent nothing
+// (cancelledBefore).
 func TestRollbackAfterAnInterrupt(t *testing.T) {
 	const rollback = "ROLLBACK TO SAVEPOINT kortopi_1; RELEASE SAVEPOINT kortopi_1"
 	// The fake server ends the connection at a rollback that reaches it.
@@ -381,30 +383,45 @@ func TestRollbackAfterAnInterrupt(t *testing.T) {
 		return fmt.Errorf("roll back to the savepoint: %w", err)
 	}
 	step := errors.New("read the rows of table s.t: ERROR: canceling statement due to user request (SQLSTATE 57014)")
+	refusal := refused(cancelled)
 	for _, tt := range []struct {
 		name       string
 		err, rbErr error
 		want       string
+		// alone is the error that rolledBack returns as it is, when it
+		// returns one alone, and refusal tells whether that error is the
+		// refusal of the driver under a cancelled context.
+		alone   error
+		refusal bool
 	}{
-		{"a step that failed, on a cancelled context", step, refused(cancelled), step.Error()},
-		{"a step that succeeded, on a cancelled context", nil, refused(cancelled), "roll back to the savepoint: timeout: context already done: context canceled"},
+		{"a step that failed, on a cancelled context", step, refusal, step.Error(), step, false},
+		{"a step that succeeded, on a cancelled context", nil, refusal, "roll back to the savepoint: timeout: context already done: context canceled", refusal, true},
 		{
 			"a step that failed, on a context whose deadline passed", step, refused(expired),
-			step.Error() + "\nroll back to the savepoint: timeout: context already done: context deadline exceeded",
+			step.Error() + "\nroll back to the savepoint: timeout: context already done: context deadline exceeded", nil, false,
 		},
 		{
 			// The driver sent the rollback, and the interrupt ended its wait
 			// for the answer.
 			"a rollback that was sent", step, fmt.Errorf("roll back to the savepoint: %w", context.Canceled),
-			step.Error() + "\nroll back to the savepoint: context canceled",
+			step.Error() + "\nroll back to the savepoint: context canceled", nil, false,
 		},
 		{
-			"a refusal among other errors", step, errors.Join(errors.New("release the savepoint"), refused(cancelled)),
-			step.Error() + "\nrelease the savepoint\nroll back to the savepoint: timeout: context already done: context canceled",
+			"a refusal among other errors", step, errors.Join(errors.New("release the savepoint"), refusal),
+			step.Error() + "\nrelease the savepoint\nroll back to the savepoint: timeout: context already done: context canceled", nil, false,
 		},
 	} {
-		if got := rolledBack(tt.err, tt.rbErr); got == nil || got.Error() != tt.want {
+		got := rolledBack(tt.err, tt.rbErr)
+		if got == nil || got.Error() != tt.want {
 			t.Errorf("%s: rolledBack =\n%v\nwant\n%s", tt.name, got, tt.want)
+		}
+		// A join of one error has the text of that error, and is not it.
+		_, joined := got.(interface{ Unwrap() []error })
+		if tt.alone != nil && (joined || !errors.Is(got, tt.alone)) {
+			t.Errorf("%s: rolledBack = %#v, want %#v alone", tt.name, got, tt.alone)
+		}
+		if cancelledBefore(got) != tt.refusal {
+			t.Errorf("%s: cancelledBefore(rolledBack) = %v, want %v", tt.name, !tt.refusal, tt.refusal)
 		}
 	}
 	if s.conn.IsClosed() {
@@ -433,6 +450,12 @@ func TestRollbackAfterAnInterrupt(t *testing.T) {
 		})
 		if err == nil || err.Error() != tt.want || session.conn.IsClosed() {
 			t.Errorf("%s: savepoint = %v, closed %v, want\n%s\nand the connection open", tt.name, err, session.conn.IsClosed(), tt.want)
+		}
+		// The error of the step that failed is that error alone, and the
+		// error after the step that succeeded is the refusal.
+		_, joined := err.(interface{ Unwrap() []error })
+		if joined || tt.f != nil && !errors.Is(err, tt.f) || cancelledBefore(err) != (tt.f == nil) {
+			t.Errorf("%s: savepoint = %#v, joined %v, refusal %v, want the error of the step alone or the refusal", tt.name, err, joined, cancelledBefore(err))
 		}
 	}
 }
