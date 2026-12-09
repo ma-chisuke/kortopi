@@ -542,7 +542,10 @@ func TestRunExportInterruptedBeforeTheMoves(t *testing.T) {
 // withoutUnsent leaves out the error of a step that the session marked as a
 // statement not sent, alone or in the cause of a failure of the export, and
 // nothing else: not the line of a session not ended, not what a larger error
-// joins to a failure, and not a mark that a step joins to another error.
+// joins to a failure, and not a mark that a step joins to another error. It
+// takes apart the join at the top of the cause, which joins the line of a
+// session not ended to it, and leaves out each part that is marked, whatever
+// the other parts are.
 func TestWithoutUnsent(t *testing.T) {
 	t.Parallel()
 
@@ -560,11 +563,16 @@ func TestWithoutUnsent(t *testing.T) {
 	}{
 		{"a marked error alone", marked(), ""},
 		{"a marked error and a session not ended", errors.Join(marked(), notEnded), notEnded.Message},
+		{"a marked error and another error", errors.Join(marked(), other), other.Error()},
 		{"an error of a statement that ran", other, other.Error()},
 		{"a failure whose cause is marked", &export.FailedError{Err: marked(), Outcome: noFile}, noFile.Error()},
 		{
 			"a failure whose cause is marked, and a session not ended", &export.FailedError{Err: errors.Join(marked(), notEnded), Outcome: noFile},
 			notEnded.Message + "\n" + noFile.Error(),
+		},
+		{
+			"a failure whose cause joins a marked error to another error", &export.FailedError{Err: errors.Join(marked(), other), Outcome: noFile},
+			other.Error() + "\n" + noFile.Error(),
 		},
 		{"a failure in a larger error", errors.Join(&export.FailedError{Err: marked(), Outcome: noFile}, other), noFile.Error() + "\n" + other.Error()},
 		{"a mark that a step joins to another error", fmt.Errorf("step: %w", errors.Join(marked(), other)), "step: " + marked().Error() + "\n" + other.Error()},
