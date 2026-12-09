@@ -588,9 +588,15 @@ func rolledBack(err, rbErr error) error {
 // rollback to a savepoint, or of a step that wraps it, is the error with
 // which the driver refuses a statement under a context that was cancelled
 // before it, as an interrupt cancels the context of the run, under which
-// every step of the run runs: the driver finds the context done before it
-// sends anything, and that error alone wraps context.Canceled with nothing
-// between and says that it is safe to retry. A statement that a cancel ended
+// every step of the run runs: the driver finds the context done as it takes
+// the connection for a call, before it sends the messages of that call, and
+// that error alone wraps context.Canceled with nothing between and says that
+// it is safe to retry. The begin of a transaction that finds the context
+// done gives such an error too (unsentError). The call that was not sent is
+// the statement, or, for a query that the session prepares in a round trip
+// of its own first, the execution after it: the preparation, which can take
+// a lock on a table, may have run, and so may the statements of the step
+// before the call. A statement that a cancel ended
 // after the driver sent it fails with the error message of PostgreSQL, or
 // with context.Canceled as it is, which says nothing of a retry. A context
 // whose deadline passed is not one: it is a bound of kortopi, after which a

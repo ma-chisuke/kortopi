@@ -60,9 +60,11 @@ func (s *Session) moreTime() string {
 // lock without limit unless one of these settings is set, as --lock-timeout
 // sets lock_timeout. A plan and an export change nothing, and a failed apply
 // rolls back, so the advice is to run the command again. After an interrupt,
-// the cancel is kortopi's own, and the error stays as it is, and so does an
-// error of the second session of the check after the deletions, which says
-// what happened in that session (checkError).
+// the cancel is kortopi's own, and the error gets no advice: its text stays
+// as it is, although the error of a statement that the session did not send
+// is marked so (unsentAfterInterrupt). An error of the second session of the
+// check after the deletions, which says what happened in that session
+// (checkError), gets no advice either.
 func (s *Session) explainWait(ctx context.Context, err *error) {
 	s.explain(ctx, err, true)
 }
@@ -83,7 +85,7 @@ func (s *Session) explainRead(ctx context.Context, err *error) {
 // from PostgreSQL gets betweenAdvice alone, whatever its SQLSTATE says
 // (ADR-0070), and a connection that was lost before the answer came says so
 // (ADR-0071). After an interrupt, the error of a step that ended at a
-// statement that the driver did not send says so (unsentAfterInterrupt).
+// statement that the session did not send says so (unsentAfterInterrupt).
 func (s *Session) explain(ctx context.Context, err *error, waits bool) {
 	*err = unsentAfterInterrupt(ctx, s.lost(ctx, *err))
 	var pgErr *pgconn.PgError

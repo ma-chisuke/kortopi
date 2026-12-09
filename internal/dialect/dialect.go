@@ -175,12 +175,16 @@ func (e *FailedBeforeInterruptError) Unwrap() error {
 	return e.Err
 }
 
-// NotSentAfterInterruptError is the error of a step of a session whose
-// statement the session did not send, because an interrupt had cancelled
-// the context of the run before it: the database never saw the statement,
-// and the error says nothing that the line of the interrupt does not. A
-// statement that ran, and that the cancel of the interrupt ended, gives the
-// error of the database instead, which says where the run stopped.
+// NotSentAfterInterruptError is the error of a step of a session that ended
+// at a statement that the session did not send, because an interrupt had
+// cancelled the context of the run before it. What was not sent is the
+// statement that the error is of, or, for a query that the session prepares
+// in a round trip of its own first, its execution: the preparation, which
+// can take a lock on a table, may have run, and so may the statements of the
+// step before it. The error says only that the run stopped there, which the
+// line of the interrupt says. A statement that ran, and that the cancel of
+// the interrupt ended, gives the error of the database instead, which says
+// where the run stopped.
 type NotSentAfterInterruptError struct {
 	Err error
 }

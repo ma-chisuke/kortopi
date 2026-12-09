@@ -953,10 +953,10 @@ func (s *Session) begin(ctx context.Context, wait io.Writer) error {
 	return nil
 }
 
-// unsentError is the error of a step that found the context of the run done
-// before it sent its first statement, as an interrupt leaves it: the error
-// of the context, which the step did not send, and so safe to retry, as the
-// driver says of a statement that it refuses under such a context
+// unsentError is the error of the begin of a transaction that found the
+// context of the run done, as an interrupt leaves it, before it sent its
+// statements: the error of the context, and safe to retry, as the driver
+// says of a statement that it refuses under such a context
 // (cancelledBefore).
 type unsentError struct {
 	err error
@@ -966,7 +966,7 @@ func (e *unsentError) Error() string { return e.err.Error() }
 
 func (e *unsentError) Unwrap() error { return e.err }
 
-// SafeToRetry reports that the step sent nothing.
+// SafeToRetry reports that the begin sent nothing.
 func (e *unsentError) SafeToRetry() bool { return true }
 
 // beginTx begins a transaction with the statements of begin, which commits
