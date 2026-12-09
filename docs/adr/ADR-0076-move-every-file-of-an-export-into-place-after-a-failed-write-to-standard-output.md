@@ -45,7 +45,7 @@ Chosen option: "Go on with the moves, then fail with the error of the write and 
 The rules are as follows.
 
 - Standard output gets the line of a file once the file is in place, and the summary after the last line, as before.
-- When a write to standard output fails, the export keeps the first error, writes nothing more to standard output, neither the line of a later file nor the summary, and goes on to move the other files into place.
+- When a write to standard output fails, the export keeps the first error, writes nothing more to standard output, neither the line of a later file nor the summary, and goes on to move the other files into place. A write that fails part of the way can leave its line cut off on standard output.
 - Once every file is in place, the export fails with status 1. Its error is the error of the write, and a last line that names every file:
 
   ```text
@@ -56,11 +56,11 @@ The rules are as follows.
   The same holds when the summary alone fails, after the line of every file.
 - The error of a write of the system names standard output by its path, as in `write /dev/stdout: no space left on device`. The error of the export keeps the cause of that error alone, since its own words name standard output.
 - When a move fails after a failed write, the moves stop there, as after any failed move, and the temporary files of the other tables are removed.
-  The error gives the error of the write first, which then says that the export went on without the lines, and the error of the move after it, in the order in which they came, so that the advice of the move ends the cause (ADR-0065).
+  The error gives the error of the write first, which then says that the export went on moving its files, and the error of the move after it, in the order in which they came, so that the advice of the move ends the cause (ADR-0065).
   The last line names the files that are in place:
 
   ```text
-  kortopi: write the lines of the export to standard output: no space left on device: the export went on without them
+  kortopi: write the lines of the export to standard output: no space left on device: the export went on moving its files
   kortopi: data/facility/types.csv: a file appeared there while the export ran, and an export replaces only the file that declares a table: move the file, and export again
   kortopi: these files were written, and they stay as written: data/billing/plans.csv, data/facility/room_types.csv
   ```
@@ -72,8 +72,18 @@ The rules are as follows.
 - The line of a session that may still run on the server comes between the cause and the last line, as after any failure in the writes or the moves (ADR-0075).
 - A session that the server ends after the last read, while standard output can be written, still lets every file move, and the export still ends with the lines of standard output and the error of its rollback alone.
   When standard output fails as well, the export ends with the error of the write and its last line, and leaves out the error of the rollback, as it leaves out that error after any failure in the writes or the moves.
+- An interrupt after the last read stops nothing: the moves and the lines of standard output look at no context, and the moves go on, as they did before this decision.
+  So the error of a failed write to standard output, or of a failed move, no longer starts with `kortopi: interrupted: the export was stopped` when an interrupt came during the moves: that line said that the interrupt stopped the export, which it did not.
+  The export carries this in its error (`FailedError.AfterReads`), and the command prints the line of an interrupt only for a failure before the moves.
+  A failed move after an interrupt so loses that first line, and keeps its other lines.
 
-This refines ADR-0028: a failed write to standard output is not a failure that can leave some files replaced, so only a failed move still can, and the error names the files in place in both cases.
+This refines ADR-0028 in three of its rules:
+
+- "The exit status is 0 when every file was written, and 1 otherwise": an export whose standard output fails ends with status 1 although every file was written.
+- "Standard output gets one line for each file, `wrote <path> (<n> rows)`, and then a summary": after a failed write, standard output lacks the summary and the lines after the failed write, and the line that failed can be cut off.
+- "Only a failure while the files are moved into place can leave some of them replaced, and the error names those": it holds for a write to standard output that fails with an error, which no longer stops the moves. It does not hold for a pipe whose reader has gone, below.
+
+It refines ADR-0043, which keeps the line of an interrupt of an export: that line now comes only for a failure before the moves.
 ADR-0021 holds as it is: the export that fails so exits with status 1.
 ADR-0065 holds too: the line that names the files is the last line.
 
@@ -81,16 +91,25 @@ ADR-0065 holds too: the line that names the files is the last line.
 
 - Good, because the data directory after a failed write to standard output holds every file of one snapshot, so an apply of it moves the database toward a state that was.
 - Good, because the error says what failed, and its last line names every file, where the error named none.
-- Good, because the references hold again: only a failed move can leave some files new and others old, and the error names the files in place.
+- Good, because the references hold again for a write to standard output that fails with an error: only a failed move can then leave some files new and others old, and the error names the files in place. A pipe whose reader has gone is not such a write, below.
+- Good, because the line of an interrupt no longer says that an interrupt stopped an export that it did not stop.
 - Bad, because the export goes on after an error, and replaces the file of every table that it exports, where it stopped after the first. The status, 1, does not say that the files are whole; the error does.
-- Bad, because standard output holds the lines of some files, or of none, and no summary, so a reader of standard output alone does not see every file.
+- Bad, because standard output then ends at the line that failed, which can be left cut off: the lines after it and the summary are missing, so a reader of standard output alone may not see every file.
 - Bad, because a pipeline that looks for the whole text `these files were written before the error` does not find the last line after a failed write to standard output. One that looks for `these files were written` finds both.
-- Bad, because a pipe whose reader has gone still ends kortopi at the first write to standard output, after the first move, with nothing on standard error, and leaves the temporary files of the other tables. The runtime of Go ends a process with SIGPIPE when a write to standard output meets such a pipe, unless the process asks for the signal or ignores it, which kortopi does not, so the write returns no error for this decision to handle. That case needs a decision of its own.
+- Bad, because a pipe whose reader has gone is not a write that fails, and this decision does not reach it.
+  On Linux and macOS, the runtime of Go ends a process with SIGPIPE when a write to standard output meets a pipe that has no reader, unless the process asks for the signal or ignores it, which kortopi does not, so the write returns no error.
+  kortopi then ends at its next write to standard output after the reader has gone: after the first move when the reader was gone from the start, later otherwise.
+  Standard error gets nothing, a shell gives status 141, the files moved so far stay in place, and the temporary files of the others stay in the data directory.
+  So a device that is full and a pipe whose reader has gone end differently for now: the first moves every file and names them, the second moves only some, and names none.
+  Issue 196 tracks that case, which needs a decision of its own.
 
 ### Confirmation
 
 - In `internal/export`, `TestRunOutputFails` pins a write that fails at the line of the first file, at the line of the second, and at the summary alone, and a write that fails at the line of the first file before a move that fails. Each pins the error, that it is a `*FailedError`, what the output got, that the output got no write after the one that failed, and the files: each one in place, and no temporary file.
-- In `cmd/kortopi`, `TestRunExportWhoseOutputFails` pins the status, standard error, and the files of the command. Against PostgreSQL 15 to 18, `TestExportWhoseStandardOutputFails` exports into a new directory, and refreshes files of old rows with `--overwrite`, with a standard output whose every write fails as on a device that is full, and pins the status, standard error, the files, and a plan of the directory that finds no difference.
+- In `internal/export`, `TestRunWriteErrors` pins that a failed read is not a failure after the reads, and `TestRunFileAppears` and `TestRunOutputFails` that a failed move and a failed write to standard output are.
+- In `cmd/kortopi`, `TestRunExportWhoseOutputFails` pins the status, standard error, and the files of the command.
+  `TestRunExportAfterTheReads` pins standard error after a failed write to standard output: with the line of a session that may still run on the server, which comes between the error of the write and the last line; with a rollback that failed, whose error is left out; and with an interrupt at the first write, which adds no line of an interrupt. It pins the same absence after an interrupt and a failed move, whose other lines stay.
+  Against PostgreSQL 15 to 18, `TestExportWhoseStandardOutputFails` exports into a new directory, and refreshes files of old rows with `--overwrite`, with a standard output whose every write fails as on a device that is full, and pins the status, standard error, the files, and a plan of the directory that finds no difference.
 
 ## Pros and Cons of the Options
 
@@ -120,6 +139,7 @@ ADR-0065 holds too: the line that names the files is the last line.
 
 ## More Information
 
-- Issue 195.
-- ADR-0021, ADR-0028, ADR-0056, ADR-0065, ADR-0075.
+- Issue 195, and issue 196, for a pipe whose reader has gone.
+- ADR-0021, ADR-0028, ADR-0043, ADR-0056, ADR-0065, ADR-0075.
+- The documentation of the package `os/signal` of Go, in its section on SIGPIPE: a write to a broken pipe on standard output or standard error ends a program with SIGPIPE, unless it asked for the signal.
 - The reference of `kortopi export`: [Output and errors](../reference/export.md#output-and-errors); the reference for automation: [What a script can rely on](../reference/automation.md#what-a-script-can-rely-on).
