@@ -4,7 +4,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -180,6 +184,44 @@ func TestInterruptedApplyCommand(t *testing.T) {
 					waitForNoKortopi(t, db, pid)
 					if got := db.Query(t, changedRows); got[0][0] != unchanged {
 						t.Errorf("rows after the interrupt: %v, want %s", got, unchanged)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestInterruptedExportCommand interrupts `kortopi export` while it waits for
+// a lock on the table that it reads, in each format. kortopi says that the
+// export was stopped, the error of the read, and that no file was written,
+// and nothing of the rollback to the savepoint of the read, which the driver
+// does not send after the interrupt: the session ends, and holds no lock.
+func TestInterruptedExportCommand(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, format := range []string{"csv", "sql"} {
+				t.Run(format, func(t *testing.T) {
+					t.Parallel()
+					db := srv.Database(t)
+					db.Exec(t, statusSchema)
+					e := connect(t, db)
+					lockHolder(t, db, "LOCK TABLE m.status IN ACCESS EXCLUSIVE MODE")
+					dir := filepath.Join(t.TempDir(), "data")
+					r, interrupt := e.start(t, nil, "export", "--dir", dir, "--table", "m.status", "--format", format)
+					pid := waitForKortopi(t, db, "wait_event_type = 'Lock'")
+					interrupt()
+					code := r.wait(t)
+					want := "kortopi: interrupted: the export was stopped\n" +
+						"kortopi: export table m.status into " + filepath.Join(dir, "m", "status."+format) +
+						": read the rows of table m.status: ERROR: canceling statement due to user request (SQLSTATE 57014)\n" +
+						"kortopi: no file was written\n"
+					if code != exitError || r.stdout.String() != "" || r.stderr.String() != want {
+						t.Errorf("kortopi export = %d, stdout\n%s\nstderr\n%s\nwant %d, no output, stderr\n%s", code, r.stdout.String(), r.stderr.String(), exitError, want)
+					}
+					waitForNoKortopi(t, db, pid)
+					if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+						t.Errorf("the data directory after the interrupt: %v, want none", err)
 					}
 				})
 			}

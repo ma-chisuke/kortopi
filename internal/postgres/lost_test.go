@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -351,6 +352,87 @@ func TestLostConnection(t *testing.T) {
 			t.Errorf("lost after an interrupt = %v, want %v", got, err)
 		}
 	})
+}
+
+// A step in a savepoint that failed as an interrupt came gives its own error
+// alone: the driver does not send the rollback to the savepoint under the
+// context that the interrupt cancelled, and the rollback is no second
+// finding. The rollback is still an error after a step that succeeded, on a
+// context whose deadline passed, when the driver sent it, and when its error
+// joins the refusal to other errors.
+func TestRollbackAfterAnInterrupt(t *testing.T) {
+	const rollback = "ROLLBACK TO SAVEPOINT kortopi_1; RELEASE SAVEPOINT kortopi_1"
+	// The fake server ends the connection at a rollback that reaches it.
+	s := fakeSession(t, startFake(t, endAt(isQuery(rollback), nil)))
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now())
+	defer stop()
+	// refused returns the error of the rollback as savepoint gives it, from
+	// the driver, which refuses the statement under a context that is done.
+	refused := func(ctx context.Context) error {
+		t.Helper()
+		_, err := s.tx.Exec(ctx, rollback)
+		if !pgconn.SafeToRetry(err) || !errors.Is(err, ctx.Err()) {
+			t.Fatalf("Exec under a done context = %v, want an error that is safe to retry and wraps %v", err, ctx.Err())
+		}
+		return fmt.Errorf("roll back to the savepoint: %w", err)
+	}
+	step := errors.New("read the rows of table s.t: ERROR: canceling statement due to user request (SQLSTATE 57014)")
+	for _, tt := range []struct {
+		name       string
+		err, rbErr error
+		want       string
+	}{
+		{"a step that failed, on a cancelled context", step, refused(cancelled), step.Error()},
+		{"a step that succeeded, on a cancelled context", nil, refused(cancelled), "roll back to the savepoint: timeout: context already done: context canceled"},
+		{
+			"a step that failed, on a context whose deadline passed", step, refused(expired),
+			step.Error() + "\nroll back to the savepoint: timeout: context already done: context deadline exceeded",
+		},
+		{
+			// The driver sent the rollback, and the interrupt ended its wait
+			// for the answer.
+			"a rollback that was sent", step, fmt.Errorf("roll back to the savepoint: %w", context.Canceled),
+			step.Error() + "\nroll back to the savepoint: context canceled",
+		},
+		{
+			"a refusal among other errors", step, errors.Join(errors.New("release the savepoint"), refused(cancelled)),
+			step.Error() + "\nrelease the savepoint\nroll back to the savepoint: timeout: context already done: context canceled",
+		},
+	} {
+		if got := rolledBack(tt.err, tt.rbErr); got == nil || got.Error() != tt.want {
+			t.Errorf("%s: rolledBack =\n%v\nwant\n%s", tt.name, got, tt.want)
+		}
+	}
+	if s.conn.IsClosed() {
+		t.Fatal("the driver sent a rollback under a done context")
+	}
+
+	// In the savepoint: the interrupt comes during the step, which fails,
+	// or after the step, which succeeded and whose savepoint is to be rolled
+	// back. The driver sends neither rollback.
+	for _, tt := range []struct {
+		name string
+		f    error
+		want string
+	}{
+		{"a step that failed", step, step.Error()},
+		{"a step that succeeded", nil, "roll back to the savepoint: timeout: context already done: context canceled"},
+	} {
+		session := fakeSession(t, startFake(t, endAt(isQuery(rollback), nil)))
+		ctx, interrupt := context.WithCancel(t.Context())
+		err := session.savepoint(ctx, false, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, "SELECT 1"); err != nil {
+				return err
+			}
+			interrupt()
+			return tt.f
+		})
+		if err == nil || err.Error() != tt.want || session.conn.IsClosed() {
+			t.Errorf("%s: savepoint = %v, closed %v, want\n%s\nand the connection open", tt.name, err, session.conn.IsClosed(), tt.want)
+		}
+	}
 }
 
 // The error of a write whose error message did not come from PostgreSQL

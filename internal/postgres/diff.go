@@ -536,9 +536,10 @@ func (s *Session) nextTemp() string {
 // count of the session, rather than those of the driver, whose rollback
 // does not release them.
 //
-// When the connection closed during f, the rollback is not sent, and the
-// error of f alone says what happened: the error of the rollback is no
-// second finding (rolledBack).
+// When f failed, and the connection closed during f or an interrupt
+// cancelled ctx, the rollback is not sent, and the error of f alone says
+// what happened: the error of the rollback is no second finding
+// (rolledBack).
 func (s *Session) savepoint(ctx context.Context, keep bool, f func(tx pgx.Tx) error) error {
 	if s.closed || s.committed {
 		return errors.New("the session has ended")
@@ -563,14 +564,43 @@ func (s *Session) savepoint(ctx context.Context, keep bool, f func(tx pgx.Tx) er
 
 // rolledBack returns the error of a step, err, whose rollback to a savepoint
 // failed with rbErr: err alone when err is not nil and the driver did not
-// send the rollback, because the connection had closed during the step
-// (notSent), and both otherwise. The step, which lost the connection, says
-// so (Session.lost).
+// send the rollback, and both otherwise. The driver does not send it when
+// the connection had closed during the step (notSent): the step, which lost
+// the connection, says so (Session.lost). Nor does it when an interrupt had
+// cancelled the context of the step (cancelledBefore): the run stops, the
+// session sends nothing more under that context, and its close rolls the
+// whole transaction back under a context of its own (ADR-0043), so the
+// savepoint that stays leaves nothing behind. After a step that succeeded,
+// rbErr is the error, whatever kept the rollback back: the caller must not
+// go on as if the rollback had run.
 func rolledBack(err, rbErr error) error {
-	if err != nil && notSent(rbErr) {
+	if err != nil && (notSent(rbErr) || cancelledBefore(rbErr)) {
 		return err
 	}
 	return errors.Join(err, rbErr)
+}
+
+// cancelledBefore reports whether err, the error of a rollback to a
+// savepoint, is the error with which the driver refuses a statement under a
+// context that was cancelled before it, as an interrupt cancels the context
+// of the run, under which every step in a savepoint runs: the driver finds
+// the context done before it sends anything, and that error alone wraps
+// context.Canceled with nothing between and says that it is safe to retry.
+// A statement that a cancel ended after the driver sent it fails with the
+// error message of PostgreSQL, or with context.Canceled as it is, which says
+// nothing of a retry. A context whose deadline passed is not one: it is a
+// bound of kortopi, after which a run could go on in the transaction, inside
+// the savepoint, where the error of the rollback would say why the next
+// statement fails. The test follows the chain of err alone, not the errors
+// that err joins, which are of other statements.
+func cancelledBefore(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		retry, ok := err.(interface{ SafeToRetry() bool })
+		if ok && retry.SafeToRetry() && errors.Unwrap(err) == context.Canceled { //nolint:errorlint // the error that this link wraps, not one deeper in its chain
+			return true
+		}
+	}
+	return false
 }
 
 // create runs the statement that creates the temporary table of table.
