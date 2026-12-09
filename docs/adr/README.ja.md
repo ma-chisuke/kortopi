@@ -83,5 +83,6 @@
 | [ADR-0075](ADR-0075-say-that-a-session-may-go-on-after-its-connection-closed.ja.md) | トランザクションが開いたまま接続が閉じたとき、セッションがサーバーで動き続けているかもしれないと伝える | accepted | 2026-12-07 |
 | [ADR-0076](ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md) | 標準出力への書き込みが失敗しても書き出しのファイルをすべて所定の場所へ移し、エラーでそれらを挙げる | accepted | 2026-12-10 |
 | [ADR-0077](ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.ja.md) | 割り込みのあと kortopi が送らなかった文のエラーを省き、割り込まれた書き出しを結果の行で終える | accepted | 2026-12-10 |
+| [ADR-0078](ADR-0078-ignore-sigpipe-and-report-a-write-to-a-pipe-whose-reader-has-gone-as-any-other-failed-write.ja.md) | SIGPIPE を無視し、読み手がいなくなったパイプへの書き込みをほかの失敗した書き込みと同じく報告する | accepted | 2026-12-10 |
 
-<!-- i18n-source: README.md sha256:10630c6b5ea7ea8986a2eaee04f61062adcc5fa8d0783702d32a7353ffabd4c9 -->
+<!-- i18n-source: README.md sha256:8685e6a169033dcba4e653194f97245c663d46dc134358711f8258630eb5359c -->
