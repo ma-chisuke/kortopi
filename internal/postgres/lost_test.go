@@ -460,6 +460,55 @@ func TestRollbackAfterAnInterrupt(t *testing.T) {
 	}
 }
 
+// retryable is an error of the driver that says whether it is safe to retry.
+type retryable struct {
+	err  error
+	safe bool
+}
+
+func (e *retryable) Error() string { return "retryable: " + e.err.Error() }
+
+func (e *retryable) Unwrap() error { return e.err }
+
+func (e *retryable) SafeToRetry() bool { return e.safe }
+
+// sameAsCanceled is an error that says that it matches context.Canceled, as
+// the error of a dial that a context cancelled does.
+type sameAsCanceled struct{}
+
+func (sameAsCanceled) Error() string { return "operation was canceled" }
+
+func (sameAsCanceled) Is(target error) bool { return errors.Is(target, context.Canceled) }
+
+// A statement that the driver did not send under a cancelled context is the
+// one whose chain holds an error that is safe to retry and wraps
+// context.Canceled itself, with nothing between: an error between, a join, or
+// an error that only matches context.Canceled is not one.
+func TestCancelledBefore(t *testing.T) {
+	t.Parallel()
+
+	refusal := &retryable{err: context.Canceled, safe: true}
+	for _, tt := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"the refusal", refusal, true},
+		{"the refusal in the error of a step", fmt.Errorf("start a savepoint: %w", fmt.Errorf("timeout: %w", refusal)), true},
+		{"context.Canceled alone", fmt.Errorf("read the rows: %w", context.Canceled), false},
+		{"not safe to retry", &retryable{err: context.Canceled}, false},
+		{"an error between", &retryable{err: fmt.Errorf("receive: %w", context.Canceled), safe: true}, false},
+		{"a join", &retryable{err: errors.Join(context.Canceled), safe: true}, false},
+		{"an error that matches context.Canceled", &retryable{err: sameAsCanceled{}, safe: true}, false},
+		{"a deadline", &retryable{err: context.DeadlineExceeded, safe: true}, false},
+		{"a join of the refusal", errors.Join(refusal), false},
+	} {
+		if got := cancelledBefore(tt.err); got != tt.want {
+			t.Errorf("%s: cancelledBefore(%v) = %v, want %v", tt.name, tt.err, got, tt.want)
+		}
+	}
+}
+
 // noWatch watches the context of a statement and does nothing when it is
 // done: the statement that runs as an interrupt comes ends as the server
 // answers it, and the interrupt reaches the next statement.

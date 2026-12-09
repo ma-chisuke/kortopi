@@ -601,11 +601,21 @@ func rolledBack(err, rbErr error) error {
 func cancelledBefore(err error) bool {
 	for ; err != nil; err = errors.Unwrap(err) {
 		retry, ok := err.(interface{ SafeToRetry() bool })
-		if ok && retry.SafeToRetry() && errors.Unwrap(err) == context.Canceled { //nolint:errorlint // the error that this link wraps, not one deeper in its chain
+		if ok && retry.SafeToRetry() && isCanceled(errors.Unwrap(err)) {
 			return true
 		}
 	}
 	return false
+}
+
+// isCanceled reports whether err is context.Canceled itself: not an error
+// that wraps it, joins it, or says that it matches it, so that errors.Is
+// compares err alone.
+func isCanceled(err error) bool {
+	_, wraps := err.(interface{ Unwrap() error })
+	_, joins := err.(interface{ Unwrap() []error })
+	_, matches := err.(interface{ Is(error) bool })
+	return !wraps && !joins && !matches && errors.Is(err, context.Canceled)
 }
 
 // create runs the statement that creates the temporary table of table.
