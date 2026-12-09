@@ -500,7 +500,7 @@ kortopi: roll back the transaction of the export: FATAL: terminating connection 
 kortopi は、計画と同じく、動いている文のキャンセルをサーバーに求める（[kortopi plan](plan.ja.md#セッションに要るもの)）。
 そのとき、エラーは `kortopi: interrupted: the export was stopped` で始まり、最後の行は `kortopi: no file was written` になる。割り込みが書き出しを止めるのは手順 4 より前だけであり、そのときどのファイルも所定の場所にないからである。
 割り込みは手順 4 を止めない。そのため、手順 4 やそのあとでの失敗にはこの行が付かない。
-2つの行の間には、キャンセルが終わらせた文のエラーが来て、書き出しが止まった場所を伝える。手順 1 か 2 で書き出しが見つけた誤りも、そこに来る。kortopi が接続している間に割り込みが来たときは、接続のエラーが来る。
+2つの行の間には、キャンセルが終わらせた文のエラーが来て、書き出しが止まった場所を伝える。代わりに、書き出しの見つけた手順 1 か 2 の誤りが来ることもある。kortopi が接続を開く途中で割り込みが来たときは、接続のエラーが来る。
 
 ```text
 kortopi: interrupted: the export was stopped
