@@ -450,7 +450,7 @@ kortopi: no file was written
 
 ## 出力とエラー
 
-標準出力には、ファイルごとの1行と要約を出す。
+標準出力に書ける限り、そこにはファイルごとの1行と要約を出す。
 注記とエラーは、`note: <message>` と `kortopi: <message>` として標準エラー出力に出す。
 実行を開く手順がデータベースから 5 秒の間答えを得ないときの行もそこに出る。この行は `kortopi:` で始まり、エラーではない（[kortopi plan](plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。
 
@@ -475,7 +475,7 @@ kortopi: these files were written before the error, and they stay as written: da
 ```
 
 標準出力は、ファイルが所定の場所へ移るたびに、そのファイルの行を受け取る。
-満杯のデバイスのように標準出力への書き込みが失敗したときは、書き出しは標準出力にもう何も書かず、それでもほかのファイルを所定の場所へ移す。1回の書き出しのファイルはすべて1つのスナップショットで読み、すべてがそろってはじめて同じ時点の行を表すからである。
+満杯のデバイスのように標準出力への書き込みが失敗したときは、書き出しは標準出力にもう何も書かず（失敗した行は途中で切れたまま残ることがある）、それでもほかのファイルを所定の場所へ移す。1回の書き出しのファイルはすべて1つのスナップショットで読み、すべてがそろってはじめて同じ時点の行を表すからである。
 そのあと書き出しは、終了コード 1 と書き込みのエラーで終わり、最後の行がすべてのファイルを挙げる。
 
 ```text
@@ -484,6 +484,7 @@ kortopi: these files were written, and they stay as written: data/app/a.csv, dat
 ```
 
 そのあとに移動が失敗したときは、ほかの移動の失敗と同じく、移動はそこで止まる。書き込みのエラーは `the export went on moving its files` で終わり、移動のエラーがそのあとに続く。最後の行は、所定の場所にあるファイルを挙げる。
+`kortopi export ... | head -1` のように読み手がいなくなったパイプは、今のところそうした書き込みに当たらない。Linux と macOS では、読み手がいなくなったあとの最初の標準出力への書き込みで、kortopi は SIGPIPE によって終わる。標準エラー出力には何も出ず、シェルでの終了コードは 141 である。それまでに移したファイルは所定の場所に残り、ほかのファイルの一時ファイルはデータのディレクトリに残る。
 
 最後の読み込みのあと、書き出しがロールバックする前にサーバーがセッションを終わらせることがある。書き出しがファイルを書いている間に `idle_in_transaction_session_timeout` が終わらせる場合などである。そのとき、どのファイルも所定の場所へ移ったうえで、書き出しは終了コード 1 と、ロールバックのエラーだけを出して終わる。そのエラーは、どのファイルも示さない。
 
@@ -607,4 +608,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:641313a74f659b64cb221f389309cb3b2c95c973647d4e2ed79266230e52a191 -->
+<!-- i18n-source: export.md sha256:b1648dacc18fdd75270e06616fed38dbefc8c1b370a623e8f5b3bb7d859680db -->

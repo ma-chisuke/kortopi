@@ -450,7 +450,7 @@ A session that the standby ends after the last read of the export, before its ro
 
 ## Output and errors
 
-Standard output gets one line for each file and a summary.
+Standard output gets one line for each file and a summary, as long as it can be written.
 Notes and errors go to standard error, as `note: <message>` and `kortopi: <message>`.
 So does the line of a step of the opening that has had no answer from the database for 5 seconds, which starts with `kortopi:` and is no error ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 
@@ -475,7 +475,7 @@ kortopi: these files were written before the error, and they stay as written: da
 ```
 
 Standard output gets the line of a file once the file is in place.
-When a write to standard output fails, as on a device that is full, the export writes nothing more to it, and moves the other files into place all the same: all files of one export are read in one snapshot, and only all of them together hold the rows of one moment.
+When a write to standard output fails, as on a device that is full, the export writes nothing more to it, which can leave the line that failed cut off, and moves the other files into place all the same: all files of one export are read in one snapshot, and only all of them together hold the rows of one moment.
 It then ends with status 1, the error of the write, and a last line that names every file:
 
 ```text
@@ -484,6 +484,7 @@ kortopi: these files were written, and they stay as written: data/app/a.csv, dat
 ```
 
 When a move fails after that, the moves stop there, as after any failed move: the error of the write ends with `the export went on moving its files`, the error of the move follows it, and the last line names the files that are in place.
+A pipe whose reader has gone, as in `kortopi export ... | head -1`, is not such a write for now: on Linux and macOS, kortopi ends on SIGPIPE at its first write to standard output after the reader has gone, with nothing on standard error and status 141 in a shell, and leaves the files moved so far in place, and the temporary files of the others in the data directory.
 
 A session that the server ends after the last read, before the export rolls back, as `idle_in_transaction_session_timeout` can end it while the export writes its files, lets every file move into place, and then ends the export with status 1 and the error of its rollback alone, which names no file:
 
