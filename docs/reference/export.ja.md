@@ -484,7 +484,7 @@ kortopi: these files were written, and they stay as written: data/app/a.csv, dat
 ```
 
 そのあとに移動が失敗したときは、ほかの移動の失敗と同じく、移動はそこで止まる。書き込みのエラーは `the export went on moving its files` で終わり、移動のエラーがそのあとに続く。最後の行は、所定の場所にあるファイルを挙げる。
-`kortopi export ... | head -1` のように読み手がいなくなったパイプは、今のところそうした書き込みに当たらない。Linux と macOS では、読み手がいなくなったあとの最初の標準出力への書き込みで、kortopi は SIGPIPE によって終わる。標準エラー出力には何も出ず、シェルでの終了コードは 141 である。それまでに移したファイルは所定の場所に残り、ほかのファイルの一時ファイルはデータのディレクトリに残る。
+`kortopi export ... | true` のように読み手が終わったパイプは、今のところそうした書き込みに当たらない。Linux と macOS では、読み手が終わったあとの最初の標準出力への書き込みで、kortopi は SIGPIPE によって終わる。標準エラー出力には何も出ず、終了コードは 141 である。パイプラインがこの値を返すのは、`set -o pipefail` のときだけである。それまでに移したファイルは所定の場所に残り、ほかのファイルの一時ファイルはデータのディレクトリに残る。
 
 最後の読み込みのあと、書き出しがロールバックする前にサーバーがセッションを終わらせることがある。書き出しがファイルを書いている間に `idle_in_transaction_session_timeout` が終わらせる場合などである。そのとき、どのファイルも所定の場所へ移ったうえで、書き出しは終了コード 1 と、ロールバックのエラーだけを出して終わる。そのエラーは、どのファイルも示さない。
 
@@ -608,4 +608,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:f5e13744dea73ca6d0e85077f01b2be6064588ff653de698a497956a57f45276 -->
+<!-- i18n-source: export.md sha256:dbaac2578d4033118b09cc059283802cd74fafc92ba30c7e41290f479830c107 -->

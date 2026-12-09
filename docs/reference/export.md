@@ -484,7 +484,7 @@ kortopi: these files were written, and they stay as written: data/app/a.csv, dat
 ```
 
 When a move fails after that, the moves stop there, as after any failed move: the error of the write ends with `the export went on moving its files`, the error of the move follows it, and the last line names the files that are in place.
-A pipe whose reader has gone, as in `kortopi export ... | head -1`, is not such a write for now: on Linux and macOS, kortopi ends on SIGPIPE at its first write to standard output after the reader has gone, with nothing on standard error and status 141 in a shell, and leaves the files moved so far in place, and the temporary files of the others in the data directory.
+A pipe whose reader has exited, as in `kortopi export ... | true`, is not such a write for now: on Linux and macOS, kortopi ends on SIGPIPE at its first write to standard output after the reader exited, with nothing on standard error and status 141, which a pipeline returns only under `set -o pipefail`, and leaves the files moved so far in place, and the temporary files of the others in the data directory.
 
 A session that the server ends after the last read, before the export rolls back, as `idle_in_transaction_session_timeout` can end it while the export writes its files, lets every file move into place, and then ends the export with status 1 and the error of its rollback alone, which names no file:
 

@@ -99,8 +99,8 @@ ADR-0065 holds too: the line that names the files is the last line.
 - Bad, because a pipe whose reader has gone is not a write that fails, and this decision does not reach it.
   On Linux and macOS, the runtime of Go ends a process with SIGPIPE when a write to standard output meets a pipe that has no reader, unless the process asks for the signal or ignores it, which kortopi does not, so the write returns no error.
   kortopi then ends at its next write to standard output after the reader has gone: after the first move when the reader was gone from the start, later otherwise.
-  Standard error gets nothing, a shell gives status 141, the files moved so far stay in place, and the temporary files of the others stay in the data directory.
-  So a device that is full and a pipe whose reader has gone end differently for now: the first moves every file and names them, the second moves only some, and names none.
+  Standard error gets nothing, the status is 141, which a pipeline returns only under `set -o pipefail`, the files moved so far stay in place, and the temporary files of the others stay in the data directory.
+  So a device that is full and a pipe whose reader has gone end differently for now: the first moves every file and names them, the second can move only some, and names none on standard error.
   Issue 196 tracks that case, which needs a decision of its own.
 
 ### Confirmation
