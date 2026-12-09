@@ -635,8 +635,9 @@ func TestRunWriteErrors(t *testing.T) {
 			}
 
 			want := strings.ReplaceAll(tt.want, "DIR/", dir+string(filepath.Separator))
-			if err == nil || err.Error() != filepath.FromSlash(want) {
-				t.Errorf("Run() error =\n%v\nwant\n%s", err, want)
+			var failed *FailedError
+			if err == nil || err.Error() != filepath.FromSlash(want) || !errors.As(err, &failed) || failed.InMoves {
+				t.Errorf("Run() error =\n%v\nwant a *FailedError of a read\n%s", err, want)
 			}
 			var got []string
 			for p := range listFiles(t, dir) {
@@ -666,6 +667,114 @@ func TestRunOutputErrors(t *testing.T) {
 	opts.Notes = failingWriter{}
 	if _, err := Run(t.Context(), &declaration.Declaration{Dir: t.TempDir()}, nil, database(), opts, io.Discard); err == nil {
 		t.Error("Run() with failing notes succeeded")
+	}
+}
+
+// failingAt is an output whose write number n fails, as standard output on
+// a device that is full, and every write after it. It keeps what the writes
+// before it wrote, and counts every write.
+type failingAt struct {
+	n       int
+	writes  int
+	written strings.Builder
+}
+
+func (w *failingAt) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes >= w.n {
+		return 0, &fs.PathError{Op: "write", Path: "/dev/stdout", Err: errors.New("no space left on device")}
+	}
+	return w.written.Write(p)
+}
+
+// A failed write to the output stops neither the moves nor the export: every
+// file moves into place, the output gets nothing more, and the export fails
+// with the error of the write and a last line that names every file. A move
+// that fails after the write stops the moves, and the error holds both.
+func TestRunOutputFails(t *testing.T) {
+	t.Parallel()
+
+	plans := line("billing.plans", declaration.CSV, "id,code,name", "id")
+	types := line("facility.room_types", declaration.CSV, "code,name,capacity", "code")
+	rooms := line("facility.rooms", declaration.CSV, "id,room_type,note", "id")
+	tests := []struct {
+		name string
+		// fail is the number of the write that fails: the line of the first
+		// file is write 1, and the summary write 4.
+		fail int
+		// appears makes a file appear in the place of facility/rooms.csv, so
+		// that its move fails.
+		appears    bool
+		wantOutput string
+		want       string
+		wantFiles  map[string]string
+	}{
+		{
+			name: "the line of the first file",
+			fail: 1,
+			want: "write the lines of the export to standard output: no space left on device: the export wrote every file all the same\n" +
+				"these files were written, and they stay as written: DIR/billing/plans.csv, DIR/facility/room_types.csv, DIR/facility/rooms.csv",
+			wantFiles: map[string]string{"billing/plans.csv": plans, "facility/room_types.csv": types, "facility/rooms.csv": rooms},
+		},
+		{
+			name:       "the line of the second file",
+			fail:       2,
+			wantOutput: "wrote DIR/billing/plans.csv (3 rows)\n",
+			want: "write the lines of the export to standard output: no space left on device: the export wrote every file all the same\n" +
+				"these files were written, and they stay as written: DIR/billing/plans.csv, DIR/facility/room_types.csv, DIR/facility/rooms.csv",
+			wantFiles: map[string]string{"billing/plans.csv": plans, "facility/room_types.csv": types, "facility/rooms.csv": rooms},
+		},
+		{
+			name:       "the summary",
+			fail:       4,
+			wantOutput: "wrote DIR/billing/plans.csv (3 rows)\nwrote DIR/facility/room_types.csv (3 rows)\nwrote DIR/facility/rooms.csv (3 rows)\n",
+			want: "write the lines of the export to standard output: no space left on device: the export wrote every file all the same\n" +
+				"these files were written, and they stay as written: DIR/billing/plans.csv, DIR/facility/room_types.csv, DIR/facility/rooms.csv",
+			wantFiles: map[string]string{"billing/plans.csv": plans, "facility/room_types.csv": types, "facility/rooms.csv": rooms},
+		},
+		{
+			name:    "the line of the first file, and then a move",
+			fail:    1,
+			appears: true,
+			want: "write the lines of the export to standard output: no space left on device: the export went on moving its files\n" +
+				"DIR/facility/rooms.csv: a file appeared there while the export ran, and an export replaces only the file that declares a table: move the file, and export again\n" +
+				"these files were written, and they stay as written: DIR/billing/plans.csv, DIR/facility/room_types.csv",
+			wantFiles: map[string]string{"billing/plans.csv": plans, "facility/room_types.csv": types, "facility/rooms.csv": "someone else's\n"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			db := database()
+			if tt.appears {
+				db.onWrite = func(req Request) {
+					if req.Table == tn("facility.rooms") {
+						writeFiles(t, dir, map[string]string{"facility/rooms.csv": "someone else's\n"})
+					}
+				}
+			}
+			out := &failingAt{n: tt.fail}
+			r, err := Run(t.Context(), &declaration.Declaration{Dir: dir}, nil, db, Options{Schemas: []string{"billing", "facility"}, Format: declaration.CSV}, out)
+
+			replace := func(s string) string {
+				return filepath.FromSlash(strings.ReplaceAll(s, "DIR/", filepath.ToSlash(dir)+"/"))
+			}
+			var failed *FailedError
+			if want := replace(tt.want); err == nil || err.Error() != want || !errors.As(err, &failed) || !failed.InMoves || r != nil {
+				t.Errorf("Run() = %+v, %v, want a *FailedError in the moves\n%s", r, err, want)
+			}
+			if got, want := out.written.String(), replace(tt.wantOutput); got != want {
+				t.Errorf("output =\n%s\nwant\n%s", got, want)
+			}
+			if out.writes != tt.fail {
+				t.Errorf("Run() wrote %d times to the output, want %d: nothing after the write that failed", out.writes, tt.fail)
+			}
+			if got := listFiles(t, dir); !reflect.DeepEqual(got, tt.wantFiles) {
+				t.Errorf("files =\n%v\nwant\n%v, and no temporary file", got, tt.wantFiles)
+			}
+		})
 	}
 }
 
@@ -890,8 +999,9 @@ func TestRunFileAppears(t *testing.T) {
 
 	want := types + ": a file appeared there while the export ran, and an export replaces only the file that declares a table: move the file, and export again\n" +
 		"these files were written before the error, and they stay as written: " + filepath.Join(dir, "facility", "room_types.csv") + ", " + filepath.Join(dir, "facility", "rooms.csv")
-	if err == nil || err.Error() != want {
-		t.Errorf("Run() error =\n%v\nwant\n%s", err, want)
+	var failed *FailedError
+	if err == nil || err.Error() != want || !errors.As(err, &failed) || !failed.InMoves {
+		t.Errorf("Run() error =\n%v\nwant a *FailedError in the moves\n%s", err, want)
 	}
 	files := listFiles(t, dir)
 	if files["facility/types.csv"] != "someone else's\n" || len(files) != 3 {

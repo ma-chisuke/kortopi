@@ -53,8 +53,7 @@ override them. There is no flag for the password.
 
 exit status:
   0   the files were written
-  1   the export failed; the error names the files that it wrote before
-      it failed
+  1   the export failed; the error names the files that it wrote
 ```
 
 - `--table` は、テーブルを `<schema>.<table>` の形で1つ指定する。`--schema` は、スキーマのすべてのテーブルを指定する。どちらも繰り返せ、組み合わせられる。2回指定されたテーブルも、書くのは1回である。
@@ -451,7 +450,7 @@ kortopi: no file was written
 
 ## 出力とエラー
 
-標準出力には、ファイルごとの1行と要約を出す。
+標準出力に書ける限り、そこにはファイルごとの1行と要約を出す。
 注記とエラーは、`note: <message>` と `kortopi: <message>` として標準エラー出力に出す。
 実行を開く手順がデータベースから 5 秒の間答えを得ないときの行もそこに出る。この行は `kortopi:` で始まり、エラーではない（[kortopi plan](plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。
 
@@ -475,6 +474,18 @@ kortopi: data/facility/types.csv: a file appeared there while the export ran, an
 kortopi: these files were written before the error, and they stay as written: data/facility/room_types.csv, data/facility/rooms.csv
 ```
 
+標準出力は、ファイルが所定の場所へ移るたびに、そのファイルの行を受け取る。
+満杯のデバイスのように標準出力への書き込みが失敗したときは、書き出しは標準出力にもう何も書かず（失敗した行は途中で切れたまま残ることがある）、それでもほかのファイルを所定の場所へ移す。1回の書き出しのファイルはすべて1つのスナップショットで読み、すべてがそろってはじめて同じ時点の行を表すからである。
+そのあと書き出しは、終了コード 1 と書き込みのエラーで終わり、最後の行がすべてのファイルを挙げる。
+
+```text
+kortopi: write the lines of the export to standard output: no space left on device: the export wrote every file all the same
+kortopi: these files were written, and they stay as written: data/app/a.csv, data/app/b.csv
+```
+
+そのあとに移動が失敗したときは、ほかの移動の失敗と同じく、移動はそこで止まる。書き込みのエラーは `the export went on moving its files` で終わり、移動のエラーがそのあとに続く。最後の行は、所定の場所にあるファイルを挙げる。
+`kortopi export ... | true` のように読み手が終わったパイプは、今のところそうした書き込みに当たらない。Linux と macOS では、読み手が終わったあとの最初の標準出力への書き込みで、kortopi は SIGPIPE によって終わる。標準エラー出力には何も出ず、終了コードは 141 である。パイプラインがこの値を返すのは、`set -o pipefail` のときだけである。それまでに移したファイルは所定の場所に残り、ほかのファイルの一時ファイルはデータのディレクトリに残る。
+
 最後の読み込みのあと、書き出しがロールバックする前にサーバーがセッションを終わらせることがある。書き出しがファイルを書いている間に `idle_in_transaction_session_timeout` が終わらせる場合などである。そのとき、どのファイルも所定の場所へ移ったうえで、書き出しは終了コード 1 と、ロールバックのエラーだけを出して終わる。そのエラーは、どのファイルも示さない。
 
 ```text
@@ -488,6 +499,7 @@ kortopi: roll back the transaction of the export: FATAL: terminating connection 
 書き出しを止めるには Ctrl-C を押すか、SIGTERM を送る。
 kortopi は、計画と同じく、動いている文のキャンセルをサーバーに求める（[kortopi plan](plan.ja.md#セッションに要るもの)）。
 そのとき、エラーは `kortopi: interrupted: the export was stopped` で始まり、それでも書いたファイルを示す。
+割り込みは手順 4 を止めない。そのため、手順 4 やそのあとでの失敗にはこの行が付かない。
 セッションが終わったという応答が5秒以内にサーバーからないときは、書いたファイルを伝える行の前に、もう1つ行が出る。その行は、文がまだ動いているかもしれないことと、それを `pg_stat_activity` で見つけて終わらせる方法を伝える（[kortopi apply](apply.ja.md#apply-に割り込む)）。
 
 kortopi が自身の不具合でクラッシュすると、書き出しは後片付けをせずに止まる。エラーは `kortopi: internal error:` で始まり、不具合の報告のために、クラッシュのスタックがそのあとに続く。最後の行は、書き出しが残したかもしれないものを伝える。
@@ -503,7 +515,7 @@ kortopi が報告できないクラッシュは、Go のランタイムの報告
 | 終了コード | 意味 |
 |---|---|
 | 0 | すべてのファイルを書いた。 |
-| 1 | 書き出しが失敗した。フラグの誤り、ファイルや設定の誤り、データベースのエラー、割り込み、kortopi が報告するクラッシュを含む。エラーは、それより前に書いたファイルを示す。ただし、クラッシュのときは、それを標準出力に任せ、1つのファイルの名前が出ないことがある。 |
+| 1 | 書き出しが失敗した。フラグの誤り、ファイルや設定の誤り、データベースのエラー、書けない標準出力、割り込み、kortopi が報告するクラッシュを含む。エラーは、書いたファイルを示す。ただし、クラッシュのときは、それを標準出力に任せ、1つのファイルの名前が出ないことがある。 |
 
 ### よくあるエラー
 
@@ -594,6 +606,6 @@ kortopi: invalid value for flag --table: write the table as <schema>.<table>, wi
 kortopi: invalid value for flag --format: give csv or sql
 ```
 
-この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
+この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:bc52b2baf6fd146400c14686c5fd7bda420bcfe7e5f9b5d16e3f1d0787aaaad0 -->
+<!-- i18n-source: export.md sha256:dbaac2578d4033118b09cc059283802cd74fafc92ba30c7e41290f479830c107 -->

@@ -109,6 +109,17 @@ type job struct {
 // files moved before a later failure stay, and the error names them. The
 // error of a failure in the writes or the moves is a *FailedError, whose last
 // line says which files were written.
+//
+// out, standard output of the command, gets the line of a file once the
+// file is in place. A failed write to out stops neither the moves nor the
+// export: every file of one snapshot moves into place, so that the directory
+// does not hold some files new and some old for a reason that is not about
+// the files (ADR-0076). out then gets nothing more, and the export fails with
+// a *FailedError: the error of the write, which says that every file was
+// written all the same, and the line that names them. A move that fails after
+// it stops the moves, and the error says both. The moves and the lines look
+// at no context, so an interrupt does not stop them, and their failures are
+// InMoves.
 func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Settings, db Database, opts Options, out io.Writer) (*Result, error) {
 	if err := Check(decl, opts); err != nil {
 		return nil, err
@@ -165,30 +176,56 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 	files := &staging{dir: decl.Dir, list: opts.list}
 	if err := files.write(ctx, db, jobs); err != nil {
 		files.discard()
-		return nil, &FailedError{Err: err, Outcome: written(&Result{})}
+		return nil, &FailedError{Err: err, Outcome: written(&Result{}, false)}
 	}
 	if err := emptySQL(jobs); err != nil {
 		files.discard()
-		return nil, &FailedError{Err: err, Outcome: written(&Result{})}
+		return nil, &FailedError{Err: err, Outcome: written(&Result{}, false)}
 	}
 	r := &Result{}
 	var rows int
+	// outErr is the first failed write to out. The moves go on after it, and
+	// out gets nothing more (ADR-0076).
+	var outErr error
+	report := func(format string, args ...any) {
+		if outErr == nil {
+			_, outErr = fmt.Fprintf(out, format, args...)
+		}
+	}
 	for _, j := range jobs {
 		if err := files.move(j); err != nil {
 			files.discard()
-			return nil, &FailedError{Err: err, Outcome: written(r)}
+			if outErr != nil {
+				err = errors.Join(outputError(outErr, false), err)
+			}
+			return nil, &FailedError{Err: err, Outcome: written(r, outErr != nil), InMoves: true}
 		}
 		r.Files = append(r.Files, File{Path: j.path, Table: j.req.Table, Rows: j.rows})
 		rows += j.rows
-		if _, err := fmt.Fprintf(out, "wrote %s (%s)\n", j.path, plural(j.rows, "row", "rows")); err != nil {
-			files.discard()
-			return nil, err
-		}
+		report("wrote %s (%s)\n", j.path, plural(j.rows, "row", "rows"))
 	}
-	if _, err := fmt.Fprintf(out, "Exported %s with %s.\n", plural(len(r.Files), "table", "tables"), plural(rows, "row", "rows")); err != nil {
-		return nil, err
+	report("Exported %s with %s.\n", plural(len(r.Files), "table", "tables"), plural(rows, "row", "rows"))
+	if outErr != nil {
+		return nil, &FailedError{Err: outputError(outErr, true), Outcome: written(r, true), InMoves: true}
 	}
 	return r, nil
+}
+
+// outputError is the error of a failed write of the lines of an export to
+// out, which is standard output of the command, after which the export went
+// on to move its files into place: done is true when every file then moved,
+// and false when a move failed after it. A failed write to a file of the
+// system names the path of standard output, as /dev/stdout, which the words
+// name already, so only its cause is kept.
+func outputError(err error, done bool) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err
+	}
+	if done {
+		return fmt.Errorf("write the lines of the export to standard output: %w: the export wrote every file all the same", err)
+	}
+	return fmt.Errorf("write the lines of the export to standard output: %w: the export went on moving its files", err)
 }
 
 // Check checks what opts name before the export connects, so that a mistake
@@ -534,13 +571,18 @@ func emptySQL(jobs []*job) error {
 
 // FailedError is the error of an export that failed while it wrote or moved
 // its files: Err, the cause, and then Outcome, which says which files the
-// export wrote before it failed, or that it wrote none. Each of them takes a
-// line of its own. A line that the command adds after the cause, as the one
-// of a session that may still run on the server, goes between them, so that
-// the outcome stays the last line, as for an apply (ADR-0043, ADR-0075).
+// export wrote, or that it wrote none. Each of them takes a line of its own.
+// A line that the command adds after the cause, as the one of a session that
+// may still run on the server, goes between them, so that the outcome stays
+// the last line, as for an apply (ADR-0043, ADR-0075).
 type FailedError struct {
 	Err     error
 	Outcome error
+	// InMoves is true when the export failed in its last step, as it moved
+	// its files into place: in a move, or in a write to standard output.
+	// Nothing in that step looks at the context, so an interrupt did not
+	// stop it (ADR-0076).
+	InMoves bool
 }
 
 // Error returns the cause, and the outcome on the line after it.
@@ -553,14 +595,20 @@ func (e *FailedError) Unwrap() []error {
 	return []error{e.Err, e.Outcome}
 }
 
-// written says which files an export wrote before it failed.
-func written(r *Result) error {
+// written says which files a failed export wrote. After a failed write to
+// standard output, outputFailed, the export moved files into place after the
+// error of that write too, so the line does not say "before the error"
+// (ADR-0076).
+func written(r *Result, outputFailed bool) error {
 	if len(r.Files) == 0 {
 		return errors.New("no file was written")
 	}
 	paths := make([]string, len(r.Files))
 	for i, f := range r.Files {
 		paths[i] = f.Path
+	}
+	if outputFailed {
+		return fmt.Errorf("these files were written, and they stay as written: %s", strings.Join(paths, ", "))
 	}
 	return fmt.Errorf("these files were written before the error, and they stay as written: %s", strings.Join(paths, ", "))
 }

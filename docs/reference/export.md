@@ -53,8 +53,7 @@ override them. There is no flag for the password.
 
 exit status:
   0   the files were written
-  1   the export failed; the error names the files that it wrote before
-      it failed
+  1   the export failed; the error names the files that it wrote
 ```
 
 - `--table` names one table, as `<schema>.<table>`, and `--schema` names every table of a schema. Repeat them for more, and mix them: a table that they name twice is written once.
@@ -451,7 +450,7 @@ A session that the standby ends after the last read of the export, before its ro
 
 ## Output and errors
 
-Standard output gets one line for each file and a summary.
+Standard output gets one line for each file and a summary, as long as it can be written.
 Notes and errors go to standard error, as `note: <message>` and `kortopi: <message>`.
 So does the line of a step of the opening that has had no answer from the database for 5 seconds, which starts with `kortopi:` and is no error ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 
@@ -475,6 +474,18 @@ kortopi: data/facility/types.csv: a file appeared there while the export ran, an
 kortopi: these files were written before the error, and they stay as written: data/facility/room_types.csv, data/facility/rooms.csv
 ```
 
+Standard output gets the line of a file once the file is in place.
+When a write to standard output fails, as on a device that is full, the export writes nothing more to it, which can leave the line that failed cut off, and moves the other files into place all the same: all files of one export are read in one snapshot, and only all of them together hold the rows of one moment.
+It then ends with status 1, the error of the write, and a last line that names every file:
+
+```text
+kortopi: write the lines of the export to standard output: no space left on device: the export wrote every file all the same
+kortopi: these files were written, and they stay as written: data/app/a.csv, data/app/b.csv
+```
+
+When a move fails after that, the moves stop there, as after any failed move: the error of the write ends with `the export went on moving its files`, the error of the move follows it, and the last line names the files that are in place.
+A pipe whose reader has exited, as in `kortopi export ... | true`, is not such a write for now: on Linux and macOS, kortopi ends on SIGPIPE at its first write to standard output after the reader exited, with nothing on standard error and status 141, which a pipeline returns only under `set -o pipefail`, and leaves the files moved so far in place, and the temporary files of the others in the data directory.
+
 A session that the server ends after the last read, before the export rolls back, as `idle_in_transaction_session_timeout` can end it while the export writes its files, lets every file move into place, and then ends the export with status 1 and the error of its rollback alone, which names no file:
 
 ```text
@@ -488,6 +499,7 @@ The files then hold what the export read in its snapshot, since every read had e
 Press Ctrl-C to stop an export, or send it SIGTERM.
 kortopi asks the server to cancel the statement that runs, as for a plan ([kortopi plan](plan.md#what-the-session-needs)).
 The error then starts with `kortopi: interrupted: the export was stopped`, and still says which files were written.
+An interrupt does not stop step 4, so a failure there or after it gets no such line.
 When the server does not confirm within 5 seconds that the session ended, a line before the one that says which files were written says that its statement may still run, and how to find it in `pg_stat_activity` and end it ([kortopi apply](apply.md#interrupt-an-apply)).
 
 A crash of kortopi, on a bug of its own, stops the export without its cleanup: the error starts with `kortopi: internal error:`, the stack of the crash follows it, for the report of the bug, and the last line says what the export may have left:
@@ -503,7 +515,7 @@ A crash that kortopi cannot report prints the report of the runtime of Go alone,
 | Status | Meaning |
 |---|---|
 | 0 | Every file was written. |
-| 1 | The export failed: a wrong flag, a mistake in the files or the settings, a database error, an interrupt, or a crash that kortopi reports. The error names the files that were written before it, but after a crash, which leaves that to standard output, and may leave one file unnamed. |
+| 1 | The export failed: a wrong flag, a mistake in the files or the settings, a database error, a standard output that cannot be written, an interrupt, or a crash that kortopi reports. The error names the files that were written, but after a crash, which leaves that to standard output, and may leave one file unnamed. |
 
 ### Common errors
 
@@ -594,4 +606,4 @@ kortopi: invalid value for flag --table: write the table as <schema>.<table>, wi
 kortopi: invalid value for flag --format: give csv or sql
 ```
 
-The reasons for this behavior are in [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md), and [ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.md).
+The reasons for this behavior are in [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md), [ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.md), and [ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.md).

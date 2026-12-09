@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 )
 
 func TestParseExport(t *testing.T) {
@@ -247,6 +248,197 @@ func TestRunExportInterrupted(t *testing.T) {
 	}
 	if !s.closed {
 		t.Error("kortopi export did not close the session")
+	}
+}
+
+// fullOutput is standard output on a device that is full: every write fails,
+// with the error that a write of the system gives.
+type fullOutput struct{}
+
+func (fullOutput) Write([]byte) (int, error) {
+	return 0, &fs.PathError{Op: "write", Path: "/dev/stdout", Err: errors.New("no space left on device")}
+}
+
+// An export whose standard output cannot be written moves every file into
+// place all the same, and its error says so and names every file, last
+// (ADR-0076).
+func TestRunExportWhoseOutputFails(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "data")
+	s := &fakeSession{exportable: []declaration.TableName{{Schema: "facility", Name: "rooms"}, {Schema: "facility", Name: "types"}}}
+	fd := &fakeDialect{session: s}
+	var stderr strings.Builder
+	code := run(t.Context(), []string{"export", "--dir", dir, "--schema", "facility"}, env{stdout: fullOutput{}, stderr: &stderr, dialects: fd.registry(t)})
+
+	want := "kortopi: write the lines of the export to standard output: no space left on device: the export wrote every file all the same\n" +
+		"kortopi: these files were written, and they stay as written: " + filepath.Join(dir, "facility", "rooms.csv") + ", " + filepath.Join(dir, "facility", "types.csv") + "\n"
+	if code != exitError || stderr.String() != want {
+		t.Errorf("kortopi export = %d, stderr\n%s\nwant %d, stderr\n%s", code, stderr.String(), exitError, want)
+	}
+	wantFiles := map[string]string{"facility/rooms.csv": "rows of facility.rooms: id,name\n", "facility/types.csv": "rows of facility.types: id,name\n"}
+	if got := listFiles(t, dir); !reflect.DeepEqual(got, wantFiles) {
+		t.Errorf("files = %v, want %v and no temporary file", got, wantFiles)
+	}
+	if !s.closed {
+		t.Error("kortopi export left the session open")
+	}
+}
+
+// afterReads is a standard output whose first write can come with an
+// interrupt, as one that arrives after the last read of an export, and
+// whose writes fail, as on a device that is full, or succeed.
+type afterReads struct {
+	interrupt context.CancelFunc
+	fail      bool
+	written   strings.Builder
+}
+
+func (w *afterReads) Write(p []byte) (int, error) {
+	if w.interrupt != nil {
+		w.interrupt()
+	}
+	if w.fail {
+		return fullOutput{}.Write(p)
+	}
+	return w.written.Write(p)
+}
+
+// After a failed write to standard output, the lines that the command adds
+// keep their places: the line of a session that may still run on the server
+// comes between the error of the write and the last line, and the error of a
+// rollback that failed is left out. An interrupt after the last read stops
+// nothing, so a failed write to standard output, a failed move, and a close
+// that fails after every file moved get no line of the interrupt (ADR-0076).
+func TestRunExportAfterTheReads(t *testing.T) {
+	t.Parallel()
+
+	own := "the connection closed before PostgreSQL said that the session of the run ended: find it in pg_stat_activity"
+	// unconfirmed is the line of a close after an interrupt that the server
+	// did not confirm.
+	unconfirmed := "the server did not confirm within 5s that the session of the export ended: find it in pg_stat_activity"
+	rollback := "roll back the transaction of the export: FATAL: terminating connection due to idle-in-transaction timeout (SQLSTATE 25P03)"
+	writeErr := "kortopi: write the lines of the export to standard output: no space left on device: the export wrote every file all the same\n"
+	wroteAll := "kortopi: these files were written, and they stay as written: DIR/facility/rooms.csv, DIR/facility/types.csv\n"
+	exported := "wrote DIR/facility/rooms.csv (2 rows)\nwrote DIR/facility/types.csv (2 rows)\nExported 2 tables with 4 rows.\n"
+	tests := []struct {
+		name     string
+		closeErr error
+		// interrupt cancels the run at the first write to standard output,
+		// and fail makes every write to standard output fail.
+		interrupt, fail bool
+		// appears makes a file appear in the place of facility/types.csv, so
+		// that its move fails.
+		appears    bool
+		wantStdout string
+		wantStderr string
+		wantFiles  map[string]string
+	}{
+		{
+			name:       "a failed write and a session that may still run",
+			closeErr:   errors.Join(errors.New("roll back: conn closed"), &dialect.NotEndedError{Message: own}),
+			fail:       true,
+			wantStderr: writeErr + "kortopi: " + own + "\n" + wroteAll,
+		},
+		{
+			name:       "a failed write and a failed rollback",
+			closeErr:   errors.New(rollback),
+			fail:       true,
+			wantStderr: writeErr + wroteAll,
+		},
+		{
+			name:       "an interrupt and a failed rollback after every file moved",
+			closeErr:   errors.New(rollback),
+			interrupt:  true,
+			wantStdout: exported,
+			wantStderr: "kortopi: " + rollback + "\n",
+		},
+		{
+			name:       "an interrupt and a session that may still run after every file moved",
+			closeErr:   &dialect.NotEndedError{Message: unconfirmed},
+			interrupt:  true,
+			wantStdout: exported,
+			wantStderr: "kortopi: " + unconfirmed + "\n",
+		},
+		{
+			name:       "an interrupt and a failed write",
+			interrupt:  true,
+			fail:       true,
+			wantStderr: writeErr + wroteAll,
+		},
+		{
+			name:       "an interrupt and a failed move",
+			interrupt:  true,
+			appears:    true,
+			wantStdout: "wrote DIR/facility/rooms.csv (2 rows)\n",
+			wantStderr: "kortopi: DIR/facility/types.csv: a file appeared there while the export ran, and an export replaces only the file that declares a table: move the file, and export again\n" +
+				"kortopi: these files were written before the error, and they stay as written: DIR/facility/rooms.csv\n",
+			wantFiles: map[string]string{"facility/rooms.csv": "rows of facility.rooms: id,name\n", "facility/types.csv": "someone else's\n"},
+		},
+		{
+			name:       "an interrupt, a failed write, and a session that may still run",
+			closeErr:   &dialect.NotEndedError{Message: unconfirmed},
+			interrupt:  true,
+			fail:       true,
+			wantStderr: writeErr + "kortopi: " + unconfirmed + "\n" + wroteAll,
+		},
+		{
+			name:       "an interrupt, a failed move, and a session that may still run",
+			closeErr:   &dialect.NotEndedError{Message: unconfirmed},
+			interrupt:  true,
+			appears:    true,
+			wantStdout: "wrote DIR/facility/rooms.csv (2 rows)\n",
+			wantStderr: "kortopi: DIR/facility/types.csv: a file appeared there while the export ran, and an export replaces only the file that declares a table: move the file, and export again\n" +
+				"kortopi: " + unconfirmed + "\n" +
+				"kortopi: these files were written before the error, and they stay as written: DIR/facility/rooms.csv\n",
+			wantFiles: map[string]string{"facility/rooms.csv": "rows of facility.rooms: id,name\n", "facility/types.csv": "someone else's\n"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := filepath.Join(t.TempDir(), "data")
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			s := &fakeSession{exportable: []declaration.TableName{{Schema: "facility", Name: "rooms"}, {Schema: "facility", Name: "types"}}, closeErr: tt.closeErr}
+			if tt.appears {
+				s.after = func(call string) {
+					if call == "Write facility.types" {
+						if err := os.WriteFile(filepath.Join(dir, "facility", "types.csv"), []byte("someone else's\n"), 0o600); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+			}
+			out := &afterReads{fail: tt.fail}
+			if tt.interrupt {
+				out.interrupt = cancel
+			}
+			fd := &fakeDialect{session: s}
+			var stderr strings.Builder
+			code := run(ctx, []string{"export", "--dir", dir, "--schema", "facility"}, env{stdout: out, stderr: &stderr, dialects: fd.registry(t)})
+
+			replace := func(s string) string {
+				return strings.ReplaceAll(s, "DIR/", dir+string(filepath.Separator))
+			}
+			if want := replace(tt.wantStderr); code != exitError || stderr.String() != want {
+				t.Errorf("kortopi export = %d, stderr\n%s\nwant %d, stderr\n%s", code, stderr.String(), exitError, want)
+			}
+			if want := replace(tt.wantStdout); out.written.String() != want {
+				t.Errorf("kortopi export stdout =\n%s\nwant\n%s", out.written.String(), want)
+			}
+			if tt.interrupt && ctx.Err() == nil {
+				t.Error("the test did not interrupt the export")
+			}
+			wantFiles := tt.wantFiles
+			if wantFiles == nil {
+				wantFiles = map[string]string{"facility/rooms.csv": "rows of facility.rooms: id,name\n", "facility/types.csv": "rows of facility.types: id,name\n"}
+			}
+			if got := listFiles(t, dir); !reflect.DeepEqual(got, wantFiles) {
+				t.Errorf("files = %v, want %v and no temporary file", got, wantFiles)
+			}
+		})
 	}
 }
 
