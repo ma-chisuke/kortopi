@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 )
 
 // The SQLSTATEs of PostgreSQL for a statement that waited too long: lock_timeout
@@ -59,9 +60,11 @@ func (s *Session) moreTime() string {
 // lock without limit unless one of these settings is set, as --lock-timeout
 // sets lock_timeout. A plan and an export change nothing, and a failed apply
 // rolls back, so the advice is to run the command again. After an interrupt,
-// the cancel is kortopi's own, and the error stays as it is, and so does an
-// error of the second session of the check after the deletions, which says
-// what happened in that session (checkError).
+// the cancel is kortopi's own, and the error gets no advice: its text stays
+// as it is, although the error of a statement that the session did not send
+// is marked so (unsentAfterInterrupt). An error of the second session of the
+// check after the deletions, which says what happened in that session
+// (checkError), gets no advice either.
 func (s *Session) explainWait(ctx context.Context, err *error) {
 	s.explain(ctx, err, true)
 }
@@ -81,9 +84,10 @@ func (s *Session) explainRead(ctx context.Context, err *error) {
 // again is not true of it (ADR-0069). An error message that did not come
 // from PostgreSQL gets betweenAdvice alone, whatever its SQLSTATE says
 // (ADR-0070), and a connection that was lost before the answer came says so
-// (ADR-0071).
+// (ADR-0071). After an interrupt, the error of a step that ended at a
+// statement that the session did not send says so (unsentAfterInterrupt).
 func (s *Session) explain(ctx context.Context, err *error, waits bool) {
-	*err = s.lost(ctx, *err)
+	*err = unsentAfterInterrupt(ctx, s.lost(ctx, *err))
 	var pgErr *pgconn.PgError
 	var explained *waitError
 	var check *checkError
@@ -116,6 +120,22 @@ func (s *Session) explain(ctx context.Context, err *error, waits bool) {
 			"often while it waited for a lock that another session holds%s: run the %s again once that session has released the lock, or allow the statement more time",
 			unchanged, s.work())}
 	}
+}
+
+// unsentAfterInterrupt returns err, the error of a step of a session, as a
+// *dialect.NotSentAfterInterruptError when the step ended at a statement that
+// the session did not send because an interrupt had cancelled ctx, the
+// context of the run, before it (cancelledBefore): the command that reports
+// the interrupt leaves that error out. Otherwise, and for the error of a step
+// that failed before the interrupt (ADR-0055), it returns err as it is. The
+// steps of a session call it through explain, and the opening of a session
+// before it joins the line of a session that the server did not confirm
+// ended, so that the mark stays on the error of the step alone.
+func unsentAfterInterrupt(ctx context.Context, err error) error {
+	if ctx.Err() == nil || !cancelledBefore(err) || errors.As(err, new(*dialect.FailedBeforeInterruptError)) {
+		return err
+	}
+	return &dialect.NotSentAfterInterruptError{Err: err}
 }
 
 // waitForLockError is the error of an apply that waited for the lock of

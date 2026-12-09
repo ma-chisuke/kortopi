@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/dialect"
+	"github.com/ma-chisuke/kortopi/internal/export"
 )
 
 func TestParseExport(t *testing.T) {
@@ -439,6 +441,146 @@ func TestRunExportAfterTheReads(t *testing.T) {
 				t.Errorf("files = %v, want %v and no temporary file", got, wantFiles)
 			}
 		})
+	}
+}
+
+// After an interrupt before the moves, the error leaves out a statement that
+// the session did not send, which it marks (dialect.NotSentAfterInterruptError),
+// keeps the cause that a statement or a mistake gave, and the line of a
+// session not ended, and ends with the outcome: the line that says that no
+// file was written, also for an interrupt before the writes (ADR-0077). Open
+// stands for the connection and the opening of the session.
+func TestRunExportInterruptedBeforeTheMoves(t *testing.T) {
+	t.Parallel()
+
+	const refused = ": timeout: context already done: context canceled"
+	unsent := func(step string) error {
+		return &dialect.NotSentAfterInterruptError{Err: errors.New(step + refused)}
+	}
+	notEnded := &dialect.NotEndedError{Message: "the server did not confirm within 5s that the session of the export ended: find it in pg_stat_activity"}
+	cancelled := "ERROR: canceling statement due to user request (SQLSTATE 57014)"
+	dial := "cannot connect to database \"app\" as user \"kortopi\":\n  127.0.0.1:5432 (127.0.0.1): dial error: dial tcp 127.0.0.1:5432: operation was canceled"
+	types := declaration.TableName{Schema: "facility", Name: "types"}
+	tests := []struct {
+		name string
+		// call is the call of the session after which the interrupt comes,
+		// and cause its error, or Open and the error of the opening.
+		call     string
+		cause    error
+		closeErr error
+		missing  map[declaration.TableName]bool
+		// want is what comes between the line of the interrupt and the
+		// outcome, with PATH for the file of facility.types.
+		want string
+	}{
+		{name: "during the connection", call: "Open", cause: errors.New(dial), want: "kortopi: " + strings.ReplaceAll(dial, "\n", "\nkortopi: ") + "\n"},
+		{name: "before a statement of the opening", call: "Open", cause: unsent("set the settings of the session")},
+		{
+			name: "before a statement of the opening, with a session not ended", call: "Open",
+			cause: errors.Join(unsent("set the settings of the session"), notEnded), want: "kortopi: " + notEnded.Message + "\n",
+		},
+		{name: "before the read of the tables", call: "Tables facility", cause: unsent("read the tables of the schemas")},
+		{
+			name: "before the read of the tables, with a session not ended", call: "Tables facility",
+			cause: unsent("read the tables of the schemas"), closeErr: notEnded, want: "kortopi: " + notEnded.Message + "\n",
+		},
+		{
+			name: "during the read of the tables", call: "Tables facility", cause: errors.New("read the tables of the schemas: " + cancelled),
+			want: "kortopi: read the tables of the schemas: " + cancelled + "\n",
+		},
+		{
+			name: "with a mistake of a table", call: "Tables facility", missing: map[declaration.TableName]bool{types: true},
+			want: "kortopi: table facility.types does not exist: correct the name, or apply the schema first\n",
+		},
+		{name: "before a savepoint", call: "Write facility.types", cause: unsent("start a savepoint")},
+		{
+			name: "before the release of a savepoint", call: "Write facility.types", cause: unsent("release the savepoint"), closeErr: notEnded,
+			want: "kortopi: " + notEnded.Message + "\n",
+		},
+		{name: "before the check after a read", call: "Write facility.types", cause: unsent("check that the tables that the export read are those of its snapshot")},
+		{
+			name: "during a read", call: "Write facility.types", cause: errors.New("read the rows of table facility.types: " + cancelled),
+			want: "kortopi: export table facility.types into PATH: read the rows of table facility.types: " + cancelled + "\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := filepath.Join(t.TempDir(), "data")
+			ctx, cancel := context.WithCancel(t.Context())
+			s := &fakeSession{
+				exportable: []declaration.TableName{{Schema: "facility", Name: "rooms"}, types},
+				fail:       map[string]error{tt.call: tt.cause},
+				closeErr:   tt.closeErr,
+				missing:    tt.missing,
+				after: func(call string) {
+					if call == tt.call {
+						cancel()
+					}
+				},
+			}
+			fd := &fakeDialect{session: s}
+			if tt.call == "Open" {
+				fd.err = tt.cause
+				fd.opened = func(context.Context) { cancel() }
+			}
+			var stdout, stderr strings.Builder
+			code := run(ctx, []string{"export", "--dir", dir, "--schema", "facility"}, env{stdout: &stdout, stderr: &stderr, dialects: fd.registry(t)})
+			want := "kortopi: interrupted: the export was stopped\n" +
+				strings.ReplaceAll(tt.want, "PATH", filepath.Join(dir, "facility", "types.csv")) +
+				"kortopi: no file was written\n"
+			if code != exitError || stderr.String() != want {
+				t.Errorf("kortopi export = %d, stderr\n%s\nwant %d, stderr\n%s", code, stderr.String(), exitError, want)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the data directory: %v, want none", err)
+			}
+		})
+	}
+}
+
+// withoutUnsent leaves out the error of a step that the session marked as a
+// statement not sent, alone or in the cause of a failure of the export, and
+// nothing else: not the line of a session not ended, not what a larger error
+// joins to a failure, and not a mark that a step joins to another error. It
+// takes apart the join at the top of the cause, which joins the line of a
+// session not ended to it, and leaves out each part that is marked, whatever
+// the other parts are.
+func TestWithoutUnsent(t *testing.T) {
+	t.Parallel()
+
+	marked := func() error {
+		return &dialect.NotSentAfterInterruptError{Err: errors.New("start a savepoint: timeout: context already done: context canceled")}
+	}
+	notEnded := &dialect.NotEndedError{Message: "the server did not confirm within 5s that the session of the export ended"}
+	noFile := errors.New("no file was written")
+	other := errors.New("read the rows of table s.t: ERROR: canceling statement due to user request (SQLSTATE 57014)")
+	for _, tt := range []struct {
+		name string
+		err  error
+		// want is the text that is left, and empty when nothing is.
+		want string
+	}{
+		{"a marked error alone", marked(), ""},
+		{"a marked error and a session not ended", errors.Join(marked(), notEnded), notEnded.Message},
+		{"a marked error and another error", errors.Join(marked(), other), other.Error()},
+		{"an error of a statement that ran", other, other.Error()},
+		{"a failure whose cause is marked", &export.FailedError{Err: marked(), Outcome: noFile}, noFile.Error()},
+		{
+			"a failure whose cause is marked, and a session not ended", &export.FailedError{Err: errors.Join(marked(), notEnded), Outcome: noFile},
+			notEnded.Message + "\n" + noFile.Error(),
+		},
+		{
+			"a failure whose cause joins a marked error to another error", &export.FailedError{Err: errors.Join(marked(), other), Outcome: noFile},
+			other.Error() + "\n" + noFile.Error(),
+		},
+		{"a failure in a larger error", errors.Join(&export.FailedError{Err: marked(), Outcome: noFile}, other), noFile.Error() + "\n" + other.Error()},
+		{"a mark that a step joins to another error", fmt.Errorf("step: %w", errors.Join(marked(), other)), "step: " + marked().Error() + "\n" + other.Error()},
+	} {
+		got := withoutUnsent(tt.err)
+		if got == nil && tt.want != "" || got != nil && got.Error() != tt.want {
+			t.Errorf("%s: withoutUnsent =\n%v\nwant\n%s", tt.name, got, tt.want)
+		}
 	}
 }
 

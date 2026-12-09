@@ -82,5 +82,6 @@
 | [ADR-0074](ADR-0074-read-the-settings-of-the-session-of-an-apply-in-the-message-that-begins-its-transaction.ja.md) | apply のセッションの設定は、そのトランザクションを始めるメッセージで読む | accepted | 2026-12-06 |
 | [ADR-0075](ADR-0075-say-that-a-session-may-go-on-after-its-connection-closed.ja.md) | トランザクションが開いたまま接続が閉じたとき、セッションがサーバーで動き続けているかもしれないと伝える | accepted | 2026-12-07 |
 | [ADR-0076](ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md) | 標準出力への書き込みが失敗しても書き出しのファイルをすべて所定の場所へ移し、エラーでそれらを挙げる | accepted | 2026-12-10 |
+| [ADR-0077](ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.ja.md) | 割り込みのあと kortopi が送らなかった文のエラーを省き、割り込まれた書き出しを結果の行で終える | accepted | 2026-12-10 |
 
-<!-- i18n-source: README.md sha256:6611146c726fd698c4c2e8ce65aa2fdec0865b1644bd5eb80cab65e2eec9a5ed -->
+<!-- i18n-source: README.md sha256:10630c6b5ea7ea8986a2eaee04f61062adcc5fa8d0783702d32a7353ffabd4c9 -->

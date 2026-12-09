@@ -9,14 +9,17 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/dialect"
+	"github.com/ma-chisuke/kortopi/internal/export"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 )
 
@@ -351,6 +354,300 @@ func TestLostConnection(t *testing.T) {
 			t.Errorf("lost after an interrupt = %v, want %v", got, err)
 		}
 	})
+}
+
+// A step in a savepoint that failed as an interrupt came gives its own error
+// alone: the driver does not send the rollback to the savepoint under the
+// context that the interrupt cancelled, and the rollback is no second
+// finding. The rollback is still an error after a step that succeeded, on a
+// context whose deadline passed, when the driver sent it, and when its error
+// joins the refusal to other errors. After a step that succeeded, the error is
+// the refusal itself, which still says that the driver sent nothing
+// (cancelledBefore).
+func TestRollbackAfterAnInterrupt(t *testing.T) {
+	const rollback = "ROLLBACK TO SAVEPOINT kortopi_1; RELEASE SAVEPOINT kortopi_1"
+	// The fake server ends the connection at a rollback that reaches it.
+	s := fakeSession(t, startFake(t, endAt(isQuery(rollback), nil)))
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now())
+	defer stop()
+	// refused returns the error of the rollback as savepoint gives it, from
+	// the driver, which refuses the statement under a context that is done.
+	refused := func(ctx context.Context) error {
+		t.Helper()
+		_, err := s.tx.Exec(ctx, rollback)
+		if !pgconn.SafeToRetry(err) || !errors.Is(err, ctx.Err()) {
+			t.Fatalf("Exec under a done context = %v, want an error that is safe to retry and wraps %v", err, ctx.Err())
+		}
+		return fmt.Errorf("roll back to the savepoint: %w", err)
+	}
+	step := errors.New("read the rows of table s.t: ERROR: canceling statement due to user request (SQLSTATE 57014)")
+	refusal := refused(cancelled)
+	for _, tt := range []struct {
+		name       string
+		err, rbErr error
+		want       string
+		// alone is the error that rolledBack returns as it is, when it
+		// returns one alone, and refusal tells whether that error is the
+		// refusal of the driver under a cancelled context.
+		alone   error
+		refusal bool
+	}{
+		{"a step that failed, on a cancelled context", step, refusal, step.Error(), step, false},
+		{"a step that succeeded, on a cancelled context", nil, refusal, "roll back to the savepoint: timeout: context already done: context canceled", refusal, true},
+		{
+			"a step that failed, on a context whose deadline passed", step, refused(expired),
+			step.Error() + "\nroll back to the savepoint: timeout: context already done: context deadline exceeded", nil, false,
+		},
+		{
+			// The driver sent the rollback, and the interrupt ended its wait
+			// for the answer.
+			"a rollback that was sent", step, fmt.Errorf("roll back to the savepoint: %w", context.Canceled),
+			step.Error() + "\nroll back to the savepoint: context canceled", nil, false,
+		},
+		{
+			"a refusal among other errors", step, errors.Join(errors.New("release the savepoint"), refusal),
+			step.Error() + "\nrelease the savepoint\nroll back to the savepoint: timeout: context already done: context canceled", nil, false,
+		},
+	} {
+		got := rolledBack(tt.err, tt.rbErr)
+		if got == nil || got.Error() != tt.want {
+			t.Errorf("%s: rolledBack =\n%v\nwant\n%s", tt.name, got, tt.want)
+		}
+		// A join of one error has the text of that error, and is not it.
+		_, joined := got.(interface{ Unwrap() []error })
+		if tt.alone != nil && (joined || !errors.Is(got, tt.alone)) {
+			t.Errorf("%s: rolledBack = %#v, want %#v alone", tt.name, got, tt.alone)
+		}
+		if cancelledBefore(got) != tt.refusal {
+			t.Errorf("%s: cancelledBefore(rolledBack) = %v, want %v", tt.name, !tt.refusal, tt.refusal)
+		}
+	}
+	if s.conn.IsClosed() {
+		t.Fatal("the driver sent a rollback under a done context")
+	}
+
+	// In the savepoint: the interrupt comes during the step, which fails,
+	// or after the step, which succeeded and whose savepoint is to be rolled
+	// back. The driver sends neither rollback.
+	for _, tt := range []struct {
+		name string
+		f    error
+		want string
+	}{
+		{"a step that failed", step, step.Error()},
+		{"a step that succeeded", nil, "roll back to the savepoint: timeout: context already done: context canceled"},
+	} {
+		session := fakeSession(t, startFake(t, endAt(isQuery(rollback), nil)))
+		ctx, interrupt := context.WithCancel(t.Context())
+		err := session.savepoint(ctx, false, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, "SELECT 1"); err != nil {
+				return err
+			}
+			interrupt()
+			return tt.f
+		})
+		if err == nil || err.Error() != tt.want || session.conn.IsClosed() {
+			t.Errorf("%s: savepoint = %v, closed %v, want\n%s\nand the connection open", tt.name, err, session.conn.IsClosed(), tt.want)
+		}
+		// The error of the step that failed is that error alone, and the
+		// error after the step that succeeded is the refusal.
+		_, joined := err.(interface{ Unwrap() []error })
+		if joined || tt.f != nil && !errors.Is(err, tt.f) || cancelledBefore(err) != (tt.f == nil) {
+			t.Errorf("%s: savepoint = %#v, joined %v, refusal %v, want the error of the step alone or the refusal", tt.name, err, joined, cancelledBefore(err))
+		}
+	}
+}
+
+// retryable is an error of the driver that says whether it is safe to retry.
+type retryable struct {
+	err  error
+	safe bool
+}
+
+func (e *retryable) Error() string { return "retryable: " + e.err.Error() }
+
+func (e *retryable) Unwrap() error { return e.err }
+
+func (e *retryable) SafeToRetry() bool { return e.safe }
+
+// sameAsCanceled is an error that says that it matches context.Canceled, as
+// the error of a dial that a context cancelled does.
+type sameAsCanceled struct{}
+
+func (sameAsCanceled) Error() string { return "operation was canceled" }
+
+func (sameAsCanceled) Is(target error) bool { return errors.Is(target, context.Canceled) }
+
+// A statement that the driver did not send under a cancelled context is the
+// one whose chain holds an error that is safe to retry and wraps
+// context.Canceled itself, with nothing between: an error between, a join, or
+// an error that only matches context.Canceled is not one.
+func TestCancelledBefore(t *testing.T) {
+	t.Parallel()
+
+	refusal := &retryable{err: context.Canceled, safe: true}
+	for _, tt := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"the refusal", refusal, true},
+		{"the refusal in the error of a step", fmt.Errorf("start a savepoint: %w", fmt.Errorf("timeout: %w", refusal)), true},
+		{"context.Canceled alone", fmt.Errorf("read the rows: %w", context.Canceled), false},
+		{"not safe to retry", &retryable{err: context.Canceled}, false},
+		{"an error between", &retryable{err: fmt.Errorf("receive: %w", context.Canceled), safe: true}, false},
+		{"a join", &retryable{err: errors.Join(context.Canceled), safe: true}, false},
+		{"an error that matches context.Canceled", &retryable{err: sameAsCanceled{}, safe: true}, false},
+		{"a deadline", &retryable{err: context.DeadlineExceeded, safe: true}, false},
+		{"a join of the refusal", errors.Join(refusal), false},
+	} {
+		if got := cancelledBefore(tt.err); got != tt.want {
+			t.Errorf("%s: cancelledBefore(%v) = %v, want %v", tt.name, tt.err, got, tt.want)
+		}
+	}
+}
+
+// noWatch watches the context of a statement and does nothing when it is
+// done: the statement that runs as an interrupt comes ends as the server
+// answers it, and the interrupt reaches the next statement.
+type noWatch struct{}
+
+func (noWatch) HandleCancel(context.Context) {}
+
+func (noWatch) HandleUnwatchAfterCancel() {}
+
+// A read of an export that ended at a statement that the driver did not
+// send, as the interrupt came before it, says so
+// (dialect.NotSentAfterInterruptError), so that the command leaves it out.
+// In step 3, the read of a table: the start of the savepoint, the read, the
+// release of the savepoint, and the check of the table after the read. In
+// SQL, the read is a query that the session prepares in a round trip of its
+// own first: an interrupt as the server answers the preparation keeps the
+// execution unsent, although the preparation ran, and one as the server
+// answers the execution keeps the release unsent. In step 2, the read of the
+// tables of a schema and the first read of the catalogs that describe the
+// tables, which are queries of the same kind: before the query, and at its
+// preparation. A read that ran, and that the cancel of the interrupt ended,
+// gives the error message of PostgreSQL.
+func TestExportStepNotSentAfterAnInterrupt(t *testing.T) {
+	table := declaration.TableName{Schema: "s", Name: "t"}
+	const refused = "timeout: context already done: context canceled"
+	canceled := &pgproto3.ErrorResponse{
+		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: queryCanceled, Message: "canceling statement due to user request",
+		File: "postgres.c", Line: 3380, Routine: "ProcessInterrupts",
+	}
+	// query returns whether a message is a simple query that starts with
+	// prefix; prepares and executes whether it is the Parse of a query, or an
+	// Execute, of the extended protocol.
+	query := func(prefix string) func(pgproto3.FrontendMessage) bool {
+		return func(m pgproto3.FrontendMessage) bool {
+			q, ok := m.(*pgproto3.Query)
+			return ok && strings.HasPrefix(q.String, prefix)
+		}
+	}
+	prepares := func(m pgproto3.FrontendMessage) bool {
+		_, ok := m.(*pgproto3.Parse)
+		return ok
+	}
+	executes := func(m pgproto3.FrontendMessage) bool {
+		_, ok := m.(*pgproto3.Execute)
+		return ok
+	}
+	// A reader is a read of an export: run runs it, and copy is true for a
+	// read in CSV, a COPY, which is a simple query, and false for a query of
+	// the extended protocol, whose first execution is the read.
+	type reader struct {
+		run  func(context.Context, *Session) error
+		copy bool
+	}
+	write := func(format declaration.Format) reader {
+		return reader{func(ctx context.Context, s *Session) error {
+			_, err := s.Write(ctx, io.Discard, export.Request{Table: table, Columns: []string{"c"}, Format: format})
+			return err
+		}, format == declaration.CSV}
+	}
+	inCSV, inSQL := write(declaration.CSV), write(declaration.SQL)
+	tables := reader{run: func(ctx context.Context, s *Session) error {
+		_, err := s.Tables(ctx, []string{"s"})
+		return err
+	}}
+	describe := reader{run: func(ctx context.Context, s *Session) error {
+		_, err := s.Describe(ctx, []declaration.TableName{table})
+		return err
+	}}
+	const cancelEnded = "ERROR: canceling statement due to user request (SQLSTATE 57014)"
+	for _, tt := range []struct {
+		name string
+		read reader
+		// at is the message of the session as which the interrupt comes,
+		// before the server answers it, and end the error message of the
+		// answer when it is not nil; with at nil, the interrupt comes before
+		// the step.
+		at     func(pgproto3.FrontendMessage) bool
+		end    *pgproto3.ErrorResponse
+		want   string
+		unsent bool
+	}{
+		{"before the savepoint", inCSV, nil, nil, "start a savepoint: " + refused, true},
+		{"before the read", inCSV, query("SAVEPOINT kortopi_1"), nil, "read the rows of table s.t: " + refused, true},
+		{"before the release of the savepoint", inCSV, query("COPY "), nil, "release the savepoint: " + refused, true},
+		{
+			"before the check after the read", inCSV, query("RELEASE SAVEPOINT"), nil,
+			"check that the tables that the export read are those of its snapshot: " + refused, true,
+		},
+		{"during the read", inCSV, query("COPY "), canceled, "read the rows of table s.t: " + cancelEnded, false},
+		{"in SQL, before the read", inSQL, query("SAVEPOINT kortopi_1"), nil, "read the rows of table s.t: " + refused, true},
+		{"in SQL, at the preparation of the read", inSQL, prepares, nil, "read the rows of table s.t: " + refused, true},
+		{"in SQL, at the execution of the read", inSQL, executes, nil, "release the savepoint: " + refused, true},
+		{
+			"in SQL, before the check after the read", inSQL, query("RELEASE SAVEPOINT"), nil,
+			"check that the tables that the export read are those of its snapshot: " + refused, true,
+		},
+		{"in SQL, during the read", inSQL, executes, canceled, "read the rows of table s.t: " + cancelEnded, false},
+		{"before the read of the tables of a schema", tables, nil, nil, "read the tables of the schemas: " + refused, true},
+		{"at the preparation of the read of the tables of a schema", tables, prepares, nil, "read the tables of the schemas: " + refused, true},
+		{"during the read of the tables of a schema", tables, executes, canceled, "read the tables of the schemas: " + cancelEnded, false},
+		{"before the description of the tables", describe, nil, nil, "read the columns of the tables: " + refused, true},
+		{"at the preparation of the description of the tables", describe, prepares, nil, "read the columns of the tables: " + refused, true},
+		{"during the description of the tables", describe, executes, canceled, "read the columns of the tables: " + cancelEnded, false},
+	} {
+		ctx, interrupt := context.WithCancel(t.Context())
+		answer := copyOut("1\n")
+		if !tt.read.copy {
+			ends := map[int]execEnd{}
+			if tt.end != nil {
+				ends[1] = execEnd{err: tt.end}
+			}
+			answer = extended(1, ends)
+		}
+		addr := startFake(t, func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+			if tt.at != nil && tt.at(m) {
+				interrupt()
+				if tt.end != nil && tt.read.copy {
+					be.Send(tt.end)
+					be.Send(&pgproto3.ReadyForQuery{TxStatus: 'E'})
+					_ = be.Flush()
+					return true
+				}
+			}
+			return answer(be, m)
+		})
+		s := fakeSession(t, addr, func(cfg *pgx.ConnConfig) {
+			cfg.BuildContextWatcherHandler = func(*pgconn.PgConn) ctxwatch.Handler { return noWatch{} }
+		})
+		s.apply, s.export = false, true
+		s.tables = map[declaration.TableName]*tableMeta{table: {name: table, exists: true, schemaUsage: true, oid: 1, columns: []columnMeta{{name: "c", selectable: true}}}}
+		if tt.at == nil {
+			interrupt()
+		}
+		err := tt.read.run(ctx, s)
+		if err == nil || err.Error() != tt.want || errors.As(err, new(*dialect.NotSentAfterInterruptError)) != tt.unsent || s.conn.IsClosed() {
+			t.Errorf("%s: the read = %v, not sent %v, closed %v, want\n%s\nnot sent %v, and the connection open",
+				tt.name, err, errors.As(err, new(*dialect.NotSentAfterInterruptError)), s.conn.IsClosed(), tt.want, tt.unsent)
+		}
+	}
 }
 
 // The error of a write whose error message did not come from PostgreSQL

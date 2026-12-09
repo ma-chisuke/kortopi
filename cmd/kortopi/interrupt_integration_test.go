@@ -4,7 +4,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -182,6 +186,92 @@ func TestInterruptedApplyCommand(t *testing.T) {
 						t.Errorf("rows after the interrupt: %v, want %s", got, unchanged)
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestInterruptedExportCommand interrupts `kortopi export` while it waits for
+// a lock on the table that it reads, in each format. kortopi says that the
+// export was stopped, the error of the read, and that no file was written,
+// and nothing of the rollback to the savepoint of the read, which the driver
+// does not send after the interrupt: the session ends, and holds no lock.
+func TestInterruptedExportCommand(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, format := range []string{"csv", "sql"} {
+				t.Run(format, func(t *testing.T) {
+					t.Parallel()
+					db := srv.Database(t)
+					db.Exec(t, statusSchema)
+					e := connect(t, db)
+					lockHolder(t, db, "LOCK TABLE m.status IN ACCESS EXCLUSIVE MODE")
+					dir := filepath.Join(t.TempDir(), "data")
+					r, interrupt := e.start(t, nil, "export", "--dir", dir, "--table", "m.status", "--format", format)
+					pid := waitForKortopi(t, db, "wait_event_type = 'Lock'")
+					interrupt()
+					code := r.wait(t)
+					want := "kortopi: interrupted: the export was stopped\n" +
+						"kortopi: export table m.status into " + filepath.Join(dir, "m", "status."+format) +
+						": read the rows of table m.status: ERROR: canceling statement due to user request (SQLSTATE 57014)\n" +
+						"kortopi: no file was written\n"
+					if code != exitError || r.stdout.String() != "" || r.stderr.String() != want {
+						t.Errorf("kortopi export = %d, stdout\n%s\nstderr\n%s\nwant %d, no output, stderr\n%s", code, r.stdout.String(), r.stderr.String(), exitError, want)
+					}
+					waitForNoKortopi(t, db, pid)
+					if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+						t.Errorf("the data directory after the interrupt: %v, want none", err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// interruptAt is the standard error of a run of kortopi, which interrupts the
+// run as kortopi writes a line that begins with at.
+type interruptAt struct {
+	lockedBuffer
+	at        string
+	interrupt context.CancelFunc
+}
+
+func (w *interruptAt) Write(p []byte) (int, error) {
+	n, err := w.lockedBuffer.Write(p)
+	if strings.HasPrefix(string(p), w.at) {
+		w.interrupt()
+	}
+	return n, err
+}
+
+// TestExportInterruptedBeforeAStatementCommand interrupts `kortopi export`
+// as it writes the note of a table without a key, after it read the catalogs
+// and before the first statement of the read of the rows, which the session
+// then does not send. kortopi says that the export was stopped, and that no
+// file was written, and nothing of that statement.
+func TestExportInterruptedBeforeAStatementCommand(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, "CREATE SCHEMA m; CREATE TABLE m.nokey (code text, label text); INSERT INTO m.nokey VALUES ('open', 'Open');")
+			e := connect(t, db)
+			dir := filepath.Join(t.TempDir(), "data")
+			ctx, interrupt := context.WithCancel(t.Context())
+			stderr := &interruptAt{at: "note: ", interrupt: interrupt}
+			var stdout lockedBuffer
+			args := append([]string{"export", "--dir", dir, "--table", "m.nokey"}, e.conn...)
+			code := run(ctx, args, env{stdout: &stdout, stderr: stderr, dialects: e.dialects(t)})
+			want := "note: table m.nokey has neither a primary key nor a unique key, so its rows are sorted by all their columns, and a plan of it fails: " +
+				"a match key must be a primary key or a unique key of the table, so give the table one in the schema\n" +
+				"kortopi: interrupted: the export was stopped\n" +
+				"kortopi: no file was written\n"
+			if code != exitError || stdout.String() != "" || stderr.String() != want {
+				t.Errorf("kortopi export = %d, stdout\n%s\nstderr\n%s\nwant %d, no output, stderr\n%s", code, stdout.String(), stderr.String(), exitError, want)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the data directory after the interrupt: %v, want none", err)
 			}
 		})
 	}
