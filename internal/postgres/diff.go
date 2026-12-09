@@ -596,9 +596,9 @@ func rolledBack(err, rbErr error) error {
 // the statement, or, for a query that the session prepares in a round trip
 // of its own first, the execution after it: the preparation, which can take
 // a lock on a table, may have run, and so may the statements of the step
-// before the call. A statement that a cancel ended
-// after the driver sent it fails with the error message of PostgreSQL, or
-// with context.Canceled as it is, which says nothing of a retry. A context
+// before the call. A statement that a cancel ended after the driver sent it
+// fails with the error message of PostgreSQL, or with context.Canceled as
+// it is, which says nothing of a retry. A context
 // whose deadline passed is not one: it is a bound of kortopi, after which a
 // run could go on, as in the transaction inside a savepoint whose rollback
 // was not sent, and the error would say why its next statement fails. The

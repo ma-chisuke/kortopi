@@ -183,8 +183,9 @@ func (e *FailedBeforeInterruptError) Unwrap() error {
 // can take a lock on a table, may have run, and so may the statements of the
 // step before it. The error says only that the run stopped there, which the
 // line of the interrupt says. A statement that ran, and that the cancel of
-// the interrupt ended, gives the error of the database instead, which says
-// where the run stopped.
+// the interrupt ended, gives the error message of the database instead, or
+// context.Canceled as it is when the database did not act on the cancel in
+// time, and is not marked: its error says where the run stopped.
 type NotSentAfterInterruptError struct {
 	Err error
 }
