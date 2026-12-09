@@ -43,6 +43,7 @@ kortopi: no file was written
 書いたファイルを伝える結果の行は、書き込みか移動で失敗したときにだけ来た。
 ADR-0043 は、割り込みのあとも「計画と書き出しの行もこれまでどおり」とする。ADR-0076 は、ファイルを所定の場所へ移す手順 4 より前の失敗にだけ、割り込みの行を付ける。
 計画と apply は、割り込みのあと原因を自分の行で置き換え、終わらなかったセッションの行を残す（ADR-0043）。
+ただし、割り込みが来る前に失敗した手順のエラーは残る（ADR-0055）。apply では、始まっていたコミットのエラーも残る。割り込みはそのコミットを止めないからである（ADR-0043）。
 
 kortopi がその後送らなかった文の前に割り込みが来たとき、書き出しは何を出し、最後の行は何になるのか。
 
@@ -118,6 +119,7 @@ kortopi がその後送らなかった文の前に割り込みが来たとき、
 
 割り込みなしに手順 1 か 2 で失敗した書き出しは、これまでの行を保つ。そのエラーだけを出し、結果の行は出さない。
 計画と apply は変わらない。割り込みのあと原因を自分の行で置き換え、終わらなかったセッションの行を残す（ADR-0043）。
+割り込みの前に失敗した手順のエラーと、apply の始まっていたコミットのエラーは、置き換えずに残す（ADR-0055）。
 
 この決定は、3つの記録を細かくする。
 
@@ -185,4 +187,4 @@ ADR-0076 もそのまま成り立つ。
 - ADR-0043・ADR-0055・ADR-0056・ADR-0065・ADR-0071・ADR-0076。
 - `kortopi export` のリファレンス：[出力とエラー](../reference/export.ja.md#出力とエラー)。自動化のリファレンス：[失敗の原因](../reference/automation.ja.md#失敗の原因)。
 
-<!-- i18n-source: ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.md sha256:5dba96ae245085c2f1e503305c447117327d1bbac4f2637ccfbace30a3a1e118 -->
+<!-- i18n-source: ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.md sha256:03798ca0469bbb6d78ece9eb1e802d761880f8aba964d3e491a9b50bc2cc3934 -->

@@ -36,7 +36,7 @@ kortopi: no file was written
 
 An export interrupted before its writes ended with its cause, with the line of a session that the server did not confirm ended, or with that refusal; the line that says which files were written, the outcome, came only after a failure in the writes or the moves.
 ADR-0043 keeps "the lines of a plan and of an export as before" after an interrupt, and ADR-0076 gives the line of an interrupt only to a failure before step 4, in which the files move into place.
-A plan and an apply replace their cause with their own line after an interrupt, and keep the line of a session not ended (ADR-0043).
+After an interrupt, a plan and an apply replace their cause with their own line, and keep the line of a session not ended (ADR-0043); the error of a step that failed before the interrupt came stays (ADR-0055), and so does, in an apply, the error of a commit that had started, which an interrupt does not stop (ADR-0043).
 
 What does an export print after an interrupt that came before a statement that kortopi then did not send, and what is its last line?
 
@@ -102,7 +102,7 @@ What an export prints after the line of an interrupt:
 | in step 4, after which every file moved, and the close succeeded | nothing, and status 0 |
 
 An export that fails in step 1 or 2 without an interrupt keeps its lines: its error, and no line of the outcome.
-A plan and an apply do not change: after an interrupt they replace their cause with their own line, and keep the line of a session not ended (ADR-0043).
+A plan and an apply do not change: after an interrupt they replace their cause with their own line, but for the error of a step that failed before the interrupt and that of a commit of an apply that had started, and keep the line of a session not ended (ADR-0043, ADR-0055).
 
 This refines three records:
 
