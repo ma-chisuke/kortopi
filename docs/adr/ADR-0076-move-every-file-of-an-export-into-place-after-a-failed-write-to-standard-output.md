@@ -74,7 +74,7 @@ The rules are as follows.
   When standard output fails as well, the export ends with the error of the write and its last line, and leaves out the error of the rollback, as it leaves out that error after any failure in the writes or the moves.
 - An interrupt after the last read stops nothing: the moves and the lines of standard output look at no context, and the moves go on, as they did before this decision.
   So the error of a failed write to standard output, or of a failed move, no longer starts with `kortopi: interrupted: the export was stopped` when an interrupt came during the moves: that line said that the interrupt stopped the export, which it did not.
-  The export carries this in its error (`FailedError.AfterReads`), and the command prints the line of an interrupt only for a failure before the moves.
+  The export carries this in its error (`FailedError.InMoves`), and the command prints the line of an interrupt only for a failure before the moves.
   A failed move after an interrupt so loses that first line, and keeps its other lines.
 
 This refines ADR-0028 in three of its rules:
@@ -106,7 +106,7 @@ ADR-0065 holds too: the line that names the files is the last line.
 ### Confirmation
 
 - In `internal/export`, `TestRunOutputFails` pins a write that fails at the line of the first file, at the line of the second, and at the summary alone, and a write that fails at the line of the first file before a move that fails. Each pins the error, that it is a `*FailedError`, what the output got, that the output got no write after the one that failed, and the files: each one in place, and no temporary file.
-- In `internal/export`, `TestRunWriteErrors` pins that a failed read is not a failure after the reads, and `TestRunFileAppears` and `TestRunOutputFails` that a failed move and a failed write to standard output are.
+- In `internal/export`, `TestRunWriteErrors` pins that a failed read is not a failure in the moves, and `TestRunFileAppears` and `TestRunOutputFails` that a failed move and a failed write to standard output are.
 - In `cmd/kortopi`, `TestRunExportWhoseOutputFails` pins the status, standard error, and the files of the command.
   `TestRunExportAfterTheReads` pins standard error after a failed write to standard output: with the line of a session that may still run on the server, which comes between the error of the write and the last line; with a rollback that failed, whose error is left out; and with an interrupt at the first write, which adds no line of an interrupt. It pins the same absence after an interrupt and a failed move, whose other lines stay.
   Against PostgreSQL 15 to 18, `TestExportWhoseStandardOutputFails` exports into a new directory, and refreshes files of old rows with `--overwrite`, with a standard output whose every write fails as on a device that is full, and pins the status, standard error, the files, and a plan of the directory that finds no difference.

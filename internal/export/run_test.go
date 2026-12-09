@@ -636,7 +636,7 @@ func TestRunWriteErrors(t *testing.T) {
 
 			want := strings.ReplaceAll(tt.want, "DIR/", dir+string(filepath.Separator))
 			var failed *FailedError
-			if err == nil || err.Error() != filepath.FromSlash(want) || !errors.As(err, &failed) || failed.AfterReads {
+			if err == nil || err.Error() != filepath.FromSlash(want) || !errors.As(err, &failed) || failed.InMoves {
 				t.Errorf("Run() error =\n%v\nwant a *FailedError of a read\n%s", err, want)
 			}
 			var got []string
@@ -762,8 +762,8 @@ func TestRunOutputFails(t *testing.T) {
 				return filepath.FromSlash(strings.ReplaceAll(s, "DIR/", filepath.ToSlash(dir)+"/"))
 			}
 			var failed *FailedError
-			if want := replace(tt.want); err == nil || err.Error() != want || !errors.As(err, &failed) || !failed.AfterReads || r != nil {
-				t.Errorf("Run() = %+v, %v, want a *FailedError after the reads\n%s", r, err, want)
+			if want := replace(tt.want); err == nil || err.Error() != want || !errors.As(err, &failed) || !failed.InMoves || r != nil {
+				t.Errorf("Run() = %+v, %v, want a *FailedError in the moves\n%s", r, err, want)
 			}
 			if got, want := out.written.String(), replace(tt.wantOutput); got != want {
 				t.Errorf("output =\n%s\nwant\n%s", got, want)
@@ -1000,8 +1000,8 @@ func TestRunFileAppears(t *testing.T) {
 	want := types + ": a file appeared there while the export ran, and an export replaces only the file that declares a table: move the file, and export again\n" +
 		"these files were written before the error, and they stay as written: " + filepath.Join(dir, "facility", "room_types.csv") + ", " + filepath.Join(dir, "facility", "rooms.csv")
 	var failed *FailedError
-	if err == nil || err.Error() != want || !errors.As(err, &failed) || !failed.AfterReads {
-		t.Errorf("Run() error =\n%v\nwant a *FailedError after the reads\n%s", err, want)
+	if err == nil || err.Error() != want || !errors.As(err, &failed) || !failed.InMoves {
+		t.Errorf("Run() error =\n%v\nwant a *FailedError in the moves\n%s", err, want)
 	}
 	files := listFiles(t, dir)
 	if files["facility/types.csv"] != "someone else's\n" || len(files) != 3 {

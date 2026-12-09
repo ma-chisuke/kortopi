@@ -117,9 +117,9 @@ type job struct {
 // the files (ADR-0076). out then gets nothing more, and the export fails with
 // a *FailedError: the error of the write, which says that every file was
 // written all the same, and the line that names them. A move that fails after
-// it stops the moves, and the error says both. The moves and the lines come
-// after the last read and look at no context, so an interrupt does not stop
-// them, and their failures are AfterReads.
+// it stops the moves, and the error says both. The moves and the lines look
+// at no context, so an interrupt does not stop them, and their failures are
+// InMoves.
 func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Settings, db Database, opts Options, out io.Writer) (*Result, error) {
 	if err := Check(decl, opts); err != nil {
 		return nil, err
@@ -198,7 +198,7 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 			if outErr != nil {
 				err = errors.Join(outputError(outErr, false), err)
 			}
-			return nil, &FailedError{Err: err, Outcome: written(r, outErr != nil), AfterReads: true}
+			return nil, &FailedError{Err: err, Outcome: written(r, outErr != nil), InMoves: true}
 		}
 		r.Files = append(r.Files, File{Path: j.path, Table: j.req.Table, Rows: j.rows})
 		rows += j.rows
@@ -206,7 +206,7 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 	}
 	report("Exported %s with %s.\n", plural(len(r.Files), "table", "tables"), plural(rows, "row", "rows"))
 	if outErr != nil {
-		return nil, &FailedError{Err: outputError(outErr, true), Outcome: written(r, true), AfterReads: true}
+		return nil, &FailedError{Err: outputError(outErr, true), Outcome: written(r, true), InMoves: true}
 	}
 	return r, nil
 }
@@ -578,10 +578,11 @@ func emptySQL(jobs []*job) error {
 type FailedError struct {
 	Err     error
 	Outcome error
-	// AfterReads is true when the export failed after its last read, in a
-	// move or in a write to standard output, where nothing looks at the
-	// context: an interrupt did not stop it (ADR-0076).
-	AfterReads bool
+	// InMoves is true when the export failed in its last step, as it moved
+	// its files into place: in a move, or in a write to standard output.
+	// Nothing in that step looks at the context, so an interrupt did not
+	// stop it (ADR-0076).
+	InMoves bool
 }
 
 // Error returns the cause, and the outcome on the line after it.
