@@ -85,7 +85,7 @@ The error of a step:
 
 What an export prints after the line of an interrupt:
 
-- It leaves out a marked error. An error that joins the mark to other errors stays whole.
+- It leaves out a marked error. It takes apart the join at the top of the cause, by which the opening or the close of the session adds the line of a session not ended to the cause, and leaves out each part that is marked, whatever the other parts are. A part whose own chain joins the mark to other errors, as the error of a step that wraps a join of errors, stays whole.
 - The error of a statement that the cancel ended stays, and so do a mistake that the export found, the error of the connection, and the error of a step that failed before the interrupt.
 - The last line is always the outcome. The line of an interrupt comes only for a failure before step 4, before any file is in place, so the last line is then `kortopi: no file was written`, also when the interrupt came before the export began to write: as it read `kortopi.toml` and the files of the data directory, or in step 2.
 - The order is: the line of the interrupt; the cause, when one is left; the line of a session that the server did not confirm ended, when it did not; the outcome.

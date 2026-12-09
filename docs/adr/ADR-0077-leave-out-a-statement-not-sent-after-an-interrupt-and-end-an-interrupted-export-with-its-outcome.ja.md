@@ -97,7 +97,9 @@ kortopi がその後送らなかった文の前に割り込みが来たとき、
 
 割り込みの行のあとに書き出しが出すもの：
 
-- 印の付いたエラーを省く。印をほかのエラーと連ねたエラーは、そのまま残す。
+- 印の付いたエラーを省く。セッションを開くときや閉じるときには、終わらなかったセッションの行を原因に連ねる。
+  kortopi は、原因のいちばん上で連ねたものを分け、印の付いた部分を省く。ほかの部分が何であっても同じである。
+  自分の連なりの中で印をほかのエラーと連ねた部分は、そのまま残す。連ねたエラーを包む手順のエラーがその例である。
 - キャンセルが終わらせた文のエラーは残す。書き出しが見つけた誤りと接続のエラーも残し、割り込みの前に失敗した手順のエラーも残す。
 - 最後の行はいつも結果である。割り込みの行が付くのは手順 4 より前の失敗だけであり、そのときどのファイルも所定の場所にない。
   そのため最後の行は `kortopi: no file was written` になる。書き出しが書き始める前に割り込みが来たときも同じである。`kortopi.toml` とデータのディレクトリのファイルを読む間と、手順 2 がそれに当たる。
@@ -183,4 +185,4 @@ ADR-0076 もそのまま成り立つ。
 - ADR-0043・ADR-0055・ADR-0056・ADR-0065・ADR-0071・ADR-0076。
 - `kortopi export` のリファレンス：[出力とエラー](../reference/export.ja.md#出力とエラー)。自動化のリファレンス：[失敗の原因](../reference/automation.ja.md#失敗の原因)。
 
-<!-- i18n-source: ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.md sha256:9617a20867515d104f5fab3bd87792f8a2c7ab583614635799091c171e7ef5b3 -->
+<!-- i18n-source: ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.md sha256:5dba96ae245085c2f1e503305c447117327d1bbac4f2637ccfbace30a3a1e118 -->
