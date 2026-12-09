@@ -518,16 +518,19 @@ func (noWatch) HandleCancel(context.Context) {}
 
 func (noWatch) HandleUnwatchAfterCancel() {}
 
-// The read of a table by an export that ended at a statement that the
-// driver did not send, as the interrupt came before it, says so
-// (dialect.NotSentAfterInterruptError), so that the command leaves it out:
-// the start of the savepoint, the read, the release of the savepoint, and the
-// check of the table after the read. In SQL, the read is a query that the
-// session prepares in a round trip of its own first: an interrupt as the
-// server answers the preparation keeps the execution unsent, although the
-// preparation ran, and one as the server answers the execution keeps the
-// release unsent. A read that ran, and that the cancel of the interrupt
-// ended, gives the error message of PostgreSQL.
+// A read of an export that ended at a statement that the driver did not
+// send, as the interrupt came before it, says so
+// (dialect.NotSentAfterInterruptError), so that the command leaves it out.
+// In step 3, the read of a table: the start of the savepoint, the read, the
+// release of the savepoint, and the check of the table after the read. In
+// SQL, the read is a query that the session prepares in a round trip of its
+// own first: an interrupt as the server answers the preparation keeps the
+// execution unsent, although the preparation ran, and one as the server
+// answers the execution keeps the release unsent. In step 2, the read of the
+// tables of a schema and the first read of the catalogs that describe the
+// tables, which are queries of the same kind: before the query, and at its
+// preparation. A read that ran, and that the cancel of the interrupt ended,
+// gives the error message of PostgreSQL.
 func TestExportStepNotSentAfterAnInterrupt(t *testing.T) {
 	table := declaration.TableName{Schema: "s", Name: "t"}
 	const refused = "timeout: context already done: context canceled"
@@ -552,9 +555,32 @@ func TestExportStepNotSentAfterAnInterrupt(t *testing.T) {
 		_, ok := m.(*pgproto3.Execute)
 		return ok
 	}
+	// A reader is a read of an export: run runs it, and copy is true for a
+	// read in CSV, a COPY, which is a simple query, and false for a query of
+	// the extended protocol, whose first execution is the read.
+	type reader struct {
+		run  func(context.Context, *Session) error
+		copy bool
+	}
+	write := func(format declaration.Format) reader {
+		return reader{func(ctx context.Context, s *Session) error {
+			_, err := s.Write(ctx, io.Discard, export.Request{Table: table, Columns: []string{"c"}, Format: format})
+			return err
+		}, format == declaration.CSV}
+	}
+	inCSV, inSQL := write(declaration.CSV), write(declaration.SQL)
+	tables := reader{run: func(ctx context.Context, s *Session) error {
+		_, err := s.Tables(ctx, []string{"s"})
+		return err
+	}}
+	describe := reader{run: func(ctx context.Context, s *Session) error {
+		_, err := s.Describe(ctx, []declaration.TableName{table})
+		return err
+	}}
+	const cancelEnded = "ERROR: canceling statement due to user request (SQLSTATE 57014)"
 	for _, tt := range []struct {
-		name   string
-		format declaration.Format
+		name string
+		read reader
 		// at is the message of the session as which the interrupt comes,
 		// before the server answers it, and end the error message of the
 		// answer when it is not nil; with at nil, the interrupt comes before
@@ -564,32 +590,32 @@ func TestExportStepNotSentAfterAnInterrupt(t *testing.T) {
 		want   string
 		unsent bool
 	}{
-		{"before the savepoint", declaration.CSV, nil, nil, "start a savepoint: " + refused, true},
-		{"before the read", declaration.CSV, query("SAVEPOINT kortopi_1"), nil, "read the rows of table s.t: " + refused, true},
-		{"before the release of the savepoint", declaration.CSV, query("COPY "), nil, "release the savepoint: " + refused, true},
+		{"before the savepoint", inCSV, nil, nil, "start a savepoint: " + refused, true},
+		{"before the read", inCSV, query("SAVEPOINT kortopi_1"), nil, "read the rows of table s.t: " + refused, true},
+		{"before the release of the savepoint", inCSV, query("COPY "), nil, "release the savepoint: " + refused, true},
 		{
-			"before the check after the read", declaration.CSV, query("RELEASE SAVEPOINT"), nil,
+			"before the check after the read", inCSV, query("RELEASE SAVEPOINT"), nil,
 			"check that the tables that the export read are those of its snapshot: " + refused, true,
 		},
-		{"during the read", declaration.CSV, query("COPY "), canceled, "read the rows of table s.t: ERROR: canceling statement due to user request (SQLSTATE 57014)", false},
-		{"in SQL, before the read", declaration.SQL, query("SAVEPOINT kortopi_1"), nil, "read the rows of table s.t: " + refused, true},
-		{"in SQL, at the preparation of the read", declaration.SQL, prepares, nil, "read the rows of table s.t: " + refused, true},
-		{"in SQL, at the execution of the read", declaration.SQL, executes, nil, "release the savepoint: " + refused, true},
+		{"during the read", inCSV, query("COPY "), canceled, "read the rows of table s.t: " + cancelEnded, false},
+		{"in SQL, before the read", inSQL, query("SAVEPOINT kortopi_1"), nil, "read the rows of table s.t: " + refused, true},
+		{"in SQL, at the preparation of the read", inSQL, prepares, nil, "read the rows of table s.t: " + refused, true},
+		{"in SQL, at the execution of the read", inSQL, executes, nil, "release the savepoint: " + refused, true},
 		{
-			"in SQL, before the check after the read", declaration.SQL, query("RELEASE SAVEPOINT"), nil,
+			"in SQL, before the check after the read", inSQL, query("RELEASE SAVEPOINT"), nil,
 			"check that the tables that the export read are those of its snapshot: " + refused, true,
 		},
-		{
-			"in SQL, during the read", declaration.SQL, executes, canceled,
-			"read the rows of table s.t: ERROR: canceling statement due to user request (SQLSTATE 57014)", false,
-		},
+		{"in SQL, during the read", inSQL, executes, canceled, "read the rows of table s.t: " + cancelEnded, false},
+		{"before the read of the tables of a schema", tables, nil, nil, "read the tables of the schemas: " + refused, true},
+		{"at the preparation of the read of the tables of a schema", tables, prepares, nil, "read the tables of the schemas: " + refused, true},
+		{"during the read of the tables of a schema", tables, executes, canceled, "read the tables of the schemas: " + cancelEnded, false},
+		{"before the description of the tables", describe, nil, nil, "read the columns of the tables: " + refused, true},
+		{"at the preparation of the description of the tables", describe, prepares, nil, "read the columns of the tables: " + refused, true},
+		{"during the description of the tables", describe, executes, canceled, "read the columns of the tables: " + cancelEnded, false},
 	} {
 		ctx, interrupt := context.WithCancel(t.Context())
-		// An export in CSV reads with COPY, a simple query, and one in SQL
-		// with a query of the extended protocol, whose first execution is
-		// the read.
 		answer := copyOut("1\n")
-		if tt.format == declaration.SQL {
+		if !tt.read.copy {
 			ends := map[int]execEnd{}
 			if tt.end != nil {
 				ends[1] = execEnd{err: tt.end}
@@ -599,7 +625,7 @@ func TestExportStepNotSentAfterAnInterrupt(t *testing.T) {
 		addr := startFake(t, func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
 			if tt.at != nil && tt.at(m) {
 				interrupt()
-				if tt.end != nil && tt.format == declaration.CSV {
+				if tt.end != nil && tt.read.copy {
 					be.Send(tt.end)
 					be.Send(&pgproto3.ReadyForQuery{TxStatus: 'E'})
 					_ = be.Flush()
@@ -616,9 +642,9 @@ func TestExportStepNotSentAfterAnInterrupt(t *testing.T) {
 		if tt.at == nil {
 			interrupt()
 		}
-		_, err := s.Write(ctx, io.Discard, export.Request{Table: table, Columns: []string{"c"}, Format: tt.format})
+		err := tt.read.run(ctx, s)
 		if err == nil || err.Error() != tt.want || errors.As(err, new(*dialect.NotSentAfterInterruptError)) != tt.unsent || s.conn.IsClosed() {
-			t.Errorf("%s: Write = %v, not sent %v, closed %v, want\n%s\nnot sent %v, and the connection open",
+			t.Errorf("%s: the read = %v, not sent %v, closed %v, want\n%s\nnot sent %v, and the connection open",
 				tt.name, err, errors.As(err, new(*dialect.NotSentAfterInterruptError)), s.conn.IsClosed(), tt.want, tt.unsent)
 		}
 	}
