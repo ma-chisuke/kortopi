@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
+	"github.com/ma-chisuke/kortopi/internal/dialect"
 )
 
 // The SQLSTATEs of PostgreSQL for a statement that waited too long: lock_timeout
@@ -82,8 +83,18 @@ func (s *Session) explainRead(ctx context.Context, err *error) {
 // from PostgreSQL gets betweenAdvice alone, whatever its SQLSTATE says
 // (ADR-0070), and a connection that was lost before the answer came says so
 // (ADR-0071).
+//
+// After an interrupt, a step whose error is only a statement that the
+// driver did not send, as the interrupt had cancelled the context of the run
+// before it (cancelledBefore), says so (dialect.NotSentAfterInterruptError):
+// the command that reports the interrupt leaves that error out. The error of
+// a step that failed before the interrupt stays its own (ADR-0055).
 func (s *Session) explain(ctx context.Context, err *error, waits bool) {
 	*err = s.lost(ctx, *err)
+	if ctx.Err() != nil && cancelledBefore(*err) && !errors.As(*err, new(*dialect.FailedBeforeInterruptError)) {
+		*err = &dialect.NotSentAfterInterruptError{Err: *err}
+		return
+	}
 	var pgErr *pgconn.PgError
 	var explained *waitError
 	var check *checkError

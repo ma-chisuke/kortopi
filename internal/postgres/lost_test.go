@@ -13,11 +13,13 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/dialect"
+	"github.com/ma-chisuke/kortopi/internal/export"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 )
 
@@ -431,6 +433,74 @@ func TestRollbackAfterAnInterrupt(t *testing.T) {
 		})
 		if err == nil || err.Error() != tt.want || session.conn.IsClosed() {
 			t.Errorf("%s: savepoint = %v, closed %v, want\n%s\nand the connection open", tt.name, err, session.conn.IsClosed(), tt.want)
+		}
+	}
+}
+
+// noWatch watches the context of a statement and does nothing when it is
+// done: the statement that runs as an interrupt comes ends as the server
+// answers it, and the interrupt reaches the next statement.
+type noWatch struct{}
+
+func (noWatch) HandleCancel(context.Context) {}
+
+func (noWatch) HandleUnwatchAfterCancel() {}
+
+// The read of a table by an export whose statement the driver did not send,
+// as the interrupt came before it, says so (dialect.NotSentAfterInterruptError),
+// so that the command leaves it out: the start of the savepoint, the read,
+// the release of the savepoint, and the check of the table after the read. A
+// read that ran, and that the cancel of the interrupt ended, gives the error
+// message of PostgreSQL.
+func TestExportStepNotSentAfterAnInterrupt(t *testing.T) {
+	table := declaration.TableName{Schema: "s", Name: "t"}
+	const refused = "timeout: context already done: context canceled"
+	canceled := &pgproto3.ErrorResponse{
+		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: queryCanceled, Message: "canceling statement due to user request",
+		File: "postgres.c", Line: 3380, Routine: "ProcessInterrupts",
+	}
+	for _, tt := range []struct {
+		name string
+		// at begins the statement before whose answer the interrupt comes,
+		// and end answers it when it is not nil; with at empty, the interrupt
+		// comes before the step.
+		at     string
+		end    *pgproto3.ErrorResponse
+		want   string
+		unsent bool
+	}{
+		{"before the savepoint", "", nil, "start a savepoint: " + refused, true},
+		{"before the read", "SAVEPOINT kortopi_1", nil, "read the rows of table s.t: " + refused, true},
+		{"before the release of the savepoint", "COPY ", nil, "release the savepoint: " + refused, true},
+		{"before the check after the read", "RELEASE SAVEPOINT", nil, "check that the tables that the export read are those of its snapshot: " + refused, true},
+		{"during the read", "COPY ", canceled, "read the rows of table s.t: ERROR: canceling statement due to user request (SQLSTATE 57014)", false},
+	} {
+		ctx, interrupt := context.WithCancel(t.Context())
+		rows := copyOut("1\n")
+		addr := startFake(t, func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+			if q, ok := m.(*pgproto3.Query); ok && tt.at != "" && strings.HasPrefix(q.String, tt.at) {
+				interrupt()
+				if tt.end != nil {
+					be.Send(tt.end)
+					be.Send(&pgproto3.ReadyForQuery{TxStatus: 'E'})
+					_ = be.Flush()
+					return true
+				}
+			}
+			return rows(be, m)
+		})
+		s := fakeSession(t, addr, func(cfg *pgx.ConnConfig) {
+			cfg.BuildContextWatcherHandler = func(*pgconn.PgConn) ctxwatch.Handler { return noWatch{} }
+		})
+		s.apply, s.export = false, true
+		s.tables = map[declaration.TableName]*tableMeta{table: {name: table, exists: true, schemaUsage: true, oid: 1, columns: []columnMeta{{name: "c", selectable: true}}}}
+		if tt.at == "" {
+			interrupt()
+		}
+		_, err := s.Write(ctx, io.Discard, export.Request{Table: table, Columns: []string{"c"}, Format: declaration.CSV})
+		if err == nil || err.Error() != tt.want || errors.As(err, new(*dialect.NotSentAfterInterruptError)) != tt.unsent || s.conn.IsClosed() {
+			t.Errorf("%s: Write = %v, not sent %v, closed %v, want\n%s\nnot sent %v, and the connection open",
+				tt.name, err, errors.As(err, new(*dialect.NotSentAfterInterruptError)), s.conn.IsClosed(), tt.want, tt.unsent)
 		}
 	}
 }

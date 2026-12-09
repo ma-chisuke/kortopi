@@ -580,19 +580,20 @@ func rolledBack(err, rbErr error) error {
 	return errors.Join(err, rbErr)
 }
 
-// cancelledBefore reports whether err, the error of a rollback to a
-// savepoint, is the error with which the driver refuses a statement under a
-// context that was cancelled before it, as an interrupt cancels the context
-// of the run, under which every step in a savepoint runs: the driver finds
-// the context done before it sends anything, and that error alone wraps
-// context.Canceled with nothing between and says that it is safe to retry.
-// A statement that a cancel ended after the driver sent it fails with the
-// error message of PostgreSQL, or with context.Canceled as it is, which says
-// nothing of a retry. A context whose deadline passed is not one: it is a
-// bound of kortopi, after which a run could go on in the transaction, inside
-// the savepoint, where the error of the rollback would say why the next
-// statement fails. The test follows the chain of err alone, not the errors
-// that err joins, which are of other statements.
+// cancelledBefore reports whether err, the error of a statement, as the
+// rollback to a savepoint, or of a step that wraps it, is the error with
+// which the driver refuses a statement under a context that was cancelled
+// before it, as an interrupt cancels the context of the run, under which
+// every step of the run runs: the driver finds the context done before it
+// sends anything, and that error alone wraps context.Canceled with nothing
+// between and says that it is safe to retry. A statement that a cancel ended
+// after the driver sent it fails with the error message of PostgreSQL, or
+// with context.Canceled as it is, which says nothing of a retry. A context
+// whose deadline passed is not one: it is a bound of kortopi, after which a
+// run could go on, as in the transaction inside a savepoint whose rollback
+// was not sent, and the error would say why its next statement fails. The
+// test follows the chain of err alone, not the errors that err joins, which
+// are of other statements.
 func cancelledBefore(err error) bool {
 	for ; err != nil; err = errors.Unwrap(err) {
 		retry, ok := err.(interface{ SafeToRetry() bool })

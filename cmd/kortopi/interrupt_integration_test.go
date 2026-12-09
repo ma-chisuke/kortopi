@@ -229,6 +229,54 @@ func TestInterruptedExportCommand(t *testing.T) {
 	}
 }
 
+// interruptAt is the standard error of a run of kortopi, which interrupts the
+// run as kortopi writes a line that begins with at.
+type interruptAt struct {
+	lockedBuffer
+	at        string
+	interrupt context.CancelFunc
+}
+
+func (w *interruptAt) Write(p []byte) (int, error) {
+	n, err := w.lockedBuffer.Write(p)
+	if strings.HasPrefix(string(p), w.at) {
+		w.interrupt()
+	}
+	return n, err
+}
+
+// TestExportInterruptedBeforeAStatementCommand interrupts `kortopi export`
+// as it writes the note of a table without a key, after it read the catalogs
+// and before the first statement of the read of the rows, which the session
+// then does not send. kortopi says that the export was stopped, and that no
+// file was written, and nothing of that statement.
+func TestExportInterruptedBeforeAStatementCommand(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, "CREATE SCHEMA m; CREATE TABLE m.nokey (code text, label text); INSERT INTO m.nokey VALUES ('open', 'Open');")
+			e := connect(t, db)
+			dir := filepath.Join(t.TempDir(), "data")
+			ctx, interrupt := context.WithCancel(t.Context())
+			stderr := &interruptAt{at: "note: ", interrupt: interrupt}
+			var stdout lockedBuffer
+			args := append([]string{"export", "--dir", dir, "--table", "m.nokey"}, e.conn...)
+			code := run(ctx, args, env{stdout: &stdout, stderr: stderr, dialects: e.dialects(t)})
+			want := "note: table m.nokey has neither a primary key nor a unique key, so its rows are sorted by all their columns, and a plan of it fails: " +
+				"a match key must be a primary key or a unique key of the table, so give the table one in the schema\n" +
+				"kortopi: interrupted: the export was stopped\n" +
+				"kortopi: no file was written\n"
+			if code != exitError || stdout.String() != "" || stderr.String() != want {
+				t.Errorf("kortopi export = %d, stdout\n%s\nstderr\n%s\nwant %d, no output, stderr\n%s", code, stdout.String(), stderr.String(), exitError, want)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the data directory after the interrupt: %v, want none", err)
+			}
+		})
+	}
+}
+
 // TestInterruptedCommitCommand interrupts `kortopi apply` while its commit
 // waits. kortopi says at once that the commit goes on. Then either the commit
 // gets its answer, and the apply succeeds, or the second interrupt gives up

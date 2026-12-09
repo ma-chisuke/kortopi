@@ -442,6 +442,69 @@ func TestRunExportAfterTheReads(t *testing.T) {
 	}
 }
 
+// After an interrupt that came before a statement, which the session did not
+// send, the error leaves out that statement, which the session marks
+// (dialect.NotSentAfterInterruptError), and keeps the line of a session not
+// ended and the outcome, in their order. A cause that a statement gave stays,
+// and an interrupt before the writes leaves the line of the interrupt alone.
+func TestRunExportInterruptedBeforeAStatement(t *testing.T) {
+	t.Parallel()
+
+	const refused = ": timeout: context already done: context canceled"
+	unsent := func(step string) error {
+		return &dialect.NotSentAfterInterruptError{Err: errors.New(step + refused)}
+	}
+	notEnded := &dialect.NotEndedError{Message: "the server did not confirm within 5s that the session of the export ended: find it in pg_stat_activity"}
+	tests := []struct {
+		name     string
+		call     string
+		cause    error
+		closeErr error
+		want     func(path string) string
+	}{
+		{"before a savepoint", "Write facility.types", unsent("start a savepoint"), nil, func(string) string { return "" }},
+		{"before the release of a savepoint", "Write facility.types", unsent("release the savepoint"), notEnded, func(string) string {
+			return "kortopi: " + notEnded.Message + "\n"
+		}},
+		{"before the check after a read", "Write facility.types", unsent("check that the tables that the export read are those of its snapshot"), nil, func(string) string { return "" }},
+		{
+			"during a read", "Write facility.types",
+			errors.New("read the rows of table facility.types: ERROR: canceling statement due to user request (SQLSTATE 57014)"), nil,
+			func(path string) string {
+				return "kortopi: export table facility.types into " + path + ": read the rows of table facility.types: ERROR: canceling statement due to user request (SQLSTATE 57014)\n"
+			},
+		},
+		{"before the writes", "Tables facility", unsent("read the tables of the schemas"), nil, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := filepath.Join(t.TempDir(), "data")
+			ctx, cancel := context.WithCancel(t.Context())
+			s := &fakeSession{
+				exportable: []declaration.TableName{{Schema: "facility", Name: "rooms"}, {Schema: "facility", Name: "types"}},
+				fail:       map[string]error{tt.call: tt.cause},
+				closeErr:   tt.closeErr,
+				after: func(call string) {
+					if call == tt.call {
+						cancel()
+					}
+				},
+			}
+			fd := &fakeDialect{session: s}
+			var stdout, stderr strings.Builder
+			code := run(ctx, []string{"export", "--dir", dir, "--schema", "facility"}, env{stdout: &stdout, stderr: &stderr, dialects: fd.registry(t)})
+			want := "kortopi: interrupted: the export was stopped\n"
+			if tt.want != nil {
+				want += tt.want(filepath.Join(dir, "facility", "types.csv")) + "kortopi: no file was written\n"
+			}
+			if code != exitError || stderr.String() != want {
+				t.Errorf("kortopi export = %d, stderr\n%s\nwant %d, stderr\n%s", code, stderr.String(), exitError, want)
+			}
+		})
+	}
+}
+
 // listFiles lists every file under dir, by paths with forward slashes, with
 // its content.
 func listFiles(t *testing.T, dir string) map[string]string {

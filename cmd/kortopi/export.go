@@ -101,11 +101,46 @@ func runExport(ctx context.Context, args []string, e env) int {
 		var closed *closeError
 		if ctx.Err() != nil && !errors.As(err, &closed) && (!errors.As(err, &failed) || !failed.InMoves) {
 			printError(e.stderr, errExportInterrupted)
+			err = withoutUnsent(err)
 		}
-		printError(e.stderr, err)
+		if err != nil {
+			printError(e.stderr, err)
+		}
 		return exitError
 	}
 	return exitOK
+}
+
+// withoutUnsent returns err, the error of an export that an interrupt
+// stopped, without its cause when that is only a statement that the session
+// did not send because of the interrupt, which says nothing that the line of
+// the interrupt does not (dialect.NotSentAfterInterruptError). The session
+// marks the whole error of such a step, which holds nothing else. The line
+// of a session that the database did not confirm ended, which the close
+// joins to the cause, and the line that says which files were written stay,
+// in their order. It returns nil when nothing is left.
+func withoutUnsent(err error) error {
+	var failed *export.FailedError
+	if errors.As(err, &failed) {
+		if cause := withoutUnsent(failed.Err); cause != nil {
+			return &export.FailedError{Err: cause, Outcome: failed.Outcome, InMoves: failed.InMoves}
+		}
+		return failed.Outcome
+	}
+	errs := []error{err}
+	if join, ok := err.(interface{ Unwrap() []error }); ok {
+		errs = join.Unwrap()
+	}
+	var kept []error
+	for _, e := range errs {
+		if !errors.As(e, new(*dialect.NotSentAfterInterruptError)) {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) == len(errs) {
+		return err
+	}
+	return errors.Join(kept...)
 }
 
 // parseExport parses the flags of export.

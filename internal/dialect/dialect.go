@@ -175,6 +175,25 @@ func (e *FailedBeforeInterruptError) Unwrap() error {
 	return e.Err
 }
 
+// NotSentAfterInterruptError is the error of a step of a session whose
+// statement the session did not send, because an interrupt had cancelled
+// the context of the run before it: the database never saw the statement,
+// and the error says nothing that the line of the interrupt does not. A
+// statement that ran, and that the cancel of the interrupt ended, gives the
+// error of the database instead, which says where the run stopped.
+type NotSentAfterInterruptError struct {
+	Err error
+}
+
+func (e *NotSentAfterInterruptError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the error of the step.
+func (e *NotSentAfterInterruptError) Unwrap() error {
+	return e.Err
+}
+
 // commitAnsweredKey is the key of the function of WithCommitAnswered.
 type commitAnsweredKey struct{}
 
