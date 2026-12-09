@@ -86,7 +86,7 @@ What an export prints after the line of an interrupt:
 
 - It leaves out a marked error. An error that joins the mark to other errors stays whole.
 - The error of a statement that the cancel ended stays, and so do a mistake that the export found, the error of the connection, and the error of a step that failed before the interrupt.
-- The last line is always the outcome. The line of an interrupt comes only for a failure before step 4, before any file is in place, so the last line is then `kortopi: no file was written`, also when the interrupt came in step 1 or 2, before the export began to write.
+- The last line is always the outcome. The line of an interrupt comes only for a failure before step 4, before any file is in place, so the last line is then `kortopi: no file was written`, also when the interrupt came before the export began to write: as it read `kortopi.toml` and the files of the data directory, or in step 2.
 - The order is: the line of the interrupt; the cause, when one is left; the line of a session that the server did not confirm ended, when it did not; the outcome.
 
 | The interrupt came | Standard error, after the notes |
@@ -94,7 +94,7 @@ What an export prints after the line of an interrupt:
 | during a statement, which the cancel ended | `kortopi: interrupted: the export was stopped`, the error of the statement, and `kortopi: no file was written` |
 | between two requests to the server, in step 2 or 3, or as the session opened | `kortopi: interrupted: the export was stopped` and `kortopi: no file was written` |
 | as kortopi connected | `kortopi: interrupted: the export was stopped`, the error of the connection, and `kortopi: no file was written` |
-| in step 1 or 2, which found a mistake | `kortopi: interrupted: the export was stopped`, the mistake, and `kortopi: no file was written` |
+| in step 1 or 2, which found a mistake in `kortopi.toml`, the files, or the tables | `kortopi: interrupted: the export was stopped`, the mistake, and `kortopi: no file was written` |
 | in any of these, and the server did not confirm the end of the session | the line of the session not ended before `kortopi: no file was written` |
 | in step 4, where a move or a write to standard output failed | no line of an interrupt: the error and the line that says which files were written (ADR-0076) |
 | in step 4, after which every file moved, and the close failed | no line of an interrupt: the error of the close alone (ADR-0076) |
@@ -119,7 +119,7 @@ ADR-0076 holds as it is.
 - Good, because kortopi tells a call that the driver did not send the same way on a connection that had closed and under a context that an interrupt cancelled.
 - Bad, because the test reads the shape of errors of the driver, which the driver does not promise: a driver that wraps them otherwise brings the line back. The tests pin the shape with the errors of the driver itself.
 - Bad, because the error no longer says which step the interrupt came before, when no statement ran into it.
-- Bad, because the last line after a mistake of step 1 or 2 depends on whether an interrupt came: `kortopi: no file was written` after one, and the mistake without one.
+- Bad, because the last line after a mistake in `kortopi.toml`, the files, or the tables depends on whether an interrupt came: `kortopi: no file was written` after one, and the mistake without one.
 
 ### Confirmation
 

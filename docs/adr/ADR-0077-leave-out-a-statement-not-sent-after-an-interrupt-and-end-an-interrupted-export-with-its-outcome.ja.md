@@ -98,7 +98,7 @@ kortopi がその後送らなかった文の前に割り込みが来たとき、
 - 印の付いたエラーを省く。印をほかのエラーと連ねたエラーは、そのまま残す。
 - キャンセルが終わらせた文のエラーは残す。書き出しが見つけた誤りと接続のエラーも残し、割り込みの前に失敗した手順のエラーも残す。
 - 最後の行はいつも結果である。割り込みの行が付くのは手順 4 より前の失敗だけであり、そのときどのファイルも所定の場所にない。
-  そのため最後の行は `kortopi: no file was written` になる。書き出しが書き始める前の手順 1 か 2 で割り込みが来たときも同じである。
+  そのため最後の行は `kortopi: no file was written` になる。書き出しが書き始める前に割り込みが来たときも同じである。`kortopi.toml` とデータのディレクトリのファイルを読む間と、手順 2 がそれに当たる。
 - 順序は次のとおりである。割り込みの行、残った原因、サーバーが終わりを確かめなかったセッションの行（確かめなかったとき）、結果の行。
 
 | 割り込みが来たところ | 標準エラー出力（注記のあと） |
@@ -106,7 +106,7 @@ kortopi がその後送らなかった文の前に割り込みが来たとき、
 | 文が動いている間（キャンセルがその文を終わらせた） | `kortopi: interrupted: the export was stopped`、文のエラー、`kortopi: no file was written` |
 | 手順 2 か 3 での、サーバーへの2つの要求の間、またはセッションを開く間 | `kortopi: interrupted: the export was stopped` と `kortopi: no file was written` |
 | kortopi の接続の間 | `kortopi: interrupted: the export was stopped`、接続のエラー、`kortopi: no file was written` |
-| 誤りを見つけた手順 1 か 2 | `kortopi: interrupted: the export was stopped`、その誤り、`kortopi: no file was written` |
+| `kortopi.toml`・ファイル・テーブルの誤りを見つけた手順 1 か 2 | `kortopi: interrupted: the export was stopped`、その誤り、`kortopi: no file was written` |
 | 上のどれかで、サーバーがセッションの終わりを確かめなかったとき | `kortopi: no file was written` の前に、終わらなかったセッションの行 |
 | 手順 4（移動か標準出力への書き込みが失敗した） | 割り込みの行はない。エラーと、書いたファイルを伝える行（ADR-0076） |
 | 手順 4（すべてのファイルが移り、閉じる処理が失敗した） | 割り込みの行はない。閉じる処理のエラーだけ（ADR-0076） |
@@ -133,7 +133,7 @@ ADR-0076 もそのまま成り立つ。
 - 良い点：閉じていた接続の上でも、割り込みがキャンセルしたコンテキストのもとでも、kortopi はドライバーが送らなかった呼び出しを同じやり方で見分ける。
 - 悪い点：この判定はドライバーのエラーの形を読むが、ドライバーはその形を約束していない。エラーの包み方を変えたドライバーでは、その行が戻ってくる。テストは、ドライバー自身のエラーでその形を固定する。
 - 悪い点：どの文もその割り込みに当たらなかったとき、エラーはどの手順の前に割り込みが来たかを伝えなくなる。
-- 悪い点：手順 1 か 2 の誤りのあとの最後の行が、割り込みの有無で変わる。割り込みのあとは `kortopi: no file was written` であり、割り込みがなければその誤りである。
+- 悪い点：`kortopi.toml`・ファイル・テーブルの誤りのあとの最後の行が、割り込みの有無で変わる。割り込みのあとは `kortopi: no file was written` であり、割り込みがなければその誤りである。
 
 ### 確認の方法
 
@@ -178,4 +178,4 @@ ADR-0076 もそのまま成り立つ。
 - ADR-0043・ADR-0055・ADR-0056・ADR-0065・ADR-0071・ADR-0076。
 - `kortopi export` のリファレンス：[出力とエラー](../reference/export.ja.md#出力とエラー)。自動化のリファレンス：[失敗の原因](../reference/automation.ja.md#失敗の原因)。
 
-<!-- i18n-source: ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.md sha256:e6ce5a75b34763983347c2aaea95b742fcd6f4258ba608eff4a99469942effc7 -->
+<!-- i18n-source: ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.md sha256:31b402a9f947c50c291453d85f35d664f69d8a73e6a853ab1836c8f0b90db5c4 -->

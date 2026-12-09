@@ -500,7 +500,7 @@ Press Ctrl-C to stop an export, or send it SIGTERM.
 kortopi asks the server to cancel the statement that runs, as for a plan ([kortopi plan](plan.md#what-the-session-needs)).
 The error then starts with `kortopi: interrupted: the export was stopped`, and its last line is `kortopi: no file was written`: an interrupt stops an export only before step 4, before any file is in place.
 An interrupt does not stop step 4, so a failure there or after it gets no such line.
-Between the two lines comes the error of the statement that the cancel ended, which says where the export stopped, a mistake that the export found in step 1 or 2, or, when the interrupt came as kortopi connected, the error of the connection:
+Between the two lines comes the error of the statement that the cancel ended, which says where the export stopped, a mistake that the export found in `kortopi.toml`, in the files of the data directory, or in the tables, or, when the interrupt came as kortopi connected, the error of the connection:
 
 ```text
 kortopi: interrupted: the export was stopped
