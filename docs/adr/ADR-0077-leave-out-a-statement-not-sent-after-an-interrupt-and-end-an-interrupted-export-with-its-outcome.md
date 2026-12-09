@@ -25,7 +25,7 @@ ADR-0071 left out that rollback when the driver refuses it on a connection that 
 It tells that refusal by the shape of the error: "kortopi tells that refusal by the error alone: the driver says that it is safe to retry, and it wraps the error of a closed connection with nothing between."
 Nothing did the same for a context that an interrupt cancelled.
 
-The same refusal was the whole error of an export when the interrupt came between two requests of kortopi to the server, before the next one: the start of a savepoint, the read, the release of the savepoint, or the check of the tables after the read, in step 3; the read of the tables of a schema, in step 2; and the statements that begin the transaction of the session and set its settings, as it opens.
+The same refusal was the whole error of an export when the interrupt came between two requests of kortopi to the server, before the next one: the start of a savepoint, the read, the release of the savepoint, or the check of the tables after the read, in step 3; the read of the tables of a schema and the reads of the catalogs that describe the tables, in step 2; and the statements that begin the transaction of the session and set its settings, as it opens.
 The export then printed the refusal as its cause:
 
 ```text
@@ -126,7 +126,10 @@ ADR-0076 holds as it is.
 
 - In `internal/postgres`, `TestCancelledBefore` pins the shape: the refusal, alone and in the error of a step, and errors that are not one: `context.Canceled` alone, an error that is not safe to retry, an error between, a join, an error that only matches `context.Canceled`, and a passed deadline.
   `TestRollbackAfterAnInterrupt` pins the rollback to a savepoint with the refusals of the driver itself, under a cancelled context and a passed deadline, a rollback that was sent, and a refusal joined to other errors, and that the error after a step that succeeded is the refusal itself.
-  `TestExportStepNotSentAfterAnInterrupt` pins, against a fake server, each window of a read of an export, in CSV and in SQL, the preparation that was answered and the execution that was not sent among them, and a read that the cancel ended, which is not marked.
+  `TestExportStepNotSentAfterAnInterrupt` pins, against a fake server, the windows of the reads of an export.
+  In step 3, it pins the window before each statement of the read of a table, in CSV and in SQL, the preparation that was answered and the execution that was not sent among them.
+  In step 2, it pins the windows before the read of the tables of a schema and before the first read of the catalogs that describe the tables, and at the preparation of each.
+  It also pins a read that the cancel ended, in each of these, which is not marked.
   `TestInterruptDuringTheOpening` pins the windows of the opening of a session of an export, with and without the line of a session not ended, a read that the cancel ended, and the connection.
 - In `cmd/kortopi`, `TestWithoutUnsent` pins what the export leaves out, and what stays. `TestRunExportInterruptedBeforeTheMoves` pins standard error for an interrupt at each place before step 4: the connection, the opening, the read of the tables, a mistake, and the steps of a read, with and without the line of a session not ended. `TestRunExportAfterTheReads` pins the cases of step 4 (ADR-0076).
 - Against PostgreSQL 15 to 18, `TestInterruptedExportCommand` pins the three lines of an export in CSV and in SQL that an interrupt stopped while its read waited for a lock, and `TestExportInterruptedBeforeAStatementCommand` pins the note of a table without a key, the line of the interrupt, and `kortopi: no file was written`, for an interrupt before the first statement of the read.
