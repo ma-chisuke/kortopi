@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/dialect"
+	"github.com/ma-chisuke/kortopi/internal/export"
 )
 
 func TestParseExport(t *testing.T) {
@@ -502,6 +504,43 @@ func TestRunExportInterruptedBeforeAStatement(t *testing.T) {
 				t.Errorf("kortopi export = %d, stderr\n%s\nwant %d, stderr\n%s", code, stderr.String(), exitError, want)
 			}
 		})
+	}
+}
+
+// withoutUnsent leaves out the error of a step that the session marked as a
+// statement not sent, alone or in the cause of a failure of the export, and
+// nothing else: not the line of a session not ended, not what a larger error
+// joins to a failure, and not a mark that a step joins to another error.
+func TestWithoutUnsent(t *testing.T) {
+	t.Parallel()
+
+	marked := func() error {
+		return &dialect.NotSentAfterInterruptError{Err: errors.New("start a savepoint: timeout: context already done: context canceled")}
+	}
+	notEnded := &dialect.NotEndedError{Message: "the server did not confirm within 5s that the session of the export ended"}
+	noFile := errors.New("no file was written")
+	other := errors.New("read the rows of table s.t: ERROR: canceling statement due to user request (SQLSTATE 57014)")
+	for _, tt := range []struct {
+		name string
+		err  error
+		// want is the text that is left, and empty when nothing is.
+		want string
+	}{
+		{"a marked error alone", marked(), ""},
+		{"a marked error and a session not ended", errors.Join(marked(), notEnded), notEnded.Message},
+		{"an error of a statement that ran", other, other.Error()},
+		{"a failure whose cause is marked", &export.FailedError{Err: marked(), Outcome: noFile}, noFile.Error()},
+		{
+			"a failure whose cause is marked, and a session not ended", &export.FailedError{Err: errors.Join(marked(), notEnded), Outcome: noFile},
+			notEnded.Message + "\n" + noFile.Error(),
+		},
+		{"a failure in a larger error", errors.Join(&export.FailedError{Err: marked(), Outcome: noFile}, other), noFile.Error() + "\n" + other.Error()},
+		{"a mark that a step joins to another error", fmt.Errorf("step: %w", errors.Join(marked(), other)), "step: " + marked().Error() + "\n" + other.Error()},
+	} {
+		got := withoutUnsent(tt.err)
+		if got == nil && tt.want != "" || got != nil && got.Error() != tt.want {
+			t.Errorf("%s: withoutUnsent =\n%v\nwant\n%s", tt.name, got, tt.want)
+		}
 	}
 }
 

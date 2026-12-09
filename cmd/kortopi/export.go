@@ -112,20 +112,22 @@ func runExport(ctx context.Context, args []string, e env) int {
 }
 
 // withoutUnsent returns err, the error of an export that an interrupt
-// stopped, without its cause when that is only a statement that the session
-// did not send because of the interrupt, which says nothing that the line of
-// the interrupt does not (dialect.NotSentAfterInterruptError). The session
-// marks the whole error of such a step, which holds nothing else. The line
-// of a session that the database did not confirm ended, which the close
-// joins to the cause, and the line that says which files were written stay,
-// in their order. It returns nil when nothing is left.
+// stopped, without the error of a step that ended at a statement that the
+// session did not send because of the interrupt, which says nothing that the
+// line of the interrupt does not (dialect.NotSentAfterInterruptError). The
+// session marks the whole error of such a step, which holds nothing else.
+// The line of a session that the database did not confirm ended, which the
+// close joins to the cause, and the line that says which files were
+// written stay, in their order.
+//
+// The cause of a *export.FailedError loses that error in place, as the
+// failure may be part of a larger error, which keeps the rest. Without a
+// failure, err loses it, and withoutUnsent returns nil when nothing is left.
 func withoutUnsent(err error) error {
 	var failed *export.FailedError
 	if errors.As(err, &failed) {
-		if cause := withoutUnsent(failed.Err); cause != nil {
-			return &export.FailedError{Err: cause, Outcome: failed.Outcome, InMoves: failed.InMoves}
-		}
-		return failed.Outcome
+		failed.Err = withoutUnsent(failed.Err)
+		return err
 	}
 	errs := []error{err}
 	if join, ok := err.(interface{ Unwrap() []error }); ok {
@@ -133,7 +135,7 @@ func withoutUnsent(err error) error {
 	}
 	var kept []error
 	for _, e := range errs {
-		if !errors.As(e, new(*dialect.NotSentAfterInterruptError)) {
+		if !unsent(e) {
 			kept = append(kept, e)
 		}
 	}
@@ -141,6 +143,20 @@ func withoutUnsent(err error) error {
 		return err
 	}
 	return errors.Join(kept...)
+}
+
+// unsent reports whether err is the error of a step that ended at a
+// statement that the session did not send after an interrupt, as the session
+// marks it (dialect.NotSentAfterInterruptError). The mark must be on the
+// chain of err alone: an error that joins it to other errors says more than
+// the interrupt, and stays.
+func unsent(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if _, joins := e.(interface{ Unwrap() []error }); joins {
+			return false
+		}
+	}
+	return errors.As(err, new(*dialect.NotSentAfterInterruptError))
 }
 
 // parseExport parses the flags of export.

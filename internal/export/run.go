@@ -574,7 +574,9 @@ func emptySQL(jobs []*job) error {
 // export wrote, or that it wrote none. Each of them takes a line of its own.
 // A line that the command adds after the cause, as the one of a session that
 // may still run on the server, goes between them, so that the outcome stays
-// the last line, as for an apply (ADR-0043, ADR-0075).
+// the last line, as for an apply (ADR-0043, ADR-0075). Err is nil when the
+// command leaves the whole cause out, after an interrupt, and the outcome is
+// then the error alone.
 type FailedError struct {
 	Err     error
 	Outcome error
@@ -587,11 +589,17 @@ type FailedError struct {
 
 // Error returns the cause, and the outcome on the line after it.
 func (e *FailedError) Error() string {
+	if e.Err == nil {
+		return e.Outcome.Error()
+	}
 	return e.Err.Error() + "\n" + e.Outcome.Error()
 }
 
 // Unwrap returns the cause and the outcome.
 func (e *FailedError) Unwrap() []error {
+	if e.Err == nil {
+		return []error{e.Outcome}
+	}
 	return []error{e.Err, e.Outcome}
 }
 
