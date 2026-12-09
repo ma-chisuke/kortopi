@@ -109,13 +109,13 @@ This refines three records:
 - ADR-0071, in "kortopi tells that refusal by the error alone: the driver says that it is safe to retry, and it wraps the error of a closed connection with nothing between": the twin refusal, under a context that an interrupt cancelled, wraps `context.Canceled` instead, and kortopi tells it the same way.
 - ADR-0071, in "the rollback to the savepoint, which the driver does not send on the closed connection, adds no second error": nor does a rollback that the driver does not send under a context that an interrupt cancelled.
 
-ADR-0065 holds: the last line says the outcome, and an interrupted export now has one in every case.
+ADR-0065 holds: the last line says the outcome, and an export that an interrupt stopped, which prints the line of the interrupt, now has one in every case.
 ADR-0076 holds as it is.
 
 ### Consequences
 
-- Good, because an interrupted export prints the line of the interrupt, what the interrupt met, and the outcome, and no line that only repeats the interrupt or says that a timeout came.
-- Good, because the last line of an interrupted export always says what it left, whatever step the interrupt came in.
+- Good, because an export that an interrupt stopped prints the line of the interrupt, what the interrupt met, and the outcome, and no line that only repeats the interrupt or says that a timeout came.
+- Good, because the last line of an export that an interrupt stopped, one that prints the line of the interrupt, always says what it left, whatever step before step 4 the interrupt came in.
 - Good, because kortopi tells a call that the driver did not send the same way on a connection that had closed and under a context that an interrupt cancelled.
 - Bad, because the test reads the shape of errors of the driver, which the driver does not promise: a driver that wraps them otherwise brings the line back. The tests pin the shape with the errors of the driver itself.
 - Bad, because the error no longer says which step the interrupt came before, when no statement ran into it.
