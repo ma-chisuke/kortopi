@@ -53,8 +53,7 @@ override them. There is no flag for the password.
 
 exit status:
   0   the files were written
-  1   the export failed; the error names the files that it wrote before
-      it failed
+  1   the export failed; the error names the files that it wrote
 ```
 
 - `--table` names one table, as `<schema>.<table>`, and `--schema` names every table of a schema. Repeat them for more, and mix them: a table that they name twice is written once.
@@ -484,7 +483,7 @@ kortopi: write the lines of the export to standard output: no space left on devi
 kortopi: these files were written, and they stay as written: data/app/a.csv, data/app/b.csv
 ```
 
-When a move fails after that, the moves stop there, as after any failed move: the error of the write ends with `the export went on without them`, the error of the move follows it, and the last line names the files that are in place.
+When a move fails after that, the moves stop there, as after any failed move: the error of the write ends with `the export went on moving its files`, the error of the move follows it, and the last line names the files that are in place.
 
 A session that the server ends after the last read, before the export rolls back, as `idle_in_transaction_session_timeout` can end it while the export writes its files, lets every file move into place, and then ends the export with status 1 and the error of its rollback alone, which names no file:
 
@@ -499,6 +498,7 @@ The files then hold what the export read in its snapshot, since every read had e
 Press Ctrl-C to stop an export, or send it SIGTERM.
 kortopi asks the server to cancel the statement that runs, as for a plan ([kortopi plan](plan.md#what-the-session-needs)).
 The error then starts with `kortopi: interrupted: the export was stopped`, and still says which files were written.
+An interrupt does not stop step 4, so a failure there gets no such line.
 When the server does not confirm within 5 seconds that the session ended, a line before the one that says which files were written says that its statement may still run, and how to find it in `pg_stat_activity` and end it ([kortopi apply](apply.md#interrupt-an-apply)).
 
 A crash of kortopi, on a bug of its own, stops the export without its cleanup: the error starts with `kortopi: internal error:`, the stack of the crash follows it, for the report of the bug, and the last line says what the export may have left:

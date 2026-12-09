@@ -635,8 +635,9 @@ func TestRunWriteErrors(t *testing.T) {
 			}
 
 			want := strings.ReplaceAll(tt.want, "DIR/", dir+string(filepath.Separator))
-			if err == nil || err.Error() != filepath.FromSlash(want) {
-				t.Errorf("Run() error =\n%v\nwant\n%s", err, want)
+			var failed *FailedError
+			if err == nil || err.Error() != filepath.FromSlash(want) || !errors.As(err, &failed) || failed.AfterReads {
+				t.Errorf("Run() error =\n%v\nwant a *FailedError of a read\n%s", err, want)
 			}
 			var got []string
 			for p := range listFiles(t, dir) {
@@ -735,7 +736,7 @@ func TestRunOutputFails(t *testing.T) {
 			name:    "the line of the first file, and then a move",
 			fail:    1,
 			appears: true,
-			want: "write the lines of the export to standard output: no space left on device: the export went on without them\n" +
+			want: "write the lines of the export to standard output: no space left on device: the export went on moving its files\n" +
 				"DIR/facility/rooms.csv: a file appeared there while the export ran, and an export replaces only the file that declares a table: move the file, and export again\n" +
 				"these files were written, and they stay as written: DIR/billing/plans.csv, DIR/facility/room_types.csv",
 			wantFiles: map[string]string{"billing/plans.csv": plans, "facility/room_types.csv": types, "facility/rooms.csv": "someone else's\n"},
@@ -761,8 +762,8 @@ func TestRunOutputFails(t *testing.T) {
 				return filepath.FromSlash(strings.ReplaceAll(s, "DIR/", filepath.ToSlash(dir)+"/"))
 			}
 			var failed *FailedError
-			if want := replace(tt.want); err == nil || err.Error() != want || !errors.As(err, &failed) || r != nil {
-				t.Errorf("Run() = %+v, %v, want a *FailedError\n%s", r, err, want)
+			if want := replace(tt.want); err == nil || err.Error() != want || !errors.As(err, &failed) || !failed.AfterReads || r != nil {
+				t.Errorf("Run() = %+v, %v, want a *FailedError after the reads\n%s", r, err, want)
 			}
 			if got, want := out.written.String(), replace(tt.wantOutput); got != want {
 				t.Errorf("output =\n%s\nwant\n%s", got, want)
@@ -998,8 +999,9 @@ func TestRunFileAppears(t *testing.T) {
 
 	want := types + ": a file appeared there while the export ran, and an export replaces only the file that declares a table: move the file, and export again\n" +
 		"these files were written before the error, and they stay as written: " + filepath.Join(dir, "facility", "room_types.csv") + ", " + filepath.Join(dir, "facility", "rooms.csv")
-	if err == nil || err.Error() != want {
-		t.Errorf("Run() error =\n%v\nwant\n%s", err, want)
+	var failed *FailedError
+	if err == nil || err.Error() != want || !errors.As(err, &failed) || !failed.AfterReads {
+		t.Errorf("Run() error =\n%v\nwant a *FailedError after the reads\n%s", err, want)
 	}
 	files := listFiles(t, dir)
 	if files["facility/types.csv"] != "someone else's\n" || len(files) != 3 {

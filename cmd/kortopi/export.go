@@ -59,8 +59,7 @@ const exportHelp = "usage: kortopi export [flags]\n" +
 	"\n" +
 	"exit status:\n" +
 	"  0   the files were written\n" +
-	"  1   the export failed; the error names the files that it wrote before\n" +
-	"      it failed\n"
+	"  1   the export failed; the error names the files that it wrote\n"
 
 // exportOptions are the flags of export.
 type exportOptions struct {
@@ -83,8 +82,12 @@ func runExport(ctx context.Context, args []string, e env) int {
 		return flagError(e, err, exportHelp, exportUsage)
 	}
 	if err := makeExport(ctx, o, e); err != nil {
-		// After an interrupt the error still says which files were written.
-		if ctx.Err() != nil {
+		// After an interrupt the error still says which files were written. A
+		// failure after the last read, in a move or in a write to standard
+		// output, is not one of the interrupt, which stops nothing there, so
+		// it gets no line of the interrupt (ADR-0076).
+		var failed *export.FailedError
+		if ctx.Err() != nil && (!errors.As(err, &failed) || !failed.AfterReads) {
 			printError(e.stderr, errExportInterrupted)
 		}
 		printError(e.stderr, err)
@@ -170,7 +173,7 @@ func makeExport(ctx context.Context, o exportOptions, e env) (err error) {
 			// comes before the line that says which files were written, the
 			// outcome, as it comes before the outcome of an apply (ADR-0043,
 			// ADR-0075).
-			err = &export.FailedError{Err: withNotEnded(failed.Err, closeErr), Outcome: failed.Outcome}
+			err = &export.FailedError{Err: withNotEnded(failed.Err, closeErr), Outcome: failed.Outcome, AfterReads: failed.AfterReads}
 		case closeErr != nil:
 			err = withNotEnded(err, closeErr)
 		}
