@@ -500,7 +500,8 @@ Press Ctrl-C to stop an export, or send it SIGTERM.
 kortopi asks the server to cancel the statement that runs, as for a plan ([kortopi plan](plan.md#what-the-session-needs)).
 The error then starts with `kortopi: interrupted: the export was stopped`, and its last line is `kortopi: no file was written`: an interrupt stops an export only before step 4, before any file is in place.
 An interrupt does not stop step 4, so a failure there or after it gets no such line.
-Between the two lines comes the error of the statement that the cancel ended, which says where the export stopped, a mistake that the export found in `kortopi.toml`, in the files of the data directory, or in the tables, or, when the interrupt came as kortopi connected, the error of the connection:
+Between the two lines comes the error that stopped the export, unless that error says only that kortopi did not send a statement after the interrupt.
+It can be the error of the statement that the cancel ended, which says where the export stopped:
 
 ```text
 kortopi: interrupted: the export was stopped
@@ -508,8 +509,11 @@ kortopi: export table m.status into data/m/status.csv: read the rows of table m.
 kortopi: no file was written
 ```
 
-When the interrupt came between two requests of kortopi to the server, no statement ran for the cancel to end, and kortopi sends no more: no error comes between the two lines.
-When the server does not confirm within 5 seconds that the session ended, a line after the error, before the last line, says that its statement may still run, and how to find it in `pg_stat_activity` and end it ([kortopi apply](apply.md#interrupt-an-apply)).
+It can also be a mistake that the export found in `kortopi.toml`, in the files of the data directory, or in the tables.
+When the interrupt came as kortopi opened the connection, the error of the connection comes there.
+When no statement of the export was running for the cancel to end, as when the interrupt came between two requests of kortopi to the server, or when the statement ended before the cancel reached the server, kortopi sends no further statement of the export, and leaves out the error of the one that it did not send: the two lines can then follow each other with nothing between.
+The close still rolls the transaction back.
+When the server does not confirm within 5 seconds that the session ended, a line before the last line says that its statement may still run, and how to find it in `pg_stat_activity` and end it ([kortopi apply](apply.md#interrupt-an-apply)).
 
 A crash of kortopi, on a bug of its own, stops the export without its cleanup: the error starts with `kortopi: internal error:`, the stack of the crash follows it, for the report of the bug, and the last line says what the export may have left:
 

@@ -500,7 +500,8 @@ kortopi: roll back the transaction of the export: FATAL: terminating connection 
 kortopi は、計画と同じく、動いている文のキャンセルをサーバーに求める（[kortopi plan](plan.ja.md#セッションに要るもの)）。
 そのとき、エラーは `kortopi: interrupted: the export was stopped` で始まり、最後の行は `kortopi: no file was written` になる。割り込みが書き出しを止めるのは手順 4 より前だけであり、そのときどのファイルも所定の場所にないからである。
 割り込みは手順 4 を止めない。そのため、手順 4 やそのあとでの失敗にはこの行が付かない。
-2つの行の間には、キャンセルが終わらせた文のエラーが来て、書き出しが止まった場所を伝える。代わりに、書き出しの見つけた `kortopi.toml`・データのディレクトリのファイル・テーブルの誤りが来ることもある。kortopi が接続を開く途中で割り込みが来たときは、接続のエラーが来る。
+2つの行の間には、書き出しを止めたエラーが来る。ただし、割り込みのあと kortopi が文を送らなかったことだけを伝えるエラーは来ない。
+たとえば、キャンセルが終わらせた文のエラーが来て、書き出しが止まった場所を伝える。
 
 ```text
 kortopi: interrupted: the export was stopped
@@ -508,8 +509,11 @@ kortopi: export table m.status into data/m/status.csv: read the rows of table m.
 kortopi: no file was written
 ```
 
-kortopi からサーバーへの2つの要求の間に割り込みが来たときは、キャンセルが終わらせる文は動いておらず、kortopi はもう何も送らない。そのため、2つの行の間にエラーは来ない。
-セッションが終わったという応答が5秒以内にサーバーからないときは、エラーのあと、最後の行の前に、もう1つ行が出る。その行は、文がまだ動いているかもしれないことと、それを `pg_stat_activity` で見つけて終わらせる方法を伝える（[kortopi apply](apply.ja.md#apply-に割り込む)）。
+代わりに、書き出しの見つけた `kortopi.toml`・データのディレクトリのファイル・テーブルの誤りが来ることもある。kortopi が接続を開く途中で割り込みが来たときは、接続のエラーが来る。
+キャンセルが終わらせる書き出しの文が動いていなかったときは、kortopi は書き出しの文をそれ以上送らず、送らなかった文のエラーを省く。
+たとえば、kortopi からサーバーへの2つの要求の間に割り込みが来たときである。キャンセルのサーバーへ届く前に、動いていた文が終わったときも同じである。そのときは、2つの行が間に何も挟まずに続くことがある。
+それでも、閉じる処理はトランザクションをロールバックする。
+セッションが終わったという応答が5秒以内にサーバーからないときは、最後の行の前に、もう1つ行が出る。その行は、文がまだ動いているかもしれないことと、それを `pg_stat_activity` で見つけて終わらせる方法を伝える（[kortopi apply](apply.ja.md#apply-に割り込む)）。
 
 kortopi が自身の不具合でクラッシュすると、書き出しは後片付けをせずに止まる。エラーは `kortopi: internal error:` で始まり、不具合の報告のために、クラッシュのスタックがそのあとに続く。最後の行は、書き出しが残したかもしれないものを伝える。
 
@@ -617,4 +621,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md)・[ADR-0077](../adr/ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:8e03ce7dcec71032226eb5a57d57d6150862f1793d7d20e57df574391446f8ab -->
+<!-- i18n-source: export.md sha256:949354508308380ae168dad09049d8671379fae2161ace9dbdb08bfc0cb30756 -->
