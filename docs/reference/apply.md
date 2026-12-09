@@ -558,6 +558,20 @@ It changes no exit status.
 - When nothing differs, the apply prints the lines of an empty plan and nothing else: `No changes. The database matches the declaration.`, or, when a table has mode `insert`, holds stored rows that the declaration lacks, or could not have them counted, `No changes. There is nothing to apply.` and the lines that name such tables ([kortopi plan](plan.md#read-the-output)).
 - The plan of an apply counts the stored rows that tables of mode `upsert` and `insert` hold and the declaration lacks, as a plan does, and its lines say only that the mode of the table deletes none of them. The writes of the apply can still delete or change such a row: the cascade of a foreign key from a table whose rows the apply deletes, which the plan shows under that table ([What the deletions also do](plan.md#what-the-deletions-also-do)), the action `ON UPDATE` of a foreign key whose referenced key the apply updates, or a trigger ([kortopi plan](plan.md#stored-rows-that-the-declaration-lacks)). A count that PostgreSQL ends with an error leaves that table without a count, and the apply goes on.
 - After a failure, the errors go to standard error, and the last line is `kortopi: nothing was changed`. The errors stand right before that line, so an alert that shows the last line alone shows none of them ([Run kortopi from scripts](automation.md#the-cause-of-a-failure)). When the apply had moved sequences before its commit failed, the line goes on with `but the sequences that the apply had moved before its commit, ...`, and names them, with a sequence whose move an interrupt stopped as one that may have moved forward. When the connection had closed with the transaction open, a line before it says that the session may still run on the server ([A session that may still run on the server](#a-session-that-may-still-run-on-the-server)).
+- When standard output cannot be written, as on a device that is full, or into a pipe whose reader has gone, as in `kortopi apply | head -n 1` once `head` has exited, the error of the write goes to standard error. When the plan could not be written, the apply changes nothing, and ends with status 1:
+
+  ```text
+  kortopi: write the plan: write /dev/stdout: broken pipe
+  kortopi: nothing was changed
+  ```
+
+  When the result could not be written after the commit, the changes are made, and the apply ends with status 0:
+
+  ```text
+  kortopi: the apply committed its changes, but its result could not be written: write /dev/stdout: broken pipe
+  ```
+
+  The plan is one write, and the result another: a pipe takes what it holds before its reader exits, and only a write after the reader has exited fails.
 - When the answer of the commit does not arrive, the apply cannot know whether the changes were made, and does not say that nothing was changed. So it is when the connection breaks, a timeout passes, the server ends the session, or a second interrupt gives up the wait, and when an error message answers the commit and the server does not confirm what became of it (below):
 
   ```text

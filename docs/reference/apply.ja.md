@@ -587,6 +587,20 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
 - 違いがなければ、apply は空の計画の行だけを出す。その行は、`No changes. The database matches the declaration.` である。次のどれかのテーブルがあるときは、`No changes. There is nothing to apply.` と、そうしたテーブルを挙げる行になる（[kortopi plan](plan.ja.md#出力の読み方)）。モード `insert` のテーブル、宣言にない保存された行を持つテーブル、その行を数えられなかったテーブルである。
 - apply の計画は、計画と同じく、モード `upsert` と `insert` のテーブルが持ち宣言にない保存された行を数える。その行が伝えるのは、テーブルのモードがその行をどれも削除しないことだけである。apply の書き込みは、それでもそうした行を削除したり変えたりしうる（[kortopi plan](plan.ja.md#宣言にない保存された行)）。apply が行を削除するテーブルからの外部キーのカスケードはその例で、計画はそれをそのテーブルの下に示す（[削除がほかの行にすること](plan.ja.md#削除がほかの行にすること)）。apply が参照されるキーを更新する外部キーの `ON UPDATE` の動作や、トリガーもその例である。PostgreSQL が数えるのをエラーで終えたテーブルは数を持たず、apply は先へ進む。
 - 失敗したときは、エラーを標準エラー出力に出し、最後の行は `kortopi: nothing was changed` になる。エラーはその行の直前に来るので、最後の行だけを示すアラートには、エラーがどれも示されない（[スクリプトから kortopi を実行する](automation.ja.md#失敗の原因)）。apply がシーケンスを進めたあとでコミットが失敗したときは、その行に `but the sequences that the apply had moved before its commit, ...` が続く。そこに進めたシーケンスを挙げ、割り込みが進める作業を止めたシーケンスは、前に進んだかもしれないものとして挙げる。トランザクションを開いたまま接続が閉じていたときは、`kortopi: nothing was changed` の前に、セッションがまだサーバーで動いているかもしれないと伝える行が出る（[サーバーでまだ動いているかもしれないセッション](#サーバーでまだ動いているかもしれないセッション)）。
+- 標準出力に書けないときは、書き込みのエラーが標準エラー出力に出る。満杯のデバイスへの書き込みや、読み手がいなくなったパイプへの書き込みである。後者の例は、`kortopi apply | head -n 1` の `head` が終わったあとである。計画を書けなかったときは、apply は何も変えず、終了コード 1 で終わる。
+
+  ```text
+  kortopi: write the plan: write /dev/stdout: broken pipe
+  kortopi: nothing was changed
+  ```
+
+  コミットのあとで結果を書けなかったときは、変更はなされており、apply は終了コード 0 で終わる。
+
+  ```text
+  kortopi: the apply committed its changes, but its result could not be written: write /dev/stdout: broken pipe
+  ```
+
+  計画は1回の書き込みであり、結果は別の1回である。パイプは読み手が終わる前に収まる分を受け取り、失敗するのは読み手が終わったあとの書き込みだけである。
 - コミットの答えが届かないときは、変更がなされたかどうかを apply は知ることができず、何も変えなかったとは言わない。接続が切れたとき、タイムアウトしたとき、サーバーがセッションを終えたとき、2度目の割り込みが待ちをやめさせたときがそうである。エラーメッセージがコミットに答え、それがどうなったかをサーバーが確かめないときも同じである（後述）。
 
   ```text
@@ -1607,4 +1621,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:94efd0545f4ecc05c712ed59eb1bc1fa981d0e1e1e4cdb286328b1cad9ffa1ca -->
+<!-- i18n-source: apply.md sha256:982e025fba43ca4674ab6aa4a5d55d3b9eaa4b7e7d9926b28ff61ee68bb6b53b -->
