@@ -953,11 +953,14 @@ func (s *Session) begin(ctx context.Context, wait io.Writer) error {
 	return nil
 }
 
-// unsentError is the error of the begin of a transaction that found the
-// context of the run done, as an interrupt leaves it, before it sent its
-// statements: the error of the context, and safe to retry, as the driver
-// says of a statement that it refuses under such a context
-// (cancelledBefore).
+// unsentError is the error of the begin of a transaction that found its
+// context done before it sent its statements: the error of the context, and
+// safe to retry, as the driver says of a statement that it refuses under
+// such a context. The context is that of the run, which an interrupt
+// cancels (cancelledBefore), or, for the second session of an apply, the
+// bound of its opening, which can pass after the connection, just before
+// the begin: the start of the transaction was then not sent, as the error
+// of the opening says (beginWaiting).
 type unsentError struct {
 	err error
 }
@@ -971,9 +974,9 @@ func (e *unsentError) SafeToRetry() bool { return true }
 
 // beginTx begins a transaction with the statements of begin, which commits
 // with COMMIT, and makes it s.tx. The process ID of the server is not known
-// in it yet. With a context that an interrupt cancelled, it sends nothing
-// (unsentError): pgx breaks the connection when a begin fails without an
-// answer.
+// in it yet. With a context that is done, as an interrupt or the bound of
+// an opening leaves it, it sends nothing (unsentError): pgx breaks the
+// connection when a begin fails without an answer.
 //
 // With read, for the transaction of an apply, the transaction begins in two
 // messages. The first, of kortopi, begins it and reads the settings of the
@@ -1098,8 +1101,12 @@ func (s *Session) beginWaiting(ctx context.Context, what, begin string, read boo
 	defer cancel()
 	s.openBy = time.Time{}
 	// The connection can use the whole bound. The start is then not sent:
-	// beginTx returns the error of the context, or the driver an error that
-	// says that it sent nothing, which is safe to retry.
+	// the bound passed before the begin (late), or it passes just after,
+	// before beginTx checks the context, whose error then says that it is
+	// safe to retry (unsentError), or before the driver sends the start, and
+	// the driver says the same. Each way, the error of the opening says that
+	// the connection took the whole bound, and not that the start had no
+	// answer.
 	late := bounded.Err() != nil
 	tx, err := s.beginTx(bounded, begin, read)
 	if err != nil && ctx.Err() == nil {
