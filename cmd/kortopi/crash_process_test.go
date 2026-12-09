@@ -209,59 +209,91 @@ type crashProcess struct {
 	cmd            *exec.Cmd
 	stdout, stderr lockedBuffer
 	stdin          io.WriteCloser
-	done           chan struct{}
+	done           <-chan struct{}
 }
 
-// startCrashProcess starts the test binary as kortopi with args, whose
-// session ends the run as how says (crashCase), with the variables of env
-// added to the environment, but those of libpq, which the process does
-// not take from this machine, and files as its descriptors from 3 on.
+// startCrashProcess starts the test binary as kortopi with args, as
+// crashCommand makes it, with an output of its own for each of standard
+// output and standard error, and a pipe as its standard input.
 func startCrashProcess(t *testing.T, how string, env []string, files []*os.File, args ...string) *crashProcess {
+	t.Helper()
+	p := &crashProcess{cmd: crashCommand(t, how, env, files, args...)}
+	p.cmd.Stdout, p.cmd.Stderr = &p.stdout, &p.stderr
+	var err error
+	if p.stdin, err = p.cmd.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	p.done = startCommand(t, p.cmd)
+	return p
+}
+
+// crashCommand returns the command of the test binary run as kortopi with
+// args, whose session ends the run as how says (crashCase), with the
+// variables of env added to the environment, but those of libpq, which the
+// process does not take from this machine, and files as its descriptors from
+// 3 on.
+func crashCommand(t *testing.T, how string, env []string, files []*os.File, args ...string) *exec.Cmd {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &crashProcess{done: make(chan struct{})}
 	// The test binary runs itself, as the tests of os/exec do: the command
 	// and its arguments come from the test alone.
-	p.cmd = &exec.Cmd{Path: exe, Args: append([]string{exe}, args...), ExtraFiles: files}
+	cmd := &exec.Cmd{Path: exe, Args: append([]string{exe}, args...), ExtraFiles: files}
 	for _, v := range os.Environ() {
 		if !strings.HasPrefix(v, "PG") {
-			p.cmd.Env = append(p.cmd.Env, v)
+			cmd.Env = append(cmd.Env, v)
 		}
 	}
-	p.cmd.Env = append(append(p.cmd.Env, crashCase+"="+how), env...)
-	p.cmd.Stdout, p.cmd.Stderr = &p.stdout, &p.stderr
-	if p.stdin, err = p.cmd.StdinPipe(); err != nil {
+	cmd.Env = append(append(cmd.Env, crashCase+"="+how), env...)
+	return cmd
+}
+
+// startCommand starts cmd, and returns a channel that closes once the
+// process has ended and cmd has copied its output. The process is killed
+// when the test ends before it.
+func startCommand(t *testing.T, cmd *exec.Cmd) <-chan struct{} {
+	t.Helper()
+	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	done := make(chan struct{})
 	go func() {
-		_ = p.cmd.Wait()
-		close(p.done)
+		_ = cmd.Wait()
+		close(done)
 	}()
 	t.Cleanup(func() {
 		select {
-		case <-p.done:
+		case <-done:
 		default:
-			_ = p.cmd.Process.Kill()
-			<-p.done
+			_ = cmd.Process.Kill()
+			<-done
 		}
 	})
-	return p
+	return done
 }
 
 // wait returns how the process ended, and fails the test after a minute.
 func (p *crashProcess) wait(t *testing.T) *os.ProcessState {
 	t.Helper()
+	return waitForCommand(t, p.cmd, p.done, &p.stderr)
+}
+
+// waitForCommand returns how the process of cmd ended, once done is closed
+// (startCommand), and fails the test after a minute, with stderr, what the
+// process wrote on its standard error, if the test reads it.
+func waitForCommand(t *testing.T, cmd *exec.Cmd, done <-chan struct{}, stderr *lockedBuffer) *os.ProcessState {
+	t.Helper()
 	select {
-	case <-p.done:
-		return p.cmd.ProcessState
+	case <-done:
+		return cmd.ProcessState
 	case <-time.After(time.Minute):
-		t.Fatalf("the process did not end; stderr:\n%s", p.stderr.String())
+		got := "(not read by the test)"
+		if stderr != nil {
+			got = stderr.String()
+		}
+		t.Fatalf("the process did not end; stderr:\n%s", got)
 		return nil
 	}
 }

@@ -37,12 +37,20 @@ func crashSource() (dialect.Dialect, error) {
 // the process of the test does (ADR-0052).
 func (e *e2e) crashed(t *testing.T, how string, args ...string) *crashProcess {
 	t.Helper()
+	env := append(e.processEnv(t), crashHold+"=1")
+	return startCrashProcess(t, how, env, nil, append(args, e.conn...)...)
+}
+
+// processEnv returns the variables of the environment that give a process
+// of the test binary that runs as kortopi the settings of the connection of
+// e, and a home directory of the test (crashSource).
+func (e *e2e) processEnv(t *testing.T) []string {
+	t.Helper()
 	settings, err := json.Marshal(e.settings)
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := []string{crashSettings + "=" + string(settings), crashHome + "=" + t.TempDir(), crashHold + "=1"}
-	return startCrashProcess(t, how, env, nil, append(args, e.conn...)...)
+	return []string{crashSettings + "=" + string(settings), crashHome + "=" + t.TempDir()}
 }
 
 // sessionsOfKortopi is the query of the sessions of kortopi on the database.
