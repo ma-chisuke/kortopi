@@ -331,3 +331,130 @@ func TestInterruptBetweenTheMessagesOfTheBegin(t *testing.T) {
 		t.Errorf("the session sent\n%q\nwant\n%q", got, want)
 	}
 }
+
+// An interrupt during the opening of a session of an export, before a
+// statement that the session then does not send, gives the error of the step
+// of that statement marked so (dialect.NotSentAfterInterruptError), before
+// the line of a session whose end the server did not confirm: after the
+// connection, before the begin; as the server answers the begin; and as it
+// answers the preparation of a query, whose execution the driver then does
+// not send. A statement that ran, and that the cancel ended, gives the error
+// message of PostgreSQL, unmarked, and so does a connection that the
+// interrupt stopped, which says where.
+func TestInterruptDuringTheOpening(t *testing.T) {
+	t.Parallel()
+
+	const refused = "timeout: context already done: context canceled"
+	canceled := &pgproto3.ErrorResponse{
+		Severity: "ERROR", SeverityUnlocalized: "ERROR", Code: queryCanceled, Message: "canceling statement due to user request",
+		File: "postgres.c", Line: 3380, Routine: "ProcessInterrupts",
+	}
+	isBegin := func(m pgproto3.FrontendMessage) bool {
+		q, ok := m.(*pgproto3.Query)
+		return ok && strings.HasPrefix(q.String, "BEGIN")
+	}
+	isRollback := func(m pgproto3.FrontendMessage) bool {
+		q, ok := m.(*pgproto3.Query)
+		return ok && strings.EqualFold(q.String, "ROLLBACK")
+	}
+	// prepares returns whether a message is the Parse of a query that holds
+	// part, which the session sends in a round trip before the execution.
+	prepares := func(part string) func(pgproto3.FrontendMessage) bool {
+		return func(m pgproto3.FrontendMessage) bool {
+			p, ok := m.(*pgproto3.Parse)
+			return ok && strings.Contains(p.Query, part)
+		}
+	}
+	// secondExecute returns whether a message is the second Execute of the
+	// connection, which one fake server serves in turn.
+	secondExecute := func() func(pgproto3.FrontendMessage) bool {
+		executes := 0
+		return func(m pgproto3.FrontendMessage) bool {
+			if _, ok := m.(*pgproto3.Execute); ok {
+				executes++
+				return executes == 2
+			}
+			return false
+		}
+	}
+	for _, tt := range []struct {
+		name string
+		// at is the message of the session as which the interrupt comes,
+		// before the server answers it; with at nil, the interrupt comes
+		// after the connection, or before it with early. ends ends executions
+		// as extended says, and closeAtRollback ends the connection at the
+		// rollback of Close, which then gets no answer.
+		at              func(pgproto3.FrontendMessage) bool
+		early           bool
+		ends            map[int]execEnd
+		closeAtRollback bool
+		// want is the error of the step, with ADDR for the address of the
+		// fake server, unsent whether it is marked, and notEnded whether the
+		// line of a session not ended follows it.
+		want             string
+		unsent, notEnded bool
+	}{
+		{name: "after the connection", want: "begin the transaction of the export: context canceled", unsent: true},
+		{name: "at the begin", at: isBegin, want: "set the settings of the session: " + refused, unsent: true},
+		{name: "at the preparation of the settings", at: prepares("set_config"), want: "set the settings of the session: " + refused, unsent: true},
+		{name: "at the preparation of the read of the role", at: prepares("CURRENT_USER"), want: "read the role of the session: " + refused, unsent: true},
+		{
+			// The second execution is the read of the role, after the one
+			// of the settings, and the server answers it with the error of
+			// the cancel.
+			name: "during the read of the role", at: secondExecute(), ends: map[int]execEnd{2: {err: canceled}},
+			want: "read the role of the session: ERROR: canceling statement due to user request (SQLSTATE 57014)",
+		},
+		{
+			name: "at the begin, with a session not ended", at: isBegin, closeAtRollback: true,
+			want: "set the settings of the session: " + refused, unsent: true, notEnded: true,
+		},
+		{
+			name: "before the connection", early: true,
+			want: "cannot connect to database \"app\" as user \"kortopi\":\n  ADDR (127.0.0.1): dial error: dial tcp ADDR: operation was canceled",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, interrupt := context.WithCancel(t.Context())
+			defer interrupt()
+			simple := endAt(func(m pgproto3.FrontendMessage) bool { return tt.closeAtRollback && isRollback(m) }, nil)
+			answer := extended(1, tt.ends, simple)
+			addr := startFake(t, func(be *pgproto3.Backend, m pgproto3.FrontendMessage) bool {
+				if tt.at != nil && tt.at(m) {
+					interrupt()
+				}
+				return answer(be, m)
+			})
+			cfg, err := pgx.ParseConfig("postgres://kortopi@" + addr + "/app?sslmode=disable&connect_timeout=10")
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case tt.early:
+				interrupt()
+			case tt.at == nil:
+				cfg.AfterConnect = func(context.Context, *pgconn.PgConn) error {
+					interrupt()
+					return nil
+				}
+			}
+			_, err = ConnectConfig(ctx, cfg, Options{Export: true, Wait: io.Discard, Notes: io.Discard})
+			if err == nil {
+				t.Fatal("ConnectConfig() = nil, want the error of the opening")
+			}
+			cause := err
+			var notEnded *dialect.NotEndedError
+			if join, ok := err.(interface{ Unwrap() []error }); tt.notEnded && ok && len(join.Unwrap()) == 2 && errors.As(join.Unwrap()[1], &notEnded) {
+				cause = join.Unwrap()[0]
+			} else if tt.notEnded || errors.As(err, &notEnded) {
+				t.Errorf("ConnectConfig() =\n%v\nwant the error of the step, and then the line of a session not ended only %v", err, tt.notEnded)
+			}
+			unsent := errors.As(cause, new(*dialect.NotSentAfterInterruptError))
+			if want := strings.ReplaceAll(tt.want, "ADDR", addr); cause.Error() != want || unsent != tt.unsent {
+				t.Errorf("ConnectConfig() =\n%v\nmarked as not sent %v, want\n%s\nmarked %v", cause, unsent, want, tt.unsent)
+			}
+		})
+	}
+}

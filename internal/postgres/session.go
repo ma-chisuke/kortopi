@@ -842,10 +842,12 @@ func ConnectConfig(ctx context.Context, cfg *pgx.ConnConfig, opts Options) (*Ses
 	}
 	s.watchInterrupt(ctx, opts.GiveUp)
 	if err := s.begin(ctx, opts.Wait); err != nil {
-		// A connection that was lost says so, and an error message that did
-		// not come from PostgreSQL says so, before the line of a session
-		// whose end the server did not confirm.
-		err = fromBetween(s.lost(ctx, err))
+		// A connection that was lost says so, an error message that did not
+		// come from PostgreSQL says so, and so does a statement that the
+		// session did not send after an interrupt (unsentAfterInterrupt),
+		// before the line of a session whose end the server did not confirm
+		// joins the error.
+		err = unsentAfterInterrupt(ctx, fromBetween(s.lost(ctx, err)))
 		// Close rolls back what began, with a context of its own, also after
 		// an interrupt, and says when the server did not confirm the end of
 		// the session.
@@ -951,10 +953,27 @@ func (s *Session) begin(ctx context.Context, wait io.Writer) error {
 	return nil
 }
 
+// unsentError is the error of a step that found the context of the run done
+// before it sent its first statement, as an interrupt leaves it: the error
+// of the context, which the step did not send, and so safe to retry, as the
+// driver says of a statement that it refuses under such a context
+// (cancelledBefore).
+type unsentError struct {
+	err error
+}
+
+func (e *unsentError) Error() string { return e.err.Error() }
+
+func (e *unsentError) Unwrap() error { return e.err }
+
+// SafeToRetry reports that the step sent nothing.
+func (e *unsentError) SafeToRetry() bool { return true }
+
 // beginTx begins a transaction with the statements of begin, which commits
 // with COMMIT, and makes it s.tx. The process ID of the server is not known
-// in it yet. With a context that an interrupt cancelled, it sends nothing:
-// pgx breaks the connection when a begin fails without an answer.
+// in it yet. With a context that an interrupt cancelled, it sends nothing
+// (unsentError): pgx breaks the connection when a begin fails without an
+// answer.
 //
 // With read, for the transaction of an apply, the transaction begins in two
 // messages. The first, of kortopi, begins it and reads the settings of the
@@ -973,7 +992,7 @@ func (s *Session) beginTx(ctx context.Context, begin string, read bool) (pgx.Tx,
 	// transaction mode, that process may serve another client by now.
 	s.pid, s.xactStart = 0, time.Time{}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, &unsentError{err: err}
 	}
 	commit := ""
 	if read {
