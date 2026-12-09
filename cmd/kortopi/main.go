@@ -74,8 +74,17 @@ func main() {
 // it can, and not with the status 2 of the runtime, which a plan gives to a
 // plan that is not empty; a panic that it recovers ends the run with its
 // report, which a status of the run then never cuts short (ADR-0068). SIGINT
-// and SIGTERM interrupt the run (ADR-0043).
+// and SIGTERM interrupt the run (ADR-0043). SIGPIPE is ignored (ADR-0078).
 func start(registry func() (*dialect.Registry, error), args []string, stdout, stderr io.Writer, exit func(int)) {
+	// A write to standard output or standard error whose pipe has lost its
+	// reader, as after `kortopi plan | head`, then fails with the error of
+	// the system, broken pipe, and the command reports it as it reports any
+	// failed write, with the status and the last line of its outcome. With
+	// the default of the runtime of Go, such a write would end the process
+	// with SIGPIPE and nothing on standard error, also after the commit of an
+	// apply, or between two moves of an export (ADR-0078). Windows has no
+	// SIGPIPE, and the call changes nothing there.
+	signal.Ignore(syscall.SIGPIPE)
 	endCrashesWithSignal()
 	c := newCrash(stderr, exit)
 	c.end(startRun(c, registry, args, stdout, stderr))
