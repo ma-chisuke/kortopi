@@ -462,7 +462,7 @@ kortopi works in this order, and moves no file into place until every step befor
 4. When every table has been written, it moves the temporary files into place, one after the other.
 
 A failure before step 4 leaves the data directory as it was.
-A mistake of step 1 or 2 ends the export with its errors alone, before the export has created anything.
+Without an interrupt, a mistake of step 1 or 2 ends the export with its errors alone, before the export has created anything.
 A failure in step 3 removes the temporary files, and the directories that the export created, and the last line is `kortopi: no file was written`.
 When the connection closed with the transaction open, before PostgreSQL said that the session ended, a line before that one says that the session of the export may still run on the server, and how to end it ([kortopi apply](apply.md#a-session-that-may-still-run-on-the-server)).
 When it closed so in step 2, as the export found its tables, that line comes after the error, and is the last line.
@@ -498,9 +498,18 @@ The files then hold what the export read in its snapshot, since every read had e
 
 Press Ctrl-C to stop an export, or send it SIGTERM.
 kortopi asks the server to cancel the statement that runs, as for a plan ([kortopi plan](plan.md#what-the-session-needs)).
-The error then starts with `kortopi: interrupted: the export was stopped`, and still says which files were written.
+The error then starts with `kortopi: interrupted: the export was stopped`, and its last line is `kortopi: no file was written`: an interrupt stops an export only before step 4, before any file is in place.
 An interrupt does not stop step 4, so a failure there or after it gets no such line.
-When the server does not confirm within 5 seconds that the session ended, a line before the one that says which files were written says that its statement may still run, and how to find it in `pg_stat_activity` and end it ([kortopi apply](apply.md#interrupt-an-apply)).
+Between the two lines comes the error of the statement that the cancel ended, which says where the export stopped, a mistake that the export found in step 1 or 2, or, when the interrupt came as kortopi connected, the error of the connection:
+
+```text
+kortopi: interrupted: the export was stopped
+kortopi: export table m.status into data/m/status.csv: read the rows of table m.status: ERROR: canceling statement due to user request (SQLSTATE 57014)
+kortopi: no file was written
+```
+
+When the interrupt came between two requests of kortopi to the server, no statement ran for the cancel to end, and kortopi sends no more: no error comes between the two lines.
+When the server does not confirm within 5 seconds that the session ended, a line after the error, before the last line, says that its statement may still run, and how to find it in `pg_stat_activity` and end it ([kortopi apply](apply.md#interrupt-an-apply)).
 
 A crash of kortopi, on a bug of its own, stops the export without its cleanup: the error starts with `kortopi: internal error:`, the stack of the crash follows it, for the report of the bug, and the last line says what the export may have left:
 
@@ -606,4 +615,4 @@ kortopi: invalid value for flag --table: write the table as <schema>.<table>, wi
 kortopi: invalid value for flag --format: give csv or sql
 ```
 
-The reasons for this behavior are in [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md), [ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.md), and [ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.md).
+The reasons for this behavior are in [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md), [ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.md), [ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.md), and [ADR-0077](../adr/ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.md).
