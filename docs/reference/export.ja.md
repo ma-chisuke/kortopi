@@ -499,7 +499,7 @@ kortopi: roll back the transaction of the export: FATAL: terminating connection 
 書き出しを止めるには Ctrl-C を押すか、SIGTERM を送る。
 kortopi は、計画と同じく、動いている文のキャンセルをサーバーに求める（[kortopi plan](plan.ja.md#セッションに要るもの)）。
 そのとき、エラーは `kortopi: interrupted: the export was stopped` で始まり、それでも書いたファイルを示す。
-割り込みは手順 4 を止めない。そのため、手順 4 での失敗にはこの行が付かない。
+割り込みは手順 4 を止めない。そのため、手順 4 やそのあとでの失敗にはこの行が付かない。
 セッションが終わったという応答が5秒以内にサーバーからないときは、書いたファイルを伝える行の前に、もう1つ行が出る。その行は、文がまだ動いているかもしれないことと、それを `pg_stat_activity` で見つけて終わらせる方法を伝える（[kortopi apply](apply.ja.md#apply-に割り込む)）。
 
 kortopi が自身の不具合でクラッシュすると、書き出しは後片付けをせずに止まる。エラーは `kortopi: internal error:` で始まり、不具合の報告のために、クラッシュのスタックがそのあとに続く。最後の行は、書き出しが残したかもしれないものを伝える。
@@ -608,4 +608,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:b1648dacc18fdd75270e06616fed38dbefc8c1b370a623e8f5b3bb7d859680db -->
+<!-- i18n-source: export.md sha256:f5e13744dea73ca6d0e85077f01b2be6064588ff653de698a497956a57f45276 -->

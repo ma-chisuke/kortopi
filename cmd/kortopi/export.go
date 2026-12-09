@@ -75,6 +75,16 @@ type exportOptions struct {
 // interrupt stopped.
 var errExportInterrupted = errors.New("interrupted: the export was stopped")
 
+// closeError is the error of the close of the session of an export that
+// moved every file into place: only the close failed.
+type closeError struct {
+	err error
+}
+
+func (e *closeError) Error() string { return e.err.Error() }
+
+func (e *closeError) Unwrap() error { return e.err }
+
 // runExport runs `kortopi export`.
 func runExport(ctx context.Context, args []string, e env) int {
 	o, err := parseExport(args)
@@ -84,10 +94,12 @@ func runExport(ctx context.Context, args []string, e env) int {
 	if err := makeExport(ctx, o, e); err != nil {
 		// After an interrupt the error still says which files were written. A
 		// failure in the moves, in a move or in a write to standard output,
-		// is not one of the interrupt, which stops nothing there, so it gets
-		// no line of the interrupt (ADR-0076).
+		// and a close that failed after them, are not of the interrupt, which
+		// stops nothing there, so they get no line of the interrupt
+		// (ADR-0076).
 		var failed *export.FailedError
-		if ctx.Err() != nil && (!errors.As(err, &failed) || !failed.InMoves) {
+		var closed *closeError
+		if ctx.Err() != nil && !errors.As(err, &closed) && (!errors.As(err, &failed) || !failed.InMoves) {
 			printError(e.stderr, errExportInterrupted)
 		}
 		printError(e.stderr, err)
@@ -167,7 +179,7 @@ func makeExport(ctx context.Context, o exportOptions, e env) (err error) {
 		var failed *export.FailedError
 		switch closeErr := closeSession(ctx, db); {
 		case closeErr != nil && err == nil:
-			err = closeErr
+			err = &closeError{err: closeErr}
 		case closeErr != nil && errors.As(err, &failed):
 			// The line of a session that the server did not confirm ended
 			// comes before the line that says which files were written, the

@@ -499,7 +499,7 @@ The files then hold what the export read in its snapshot, since every read had e
 Press Ctrl-C to stop an export, or send it SIGTERM.
 kortopi asks the server to cancel the statement that runs, as for a plan ([kortopi plan](plan.md#what-the-session-needs)).
 The error then starts with `kortopi: interrupted: the export was stopped`, and still says which files were written.
-An interrupt does not stop step 4, so a failure there gets no such line.
+An interrupt does not stop step 4, so a failure there or after it gets no such line.
 When the server does not confirm within 5 seconds that the session ended, a line before the one that says which files were written says that its statement may still run, and how to find it in `pg_stat_activity` and end it ([kortopi apply](apply.md#interrupt-an-apply)).
 
 A crash of kortopi, on a bug of its own, stops the export without its cleanup: the error starts with `kortopi: internal error:`, the stack of the crash follows it, for the report of the bug, and the last line says what the export may have left:

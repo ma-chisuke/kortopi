@@ -308,14 +308,19 @@ func (w *afterReads) Write(p []byte) (int, error) {
 // keep their places: the line of a session that may still run on the server
 // comes between the error of the write and the last line, and the error of a
 // rollback that failed is left out. An interrupt after the last read stops
-// nothing, so a failed write to standard output or a failed move gets no line
-// of the interrupt (ADR-0076).
+// nothing, so a failed write to standard output, a failed move, and a close
+// that fails after every file moved get no line of the interrupt (ADR-0076).
 func TestRunExportAfterTheReads(t *testing.T) {
 	t.Parallel()
 
 	own := "the connection closed before PostgreSQL said that the session of the run ended: find it in pg_stat_activity"
+	// unconfirmed is the line of a close after an interrupt that the server
+	// did not confirm.
+	unconfirmed := "the server did not confirm within 5s that the session of the export ended: find it in pg_stat_activity"
+	rollback := "roll back the transaction of the export: FATAL: terminating connection due to idle-in-transaction timeout (SQLSTATE 25P03)"
 	writeErr := "kortopi: write the lines of the export to standard output: no space left on device: the export wrote every file all the same\n"
 	wroteAll := "kortopi: these files were written, and they stay as written: DIR/facility/rooms.csv, DIR/facility/types.csv\n"
+	exported := "wrote DIR/facility/rooms.csv (2 rows)\nwrote DIR/facility/types.csv (2 rows)\nExported 2 tables with 4 rows.\n"
 	tests := []struct {
 		name     string
 		closeErr error
@@ -337,9 +342,23 @@ func TestRunExportAfterTheReads(t *testing.T) {
 		},
 		{
 			name:       "a failed write and a failed rollback",
-			closeErr:   errors.New("roll back the transaction of the export: FATAL: terminating connection due to idle-in-transaction timeout (SQLSTATE 25P03)"),
+			closeErr:   errors.New(rollback),
 			fail:       true,
 			wantStderr: writeErr + wroteAll,
+		},
+		{
+			name:       "an interrupt and a failed rollback after every file moved",
+			closeErr:   errors.New(rollback),
+			interrupt:  true,
+			wantStdout: exported,
+			wantStderr: "kortopi: " + rollback + "\n",
+		},
+		{
+			name:       "an interrupt and a session that may still run after every file moved",
+			closeErr:   &dialect.NotEndedError{Message: unconfirmed},
+			interrupt:  true,
+			wantStdout: exported,
+			wantStderr: "kortopi: " + unconfirmed + "\n",
 		},
 		{
 			name:       "an interrupt and a failed write",
