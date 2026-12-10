@@ -126,3 +126,45 @@ func TestPlanWhoseReaderHasGone(t *testing.T) {
 		})
 	}
 }
+
+// TestVersionAndHelpWhoseReaderHasGone runs kortopi version and the help, as
+// the binary runs, with a standard output whose reader has gone, as in
+// kortopi version | true. What they print is all that they were asked for,
+// so the failed write fails the run: kortopi says so on standard error, and
+// ends with status 1, as a plan does (ADR-0079). With standard error on the
+// same pipe, as with 2>&1, the line is lost, and the status still says that
+// the run failed.
+func TestVersionAndHelpWhoseReaderHasGone(t *testing.T) {
+	t.Parallel()
+	skipWithoutSIGPIPE(t)
+
+	const (
+		version = "kortopi: write the version: write /dev/stdout: broken pipe\n"
+		help    = "kortopi: write the help: write /dev/stdout: broken pipe\n"
+	)
+	for _, tt := range []struct {
+		name string
+		args []string
+		// sameStderr gives the process the pipe as its standard error too.
+		sameStderr bool
+		want       string
+	}{
+		{name: "version", args: []string{"version"}, want: version},
+		{name: "help", args: []string{"help"}, want: help},
+		{name: "help of a command", args: []string{"plan", "--help"}, want: help},
+		{name: "version with standard error on the pipe", args: []string{"--version"}, sameStderr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			stdout := gonePipe(t)
+			var stderr *os.File
+			if tt.sameStderr {
+				stderr = stdout
+			}
+			p := startPipedProcess(t, nil, stdout, stderr, tt.args...)
+			if got := p.wait(t); got != "status 1" || p.stderrOf() != tt.want {
+				t.Errorf("kortopi %v ended with %s, stderr\n%s\nwant status 1, stderr\n%s", tt.args, got, p.stderrOf(), tt.want)
+			}
+		})
+	}
+}

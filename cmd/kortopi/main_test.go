@@ -216,6 +216,51 @@ func TestFlagOutput(t *testing.T) {
 	}
 }
 
+// The version and every form of the help are all that their commands print
+// on standard output: one that cannot be written fails the run, with status
+// 1 and a line on standard error that says what could not be written, as for
+// a plan (ADR-0079).
+func TestRunWhoseOutputFails(t *testing.T) {
+	t.Parallel()
+
+	const (
+		version = "kortopi: write the version: write /dev/stdout: no space left on device\n"
+		help    = "kortopi: write the help: write /dev/stdout: no space left on device\n"
+	)
+	for _, tt := range []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"version"}, want: version},
+		{args: []string{"--version"}, want: version},
+		{args: []string{"help"}, want: help},
+		{args: []string{"--help"}, want: help},
+		{args: []string{"-h"}, want: help},
+		{args: []string{"help", "plan"}, want: help},
+		{args: []string{"help", "apply"}, want: help},
+		{args: []string{"help", "export"}, want: help},
+		{args: []string{"help", "version"}, want: help},
+		{args: []string{"plan", "--help"}, want: help},
+		{args: []string{"plan", "-h"}, want: help},
+		{args: []string{"apply", "--help"}, want: help},
+		{args: []string{"apply", "-h"}, want: help},
+		{args: []string{"export", "--help"}, want: help},
+		{args: []string{"export", "-h"}, want: help},
+		{args: []string{"version", "--help"}, want: help},
+		{args: []string{"version", "-h"}, want: help},
+	} {
+		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
+			t.Parallel()
+
+			var stderr strings.Builder
+			code := run(t.Context(), tt.args, env{stdout: fullOutput{}, stderr: &stderr, dialects: noConnect(t)})
+			if code != exitError || stderr.String() != tt.want {
+				t.Errorf("kortopi %s = %d, stderr %q, want %d, stderr %q", strings.Join(tt.args, " "), code, stderr.String(), exitError, tt.want)
+			}
+		})
+	}
+}
+
 // TestHelpListsTheFlags checks that the help texts name every flag that plan
 // and apply define, and no flag that they lack.
 // The exit status of plan --exit-code claims no more than a plan compares: a
