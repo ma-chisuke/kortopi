@@ -1092,7 +1092,17 @@ A declaration whose references hold IDs that differ between environments, such a
 ## Errors
 
 The plan goes to standard output, and errors go to standard error as `kortopi: <message>`, one line for each error, except a failed connection, which gives a line for each attempt too ([Connect to the database](#connect-to-the-database)).
-A failed plan prints nothing on standard output.
+A failed plan prints nothing on standard output, unless the write of the plan itself fails, which can leave a part of the plan there.
+
+A plan whose standard output cannot be written, as on a device that is full, or into a pipe whose reader has gone, as in `kortopi plan | head` once `head` has exited, ends with status 1, also with `--exit-code`, and with the error of the write:
+
+```text
+kortopi: write the plan: write /dev/stdout: broken pipe
+```
+
+The words after `write /dev/stdout:` are those of the system: `broken pipe` on Linux and macOS, and others on Windows.
+The plan is one write: a plan that the pipe takes whole before its reader exits ends as before, and a plan that the reader leaves before the pipe has taken all of it fails.
+So it is for a plan written after the reader has exited, and for a plan larger than the pipe holds whose reader exits before it has read it all, as `head` does after its first lines.
 
 kortopi checks in this order:
 
@@ -1113,7 +1123,7 @@ A crash that kortopi cannot report prints the report of the runtime of Go alone,
 | Status | Meaning |
 |---|---|
 | 0 | The plan was made. With `--exit-code`, there is also nothing to apply: the database matches the declaration, but for the values of the tables of mode `insert`, which a plan does not compare, and for the stored rows that tables of mode `upsert` and `insert` hold beyond the declaration, which a plan counts and their modes do not delete. |
-| 1 | The plan failed: a wrong flag, a mistake in the declaration, a table or a column that the database lacks with `--no-pending`, a table that another session changed during the plan, a database error, an interrupt, or a crash that kortopi reports. |
+| 1 | The plan failed: a wrong flag, a mistake in the declaration, a table or a column that the database lacks with `--no-pending`, a table that another session changed during the plan, a database error, a standard output that could not be written, an interrupt, or a crash that kortopi reports. |
 | 2 | Only with `--exit-code`: the plan is not empty. |
 
 A crash that kortopi cannot report gives a status of the runtime of Go instead: 134 on Linux and macOS, and 2 on Windows and on a system that refuses what kortopi sets up for such a crash, as the start of the runtime gives on every platform ([Run kortopi from scripts](automation.md#a-crash-of-kortopi)).

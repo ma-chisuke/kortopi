@@ -558,6 +558,27 @@ It changes no exit status.
 - When nothing differs, the apply prints the lines of an empty plan and nothing else: `No changes. The database matches the declaration.`, or, when a table has mode `insert`, holds stored rows that the declaration lacks, or could not have them counted, `No changes. There is nothing to apply.` and the lines that name such tables ([kortopi plan](plan.md#read-the-output)).
 - The plan of an apply counts the stored rows that tables of mode `upsert` and `insert` hold and the declaration lacks, as a plan does, and its lines say only that the mode of the table deletes none of them. The writes of the apply can still delete or change such a row: the cascade of a foreign key from a table whose rows the apply deletes, which the plan shows under that table ([What the deletions also do](plan.md#what-the-deletions-also-do)), the action `ON UPDATE` of a foreign key whose referenced key the apply updates, or a trigger ([kortopi plan](plan.md#stored-rows-that-the-declaration-lacks)). A count that PostgreSQL ends with an error leaves that table without a count, and the apply goes on.
 - After a failure, the errors go to standard error, and the last line is `kortopi: nothing was changed`. The errors stand right before that line, so an alert that shows the last line alone shows none of them ([Run kortopi from scripts](automation.md#the-cause-of-a-failure)). When the apply had moved sequences before its commit failed, the line goes on with `but the sequences that the apply had moved before its commit, ...`, and names them, with a sequence whose move an interrupt stopped as one that may have moved forward. When the connection had closed with the transaction open, a line before it says that the session may still run on the server ([A session that may still run on the server](#a-session-that-may-still-run-on-the-server)).
+- When standard output cannot be written, as on a device that is full, or into a pipe whose reader has gone, as in `kortopi apply | head -n 1` once `head` has exited, the error of the write goes to standard error. The words after `write /dev/stdout:` are those of the system: `broken pipe` on Linux and macOS, and others on Windows. When the plan could not be written, the apply changes nothing, and ends with status 1:
+
+  ```text
+  kortopi: write the plan: write /dev/stdout: broken pipe
+  kortopi: nothing was changed
+  ```
+
+  When the result could not be written after the commit, the changes are made, and the apply ends with status 0:
+
+  ```text
+  kortopi: the apply committed its changes, but its result could not be written: write /dev/stdout: broken pipe
+  ```
+
+  When the only differences are deletions that the apply left out, it commits nothing, and its result is the `Not deleted` line alone. When that line could not be written, the apply ends with status 1, as when its plan could not be written:
+
+  ```text
+  kortopi: write the result of the apply: write /dev/stdout: broken pipe
+  kortopi: nothing was changed
+  ```
+
+  The plan is one write, and the result another: a write that the pipe takes whole before its reader exits succeeds, and a write that comes after the reader has exited, or that the pipe has not taken whole by then, fails.
 - When the answer of the commit does not arrive, the apply cannot know whether the changes were made, and does not say that nothing was changed. So it is when the connection breaks, a timeout passes, the server ends the session, or a second interrupt gives up the wait, and when an error message answers the commit and the server does not confirm what became of it (below):
 
   ```text
@@ -776,7 +797,7 @@ kortopi sends no commit on a connection that has closed: the read right before t
 | Status | Meaning |
 |---|---|
 | 0 | The apply committed its changes, or there was nothing to change. Deletions that it left out without `--allow-delete` do not change the status. |
-| 1 | The apply failed, and nothing was changed, unless the error says that the outcome of the commit is not known. |
+| 1 | The apply failed, and nothing was changed, unless the error says that the outcome of the commit is not known. A standard output that could not be written fails an apply that has not committed ([Read the output](#read-the-output)). |
 
 kortopi itself never ends an apply with 2: only a crash that it cannot report does: on Windows, before kortopi starts, and on a system that refuses what kortopi sets up for such a crash. Such a crash ends it with 134 on Linux and macOS otherwise ([Run kortopi from scripts](automation.md#a-crash-of-kortopi)). An apply that committed checked before its commit that the declared tables are as declared, but for the deletions that it left out ([The check before the commit](#the-check-before-the-commit)). To check that nothing is left, those deletions included, and, after an apply without deletions, to see what a constraint trigger deferred to the commit changed, run `kortopi plan --exit-code` after it ([kortopi plan](plan.md#exit-status-and-drift)).
 
