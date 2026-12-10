@@ -453,6 +453,8 @@ A session that the standby ends after the last read of the export, before its ro
 Standard output gets one line for each file and a summary, as long as it can be written.
 Notes and errors go to standard error, as `note: <message>` and `kortopi: <message>`.
 So does the line of a step of the opening that has had no answer from the database for 5 seconds, which starts with `kortopi:` and is no error ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
+A line that cannot be written on standard error is lost, and the export goes on: an export whose note cannot be written, as for a table without a primary key, writes its files and its lines on standard output, and ends as it would have, with status 0 when nothing else fails.
+A table that a file declares is exported in the format of that file, whatever `--format` says: when the note of that is lost, the name of the file, in its line on standard output, is what is left to show it.
 
 kortopi works in this order, and moves no file into place until every step before the last has passed:
 
@@ -492,9 +494,8 @@ kortopi: these files were written, and they stay as written: data/app/a.csv, dat
 ```
 
 The lines that the pipe takes before its reader exits are written without an error, and only a line that comes after the reader has exited, or that the pipe has not taken by then, fails.
-When standard error has lost its reader too, as with `2>&1`, its lines are lost, and the files and the status stay the same.
-An export that has a note to print, as for a table without a primary key, fails at the note when standard error cannot be written, before it writes any file, also when standard output can be written.
-Both end with status 1, and with their lines lost, only the data directory says which files were written.
+When standard error has lost its reader too, as with `2>&1`, its lines are lost, and the files and the status stay the same: the export moves every file into place, and ends with status 1.
+An export that failed before it wrote any file, as at a read, ends with status 1 too, and its error is lost as well, so only the data directory says which files were written.
 
 A session that the server ends after the last read, before the export rolls back, as `idle_in_transaction_session_timeout` can end it while the export writes its files, lets every file move into place, and then ends the export with status 1 and the error of its rollback alone, which names no file:
 
@@ -629,4 +630,4 @@ kortopi: invalid value for flag --table: write the table as <schema>.<table>, wi
 kortopi: invalid value for flag --format: give csv or sql
 ```
 
-The reasons for this behavior are in [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md), [ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.md), [ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.md), and [ADR-0077](../adr/ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.md).
+The reasons for this behavior are in [ADR-0021](../adr/ADR-0021-cli-with-subcommands.md), [ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.md), [ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.md), [ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.md), [ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.md), [ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.md), [ADR-0077](../adr/ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.md), and [ADR-0079](../adr/ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.md).

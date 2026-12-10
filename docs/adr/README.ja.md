@@ -84,5 +84,6 @@
 | [ADR-0076](ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md) | 標準出力への書き込みが失敗しても書き出しのファイルをすべて所定の場所へ移し、エラーでそれらを挙げる | accepted | 2026-12-10 |
 | [ADR-0077](ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.ja.md) | 割り込みのあと kortopi が送らなかった文のエラーを省き、割り込まれた書き出しを結果の行で終える | accepted | 2026-12-10 |
 | [ADR-0078](ADR-0078-ignore-sigpipe-and-report-a-write-to-a-pipe-whose-reader-has-gone-as-any-other-failed-write.ja.md) | SIGPIPE を無視し、読み手がいなくなったパイプへの書き込みをほかの失敗した書き込みと同じく報告する | accepted | 2026-12-10 |
+| [ADR-0079](ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.ja.md) | 標準出力への書き込みの失敗では実行を失敗させ、標準エラー出力への書き込みの失敗では決して失敗させない | accepted | 2026-12-10 |
 
-<!-- i18n-source: README.md sha256:8685e6a169033dcba4e653194f97245c663d46dc134358711f8258630eb5359c -->
+<!-- i18n-source: README.md sha256:00eda52f00778605b46185a5c04c16ff0cca61b6b89ea1e8329acce7e0bb1775 -->

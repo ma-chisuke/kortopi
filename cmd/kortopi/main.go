@@ -200,25 +200,36 @@ func runVersion(args []string, e env) int {
 	if err := parse(fs, args, ""); err != nil {
 		return flagError(e, err, versionHelp, versionUsage)
 	}
-	_, _ = fmt.Fprintf(e.stdout, "kortopi %s\n", buildVersion())
-	return exitOK
+	return writeOutput(e, "version", "kortopi "+buildVersion()+"\n")
 }
 
 // runHelp prints the help of kortopi, or of the command that args names.
 func runHelp(args []string, e env) int {
 	switch {
 	case len(args) == 0:
-		_, _ = io.WriteString(e.stdout, usage)
+		return writeOutput(e, "help", usage)
 	case len(args) == 1 && args[0] == "plan":
-		_, _ = io.WriteString(e.stdout, planHelp)
+		return writeOutput(e, "help", planHelp)
 	case len(args) == 1 && args[0] == "apply":
-		_, _ = io.WriteString(e.stdout, applyHelp)
+		return writeOutput(e, "help", applyHelp)
 	case len(args) == 1 && args[0] == "export":
-		_, _ = io.WriteString(e.stdout, exportHelp)
+		return writeOutput(e, "help", exportHelp)
 	case len(args) == 1 && args[0] == "version":
-		_, _ = io.WriteString(e.stdout, versionHelp)
-	default:
-		_, _ = fmt.Fprintf(e.stderr, "kortopi: no help for %q\n\n%s", strings.Join(args, " "), usage)
+		return writeOutput(e, "help", versionHelp)
+	}
+	_, _ = fmt.Fprintf(e.stderr, "kortopi: no help for %q\n\n%s", strings.Join(args, " "), usage)
+	return exitError
+}
+
+// writeOutput writes text, which is all that a command was asked for, as
+// the version or a help, to standard output, and returns the status of the
+// run. A command that could not write it did not do what it was asked: it
+// prints `kortopi: write the <what>: <error>` on standard error, as a plan
+// does, and fails (ADR-0079). The writes to standard error, here and in
+// every command, drop their errors.
+func writeOutput(e env, what, text string) int {
+	if _, err := io.WriteString(e.stdout, text); err != nil {
+		printError(e.stderr, fmt.Errorf("write the %s: %w", what, err))
 		return exitError
 	}
 	return exitOK
@@ -317,13 +328,13 @@ func flagMessage(err error) error {
 }
 
 // flagError handles an error of parse. For --help it prints the help on
-// standard output, as `kortopi help` does, and returns success. For a wrong
-// flag or argument it prints the error and usage, the short form of the
-// help, on standard error, and returns failure.
+// standard output, as `kortopi help` does, and returns success, or failure
+// when the help could not be written (writeOutput). For a wrong flag or
+// argument it prints the error and usage, the short form of the help, on
+// standard error, and returns failure.
 func flagError(e env, err error, help, usage string) int {
 	if errors.Is(err, flag.ErrHelp) {
-		_, _ = io.WriteString(e.stdout, help)
-		return exitOK
+		return writeOutput(e, "help", help)
 	}
 	printError(e.stderr, err)
 	_, _ = io.WriteString(e.stderr, "\n"+usage)

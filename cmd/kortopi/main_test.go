@@ -216,6 +216,88 @@ func TestFlagOutput(t *testing.T) {
 	}
 }
 
+// The version and every form of the help are all that their commands print
+// on standard output: one that cannot be written fails the run, with status
+// 1 and a line on standard error that says what could not be written, as for
+// a plan (ADR-0079).
+func TestRunWhoseOutputFails(t *testing.T) {
+	t.Parallel()
+
+	const (
+		version = "kortopi: write the version: write /dev/stdout: no space left on device\n"
+		help    = "kortopi: write the help: write /dev/stdout: no space left on device\n"
+	)
+	for _, tt := range []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"version"}, want: version},
+		{args: []string{"--version"}, want: version},
+		{args: []string{"help"}, want: help},
+		{args: []string{"--help"}, want: help},
+		{args: []string{"-h"}, want: help},
+		{args: []string{"help", "plan"}, want: help},
+		{args: []string{"help", "apply"}, want: help},
+		{args: []string{"help", "export"}, want: help},
+		{args: []string{"help", "version"}, want: help},
+		{args: []string{"plan", "--help"}, want: help},
+		{args: []string{"plan", "-h"}, want: help},
+		{args: []string{"apply", "--help"}, want: help},
+		{args: []string{"apply", "-h"}, want: help},
+		{args: []string{"export", "--help"}, want: help},
+		{args: []string{"export", "-h"}, want: help},
+		{args: []string{"version", "--help"}, want: help},
+		{args: []string{"version", "-h"}, want: help},
+	} {
+		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
+			t.Parallel()
+
+			var stderr strings.Builder
+			code := run(t.Context(), tt.args, env{stdout: fullOutput{}, stderr: &stderr, dialects: noConnect(t)})
+			if code != exitError || stderr.String() != tt.want {
+				t.Errorf("kortopi %s = %d, stderr %q, want %d, stderr %q", strings.Join(tt.args, " "), code, stderr.String(), exitError, tt.want)
+			}
+		})
+	}
+}
+
+// A wrong command, flag, or argument ends the run with status 1, whether or
+// not its error and the usage can be written on standard error, and writes
+// nothing on standard output: a failed write to standard error never decides
+// the status (ADR-0079). kortopi --help and -h with an argument go where
+// kortopi help does.
+func TestRunWhoseUsageCannotBeWritten(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{
+		nil,
+		{"nope"},
+		{"help", "nope"},
+		{"--help", "nope"},
+		{"-h", "nope"},
+		{"plan", "--nope"},
+		{"plan", "data"},
+		{"apply", "--allow-deletes"},
+		{"apply", "--max-delete", "5"},
+		{"export", "--allow-delete"},
+		{"version", "--dir", "data"},
+		{"version", "x"},
+	} {
+		command := strings.Join(append([]string{"kortopi"}, args...), " ")
+		t.Run(command, func(t *testing.T) {
+			t.Parallel()
+
+			var stdout strings.Builder
+			stderr := &lostStderr{}
+			code := run(t.Context(), args, env{stdout: &stdout, stderr: stderr, dialects: noConnect(t)})
+			if code != exitError || stdout.Len() > 0 || stderr.writes == 0 {
+				t.Errorf("%s = %d, stdout %q, %d failed writes to stderr, want %d, no stdout, and the error written to stderr",
+					command, code, stdout.String(), stderr.writes, exitError)
+			}
+		})
+	}
+}
+
 // TestHelpListsTheFlags checks that the help texts name every flag that plan
 // and apply define, and no flag that they lack.
 // The exit status of plan --exit-code claims no more than a plan compares: a
