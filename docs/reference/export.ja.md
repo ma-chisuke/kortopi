@@ -453,6 +453,7 @@ kortopi: no file was written
 標準出力に書ける限り、そこにはファイルごとの1行と要約を出す。
 注記とエラーは、`note: <message>` と `kortopi: <message>` として標準エラー出力に出す。
 実行を開く手順がデータベースから 5 秒の間答えを得ないときの行もそこに出る。この行は `kortopi:` で始まり、エラーではない（[kortopi plan](plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。
+標準エラー出力に書けない行は失われ、書き出しは続く。主キーのないテーブルのように注記を書けない書き出しも、ファイルと標準出力の行を書き、注記を書けた場合と同じく終わる。ほかに何も失敗しなければ、終了コードは 0 である。
 
 kortopi は次の順に進み、最後の手順の前までがすべて通るまで、どのファイルも所定の場所へ移さない。
 
@@ -492,9 +493,8 @@ kortopi: these files were written, and they stay as written: data/app/a.csv, dat
 ```
 
 読み手が終わる前にパイプが受け取った行はエラーなしに書ける。失敗するのは、読み手が終わったあとに来た行と、そのときまでにパイプが受け取りきれていない行だけである。
-`2>&1` のように標準エラー出力の読み手もいなくなると、そこへの行は失われる。ファイルと終了コードは変わらない。
-主キーのないテーブルのように注記を出す書き出しは、標準エラー出力に書けないと、その注記で失敗する。どのファイルも書く前であり、標準出力に書けるときも同じである。
-どちらも終了コード 1 で終わる。行が失われているので、どのファイルを書いたかを伝えるのはデータのディレクトリだけである。
+`2>&1` のように標準エラー出力の読み手もいなくなると、そこへの行は失われる。ファイルと終了コードは変わらない。書き出しはすべてのファイルを所定の場所へ移し、終了コード 1 で終わる。
+読み取りのように、どのファイルも書く前に失敗した書き出しも終了コード 1 で終わり、そのエラーも失われる。そのため、どのファイルを書いたかを伝えるのはデータのディレクトリだけである。
 
 最後の読み込みのあと、書き出しがロールバックする前にサーバーがセッションを終わらせることがある。書き出しがファイルを書いている間に `idle_in_transaction_session_timeout` が終わらせる場合などである。そのとき、どのファイルも所定の場所へ移ったうえで、書き出しは終了コード 1 と、ロールバックのエラーだけを出して終わる。そのエラーは、どのファイルも示さない。
 
@@ -629,6 +629,6 @@ kortopi: invalid value for flag --table: write the table as <schema>.<table>, wi
 kortopi: invalid value for flag --format: give csv or sql
 ```
 
-この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md)・[ADR-0077](../adr/ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.ja.md) にある。
+この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md)・[ADR-0077](../adr/ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.ja.md)・[ADR-0079](../adr/ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:03994d5f783d44520d706c34c1281e72ca19042e02f63ac708b9ddc75040b1a2 -->
+<!-- i18n-source: export.md sha256:7797d7b605b418d9cd9ca5ad70146592b6e98f659766465840004c62098d1cf1 -->
