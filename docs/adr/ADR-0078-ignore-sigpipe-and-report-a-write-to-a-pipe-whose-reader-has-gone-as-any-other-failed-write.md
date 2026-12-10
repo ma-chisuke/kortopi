@@ -23,7 +23,8 @@ status 141
 The export ended between two moves: one file in place, and the temporary file of the next left in the data directory, with no line that named either.
 The apply ended as it wrote its result, after its commit.
 `kortopi apply | true` ended as it wrote its plan, before it changed anything, and `kortopi plan | true` ended the same way, with or without `--exit-code`.
-Each time, the status alone was left to tell what had happened, and 141 is none of the statuses that the reference documents.
+Each time, the status alone was left to tell what had happened, and 141 lies outside the statuses 0, 1, and 2 of ADR-0021: the reference gave it only as the status of a signal that ended kortopi.
+A run whose standard error alone had lost its reader ended the same way at its first line there, as an apply at a warning of the server before its commit.
 
 On Linux and macOS, the runtime of Go ends a process with SIGPIPE when a write to standard output or standard error meets a pipe that has no reader, unless the process asked for the signal or ignores it.
 In Go 1.27.4, which `mise.toml` pins, the write gets `EPIPE` from the system, and `epipecheck` in `src/os/file_unix.go` then calls `sigpipe` of the runtime for file descriptors 1 and 2.
@@ -38,6 +39,7 @@ Every other failed write to standard output has a path already:
 - A plan prints `kortopi: write the plan: ...`, and ends with status 1.
 - An apply before its changes prints that line and `kortopi: nothing was changed`, and ends with status 1.
 - An apply that committed prints `kortopi: the apply committed its changes, but its result could not be written: ...`, and ends with status 0, the status of an apply that committed.
+- An apply that committed nothing, because its only differences are deletions that it left out without `--allow-delete`, prints `kortopi: write the result of the apply: ...` and `kortopi: nothing was changed`, and ends with status 1.
 - An export moves every file into place, and ends with status 1, the error of the write, and a line that names every file (ADR-0076).
 
 What does kortopi do when the reader of its standard output, or of its standard error, has gone?
@@ -60,18 +62,27 @@ What does kortopi do when the reader of its standard output, or of its standard 
 
 ## Decision Outcome
 
-Chosen option: "Ignore SIGPIPE in every command, so that the write fails with an error", because a pipe whose reader has gone then takes the path that every other failed write takes already, in every command: a status of the documented set, and a last line on standard error that tells the outcome.
+Chosen option: "Ignore SIGPIPE in every command, so that the write fails with an error", because a pipe whose reader has gone then takes the path that every other failed write takes already, in every command: a status of the documented set, and, but for `version`, `help`, and `--help`, a last line on standard error that tells the outcome.
 
 The rules are as follows.
 
 - `start` in `cmd/kortopi/main.go`, which `main` calls, calls `signal.Ignore(syscall.SIGPIPE)` before anything else.
-  A write to standard output or standard error whose pipe has no reader then returns `EPIPE`, as a write to any other descriptor does, and the error of the system reads `write /dev/stdout: broken pipe`.
+  A write to standard output or standard error whose pipe has no reader then returns `EPIPE`, as a write to any other descriptor does, and the error of the system reads `write /dev/stdout: broken pipe` on Linux and macOS, as in the lines below.
+  On Windows, the words after `write /dev/stdout:` are those of Windows, as before this decision.
 - `kortopi plan` prints `kortopi: write the plan: write /dev/stdout: broken pipe`, and ends with status 1, also with `--exit-code`, where a plan that is not empty gives 2.
 - `kortopi apply` whose plan cannot be written prints that line and `kortopi: nothing was changed`, and ends with status 1.
-  An apply whose result cannot be written after its commit prints this line, and ends with status 0, as after any failed write of its result:
+  An apply whose result cannot be written after its commit prints this line, and ends with status 0, as after any failed write of its result after a commit:
 
   ```text
   kortopi: the apply committed its changes, but its result could not be written: write /dev/stdout: broken pipe
+  ```
+
+  An apply whose only differences are deletions that it leaves out without `--allow-delete` commits nothing, and its result is the line `Not deleted:` alone.
+  When that line cannot be written, the apply prints these lines, and ends with status 1, as when its plan cannot be written:
+
+  ```text
+  kortopi: write the result of the apply: write /dev/stdout: broken pipe
+  kortopi: nothing was changed
   ```
 
 - `kortopi export` follows ADR-0076 as written: it moves every file into place, leaves no temporary file, and ends with status 1, the error of the write, and the line that names every file:
@@ -81,9 +92,11 @@ The rules are as follows.
   kortopi: these files were written, and they stay as written: out/app/a.csv, out/app/b.csv
   ```
 
-- When standard error has lost its reader too, as with `kortopi apply 2>&1 | head -n 1`, the writes to it fail, and kortopi drops their errors, as it does for any failed write to standard error. The status still tells the outcome.
-  The notes of an export are the exception, as before this decision: an export fails when it cannot write a note (Consequences).
-- Whether a write fails depends on whether the reader is still there when the write comes: what a pipe holds before its reader exits is written without an error, and only a later write fails.
+- When standard error has lost its reader, alone or with standard output, as with `kortopi apply 2>&1 | head -n 1`, the writes to it fail, and kortopi drops their errors, as it does for any failed write to standard error.
+  The notes of an export are the exception, as before this decision: an export that cannot write a note fails before it writes any file (Consequences).
+  The status of a plan still tells the outcome, and so does that of an apply, as far as a status can: an apply whose commit has an outcome that is not known ends with 1, as one that changed nothing does, and only its error, lost then, tells them apart (ADR-0021).
+  The status of an export does not tell which files were written: when standard output has lost its reader too, an export that moved every file ends with 1, as one that failed at a note before any file does, their errors lost, and only the data directory tells them apart. Status 1 never said that the files are whole; the error did (ADR-0076).
+- Whether a write fails depends on the reader: a write that the pipe takes whole before its reader exits succeeds, and a write that comes after the reader has exited, or that the pipe has not taken whole by then, fails.
   The plan of a plan or of an apply is one write, and the result of an apply another.
 - No message changes. Each command keeps the words that it prints for a failed write.
 - The signal is ignored for the whole process.
@@ -104,12 +117,12 @@ ADR-0043 holds: SIGINT and SIGTERM stay the signals that kortopi catches.
 
 - Good, because an apply that committed says so, with status 0, also when the reader of its output has gone, where status 141 left the outcome to a plan.
 - Good, because an export never stops between two moves for a reader that went: every file of the snapshot moves into place, no temporary file stays, and the last line names every file.
-- Good, because every command ends with a status of the documented set, and with a line on standard error that says what failed, as long as standard error can be written. A pipeline under `set -o pipefail` sees 1 where it saw 141.
+- Good, because every command ends with a status of the documented set, and every command but `version`, `help`, and `--help` with a line on standard error that says what failed, as long as standard error can be written (below). A pipeline under `set -o pipefail` sees 1 where it saw 141, or 0 for those three.
 - Good, because `kortopi plan --exit-code` into a pipe whose reader has gone gives 1, a failed check, and never 141, nor 2, which a drift check reads as a drift.
-- Bad, because `kortopi plan | head`, with a plan larger than the pipe holds, now ends with status 1 and the line `kortopi: write the plan: write /dev/stdout: broken pipe` on standard error, where it ended silently on the signal before. A plan that fits in the pipe before the reader exits is written without an error, as before.
+- Bad, because `kortopi plan | head` now ends with status 1 and the line `kortopi: write the plan: write /dev/stdout: broken pipe` on standard error when `head` exits before the pipe has taken the whole plan, as with a plan larger than the pipe holds, where it ended silently on the signal before. A plan that the pipe takes whole before its reader exits ends as before.
 - Bad, because the error of the system names the path of standard output, `/dev/stdout`, in the lines of a plan and an apply, as it does for any failed write; the export keeps the cause alone (ADR-0076).
-- Bad, because `kortopi version`, `kortopi help`, and `--help` drop the error of a failed write, as they do for any failed write, and end with 0 where they ended with 141.
-- Bad, because a note of an export that cannot be written fails the export, before it writes any file, also when standard output can be written: such an export, as of a table without a primary key, ends with status 1 and writes no file when standard error has lost its reader. `TestRunOutputErrors` in `internal/export` pins that failure for any failed write of a note. The export ended at the same place on SIGPIPE before.
+- Bad, because `kortopi version`, `kortopi help`, and `--help` drop the error of a failed write, as they do for any failed write, and end with 0 and no line where they ended with 141. Issue 201 tracks this case.
+- Bad, because a note of an export that cannot be written fails the export, before it writes any file, also when standard output can be written: such an export, as of a table without a primary key, ends with status 1 and writes no file when standard error has lost its reader, and its error is lost with standard error. `TestRunOutputErrors` in `internal/export` checks that the export fails when a note cannot be written, and no test checks that it then writes no file. The export ended at the same place on SIGPIPE before. Issue 200 tracks this case.
 
 ### Confirmation
 
@@ -119,7 +132,9 @@ ADR-0043 holds: SIGINT and SIGTERM stay the signals that kortopi catches.
 - In `cmd/kortopi`, against PostgreSQL 15 to 18, in `make check-all`:
   - `TestExportWhoseReaderHasGone` exports two tables into such a pipe, into a new directory, as a refresh of files of old rows, and with standard error on the same pipe. Each ends with status 1, both files in place, and no temporary file, and with the error of the write and the line that names both files when standard error is not on the pipe. A plan of the directory then finds no difference.
   - `TestApplyWhoseReaderHasGone` runs an apply whose reader has gone before the plan, which ends with status 1, `kortopi: nothing was changed` last, and no row changed. It runs one whose reader reads the plan and then closes its end before the apply commits, which ends with status 0, the line of a result that could not be written, and the row changed. Another session holds the row that the apply updates until the reader has gone, so the order does not depend on timing. Each runs with standard error on the same pipe too, and ends with the same status and rows.
-- Each of these tests fails without the call to `signal.Ignore`: the process ends with SIGPIPE.
+  - `TestApplyWhoseStandardErrorReaderHasGone` runs an apply whose standard error alone is such a pipe, and whose standard output is a file. A trigger warns as the apply updates a row, so the apply writes a note on standard error before its commit. The apply commits, writes its plan and its result, and ends with status 0.
+- Each of these tests fails without the call to `signal.Ignore`: the process ends with SIGPIPE, the apply of the last test at the note, before its commit, with no row changed.
+- `TestRunApplyWriteError` in `cmd/kortopi`, in `make check`, runs an apply in the process of the test with a standard output that fails: at the plan, at the result after a commit, and at the result of an apply that commits nothing, as one whose only differences are deletions that it leaves out. They end with 1, 0, and 1, and with the lines above, around the error that the output of the test gives.
 - The release builds `start` for each of its platforms. On Windows, which has no SIGPIPE, `syscall.SIGPIPE` is a number of its own, `signal.Ignore` only marks it as ignored in the runtime, which sets no handler there, and `epipecheck` does nothing: a write to a pipe whose reader has gone fails with the error of the system, as before.
 
 ## Pros and Cons of the Options
