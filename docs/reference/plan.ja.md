@@ -1108,13 +1108,15 @@ kortopi: write the plan as SQL: table s.t: column "v" holds a value that is not 
 計画は標準出力に出す。エラーは、1つのエラーにつき1行ずつ、`kortopi: <message>` として標準エラー出力に出す。例外は接続の失敗で、接続の試みごとにも1行を出す（[データベースへの接続](#データベースへの接続)）。
 失敗した計画は、標準出力に何も出さない。ただし、計画の書き込みそのものが失敗したときは、計画の一部がそこに残ることがある。
 
-標準出力に書けない計画は、`--exit-code` でも終了コード 1 で終わり、書き込みのエラーを出す。満杯のデバイスへの書き込みや、読み手がいなくなったパイプへの書き込みである。後者の例は、`kortopi plan | head` の `head` が終わったあとである。
+標準出力に書けない計画は、`--exit-code` でも終了コード 1 で終わり、書き込みのエラーを出す。満杯のデバイスや、読み手がいなくなったパイプに書くときがそうである。後者の例は、`kortopi plan | head` の `head` が終わったあとである。
 
 ```text
 kortopi: write the plan: write /dev/stdout: broken pipe
 ```
 
-計画は1回の書き込みであり、パイプは読み手が終わる前に収まる分を受け取る。そのため、パイプに収まる計画はエラーなしに書ける。それより大きい計画や、読み手が終わったあとの計画は失敗する。
+`write /dev/stdout:` のあとの言葉はシステムのものであり、Linux と macOS では `broken pipe` である。Windows では別の言葉になる。
+計画は1回の書き込みである。読み手が終わる前にパイプが丸ごと受け取った計画は、これまでどおりに終わる。パイプが受け取りきる前に読み手が去った計画は失敗する。
+読み手が終わったあとに書いた計画や、パイプに収まらない大きさで、読み手が全部を読む前に終わった計画がそうである。`head` は、最初の行を読むとそのように終わる。
 
 kortopi は、次の順に検査する。
 
@@ -1194,4 +1196,4 @@ esac
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:a803ad6de1ff8f75dcd9d641fd151c1f65910395fece2e5dba200944ee1fa7d8 -->
+<!-- i18n-source: plan.md sha256:d00a1cb4de4db82b8861c56249c45ef27fc8c0fc3ca29ed59547a23e854c60a8 -->

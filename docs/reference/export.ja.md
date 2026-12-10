@@ -484,16 +484,17 @@ kortopi: these files were written, and they stay as written: data/app/a.csv, dat
 ```
 
 そのあとに移動が失敗したときは、ほかの移動の失敗と同じく、移動はそこで止まる。書き込みのエラーは `the export went on moving its files` で終わり、移動のエラーがそのあとに続く。最後の行は、所定の場所にあるファイルを挙げる。
-`kortopi export ... | true` のように読み手が終わったパイプも、そうした書き込みに当たり、そのエラーは `broken pipe` である。書き出しはそれでもすべてのファイルを所定の場所へ移し、終了コード 1 と同じ2行で終わる。
+`kortopi export ... | true` のように読み手が終わったパイプも、そうした書き込みに当たる。そのエラーは、Linux と macOS では `broken pipe` であり、Windows ではシステムの言葉である。書き出しはそれでもすべてのファイルを所定の場所へ移し、終了コード 1 で終わる。最後には、前と同じ2行を出す。
 
 ```text
 kortopi: write the lines of the export to standard output: broken pipe: the export wrote every file all the same
 kortopi: these files were written, and they stay as written: data/app/a.csv, data/app/b.csv
 ```
 
-読み手が終わる前にパイプが受け取った行はエラーなしに書け、失敗するのはそのあとの行だけである。
+読み手が終わる前にパイプが受け取った行はエラーなしに書け、失敗するのは読み手が終わったあとに書いた行だけである。
 `2>&1` のように標準エラー出力の読み手もいなくなると、そこへの行は失われる。ファイルと終了コードは変わらない。
 主キーのないテーブルのように注記を出す書き出しは、標準エラー出力に書けないと、その注記で失敗する。どのファイルも書く前であり、標準出力に書けるときも同じである。
+どちらも終了コード 1 で終わる。行が失われているので、どのファイルを書いたかを伝えるのはデータのディレクトリだけである。
 
 最後の読み込みのあと、書き出しがロールバックする前にサーバーがセッションを終わらせることがある。書き出しがファイルを書いている間に `idle_in_transaction_session_timeout` が終わらせる場合などである。そのとき、どのファイルも所定の場所へ移ったうえで、書き出しは終了コード 1 と、ロールバックのエラーだけを出して終わる。そのエラーは、どのファイルも示さない。
 
@@ -630,4 +631,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md)・[ADR-0077](../adr/ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:bb6199a5aff446e377022289cfbe5132510ddb45d5cae1c5c363b0b323523e86 -->
+<!-- i18n-source: export.md sha256:40e1a3c6720bcd5c1b9683b4107e91560d7b39631a09389b09959ba20c5ebffc -->

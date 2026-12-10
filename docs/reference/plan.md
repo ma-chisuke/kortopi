@@ -1100,7 +1100,9 @@ A plan whose standard output cannot be written, as on a device that is full, or 
 kortopi: write the plan: write /dev/stdout: broken pipe
 ```
 
-The plan is one write, and a pipe takes what it holds before its reader exits: a plan that fits in the pipe is written without an error, and a larger plan, or a plan after the reader has exited, fails.
+The words after `write /dev/stdout:` are those of the system: `broken pipe` on Linux and macOS, and others on Windows.
+The plan is one write: a plan that the pipe takes whole before its reader exits ends as before, and a plan that the reader leaves before the pipe has taken all of it fails.
+So it is for a plan written after the reader has exited, and for a plan larger than the pipe holds whose reader exits before it has read it all, as `head` does after its first lines.
 
 kortopi checks in this order:
 
