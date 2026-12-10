@@ -94,7 +94,7 @@ The rules are as follows.
 
 - When standard error has lost its reader, alone or with standard output, as with `kortopi apply 2>&1 | head -n 1`, the writes to it fail, and kortopi drops their errors, as it does for any failed write to standard error.
   The notes of an export are the exception, as before this decision: an export that cannot write a note fails before it writes any file (Consequences).
-  The status of a plan still tells the outcome, and so does that of an apply, as far as a status can: an apply whose commit has an outcome that is not known ends with 1, as one that changed nothing does, and only its error, lost then, tells them apart (ADR-0021).
+  The status of a plan still tells the outcome, and so does that of an apply, as far as a status can: an apply whose commit has an outcome that is not known ends with 1, as one that changed nothing does, and only its error, lost then, tells them apart (ADR-0043).
   The status of an export does not tell which files were written: when standard output has lost its reader too, an export that moved every file ends with 1, as one that failed at a note before any file does, their errors lost, and only the data directory tells them apart. Status 1 never said that the files are whole; the error did (ADR-0076).
 - Whether a write fails depends on the reader: a write that the pipe takes whole before its reader exits succeeds, and a write that comes after the reader has exited, or that the pipe has not taken whole by then, fails.
   The plan of a plan or of an apply is one write, and the result of an apply another.
@@ -117,11 +117,11 @@ ADR-0043 holds: SIGINT and SIGTERM stay the signals that kortopi catches.
 
 - Good, because an apply that committed says so, with status 0, also when the reader of its output has gone, where status 141 left the outcome to a plan.
 - Good, because an export never stops between two moves for a reader that went: every file of the snapshot moves into place, no temporary file stays, and the last line names every file.
-- Good, because every command ends with a status of the documented set, and every command but `version`, `help`, and `--help` with a line on standard error that says what failed, as long as standard error can be written (below). A pipeline under `set -o pipefail` sees 1 where it saw 141, or 0 for those three.
+- Good, because every command ends with a status of the documented set, and every command but `version`, `help`, and `--help` with a line on standard error that says what failed, as long as standard error can be written (below). A pipeline under `set -o pipefail` sees 1 where it saw 141, or 0 for an apply that committed and for those three.
 - Good, because `kortopi plan --exit-code` into a pipe whose reader has gone gives 1, a failed check, and never 141, nor 2, which a drift check reads as a drift.
 - Bad, because `kortopi plan | head` now ends with status 1 and the line `kortopi: write the plan: write /dev/stdout: broken pipe` on standard error when `head` exits before the pipe has taken the whole plan, as with a plan larger than the pipe holds, where it ended silently on the signal before. A plan that the pipe takes whole before its reader exits ends as before.
 - Bad, because the error of the system names the path of standard output, `/dev/stdout`, in the lines of a plan and an apply, as it does for any failed write; the export keeps the cause alone (ADR-0076).
-- Bad, because `kortopi version`, `kortopi help`, and `--help` drop the error of a failed write, as they do for any failed write, and end with 0 and no line where they ended with 141. Issue 201 tracks this case.
+- Bad, because `kortopi version`, `kortopi help`, and `--help` drop the error of a failed write, as they do for any failed write, and end with 0 and no line where they ended with 141. So do their other forms, `--version` and `-h`. Issue 201 tracks this case.
 - Bad, because a note of an export that cannot be written fails the export, before it writes any file, also when standard output can be written: such an export, as of a table without a primary key, ends with status 1 and writes no file when standard error has lost its reader, and its error is lost with standard error. `TestRunOutputErrors` in `internal/export` checks that the export fails when a note cannot be written, and no test checks that it then writes no file. The export ended at the same place on SIGPIPE before. Issue 200 tracks this case.
 
 ### Confirmation

@@ -491,7 +491,7 @@ kortopi: write the lines of the export to standard output: broken pipe: the expo
 kortopi: these files were written, and they stay as written: data/app/a.csv, data/app/b.csv
 ```
 
-The lines that the pipe takes before its reader exits are written without an error, and only a line written after the reader has exited fails.
+The lines that the pipe takes before its reader exits are written without an error, and only a line that comes after the reader has exited, or that the pipe has not taken by then, fails.
 When standard error has lost its reader too, as with `2>&1`, its lines are lost, and the files and the status stay the same.
 An export that has a note to print, as for a table without a primary key, fails at the note when standard error cannot be written, before it writes any file, also when standard output can be written.
 Both end with status 1, and with their lines lost, only the data directory says which files were written.

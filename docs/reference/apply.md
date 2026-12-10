@@ -578,7 +578,7 @@ It changes no exit status.
   kortopi: nothing was changed
   ```
 
-  The plan is one write, and the result another: a write that the pipe takes before its reader exits succeeds, and a write after the reader has exited fails.
+  The plan is one write, and the result another: a write that the pipe takes whole before its reader exits succeeds, and a write that comes after the reader has exited, or that the pipe has not taken whole by then, fails.
 - When the answer of the commit does not arrive, the apply cannot know whether the changes were made, and does not say that nothing was changed. So it is when the connection breaks, a timeout passes, the server ends the session, or a second interrupt gives up the wait, and when an error message answers the commit and the server does not confirm what became of it (below):
 
   ```text
