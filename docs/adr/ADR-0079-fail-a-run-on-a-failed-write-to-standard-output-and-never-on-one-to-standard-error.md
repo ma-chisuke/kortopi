@@ -87,6 +87,10 @@ This refines ADR-0078, and replaces these sentences of it:
 - The consequence that begins "Bad, because `kortopi version`, `kortopi help`, and `--help` drop the error of a failed write", up to "Issue 201 tracks this case." This record decides that case.
 - The consequence that begins "Bad, because a note of an export that cannot be written fails the export", up to "Issue 200 tracks this case." This record decides that case.
 
+This refines ADR-0024 too, and replaces this sentence of it:
+
+- In its rules of the output: "Help that the user asks for, with `kortopi help plan`, `kortopi plan --help`, or `-h`, goes to standard output and exits with 0." Such help goes to standard output, and exits with 0 when the help was written, and with 1 and `kortopi: write the help: <error>` when it could not be. The sentences after it, on a wrong flag, hold.
+
 ADR-0021 holds as it is: a command that failed exits with 1.
 ADR-0065 holds too: the last line of standard error tells the outcome of a failed run, as long as standard error can be written.
 ADR-0076 holds as written.
@@ -139,5 +143,5 @@ ADR-0076 holds as written.
 ## More Information
 
 - Issue 200 and issue 201.
-- ADR-0021, ADR-0065, ADR-0076, ADR-0078.
+- ADR-0021, ADR-0024, ADR-0065, ADR-0076, ADR-0078.
 - The reference for automation: [What a script can rely on](../reference/automation.md#what-a-script-can-rely-on); the reference of [kortopi export](../reference/export.md#output-and-errors).

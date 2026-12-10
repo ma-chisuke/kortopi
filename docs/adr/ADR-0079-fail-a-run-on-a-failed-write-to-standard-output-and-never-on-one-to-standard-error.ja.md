@@ -92,6 +92,10 @@ kortopi が標準エラー出力に書くほかのものは、どれも書き込
 - 「悪い点：`kortopi version`、`kortopi help`、`--help` は、どの失敗した書き込みとも同じくそのエラーを捨て」で始まり「issue 201 がこの場合を追っている。」で終わる結果。この記録がその場合を決める。
 - 「悪い点：書き出しの注記を書けないと、書き出しはどのファイルも書く前に失敗する。」で始まり「issue 200 がこの場合を追っている。」で終わる結果。この記録がその場合を決める。
 
+この決定は ADR-0024 も細かくし、その次の文を置き換える。
+
+- 出力についての決まりの「利用者が求めたヘルプは、標準出力に出して 0 で終わる。`kortopi help plan`・`kortopi plan --help`・`-h` がこれにあたる。」。そうしたヘルプは標準出力に出し、ヘルプを書けたなら 0 で終わる。書けなかったなら、1 と `kortopi: write the help: <error>` で終わる。誤ったフラグについての、そのあとの文は成り立つ。
+
 ADR-0021 はそのまま成り立つ。失敗したコマンドは 1 で終わる。
 ADR-0065 も成り立つ。標準エラー出力に書ける限り、その最後の行が失敗した実行の結果を伝える。
 ADR-0076 も、書かれたとおりに成り立つ。
@@ -144,7 +148,7 @@ ADR-0076 も、書かれたとおりに成り立つ。
 ## 補足
 
 - issue 200 と issue 201。
-- ADR-0021、ADR-0065、ADR-0076、ADR-0078。
+- ADR-0021、ADR-0024、ADR-0065、ADR-0076、ADR-0078。
 - 自動化のリファレンス：[スクリプトが頼れること](../reference/automation.ja.md#スクリプトが頼れること)。[kortopi export](../reference/export.ja.md#出力とエラー) のリファレンス。
 
-<!-- i18n-source: ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.md sha256:c02a934c2201c2d817acc4303fef5bc4bbc58ea1dbf0339722973398711e5487 -->
+<!-- i18n-source: ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.md sha256:fca1cabad86a354d53337e9c70856fded3ed0b1f572ff7b68b705e42218ce4a7 -->
