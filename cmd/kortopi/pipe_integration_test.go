@@ -23,6 +23,20 @@ func (e *e2e) piped(t *testing.T, stdout, stderr *os.File, args ...string) *pipe
 	return startPipedProcess(t, e.processEnv(t), stdout, stderr, append(args, e.conn...)...)
 }
 
+// planOfStatus is the plan of an apply of m/status.csv of interruptFiles to
+// the rows of statusSchema.
+var planOfStatus = lines(
+	"m.status (upsert, key: code)",
+	`  ~ code=paid  label: Paid -> "Paid in full"`,
+	"  0 to insert, 1 to update",
+	"",
+	"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
+)
+
+// rowsOfStatus reads the rows of m.status of statusSchema, as
+// "open=Open paid=Paid".
+const rowsOfStatus = "SELECT string_agg(code || '=' || label, ' ' ORDER BY code) FROM m.status"
+
 // readUntil reads r, line by line, up to the end of the first line that
 // starts with prefix, and returns what it read: all of r, when no such line
 // comes before its end. It fails the test after a minute.
@@ -137,14 +151,6 @@ func TestExportWhoseReaderHasGone(t *testing.T) {
 // reader has gone.
 func TestApplyWhoseReaderHasGone(t *testing.T) {
 	skipWithoutSIGPIPE(t)
-	planned := lines(
-		"m.status (upsert, key: code)",
-		`  ~ code=paid  label: Paid -> "Paid in full"`,
-		"  0 to insert, 1 to update",
-		"",
-		"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
-	)
-	const rowsOfStatus = "SELECT string_agg(code || '=' || label, ' ' ORDER BY code) FROM m.status"
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			t.Parallel()
@@ -206,8 +212,8 @@ func TestApplyWhoseReaderHasGone(t *testing.T) {
 						if err := r.Close(); err != nil {
 							t.Fatal(err)
 						}
-						if got != planned {
-							t.Errorf("the reader read\n%s\nwant the plan\n%s", got, planned)
+						if got != planOfStatus {
+							t.Errorf("the reader read\n%s\nwant the plan\n%s", got, planOfStatus)
 						}
 						if err := holder.Rollback(t.Context()); err != nil {
 							t.Fatal(err)
@@ -222,6 +228,54 @@ func TestApplyWhoseReaderHasGone(t *testing.T) {
 					waitForNoSession(t, db)
 				})
 			}
+		})
+	}
+}
+
+// TestApplyWhoseStandardErrorReaderHasGone runs kortopi apply as the binary
+// runs, with a standard error whose reader has gone, as in
+// kortopi apply 2>&1 >out | true, and a standard output that can be written.
+// A trigger warns as the apply updates a row, so the apply writes a note on
+// standard error before its commit. The write fails, and kortopi drops its
+// error, as for any failed write to standard error: the apply commits, writes
+// its result, and ends with status 0. It never ends with SIGPIPE at its first
+// line on standard error, which stopped it before its commit (ADR-0078).
+func TestApplyWhoseStandardErrorReaderHasGone(t *testing.T) {
+	skipWithoutSIGPIPE(t)
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, statusSchema+`
+				CREATE FUNCTION m.warn() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					RAISE WARNING 'row % updated', NEW.code;
+					RETURN NEW;
+				END$$;
+				CREATE TRIGGER warn BEFORE UPDATE ON m.status FOR EACH ROW EXECUTE FUNCTION m.warn();`)
+			e := connect(t, db)
+			dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+			stdout, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = stdout.Close() })
+
+			p := e.piped(t, stdout, gonePipe(t), "apply", "--dir", dir)
+			if got := p.wait(t); got != "status 0" {
+				t.Errorf("kortopi apply ended with %s, want status 0", got)
+			}
+			out, err := os.ReadFile(stdout.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := planOfStatus + "\nApplied: 0 inserted, 1 updated, 0 deleted.\n"; string(out) != want {
+				t.Errorf("stdout =\n%s\nwant\n%s", out, want)
+			}
+			if got, want := db.Query(t, rowsOfStatus)[0][0], "open=Open paid=Paid in full"; got != want {
+				t.Errorf("rows after the apply: %v, want %s", got, want)
+			}
+			waitForNoSession(t, db)
 		})
 	}
 }
