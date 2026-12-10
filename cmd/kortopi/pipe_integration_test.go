@@ -87,8 +87,11 @@ func TestExportWhoseReaderHasGone(t *testing.T) {
 				},
 				{name: "new files, with standard error on the pipe", args: []string{"--schema", "app"}, sameStderr: true},
 			} {
-				// The cases share the database, whose connection serves one
-				// query at a time, so they run one after the other.
+				// The cases share the database, so they run one after the
+				// other, as only a subtest that has a database of its own runs
+				// in parallel (ADR-0052): the plan of each case also reads the
+				// catalogs before and after its run, through the one
+				// connection of the database (e2e.command).
 				t.Run(tt.name, func(t *testing.T) {
 					dir := filepath.Join(t.TempDir(), "data")
 					if tt.files != nil {
