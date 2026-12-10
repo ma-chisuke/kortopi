@@ -657,16 +657,41 @@ func (failingWriter) Write([]byte) (int, error) {
 	return 0, errors.New("broken pipe")
 }
 
+// A failed write to the output fails the export (TestRunOutputFails). A
+// failed write of a note does not: the note is lost, as any line that cannot
+// be written to standard error, and the export writes every note that it
+// has, every file, and the lines of the output, as when the note is written
+// (ADR-0079).
 func TestRunOutputErrors(t *testing.T) {
 	t.Parallel()
 
-	opts := Options{Tables: []declaration.TableName{tn("misc.tags")}, Format: declaration.CSV}
+	opts := Options{Tables: []declaration.TableName{tn("misc.tags"), tn("misc.labels")}, Format: declaration.CSV}
 	if _, err := Run(t.Context(), &declaration.Declaration{Dir: t.TempDir()}, nil, database(), opts, failingWriter{}); err == nil {
 		t.Error("Run() with a failing output succeeded")
 	}
-	opts.Notes = failingWriter{}
-	if _, err := Run(t.Context(), &declaration.Declaration{Dir: t.TempDir()}, nil, database(), opts, io.Discard); err == nil {
-		t.Error("Run() with failing notes succeeded")
+
+	dir := t.TempDir()
+	notes := &failingAt{n: 1}
+	opts.Notes = notes
+	var out bytes.Buffer
+	r, err := Run(t.Context(), &declaration.Declaration{Dir: dir}, nil, database(), opts, &out)
+	if err != nil || r == nil || len(r.Files) != 2 {
+		t.Fatalf("Run() with failing notes = %+v, %v, want two files and no error", r, err)
+	}
+	if notes.writes != 2 {
+		t.Errorf("Run() wrote %d times to the notes, want 2: one for each note", notes.writes)
+	}
+	wantFiles := map[string]string{
+		"misc/labels.csv": line("misc.labels", declaration.CSV, "label,note", "label,note"),
+		"misc/tags.csv":   line("misc.tags", declaration.CSV, "code,name", "code,name"),
+	}
+	if got := listFiles(t, dir); !reflect.DeepEqual(got, wantFiles) {
+		t.Errorf("files =\n%v\nwant\n%v", got, wantFiles)
+	}
+	want := filepath.FromSlash(strings.ReplaceAll("wrote DIR/misc/labels.csv (2 rows)\nwrote DIR/misc/tags.csv (2 rows)\nExported 2 tables with 4 rows.\n",
+		"DIR/", filepath.ToSlash(dir)+"/"))
+	if out.String() != want {
+		t.Errorf("output =\n%s\nwant\n%s", out.String(), want)
 	}
 }
 

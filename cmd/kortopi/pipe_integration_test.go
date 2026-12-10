@@ -134,6 +134,70 @@ func TestExportWhoseReaderHasGone(t *testing.T) {
 	}
 }
 
+// TestExportWhoseStandardErrorReaderHasGone exports a table without a primary
+// key, which gets a note on standard error, as the binary runs, with a
+// standard error whose reader has gone, as in kortopi export 2>&1 >out | true.
+// The note is lost, as any line that cannot be written to standard error, and
+// the export goes on (ADR-0079): with a standard output that can be written,
+// it writes its file and its lines, and ends with status 0. With standard
+// output on the same pipe, it moves its file into place all the same, and ends
+// with status 1 for the failed write to standard output (ADR-0076).
+func TestExportWhoseStandardErrorReaderHasGone(t *testing.T) {
+	skipWithoutSIGPIPE(t)
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			db := srv.Database(t)
+			db.Exec(t, `CREATE SCHEMA app;
+				CREATE TABLE app.a (code text);
+				INSERT INTO app.a VALUES ('new');`)
+			e := connect(t, db)
+			for _, tt := range []struct {
+				name string
+				// sameStdout gives the process the pipe as its standard output
+				// too; otherwise standard output is a file.
+				sameStdout bool
+				wantStatus string
+			}{
+				{name: "standard error alone", wantStatus: "status 0"},
+				{name: "with standard output on the pipe", sameStdout: true, wantStatus: "status 1"},
+			} {
+				// The cases share the database, so they run one after the
+				// other (ADR-0052).
+				t.Run(tt.name, func(t *testing.T) {
+					dir := filepath.Join(t.TempDir(), "data")
+					stderr := gonePipe(t)
+					stdout := stderr
+					if !tt.sameStdout {
+						var err error
+						if stdout, err = os.Create(filepath.Join(t.TempDir(), "stdout")); err != nil {
+							t.Fatal(err)
+						}
+						t.Cleanup(func() { _ = stdout.Close() })
+					}
+					p := e.piped(t, stdout, stderr, "export", "--dir", dir, "--table", "app.a")
+					if got := p.wait(t); got != tt.wantStatus {
+						t.Errorf("kortopi export ended with %s, want %s", got, tt.wantStatus)
+					}
+					if !tt.sameStdout {
+						out, err := os.ReadFile(stdout.Name())
+						if err != nil {
+							t.Fatal(err)
+						}
+						if want := "wrote " + filepath.Join(dir, "app", "a.csv") + " (1 row)\nExported 1 table with 1 row.\n"; string(out) != want {
+							t.Errorf("stdout =\n%s\nwant\n%s", out, want)
+						}
+					}
+					wantFiles := map[string]string{"app/a.csv": "code\nnew\n"}
+					if got := listFiles(t, dir); !reflect.DeepEqual(got, wantFiles) {
+						t.Errorf("files = %v, want %v and no temporary file", got, wantFiles)
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestApplyWhoseReaderHasGone runs kortopi apply as the binary runs, with a
 // standard output whose reader has gone, as in kortopi apply | true, or goes
 // after the first lines, as with head. A reader that has gone before the plan

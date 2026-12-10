@@ -35,7 +35,8 @@ type Options struct {
 	// Overwrite lets the export replace the file that declares a table.
 	Overwrite bool
 	// Notes gets what the user should know about a table that is exported
-	// all the same, such as a table without a key. It may be nil.
+	// all the same, such as a table without a key. It may be nil. A failed
+	// write to it does not fail the export (ADR-0079).
 	Notes io.Writer
 	// list, when it is not nil, lists the entries of a directory in place of
 	// os.ReadDir, so that a test can be a file system that stores names in
@@ -165,11 +166,13 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
+	// A note that cannot be written is lost, and the export goes on, as every
+	// command does after a failed write to standard error: only what the
+	// export was asked for, its files and its lines on out, can fail it
+	// (ADR-0079).
 	if opts.Notes != nil {
 		for _, note := range notes {
-			if _, err := fmt.Fprintln(opts.Notes, note); err != nil {
-				return nil, err
-			}
+			_, _ = fmt.Fprintln(opts.Notes, note)
 		}
 	}
 

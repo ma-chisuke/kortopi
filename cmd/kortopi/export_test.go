@@ -287,6 +287,49 @@ func TestRunExportWhoseOutputFails(t *testing.T) {
 	}
 }
 
+// lostStderr is standard error on a device that is full: every write fails,
+// and it counts them.
+type lostStderr struct {
+	writes int
+}
+
+func (w *lostStderr) Write(p []byte) (int, error) {
+	w.writes++
+	return fullOutput{}.Write(p)
+}
+
+// An export whose note cannot be written on standard error loses the note,
+// and goes on: it writes its file and its lines on standard output, and ends
+// with status 0, as when the note is written (ADR-0079).
+func TestRunExportWhoseNotesFail(t *testing.T) {
+	t.Parallel()
+
+	dir := writeFiles(t, map[string]string{"facility/rooms.csv": "name,id\n"})
+	s := &fakeSession{exportable: []declaration.TableName{{Schema: "facility", Name: "rooms"}}}
+	fd := &fakeDialect{session: s}
+	stderr := &lostStderr{}
+	var stdout strings.Builder
+	// --format sql for a table of a CSV file gives a note that the file keeps
+	// its format.
+	code := run(t.Context(), []string{"export", "--dir", dir, "--table", "facility.rooms", "--overwrite", "--format", "sql"},
+		env{stdout: &stdout, stderr: stderr, dialects: fd.registry(t)})
+
+	want := "wrote " + filepath.Join(dir, "facility", "rooms.csv") + " (2 rows)\nExported 1 table with 2 rows.\n"
+	if code != exitOK || stdout.String() != want {
+		t.Errorf("kortopi export = %d, stdout\n%s\nwant %d, stdout\n%s", code, stdout.String(), exitOK, want)
+	}
+	if stderr.writes != 1 {
+		t.Errorf("kortopi export wrote %d times to stderr, want 1: the note", stderr.writes)
+	}
+	wantFiles := map[string]string{"facility/rooms.csv": "rows of facility.rooms: name,id\n"}
+	if got := listFiles(t, dir); !reflect.DeepEqual(got, wantFiles) {
+		t.Errorf("files = %v, want %v and no temporary file", got, wantFiles)
+	}
+	if !s.closed {
+		t.Error("kortopi export left the session open")
+	}
+}
+
 // afterReads is a standard output whose first write can come with an
 // interrupt, as one that arrives after the last read of an export, and
 // whose writes fail, as on a device that is full, or succeed.
