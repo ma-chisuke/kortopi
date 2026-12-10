@@ -763,3 +763,36 @@ func TestRunApplyWriteError(t *testing.T) {
 		})
 	}
 }
+
+// An apply whose note on a sequence that stays cannot be written on standard
+// error loses the note, and ends as when it is written: it has committed, has
+// written its result, and ends with status 0 (ADR-0079).
+func TestRunApplyWhoseNotesFail(t *testing.T) {
+	t.Parallel()
+
+	dir := writeFiles(t, twoTables)
+	s := &fakeSession{diffs: newPlan, sequences: map[declaration.TableName][]plan.Sequence{plans: {{
+		Column: "id", Name: plan.SequenceName{Schema: "app", Name: "plans_id_seq"}, Next: "2", Goal: "3",
+		Stays: "the role may not take values from the sequence", Advice: "grant the role USAGE on sequence app.plans_id_seq",
+	}}}}
+	fd := &fakeDialect{session: s}
+	var stdout strings.Builder
+	stderr := &lostStderr{}
+	code := run(t.Context(), []string{"apply", "--dir", dir}, env{stdout: &stdout, stderr: stderr, dialects: fd.registry(t)})
+	// The note is the one line that the apply writes on standard error.
+	if code != exitOK || stderr.writes != 1 {
+		t.Errorf("kortopi apply = %d, %d failed writes to stderr, want %d, and the one write of the note", code, stderr.writes, exitOK)
+	}
+	wantStdout := strings.Replace(planOfGold, "  1 to insert, 0 to update\n", "  1 to insert, 0 to update\n"+
+		"  sequence app.plans_id_seq of column id: next value 2, not moved to 3: the role may not take values from the sequence: "+
+		"grant the role USAGE on sequence app.plans_id_seq\n", 1) +
+		"\nApplied: 1 inserted, 0 updated, 0 deleted.\n" +
+		"Sequence app.plans_id_seq of app.plans (id): next value 2, not moved to 3: the role may not take values from the sequence.\n"
+	if stdout.String() != wantStdout {
+		t.Errorf("kortopi apply stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
+	}
+	wantCalls := []string{"Diff app.plans", "Diff geo.countries", "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"}
+	if !reflect.DeepEqual(s.calls, wantCalls) || !s.closed {
+		t.Errorf("calls = %v, closed %t, want %v, and the session closed", s.calls, s.closed, wantCalls)
+	}
+}

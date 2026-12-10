@@ -141,7 +141,9 @@ func TestExportWhoseReaderHasGone(t *testing.T) {
 // the export goes on (ADR-0079): with a standard output that can be written,
 // it writes its file and its lines, and ends with status 0. With standard
 // output on the same pipe, it moves its file into place all the same, and ends
-// with status 1 for the failed write to standard output (ADR-0076).
+// with status 1 for the failed write to standard output (ADR-0076). The same
+// export with a standard error that the test reads shows that the export has
+// the note to write.
 func TestExportWhoseStandardErrorReaderHasGone(t *testing.T) {
 	skipWithoutSIGPIPE(t)
 	for _, srv := range eachServer(t) {
@@ -154,21 +156,35 @@ func TestExportWhoseStandardErrorReaderHasGone(t *testing.T) {
 			e := connect(t, db)
 			for _, tt := range []struct {
 				name string
-				// sameStdout gives the process the pipe as its standard output
-				// too; otherwise standard output is a file.
+				// goneStderr gives the process a standard error whose reader
+				// has gone; otherwise the test reads it.
+				goneStderr bool
+				// sameStdout gives the process the pipe of its standard error
+				// as its standard output too; otherwise standard output is a
+				// file.
 				sameStdout bool
 				wantStatus string
+				wantStderr string
 			}{
-				{name: "standard error alone", wantStatus: "status 0"},
-				{name: "with standard output on the pipe", sameStdout: true, wantStatus: "status 1"},
+				{
+					name: "standard error that can be read", wantStatus: "status 0",
+					wantStderr: "note: table app.a has neither a primary key nor a unique key, so its rows are sorted by all their columns, and a plan of it fails: " +
+						"a match key must be a primary key or a unique key of the table, so give the table one in the schema\n",
+				},
+				{name: "standard error alone", goneStderr: true, wantStatus: "status 0"},
+				{name: "with standard output on the pipe", goneStderr: true, sameStdout: true, wantStatus: "status 1"},
 			} {
 				// The cases share the database, so they run one after the
 				// other (ADR-0052).
 				t.Run(tt.name, func(t *testing.T) {
 					dir := filepath.Join(t.TempDir(), "data")
-					stderr := gonePipe(t)
-					stdout := stderr
-					if !tt.sameStdout {
+					var stdout, stderr *os.File
+					if tt.goneStderr {
+						stderr = gonePipe(t)
+					}
+					if tt.sameStdout {
+						stdout = stderr
+					} else {
 						var err error
 						if stdout, err = os.Create(filepath.Join(t.TempDir(), "stdout")); err != nil {
 							t.Fatal(err)
@@ -176,8 +192,8 @@ func TestExportWhoseStandardErrorReaderHasGone(t *testing.T) {
 						t.Cleanup(func() { _ = stdout.Close() })
 					}
 					p := e.piped(t, stdout, stderr, "export", "--dir", dir, "--table", "app.a")
-					if got := p.wait(t); got != tt.wantStatus {
-						t.Errorf("kortopi export ended with %s, want %s", got, tt.wantStatus)
+					if got := p.wait(t); got != tt.wantStatus || p.stderrOf() != tt.wantStderr {
+						t.Errorf("kortopi export ended with %s, stderr\n%s\nwant %s, stderr\n%s", got, p.stderrOf(), tt.wantStatus, tt.wantStderr)
 					}
 					if !tt.sameStdout {
 						out, err := os.ReadFile(stdout.Name())

@@ -114,9 +114,11 @@ ADR-0076 も、書かれたとおりに成り立つ。
   - `TestRunWhoseOutputFails` は、`version`・`--version`・ヘルプの各形を、テストのプロセスの中で動かす。標準出力は、満杯のデバイスのようにどの書き込みも失敗する。どれも終了コード 1 で終わり、標準エラー出力にはバージョンかヘルプの行だけが出る。
   - `TestVersionAndHelpWhoseReaderHasGone` は、`kortopi version`・`kortopi help`・`kortopi plan --help` をバイナリと同じく動かす。標準出力は、読み手がいなくなったパイプである。どれも終了コード 1 で終わり、標準エラー出力に行を出す。標準エラー出力も同じパイプにした `kortopi --version` は、終了コード 1 で終わり、行は出ない。
   - `TestRunExportWhoseNotesFail` は、注記のある書き出しを、どの書き込みも失敗する標準エラー出力で動かす。書き出しはファイルと標準出力の行を書き、終了コード 0 で終わる。
+  - `TestRunApplyWhoseNotesFail` は、シーケンスを残す apply を、どの書き込みも失敗する標準エラー出力で動かす。そのシーケンスには注記がつく。apply はコミットし、結果を書き、終了コード 0 で終わる。
+  - `TestRunWhoseUsageCannotBeWritten` は、誤った呼び出しを、どの書き込みも失敗する標準エラー出力で動かす。コマンドなし、未知のコマンド、ヘルプのないものを挙げた `kortopi help`・`--help`・`-h`、誤ったフラグと引数である。どれも終了コード 1 で終わり、標準出力には何も書かない。
 - `make check` で動く `internal/export` の `TestRunOutputErrors` は、注記のある2つのテーブルの書き出しを、どの書き込みも失敗する注記の出力で動かす。書き出しは2つの注記と2つのファイルと行を書き、成功する。失敗する出力は、これまでどおり書き出しを失敗させる。
-- `make check-all` で、PostgreSQL 15 から 18 に対して、`cmd/kortopi` の `TestExportWhoseStandardErrorReaderHasGone` が動く。このテストは、主キーのないテーブルをバイナリと同じく書き出す。標準エラー出力は、読み手がいなくなったパイプである。標準出力がファイルなら、書き出しは終了コード 0 で終わり、標準出力の行とファイルを書く。標準出力も同じパイプなら、終了コード 1 で終わり、ファイルは所定の場所にある。
-- この変更がなければ、これらのテストはどれも失敗する。例外は `TestRunOutputErrors` の失敗する出力の部分である。バージョンとヘルプは 0 で終わって行を出さず、書き出しは 1 で終わってファイルを書かない。
+- `make check-all` で、PostgreSQL 15 から 18 に対して、`cmd/kortopi` の `TestExportWhoseStandardErrorReaderHasGone` が動く。このテストは、主キーのないテーブルをバイナリと同じく書き出す。テストが読む標準エラー出力には、書き出しはそのテーブルの注記を出す。つまり、書き出しには失われうる注記がある。標準エラー出力が読み手のいなくなったパイプで標準出力がファイルなら、書き出しは終了コード 0 で終わり、標準出力の行とファイルを書く。標準出力も同じパイプなら、終了コード 1 で終わり、ファイルは所定の場所にある。
+- この変更がなければ、バージョンとヘルプは 0 で終わって行を出さず、書き出しは 1 で終わってファイルを書かない。そのため、これらのテストは失敗する。成功するのは、この変更が保つものを固定する部分だけである。`TestRunOutputErrors` の失敗する出力の部分、テストが標準エラー出力を読む書き出し、`TestRunApplyWhoseNotesFail`、`TestRunWhoseUsageCannotBeWritten` である。
 - 標準出力への新しい書き込みがそのエラーをコマンドに返して報告させること、標準エラー出力への新しい書き込みが `_, _ =` のようにエラーを捨てることは、レビューが確かめる。2つの出力を見分けられるチェックはない。
 
 ## 選択肢の長所と短所
@@ -151,4 +153,4 @@ ADR-0076 も、書かれたとおりに成り立つ。
 - ADR-0021、ADR-0024、ADR-0065、ADR-0076、ADR-0078。
 - 自動化のリファレンス：[スクリプトが頼れること](../reference/automation.ja.md#スクリプトが頼れること)。[kortopi export](../reference/export.ja.md#出力とエラー) のリファレンス。
 
-<!-- i18n-source: ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.md sha256:5462505e47c1873aac0101c85bc0039a815995314de614f7b8861bba6ec6dd24 -->
+<!-- i18n-source: ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.md sha256:e58322e9d9024d553718370a088c2b944d3e859f5047e565c7b54c258e25c7bc -->
