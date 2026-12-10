@@ -454,6 +454,7 @@ kortopi: no file was written
 注記とエラーは、`note: <message>` と `kortopi: <message>` として標準エラー出力に出す。
 実行を開く手順がデータベースから 5 秒の間答えを得ないときの行もそこに出る。この行は `kortopi:` で始まり、エラーではない（[kortopi plan](plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。
 標準エラー出力に書けない行は失われ、書き出しは続く。主キーのないテーブルのように注記を書けない書き出しも、ファイルと標準出力の行を書き、注記を書けた場合と同じく終わる。ほかに何も失敗しなければ、終了コードは 0 である。
+`--format sql` でも、CSV ファイルが宣言するテーブルは CSV で書く。その注記が失われると、それを伝えるのは標準出力の行にあるファイルの名前だけになる。
 
 kortopi は次の順に進み、最後の手順の前までがすべて通るまで、どのファイルも所定の場所へ移さない。
 
@@ -631,4 +632,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md)・[ADR-0077](../adr/ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.ja.md)・[ADR-0079](../adr/ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:7797d7b605b418d9cd9ca5ad70146592b6e98f659766465840004c62098d1cf1 -->
+<!-- i18n-source: export.md sha256:b9c41e25ffd9557f56df90c20a270204665cf8a46a2160093bbb7686f92e6b0f -->

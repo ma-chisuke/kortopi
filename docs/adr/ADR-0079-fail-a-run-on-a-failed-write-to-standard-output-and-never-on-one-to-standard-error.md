@@ -101,7 +101,7 @@ ADR-0076 holds as written.
 - Good, because every command treats a failed write to standard output in one way, and a failed write to standard error in another, and the reference gives one rule for each.
 - Good, because an export whose note cannot be written writes its files, as the same export without a note does, and as a plan and an apply go on after a note that they cannot write.
 - Bad, because `kortopi version` and the help, into a pipe whose reader has exited before the pipe took the text, now end with 1 and a line on standard error, where they ended with 0, as a plan does (ADR-0078). The text is one write, so a text that the pipe takes whole before its reader exits ends as before.
-- Bad, because a note that cannot be written is lost without a trace: an export of a table without a primary key can end with 0 and nothing that says that a plan of the table needs a key, which the first plan of its file then says in its own error.
+- Bad, because a note that cannot be written is lost without a trace: an export of a table without a primary key can end with 0 and nothing that says that a plan of the table needs a key, which the first plan of its file then says in its own error. Even with `--format sql`, an export writes a table that a CSV file declares in CSV, and ends with 0: only the name of the file, in its line on standard output, shows that the file kept its format.
 
 ### Confirmation
 

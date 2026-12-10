@@ -454,6 +454,7 @@ Standard output gets one line for each file and a summary, as long as it can be 
 Notes and errors go to standard error, as `note: <message>` and `kortopi: <message>`.
 So does the line of a step of the opening that has had no answer from the database for 5 seconds, which starts with `kortopi:` and is no error ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 A line that cannot be written on standard error is lost, and the export goes on: an export whose note cannot be written, as for a table without a primary key, writes its files and its lines on standard output, and ends as it would have, with status 0 when nothing else fails.
+Even with `--format sql`, an export writes a table that a CSV file declares in CSV: when the note of that is lost, only the name of the file, in its line on standard output, says so.
 
 kortopi works in this order, and moves no file into place until every step before the last has passed:
 
