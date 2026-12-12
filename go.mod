@@ -1,6 +1,6 @@
 module github.com/ma-chisuke/kortopi
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761

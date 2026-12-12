@@ -14,7 +14,7 @@ lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64"]
 [tools]
 # Runtimes. Node and Python run the linters of the documents and the
 # configuration files; kortopi itself is Go only.
-go = "1.27.4"
+go = "1.27.5"
 node = "26.13.1"
 python = "3.14.10"
 
