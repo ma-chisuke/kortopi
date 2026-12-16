@@ -75,11 +75,12 @@ type Database interface {
 	// run of the plan can fire (ADR-0081): those that the writes fire, one
 	// TableWrites for each table with a row to insert, update, or delete, in
 	// the order of the plan; those that the actions of the foreign keys fire
-	// that the walk of the last call of Effects met; and those that the
-	// actions ON UPDATE fire of the foreign keys that reference a column
-	// whose value an update changes. Build calls it once, last, for a plan
-	// with such a row. An implementation reads the catalogs in the snapshot
-	// of the plan, no row of a table, and takes no lock on a table.
+	// that the walk of the deletions of this plan met, and none of an earlier
+	// plan of the session; and those that the actions ON UPDATE fire of the
+	// foreign keys that reference a column whose value an update changes.
+	// Build calls it once, last, for a plan with such a row. An
+	// implementation reads the catalogs in the snapshot of the plan, no row
+	// of a table, and takes no lock on a table.
 	Triggers(ctx context.Context, writes []TableWrites) (Triggers, error)
 }
 

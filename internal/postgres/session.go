@@ -230,7 +230,8 @@ type Session struct {
 	effectMoves map[uint32]bool
 	effectGone  []goneFirst
 	// effectMet holds the foreign keys with an action that writes that
-	// Effects met last, which Triggers names the triggers of (ADR-0081).
+	// Effects met last in the plan that Describe began, which Triggers names
+	// the triggers of (ADR-0081).
 	effectMet []metKey
 	// effectRelations holds the tables whose schema decides what the
 	// deletions do, as Effects found them last, which CheckEffect compares

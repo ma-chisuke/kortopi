@@ -142,8 +142,14 @@ var relationKinds = map[string]string{
 // key, and its unique keys. A name that belongs to a relation other than an
 // ordinary or a partitioned table is an error. Names are matched exactly, as
 // they are written.
+//
+// A plan calls Describe first, so Describe forgets the foreign keys that the
+// walk of an earlier plan of the session met: the names of the triggers of a
+// plan without deletions, which calls no Effects, are those of its own
+// writes alone (ADR-0081).
 func (s *Session) Describe(ctx context.Context, names []declaration.TableName) (_ map[declaration.TableName]plan.TableInfo, err error) {
 	defer s.explainWait(ctx, &err)
+	s.effectMet = nil
 	metas, err := s.describe(ctx, names)
 	if err != nil {
 		return nil, err

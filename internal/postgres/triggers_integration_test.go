@@ -212,7 +212,9 @@ func triggersPlan(t *testing.T, db testDB, cfg *pgx.ConnConfig, files map[string
 // another partition; and the event triggers whose events a run raises. A
 // disabled trigger or rule, one of replica, a trigger of TRUNCATE, and a
 // trigger of a kind of write that the run does not make are not named. Where
-// the setting event_triggers is off, no event trigger is named.
+// the setting event_triggers is off, no event trigger is named. A second
+// plan of the session, without deletions, names none of the foreign keys
+// that the walk of the first met.
 func TestTriggers(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -267,6 +269,32 @@ func TestTriggers(t *testing.T) {
 					t.Errorf("the names of a plan with event_triggers off end with %q, want no event trigger", last)
 				}
 			}
+			// A second plan of one session, which inserts and deletes nothing,
+			// names the triggers of its own writes alone, and none of the keys
+			// that the walk of the deletions of the first plan met.
+			dir := writeFiles(t, files)
+			settings := make(map[declaration.TableName]config.Table, len(modes))
+			for name, mode := range modes {
+				settings[name] = config.Table{Mode: mode}
+			}
+			session := db.sessionWith(t, db.Config, dir)
+			first, err := plan.Build(t.Context(), &declaration.Declaration{Dir: dir, Tables: tables}, config.New(settings), session, plan.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if subs := "  t.subs, through a foreign key: subs_row (DELETE), subs_stmt (DELETE), rule subs_log (DELETE)"; !slices.Contains(first.TriggerLines(true), subs) {
+				t.Fatalf("the first plan of the session does not name %q: %q", subs, first.TriggerLines(true))
+			}
+			second, err := plan.Build(t.Context(), &declaration.Declaration{Dir: dir, Tables: tables[:1]}, config.New(settings), session, plan.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkLines(t, "the names of the second plan of a session", second.TriggerLines(true), []string{
+				"The changes can fire these triggers, and the plan does not show what they do:",
+				"  t.events: events_row (INSERT, UPDATE), events_stmt (INSERT)",
+				"  t.events_1: events_1_own (INSERT)",
+				"  t.events_2a: events_2a_own (UPDATE)",
+			})
 		})
 	}
 }
