@@ -37,9 +37,12 @@ import (
 // tables are reported together after the comparison. For a table whose plan
 // writes explicit values into columns that own a sequence, Build asks the
 // database where the sequences stand and where an apply would move them
-// (ADR-0045). For a plan with rows to delete, Build asks the database last
+// (ADR-0045). For a plan with rows to delete, Build asks the database then
 // about the tables that the settings name in allow_unplanned_changes
-// (ADR-0051). An error of the database stops the
+// (ADR-0051). For a plan with a row to insert, update, or delete, Build asks
+// the database last for the names of the triggers, the rules, and the event
+// triggers that its run can fire (ADR-0081); a plan without one asks
+// nothing, since its run writes no row. An error of the database stops the
 // build at once. The contract does not tie such an error to one table, so
 // Build cannot tell an error in the rows of one table, after which the next
 // table could still be compared, from an error of the session, such as a
@@ -153,6 +156,11 @@ func Build(ctx context.Context, decl *declaration.Declaration, settings *config.
 	p := &Plan{Tables: tables}
 	if p.Unplanned, err = unplanned(ctx, db, settings, settingsFile, tables); err != nil {
 		return nil, err
+	}
+	if writes := Writing(tables); len(writes) > 0 {
+		if p.Triggers, err = db.Triggers(ctx, writes); err != nil {
+			return nil, err
+		}
 	}
 	return p, nil
 }

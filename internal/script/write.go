@@ -30,8 +30,9 @@ type Header struct {
 // the statements that an apply would run, in its order (ADR-0026).
 //
 //   - A header comment says where the plan comes from, that it is the
-//     difference at the moment of the plan, its counts, and that the
-//     statements belong in one transaction. The script has no BEGIN or
+//     difference at the moment of the plan, its counts, the triggers, the
+//     rules, and the event triggers that its statements can fire
+//     (ADR-0081), and that the statements belong in one transaction. The script has no BEGIN or
 //     COMMIT: whoever runs it decides the transaction.
 //   - The settings that the literals depend on are pinned at the top, with
 //     SET LOCAL, and the foreign keys that an apply would defer are deferred.
@@ -240,13 +241,21 @@ const onInsertNote = "The database reads the values of on_insert when the script
 const unplannedNote = "The script does not check or report what the deletions change beyond the plan; " +
 	"an apply reports it, and counts its deletions against --max-delete."
 
+// replicationRoleNote follows the lines of the names of the triggers in the
+// header of a script (ADR-0081). The session that runs the script fires the
+// triggers of its own session_replication_role, and the names are those of
+// origin, which an apply requires.
+const replicationRoleNote = "The names are those of a session whose session_replication_role is origin."
+
 // writeHeader writes the header comment: where the plan comes from, its
 // counts, the lines of the tables of allow_unplanned_changes (ADR-0051), the
-// line that sums up the stored rows that the declaration lacks
-// in tables whose modes delete no row (ADR-0046), how to run the script, the
-// tables and columns that wait for the schema change, and, after them, the
-// lines of the tables that hold such rows, at most five of them and a line
-// that counts the others.
+// lines of the triggers, the rules, and the event triggers that the
+// statements of the script can fire, with the session_replication_role for
+// which they hold (ADR-0081), the line that sums up the stored rows that the
+// declaration lacks in tables whose modes delete no row (ADR-0046), how to
+// run the script, the tables and columns that wait for the schema change,
+// and, after them, the lines of the tables that hold such rows, at most five
+// of them and a line that counts the others.
 func writeHeader(b *bytes.Buffer, p *plan.Plan, h Header) {
 	source := "Written by kortopi from the data directory " + text(h.Dir)
 	if h.Database != "" {
@@ -269,6 +278,12 @@ func writeHeader(b *bytes.Buffer, p *plan.Plan, h Header) {
 	}
 	if len(p.UnplannedNames()) > 0 {
 		comment(b, unplannedNote)
+	}
+	if lines := p.TriggerLines(true); len(lines) > 0 {
+		for _, line := range lines {
+			comment(b, line)
+		}
+		comment(b, replicationRoleNote)
 	}
 	if line := p.UndeclaredSummary(); line != "" {
 		comment(b, line)

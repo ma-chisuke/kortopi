@@ -270,6 +270,12 @@ func (f *fakeDB) Unplanned(_ context.Context, names []declaration.TableName) ([]
 	return out, nil
 }
 
+// Triggers names no trigger. It records no call: the tests of plan.Build
+// show when it is called.
+func (f *fakeDB) Triggers(context.Context, []plan.TableWrites) (plan.Triggers, error) {
+	return plan.Triggers{}, nil
+}
+
 // DiffAgain records the call, with the error of its context, and returns
 // what left holds for the table, or what a database leaves that did what the
 // plan shows.

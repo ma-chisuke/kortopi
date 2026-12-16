@@ -70,6 +70,17 @@ type Database interface {
 	// for a plan with rows to delete. An implementation reads the catalogs,
 	// and no row of a table.
 	Unplanned(ctx context.Context, names []declaration.TableName) ([]UnplannedTable, error)
+
+	// Triggers names the triggers, the rules, and the event triggers that a
+	// run of the plan can fire (ADR-0081): those that the writes fire, one
+	// TableWrites for each table with a row to insert, update, or delete, in
+	// the order of the plan; those that the actions of the foreign keys fire
+	// that the walk of the last call of Effects met; and those that the
+	// actions ON UPDATE fire of the foreign keys that reference a column
+	// whose value an update changes. Build calls it once, last, for a plan
+	// with such a row. An implementation reads the catalogs in the snapshot
+	// of the plan, no row of a table, and takes no lock on a table.
+	Triggers(ctx context.Context, writes []TableWrites) (Triggers, error)
 }
 
 // UnplannedTable is a table that the settings name in
@@ -347,4 +358,8 @@ type Plan struct {
 	// empty for a plan without them: only the check after the deletions of an
 	// apply lets such tables change beyond the plan.
 	Unplanned []UnplannedTable
+	// Triggers names the triggers, the rules, and the event triggers that
+	// the run can fire, for a plan with a row to insert, update, or delete
+	// (ADR-0081). It is empty for a plan without one.
+	Triggers Triggers
 }

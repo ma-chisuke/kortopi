@@ -65,10 +65,16 @@ func TestApplyUnplannedChangesCommand(t *testing.T) {
 				"",
 				"Plan: 0 to insert, 0 to update, 1 to delete in 1 table.",
 			)
+			// The plan names the trigger that changes the other tables
+			// (ADR-0081).
+			names := lines(
+				"The changes can fire these triggers, and the plan does not show what they do:",
+				"  shop.categories: forget_category (DELETE)",
+			)
 
 			without := writeFiles(t, with(declared, map[string]string{"kortopi.toml": sync}))
 			code, stdout, stderr := runTest(t, append([]string{"apply", "--dir", without, "--allow-delete"}, e.conn...), e.dialects(t))
-			checkRun(t, code, stdout, stderr, exitError, planText,
+			checkRun(t, code, stdout, stderr, exitError, planText+names,
 				"kortopi: after its first deletion, the database counted 2 deletions in table shop.category_labels for the transaction, and the plan counted 0: "+
 					"a trigger or a rule of a table that the deletions reach, or a constraint trigger deferred to the commit, which the apply runs before this check, "+
 					"did other than the plan shows, so nothing was written: check the triggers and the rules of the tables that the deletions reach, "+
@@ -86,7 +92,7 @@ func TestApplyUnplannedChangesCommand(t *testing.T) {
 				"The deletion may also delete, update, or insert rows of shop.category_labels and shop.totals beyond what the plan shows, "+
 					"which allow_unplanned_changes in kortopi.toml allows.",
 				"The database has no table shop.archive, which allow_unplanned_changes in kortopi.toml names.",
-			)
+			) + names
 			code, stdout, stderr = runTest(t, append([]string{"plan", "--dir", dir, "--exit-code"}, e.conn...), e.dialects(t))
 			checkRun(t, code, stdout, stderr, exitChanges, planWith)
 			code, stdout, stderr = runTest(t, append([]string{"plan", "--dir", dir, "--format", "sql"}, e.conn...), e.dialects(t))
@@ -96,6 +102,9 @@ func TestApplyUnplannedChangesCommand(t *testing.T) {
 				"which allow_unplanned_changes in kortopi.toml allows.\n" +
 				"-- The database has no table shop.archive, which allow_unplanned_changes in kortopi.toml names.\n" +
 				"-- The script does not check or report what the deletions change beyond the plan; an apply reports it, and counts its deletions against --max-delete.\n" +
+				"-- The changes can fire these triggers, and the plan does not show what they do:\n" +
+				"--   shop.categories: forget_category (DELETE)\n" +
+				"-- The names are those of a session whose session_replication_role is origin.\n" +
 				"-- Run the statements in one transaction.\n"; !strings.Contains(stdout, want) {
 				t.Errorf("plan as SQL:\n%s\nwant it to hold\n%s", stdout, want)
 			}

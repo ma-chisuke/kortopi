@@ -1,0 +1,11 @@
+shop.categories (sync, key: code)
+  - code=toys
+  0 to insert, 0 to update, 1 to delete
+  Through foreign keys, the deletion of this row also reaches other rows:
+    Rows of shop.items (category) may reference it through items_category_fkey, ON DELETE CASCADE, but the role may not read the table, so what the deletion does to them is not known.
+
+Plan: 0 to insert, 0 to update, 1 to delete in 1 table.
+What the deletion does through 1 foreign key is not known.
+The changes can fire these rules, and the plan does not show what they do:
+  shop.items, through a foreign key: rule items_log (DELETE)
+Where the plan cannot tell what a foreign key reaches, it names no trigger.

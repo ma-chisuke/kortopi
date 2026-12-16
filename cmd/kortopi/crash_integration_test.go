@@ -129,7 +129,11 @@ func TestCrashCommand(t *testing.T) {
 				{
 					name: "an apply, while its commit waits", command: "apply", how: "input Commit", schema: atCommitTrigger,
 					lock: "SELECT pg_advisory_xact_lock(4242)", state: "wait_event = 'advisory'",
-					wantStdout: planned, wantTail: unknown, committed: true,
+					wantStdout: planned + lines(
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  m.status: at_commit (UPDATE)",
+					),
+					wantTail: unknown, committed: true,
 				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {

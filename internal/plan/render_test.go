@@ -544,6 +544,66 @@ func TestRender(t *testing.T) {
 			},
 		},
 		{
+			// The triggers, the rules, and the event triggers that the run
+			// can fire, after the lines of allow_unplanned_changes, with the
+			// tables of the plan first, a partition after its table, and the
+			// relations that only foreign keys reach after them; by name in
+			// each, rules last. A trigger UPDATE OF a column that only the
+			// plan as SQL leaves unset is named, and a relation whose names
+			// no kind of write fires gets no line (ADR-0081).
+			name: "triggers",
+			plan: &Plan{
+				Tables: []Table{{
+					Name: name("shop", "categories"), Mode: config.ModeSync, Key: []string{"code"}, Compare: []string{"name", "rank"},
+					Diff: TableDiff{
+						Inserts: []Row{{Key: values("books"), Values: values("Books", "3")}},
+						Updates: []Update{{Key: values("games"), Changes: []Change{{Column: "name", Old: text("Game"), New: text("Games")}}}},
+						Deletes: []Row{{Key: values("toys")}},
+					},
+					Effect: Effect{Steps: []Step{step(1, name("shop", "items"), "items_category_fkey", name("shop", "categories"), "CASCADE", 3, "category")}},
+				}},
+				Unplanned: []UnplannedTable{{Name: name("audit", "log")}},
+				Triggers: Triggers{
+					Tables: []TriggerTable{
+						{Name: name("shop", "categories"), Names: []Trigger{
+							{Name: "categories_rank", Kinds: WriteKinds{Update: true}},
+							{Name: "categories_audit", Kinds: WriteKinds{Insert: true, Update: true, Delete: true}, SQLKinds: WriteKinds{Insert: true, Update: true, Delete: true}},
+							{Name: "Categories Name", Kinds: WriteKinds{Update: true}, SQLKinds: WriteKinds{Update: true}},
+						}},
+						{Name: name("shop", "categories_old"), Names: []Trigger{{Name: "old_only"}}},
+						{Name: name("shop", "items"), Reached: true, Names: []Trigger{
+							{Name: "items_log", Rule: true, Kinds: WriteKinds{Delete: true}, SQLKinds: WriteKinds{Delete: true}},
+							{Name: "items_delete", Kinds: WriteKinds{Delete: true}, SQLKinds: WriteKinds{Delete: true}},
+						}},
+					},
+					Events: []EventTrigger{{Name: "record_ddl", Event: "ddl_command_end"}, {Name: "log_drops", Event: "sql_drop"}},
+				},
+			},
+		},
+		{
+			// Where the walk of the deletions met a step whose effect is not
+			// known, a line says that the names stop there. A plan with rules
+			// alone says rules, and one without event triggers has no line of
+			// them (ADR-0081).
+			name: "triggers_unknown",
+			plan: &Plan{
+				Tables: []Table{{
+					Name: name("shop", "categories"), Mode: config.ModeSync, Key: []string{"code"},
+					Diff: TableDiff{Deletes: []Row{{Key: values("toys")}}},
+					Effect: Effect{Steps: []Step{
+						{Level: 1, Table: name("shop", "items"), Constraint: "items_category_fkey", References: name("shop", "categories"),
+							OnDelete: "CASCADE", Columns: []string{"category"}, Unknown: NoTableSelect},
+					}},
+				}},
+				Triggers: Triggers{
+					Tables: []TriggerTable{{Name: name("shop", "items"), Reached: true, Names: []Trigger{
+						{Name: "items_log", Rule: true, Kinds: WriteKinds{Delete: true}, SQLKinds: WriteKinds{Delete: true}},
+					}}},
+					Stopped: true,
+				},
+			},
+		},
+		{
 			// The sequences of the columns that a plan writes explicit values
 			// into, after the counts and before the effect of the deletions
 			// (ADR-0045).

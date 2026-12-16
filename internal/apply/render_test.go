@@ -159,6 +159,28 @@ func TestRenderSummary(t *testing.T) {
 				{Table: tn("shop.totals"), Updates: 1},
 			},
 		}},
+		// The plan that an apply prints names the triggers, the rules, and
+		// the event triggers that its run can fire, with the triggers UPDATE
+		// OF a compared column that the apply sets, before the summary of
+		// what the apply did (ADR-0081).
+		{name: "triggers", result: &Result{
+			Plan: &plan.Plan{
+				Tables: []plan.Table{plansTable},
+				Triggers: plan.Triggers{
+					Tables: []plan.TriggerTable{
+						{Name: tn("catalog.plans"), Names: []plan.Trigger{
+							{Name: "plans_audit", Kinds: plan.WriteKinds{Insert: true, Update: true, Delete: true}, SQLKinds: plan.WriteKinds{Insert: true, Update: true, Delete: true}},
+							{Name: "plans_price", Kinds: plan.WriteKinds{Update: true}},
+						}},
+						{Name: tn("billing.invoices"), Reached: true, Names: []plan.Trigger{
+							{Name: "invoices_log", Kinds: plan.WriteKinds{Update: true}, SQLKinds: plan.WriteKinds{Update: true}},
+						}},
+					},
+					Events: []plan.EventTrigger{{Name: "record_ddl", Event: "ddl_command_end"}},
+				},
+			},
+			Inserted: 1, Updated: 1, Deleted: 1, Committed: true,
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

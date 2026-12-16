@@ -698,6 +698,28 @@ func TestRunPlanSQL(t *testing.T) {
 				"STATEMENTS 3 app.plans;\n",
 		},
 		{
+			// The header names the triggers and the event triggers as
+			// comments, with the session_replication_role for which the names
+			// hold (ADR-0081).
+			name:     "changes with triggers",
+			args:     []string{"--format", "sql"},
+			session:  &fakeSession{diffs: newPlan, triggers: plansTriggers},
+			wantCode: exitOK,
+			wantStdout: "-- Written by kortopi from the data directory DIR, against the database shop.\n" +
+				"-- It is the difference at the moment of the plan: 1 to insert, 0 to update, 0 to delete in 2 tables.\n" +
+				"-- The changes can fire these triggers, and the plan does not show what they do:\n" +
+				"--   app.plans: plans_audit (INSERT)\n" +
+				"-- The run can fire these event triggers, and the plan does not show what they do: record_ddl (ddl_command_end).\n" +
+				"-- The names are those of a session whose session_replication_role is origin.\n" +
+				"-- Run the statements in one transaction.\n" +
+				"\n" +
+				"-- These settings make the values below mean what they meant to the plan. SET LOCAL keeps them until the end of the transaction.\n" +
+				"SETTINGS;\n" +
+				"\n" +
+				"-- app.plans: 1 to insert\n" +
+				"STATEMENTS 3 app.plans;\n",
+		},
+		{
 			name:       "the foreign keys fail",
 			args:       []string{"--format", "sql"},
 			session:    &fakeSession{diffs: newPlan, fail: map[string]error{"ForeignKeys": errors.New("permission denied")}},

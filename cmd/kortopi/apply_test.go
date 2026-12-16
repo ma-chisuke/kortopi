@@ -195,6 +195,16 @@ func TestRunApply(t *testing.T) {
 			wantCalls:  append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
 		},
 		{
+			// The plan that the apply prints names the triggers and the event
+			// triggers that its run can fire, before the summary (ADR-0081).
+			name:       "changes with triggers",
+			files:      twoTables,
+			session:    &fakeSession{diffs: newPlan, triggers: plansTriggers},
+			wantCode:   exitOK,
+			wantStdout: strings.Replace(planOfGold, "1 table without", plansTriggerLines+"1 table without", 1) + "\nApplied: 1 inserted, 0 updated, 0 deleted.\n",
+			wantCalls:  append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
+		},
+		{
 			name:     "deletions left out",
 			files:    with(twoTables, syncPlans),
 			session:  &fakeSession{diffs: goldAndOld},

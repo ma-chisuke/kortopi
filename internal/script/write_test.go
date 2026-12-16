@@ -329,6 +329,32 @@ func TestWrite(t *testing.T) {
 			header: Header{Dir: "data", Database: "shop"},
 		},
 		{
+			// The names of the triggers, the rules, and the event triggers that
+			// the statements can fire stand in the header, as the plan as SQL
+			// has them, after the lines of allow_unplanned_changes: a trigger
+			// UPDATE OF a column that the script does not set is not named.
+			// The note of the session_replication_role follows them (ADR-0081).
+			name: "triggers",
+			plan: &plan.Plan{
+				Tables:    []plan.Table{table(regions, config.ModeSync, plan.TableDiff{Deletes: deletes("1")})},
+				Unplanned: []plan.UnplannedTable{{Name: tn("geo", "labels")}},
+				Triggers: plan.Triggers{
+					Tables: []plan.TriggerTable{
+						{Name: regions, Names: []plan.Trigger{
+							{Name: "regions_delete", Kinds: plan.WriteKinds{Delete: true}, SQLKinds: plan.WriteKinds{Delete: true}},
+							{Name: "regions_name", Kinds: plan.WriteKinds{Update: true}},
+						}},
+						{Name: tn("geo", "cities"), Reached: true, Names: []plan.Trigger{
+							{Name: "cities_log", Rule: true, Kinds: plan.WriteKinds{Delete: true}, SQLKinds: plan.WriteKinds{Delete: true}},
+						}},
+					},
+					Events: []plan.EventTrigger{{Name: "record_ddl", Event: "ddl_command_end"}},
+				},
+			},
+			db:     &fakeDB{},
+			header: Header{Dir: "data", Database: "shop"},
+		},
+		{
 			// A setting that covers no table of the database gets no note.
 			name: "unplanned_without_tables",
 			plan: &plan.Plan{

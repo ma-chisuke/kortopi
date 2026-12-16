@@ -1,0 +1,15 @@
+shop.categories (sync, key: code)
+  + code=books  name=Books  rank=3
+  ~ code=games  name: Game -> Games
+  - code=toys
+  1 to insert, 1 to update, 1 to delete
+  Through foreign keys, the deletion of this row also reaches other rows:
+    3 rows of shop.items (category) reference it through items_category_fkey, ON DELETE CASCADE, so the deletion deletes these rows too.
+
+Plan: 1 to insert, 1 to update, 1 to delete in 1 table.
+Through foreign keys, the deletion also deletes 3 rows.
+The deletion may also delete, update, or insert rows of audit.log beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.
+The changes can fire these triggers and rules, and the plan does not show what they do:
+  shop.categories: "Categories Name" (UPDATE), categories_audit (INSERT, UPDATE, DELETE), categories_rank (UPDATE)
+  shop.items, through a foreign key: items_delete (DELETE), rule items_log (DELETE)
+The run can fire these event triggers, and the plan does not show what they do: log_drops (sql_drop), record_ddl (ddl_command_end).
