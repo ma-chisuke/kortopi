@@ -5,7 +5,7 @@
 -- The changes can fire these triggers and rules, and the plan does not show what they do:
 --   geo.regions: regions_delete (DELETE)
 --   geo.cities, through a foreign key: rule cities_log (DELETE)
--- The run can fire these event triggers, and the plan does not show what they do: record_ddl (ddl_command_end).
+-- Where the plan cannot tell what a foreign key reaches, it names no trigger.
 -- The names are those of a session whose session_replication_role is origin.
 -- Run the statements in one transaction.
 

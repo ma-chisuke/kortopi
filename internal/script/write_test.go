@@ -329,11 +329,13 @@ func TestWrite(t *testing.T) {
 			header: Header{Dir: "data", Database: "shop"},
 		},
 		{
-			// The names of the triggers, the rules, and the event triggers that
-			// the statements can fire stand in the header, as the plan as SQL
-			// has them, after the lines of allow_unplanned_changes: a trigger
-			// UPDATE OF a column that the script does not set is not named.
-			// The note of the session_replication_role follows them (ADR-0081).
+			// The names of the triggers and the rules that the statements can
+			// fire stand in the header, as the plan as SQL has them, after the
+			// lines of allow_unplanned_changes: a trigger UPDATE OF a column that
+			// the script does not set is not named, and neither is an event
+			// trigger, which the statements do not fire. The line of a step
+			// whose effect is not known and the note of the
+			// session_replication_role follow them (ADR-0081).
 			name: "triggers",
 			plan: &plan.Plan{
 				Tables:    []plan.Table{table(regions, config.ModeSync, plan.TableDiff{Deletes: deletes("1")})},
@@ -348,7 +350,26 @@ func TestWrite(t *testing.T) {
 							{Name: "cities_log", Rule: true, Kinds: plan.WriteKinds{Delete: true}, SQLKinds: plan.WriteKinds{Delete: true}},
 						}},
 					},
-					Events: []plan.EventTrigger{{Name: "record_ddl", Event: "ddl_command_end"}},
+					Events:  []plan.EventTrigger{{Name: "record_ddl", Event: "ddl_command_end"}},
+					Stopped: true,
+				},
+			},
+			db:     &fakeDB{},
+			header: Header{Dir: "data", Database: "shop"},
+		},
+		{
+			// Where the names stop at a step whose effect is not known, and
+			// the header has no name, the line of the step stands alone,
+			// without the note of the session_replication_role, which holds
+			// for names (ADR-0081). A trigger UPDATE OF a column that the
+			// script does not set gives no name.
+			name: "triggers_stopped",
+			plan: &plan.Plan{
+				Tables: []plan.Table{table(regions, config.ModeSync, plan.TableDiff{Deletes: deletes("1")})},
+				Triggers: plan.Triggers{
+					Tables:  []plan.TriggerTable{{Name: regions, Names: []plan.Trigger{{Name: "regions_name", Kinds: plan.WriteKinds{Update: true}}}}},
+					Events:  []plan.EventTrigger{{Name: "record_ddl", Event: "ddl_command_end"}},
+					Stopped: true,
 				},
 			},
 			db:     &fakeDB{},

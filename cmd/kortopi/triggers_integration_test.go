@@ -19,7 +19,8 @@ import (
 //     cascade reaches, and the event triggers.
 //   - The plan as SQL names them in its header, without the trigger UPDATE
 //     OF a column that it does not set, with the session_replication_role
-//     for which the names hold.
+//     for which the names hold, and without the event triggers: its
+//     statements are no DDL commands.
 //   - The apply prints the same names with its plan, and commits.
 func TestPlanNamesTheTriggersThatCanFire(t *testing.T) {
 	for _, srv := range eachServer(t) {
@@ -83,7 +84,6 @@ func TestPlanNamesTheTriggersThatCanFire(t *testing.T) {
 				"-- The changes can fire these triggers and rules, and the plan does not show what they do:",
 				"--   shop.plans: plans_audit (INSERT, UPDATE, DELETE)",
 				"--   shop.subscriptions, through a foreign key: subscriptions_log (DELETE), rule subscriptions_keep (DELETE)",
-				"-- The run can fire these event triggers, and the plan does not show what they do: "+events+".",
 				"-- The names are those of a session whose session_replication_role is origin.",
 				"-- Run the statements in one transaction.",
 			)

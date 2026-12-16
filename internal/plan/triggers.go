@@ -110,8 +110,8 @@ const (
 
 // TriggerLines returns the lines of a plan that name the triggers, the
 // rules, and the event triggers that its run can fire (ADR-0081), for the
-// plan as text and an apply, or, when sql is true, for the plan as SQL,
-// whose updates fire other triggers UPDATE OF certain columns:
+// plan as text and an apply, or, when sql is true, for the header of the
+// plan as SQL, whose updates fire other triggers UPDATE OF certain columns:
 //
 //   - a line that says "these triggers", "these rules", or "these triggers
 //     and rules", after what the lines under it hold;
@@ -121,19 +121,56 @@ const (
 //     name, each with the word rule, and each followed by the kinds of write
 //     that can fire it;
 //   - when the walk of the deletions stopped at a step whose effect is not
-//     known, a line that says that the names stop there;
-//   - a line of the event triggers, by name, each with its event.
+//     known, a line that says that the names stop there, also without a
+//     name before it;
+//   - for the plan as text, a line of the event triggers, by name, each with
+//     its event. The header of the plan as SQL has none: the statements of
+//     the script are no DDL commands, and a login is the doing of the session
+//     that runs it.
 //
 // A name prints as FormatName prints it, by bytes in its order, which is the
 // order in which PostgreSQL fires the triggers of one kind. No list is cut.
-// A plan without a name prints none of these lines. A plan prints them after
-// the lines of the tables of allow_unplanned_changes, and the plan as SQL
-// writes them as comments in its header.
+// A plan with none of these lines to print returns none. A plan prints them
+// after the lines of the tables of allow_unplanned_changes, and the plan as
+// SQL writes them as comments in its header.
 func (p *Plan) TriggerLines(sql bool) []string {
 	if p == nil {
 		return nil
 	}
-	var tables []string
+	var lines []string
+	if tables, what := p.triggerTableLines(sql); len(tables) > 0 {
+		lines = append(append(lines, fmt.Sprintf(triggersLine, what)), tables...)
+	}
+	if p.Triggers.Stopped {
+		lines = append(lines, stoppedLine)
+	}
+	if sql || len(p.Triggers.Events) == 0 {
+		return lines
+	}
+	events := slices.Clone(p.Triggers.Events)
+	slices.SortStableFunc(events, func(a, b EventTrigger) int { return cmp.Compare(a.Name, b.Name) })
+	fields := make([]string, len(events))
+	for i, e := range events {
+		fields[i] = FormatName(e.Name) + " (" + e.Event + ")"
+	}
+	return append(lines, eventsLine+strings.Join(fields, ", ")+".")
+}
+
+// NamesTriggers reports whether TriggerLines(sql) names a trigger or a rule:
+// the lines of the plan as SQL say for which session_replication_role such
+// names hold.
+func (p *Plan) NamesTriggers(sql bool) bool {
+	if p == nil {
+		return false
+	}
+	tables, _ := p.triggerTableLines(sql)
+	return len(tables) > 0
+}
+
+// triggerTableLines returns the line of each relation of the triggers and
+// the rules of the form, and what the first line says that they hold:
+// "triggers", "rules", or "triggers and rules".
+func (p *Plan) triggerTableLines(sql bool) (lines []string, what string) {
 	var triggers, rules bool
 	for _, t := range p.Triggers.Tables {
 		names := slices.Clone(t.Names)
@@ -171,36 +208,17 @@ func (p *Plan) TriggerLines(sql bool) []string {
 		if t.Reached {
 			line += ", through a foreign key"
 		}
-		tables = append(tables, line+": "+strings.Join(fields, ", "))
+		lines = append(lines, line+": "+strings.Join(fields, ", "))
 	}
-	events := slices.Clone(p.Triggers.Events)
-	slices.SortStableFunc(events, func(a, b EventTrigger) int { return cmp.Compare(a.Name, b.Name) })
-	if len(tables) == 0 && len(events) == 0 {
-		return nil
+	switch {
+	case triggers && rules:
+		what = "triggers and rules"
+	case rules:
+		what = "rules"
+	default:
+		what = "triggers"
 	}
-
-	var lines []string
-	if len(tables) > 0 {
-		what := "triggers"
-		switch {
-		case triggers && rules:
-			what = "triggers and rules"
-		case rules:
-			what = "rules"
-		}
-		lines = append(append(lines, fmt.Sprintf(triggersLine, what)), tables...)
-	}
-	if p.Triggers.Stopped {
-		lines = append(lines, stoppedLine)
-	}
-	if len(events) > 0 {
-		fields := make([]string, len(events))
-		for i, e := range events {
-			fields[i] = FormatName(e.Name) + " (" + e.Event + ")"
-		}
-		lines = append(lines, eventsLine+strings.Join(fields, ", ")+".")
-	}
-	return lines
+	return lines, what
 }
 
 // Writing returns what the plan writes into each table with a row to

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ma-chisuke/kortopi/internal/config"
@@ -11,7 +12,8 @@ import (
 )
 
 // TriggerLines prints the names of each form, says what the lines under it
-// hold, and prints the line of the stop only with names (ADR-0081).
+// hold, prints the line of the stop also alone, and leaves the event
+// triggers out of the plan as SQL (ADR-0081).
 func TestTriggerLines(t *testing.T) {
 	t.Parallel()
 
@@ -72,12 +74,36 @@ func TestTriggerLines(t *testing.T) {
 				"Where the plan cannot tell what a foreign key reaches, it names no trigger.",
 			},
 		},
-		{name: "stopped without names", triggers: Triggers{Stopped: true}},
 		{
-			// Event triggers alone, by name.
+			// The line of the stop stands also without a name before it.
+			name:     "stopped without names",
+			triggers: Triggers{Stopped: true},
+			text:     []string{"Where the plan cannot tell what a foreign key reaches, it names no trigger."},
+		},
+		{
+			// Event triggers alone, by name. The plan as SQL names none: its
+			// statements are no DDL commands.
 			name:     "events",
 			triggers: Triggers{Events: []EventTrigger{{Name: "z", Event: "sql_drop"}, {Name: "Log DDL", Event: "ddl_command_start"}}},
 			text:     []string{`The run can fire these event triggers, and the plan does not show what they do: "Log DDL" (ddl_command_start), z (sql_drop).`},
+			sql:      []string{},
+		},
+		{
+			// A name that fires only in an apply, the stop, and an event
+			// trigger: the plan as SQL keeps the stop alone.
+			name: "stopped with events",
+			triggers: Triggers{
+				Tables:  []TriggerTable{{Name: name("app", "plans"), Names: []Trigger{{Name: "plans_price", Kinds: update}}}},
+				Events:  []EventTrigger{{Name: "ddl_audit", Event: "ddl_command_end"}},
+				Stopped: true,
+			},
+			text: []string{
+				"The changes can fire these triggers, and the plan does not show what they do:",
+				"  app.plans: plans_price (UPDATE)",
+				"Where the plan cannot tell what a foreign key reaches, it names no trigger.",
+				"The run can fire these event triggers, and the plan does not show what they do: ddl_audit (ddl_command_end).",
+			},
+			sql: []string{"Where the plan cannot tell what a foreign key reaches, it names no trigger."},
 		},
 	}
 	for _, tt := range tests {
@@ -94,9 +120,17 @@ func TestTriggerLines(t *testing.T) {
 			if got := p.TriggerLines(true); !slices.Equal(got, want) {
 				t.Errorf("TriggerLines(true) =\n%q\nwant\n%q", got, want)
 			}
+			// NamesTriggers says whether the lines name a trigger or a rule.
+			for _, sql := range []bool{false, true} {
+				lines := p.TriggerLines(sql)
+				names := slices.ContainsFunc(lines, func(l string) bool { return strings.HasPrefix(l, "  ") })
+				if got := p.NamesTriggers(sql); got != names {
+					t.Errorf("NamesTriggers(%v) = %v, want %v for the lines %q", sql, got, names, lines)
+				}
+			}
 		})
 	}
-	if got := (*Plan)(nil).TriggerLines(false); got != nil {
+	if got := (*Plan)(nil).TriggerLines(false); got != nil || (*Plan)(nil).NamesTriggers(false) {
 		t.Errorf("TriggerLines of no plan = %q, want none", got)
 	}
 }

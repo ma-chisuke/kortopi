@@ -698,9 +698,10 @@ func TestRunPlanSQL(t *testing.T) {
 				"STATEMENTS 3 app.plans;\n",
 		},
 		{
-			// The header names the triggers and the event triggers as
-			// comments, with the session_replication_role for which the names
-			// hold (ADR-0081).
+			// The header names the triggers as comments, with the
+			// session_replication_role for which the names hold, and no event
+			// trigger, which the statements of the script do not fire
+			// (ADR-0081).
 			name:     "changes with triggers",
 			args:     []string{"--format", "sql"},
 			session:  &fakeSession{diffs: newPlan, triggers: plansTriggers},
@@ -709,7 +710,6 @@ func TestRunPlanSQL(t *testing.T) {
 				"-- It is the difference at the moment of the plan: 1 to insert, 0 to update, 0 to delete in 2 tables.\n" +
 				"-- The changes can fire these triggers, and the plan does not show what they do:\n" +
 				"--   app.plans: plans_audit (INSERT)\n" +
-				"-- The run can fire these event triggers, and the plan does not show what they do: record_ddl (ddl_command_end).\n" +
 				"-- The names are those of a session whose session_replication_role is origin.\n" +
 				"-- Run the statements in one transaction.\n" +
 				"\n" +

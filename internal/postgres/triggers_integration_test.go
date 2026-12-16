@@ -184,8 +184,8 @@ func TestTriggers(t *testing.T) {
 			modes := map[declaration.TableName]config.Mode{tn("t", "events"): config.ModeUpsert, tn("t", "plans"): config.ModeSync}
 			tables := []declaration.Table{csvTable("t", "events", "id", "at", "name"), csvTable("t", "plans", "id", "name", "price")}
 			text, sql := triggersPlan(t, db, db.Config, files, modes, tables...)
-			lines := func(plans string) []string {
-				return []string{
+			lines := func(plans string, events bool) []string {
+				lines := []string{
 					"The changes can fire these triggers and rules, and the plan does not show what they do:",
 					"  t.events: events_row (INSERT, UPDATE), events_stmt (INSERT)",
 					"  t.events_1: events_1_own (INSERT)",
@@ -197,14 +197,19 @@ func TestTriggers(t *testing.T) {
 					"  t.marks_two, through a foreign key: marks_delete (DELETE)",
 					"  t.notes, through a foreign key: notes_stmt (UPDATE)",
 					"  t.subs, through a foreign key: subs_row (DELETE), subs_stmt (DELETE), rule subs_log (DELETE)",
-					"The run can fire these event triggers, and the plan does not show what they do: " +
-						"ev_always (ddl_command_end), ev_drop (sql_drop), ev_end_tags (ddl_command_end)" + login + ", ev_start (ddl_command_start).",
 				}
+				if !events {
+					return lines
+				}
+				return append(lines, "The run can fire these event triggers, and the plan does not show what they do: "+
+					"ev_always (ddl_command_end), ev_drop (sql_drop), ev_end_tags (ddl_command_end)"+login+", ev_start (ddl_command_start).")
 			}
 			checkLines(t, "the names of a plan", text, lines("plans_always (INSERT), plans_before (INSERT), plans_check (UPDATE), "+
-				"plans_label (UPDATE), plans_name (UPDATE), plans_price (UPDATE), plans_stmt (INSERT, UPDATE, DELETE), plans_when (DELETE)"))
+				"plans_label (UPDATE), plans_name (UPDATE), plans_price (UPDATE), plans_stmt (INSERT, UPDATE, DELETE), plans_when (DELETE)", true))
+			// The plan as SQL names no event trigger: its statements are no DDL
+			// commands.
 			checkLines(t, "the names of the plan as SQL", sql, lines("plans_always (INSERT), plans_before (INSERT), plans_check (UPDATE), "+
-				"plans_label (UPDATE), plans_name (UPDATE), plans_stmt (INSERT, UPDATE, DELETE), plans_when (DELETE)"))
+				"plans_label (UPDATE), plans_name (UPDATE), plans_stmt (INSERT, UPDATE, DELETE), plans_when (DELETE)", false))
 
 			if srv.Major >= loginSince {
 				// A session whose setting event_triggers is off fires no event
@@ -222,9 +227,10 @@ func TestTriggers(t *testing.T) {
 
 // Where the walk of the deletions cannot count the rows of a foreign key,
 // the triggers of its referencing table are named, row and statement
-// triggers, and nothing behind it, with the line that says so. A key whose
-// triggers of the deletion are disabled runs no action: nothing is named
-// for it, and the line is not printed for it alone.
+// triggers, and nothing behind it, with the line that says so, which stands
+// alone where there is no name. A key whose triggers of the deletion are
+// disabled runs no action: nothing is named for it, and the line is not
+// printed for it.
 func TestTriggersStopWhereTheWalkStops(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -242,6 +248,10 @@ func TestTriggersStopWhereTheWalkStops(t *testing.T) {
 				INSERT INTO s.behind VALUES (1, 1);
 				CREATE TRIGGER behind_row AFTER DELETE ON s.behind FOR EACH ROW EXECUTE FUNCTION s.noop();
 				CREATE TRIGGER behind_stmt AFTER DELETE ON s.behind FOR EACH STATEMENT EXECUTE FUNCTION s.noop();
+				CREATE TABLE s.groups (id int PRIMARY KEY);
+				INSERT INTO s.groups VALUES (1), (2);
+				CREATE TABLE s.members (id int PRIMARY KEY, group_id int REFERENCES s.groups ON DELETE CASCADE);
+				INSERT INTO s.members VALUES (1, 2);
 				CREATE TABLE s.kinds (id int PRIMARY KEY);
 				INSERT INTO s.kinds VALUES (1), (2);
 				CREATE TABLE s.off (id int PRIMARY KEY, kind_id int REFERENCES s.kinds ON DELETE CASCADE);
@@ -251,7 +261,7 @@ func TestTriggersStopWhereTheWalkStops(t *testing.T) {
 				ALTER TABLE s.kinds DISABLE TRIGGER ALL;
 			`)
 			reader := db.Role(t, "reader")
-			db.Exec(t, `GRANT USAGE ON SCHEMA s TO `+quoteIdent(reader.User)+`; GRANT SELECT, DELETE ON s.plans, s.kinds TO `+quoteIdent(reader.User))
+			db.Exec(t, `GRANT USAGE ON SCHEMA s TO `+quoteIdent(reader.User)+`; GRANT SELECT, DELETE ON s.plans, s.kinds, s.groups TO `+quoteIdent(reader.User))
 			files := map[string]string{"s/plans.csv": "id\n1\n", "s/kinds.csv": "id\n1\n"}
 			modes := map[declaration.TableName]config.Mode{tn("s", "plans"): config.ModeSync, tn("s", "kinds"): config.ModeSync}
 
@@ -263,6 +273,15 @@ func TestTriggersStopWhereTheWalkStops(t *testing.T) {
 			})
 			text, _ = triggersPlan(t, db, db.Config, files, modes, csvTable("s", "kinds", "id"))
 			checkLines(t, "the names of a key whose triggers are disabled", text, nil)
+
+			// A referencing table without a trigger, which the role may not
+			// read, gives the line of the stop alone, in both forms.
+			stop := []string{"Where the plan cannot tell what a foreign key reaches, it names no trigger."}
+			files["s/groups.csv"] = "id\n1\n"
+			modes[tn("s", "groups")] = config.ModeSync
+			text, sql := triggersPlan(t, db, reader, files, modes, csvTable("s", "groups", "id"))
+			checkLines(t, "the names where the role may not read a referencing table without triggers", text, stop)
+			checkLines(t, "the names of the plan as SQL where the role may not read a referencing table without triggers", sql, stop)
 		})
 	}
 }
