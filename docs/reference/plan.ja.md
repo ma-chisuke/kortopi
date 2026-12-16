@@ -879,7 +879,7 @@ A partition is checked with the partitioned table at the top of its tree, so all
 ### 実行が発火させうるトリガー
 
 計画は、トリガー・ルール・イベントトリガーをたどれない。それらの関数はコードだからである。
-書き込む計画は、その実行が発火させうるものの名前を挙げる。場所は、計画をまとめる行、削除がほかの行にすることをまとめた行、`allow_unplanned_changes` のテーブルの行のあとである。
+書き込む計画は、その実行が発火させうるものの名前を挙げる。場所は、計画をまとめる行、削除がほかの行にすることをまとめた行、`allow_unplanned_changes` のテーブルの行のあとで、宣言にない保存された行をまとめる出力の行の前である（[宣言にない保存された行](#宣言にない保存された行)）。
 
 ```text
 Plan: 1 to insert, 1 to update, 1 to delete in 1 table.
@@ -912,7 +912,7 @@ The run can fire these event triggers, and the plan does not show what they do: 
 - PostgreSQL は、削除する行ごとに、そうした動作を参照元のテーブルへの文として実行する。その行を参照する行がないときも実行する。そのため、そうした外部キーのたびにテーブルの文トリガーを挙げる。行トリガーは、動作が変える行をたどる処理が数えるところでだけ挙げる。
 - `SET NULL` か `SET DEFAULT` が行を別のパーティションへ移しうるところでは、計画の更新と同じく、パーティションの `DELETE` と `INSERT` の行トリガー。
 - 計画の更新が値を変える列を参照し、動作 `ON UPDATE CASCADE`・`SET NULL`・`SET DEFAULT` を持つ外部キーごとに、その参照元のテーブルの `UPDATE` のトリガー。外部キーは、ほかのテーブルのものも、そのテーブル自身のものも含む。計画はそうした動作の行を数えないので、行トリガーも文トリガーも挙げる。`UPDATE OF` はキーの列に限る。キーの列が参照元のテーブルのパーティションキーにあるとき、またはパーティションキーが式であるときは、そのパーティションの `DELETE` と `INSERT` の行トリガーも挙げる。
-- 名前は `ON UPDATE` の動作の参照元のテーブルで止まり、そこでは止まることを伝える行を出さない。計画は `ON UPDATE` の動作をたどらないので、そうした動作が変える列を参照する外部キーのトリガーは挙げない。
+- 名前は `ON UPDATE` の動作の参照元のテーブルで止まる。計画は `ON UPDATE` の動作をたどらないので、そうした動作が変える列か、その列を読む格納される生成列を参照する外部キーの先のトリガーは挙げない。そうした外部キーがあるときは、その外部キー自身の動作によらず、名前がどこで止まるかを伝える出力の行を出す。`SET NULL` か `SET DEFAULT` のステップが設定する列をほかの外部キーが参照するときと同じである（[削除がほかの行にすること](#削除がほかの行にすること)）。
 - 参照元のテーブルのルール。動作の書き込みの種類について挙げる。宣言したテーブルのルールで、そのモードの書き込みが発火させるものは、代わりに計画を止める（[宣言のファイル](declaration.ja.md#ルールを持つテーブル)）。外部キーが着く宣言したテーブルは、そのモードがしない種類の書き込みのルールを持ちうる。そのルールは挙げる。
 
 イベントトリガーは、そのイベントを実行が起こすときに挙げる。
@@ -933,15 +933,23 @@ The run can fire these event triggers, and the plan does not show what they do: 
 - 動作のトリガーが無効な外部キーと、`NOT ENFORCED` の外部キー（PostgreSQL 18 以降にある）についてのもの。PostgreSQL はその動作を働かせない。
 - 挙げたトリガーやルールがさらに発火させるものと、`ON UPDATE` の動作の先で発火するもの。後者は、その動作が変える列を参照する外部キーの動作である。
 
-挙げる名前は、4つの場合に、実際に発火するものより多くなる。1つ目は宣言したパーティションテーブルのすべてのパーティションの行トリガーで、行が入るのはその一部である。2つ目は `sql_drop` のイベントトリガーで、実行がテーブルを削除しない場合もある。3つ目はパーティションの間の移動の行トリガーで、行が移らない場合もある。4つ目は `ON UPDATE` の動作の行トリガーと、波及が分からないステップの行トリガーで、変わる値を参照する行がない場合もある。
+挙げる名前は、次の場合に、実際に発火するものより多くなる。
+
+- 宣言したパーティションテーブルのすべてのパーティションの行トリガー。行が入るのはその一部である。
+- `sql_drop` のイベントトリガーと、タグが `DROP TABLE` だけの DDL のコマンドのイベントトリガー。実行がテーブルを削除しない場合もある。
+- パーティションの間の移動の行トリガー。行が移らない場合もある。
+- `ON UPDATE` の動作が着くテーブルの行トリガー。変わる値を参照する行がない場合もある。波及が分からないステップのテーブルの行トリガーも同じである。
+- 削除のトリガー。`--allow-delete` のない apply の計画では、apply が削除を省く。SQL として出す計画の冒頭のコメントでは、スクリプトが削除をコメントとして持つ。
 
 たどる処理のステップの波及が分からないときも（ロールが参照元のテーブルを読めないときなど）、PostgreSQL は動作を働かせる。そのため、そのステップのテーブルの行トリガーと文トリガーを動作の種類で挙げ、その先のものは挙げない。名前がそこで止まることを、もう1行が伝える。この行は、前に名前がなくても出し、SQL として出す計画にもある。
 
 ```text
 The changes can fire these triggers, and the plan does not show what they do:
   billing.invoices, through a foreign key: invoices_log (DELETE), invoices_stamp (DELETE)
-Where the plan cannot tell what a foreign key reaches, it names no trigger.
+Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there.
 ```
+
+名前が `ON UPDATE` の動作の先で止まるところでも、同じ出力の行を出す。上の外部キーの動作の一覧で述べたとおりである。
 
 計画は、削除をたどる処理のあとに、自分のスナップショットの中で名前を読む。読む先はどのロールも読めるカタログであり、そのためにロックは取らない。
 ほかのセッションが読み取りのあとに作るトリガーは挙げない。そのセッションが加える外部キーをたどらないのと同じである。
@@ -1037,7 +1045,7 @@ INSERT INTO "facility"."rooms" ("id", "room_type", "note") VALUES
   The script does not check or report what the deletions change beyond the plan; an apply reports it, and counts its deletions against --max-delete.
   ```
 
-  次に、スクリプトの文が発火させうるトリガーとルールを挙げる行と、名前がどこで止まるかを伝える行が続く。`UPDATE OF` のトリガーは、スクリプトの更新が設定する列のものを挙げる（[実行が発火させうるトリガー](#実行が発火させうるトリガー)）。名前を挙げる行のあとには、`The names are those of a session whose session_replication_role is origin.` の1行が続く。ヘッダーはイベントトリガーを挙げない。スクリプトの文は DDL のコマンドではないので、DDL のイベントを起こさない。ログインのトリガーは、スクリプトを実行するセッションが接続するときに発火し、そのセッションが何を実行するかによらない。
+  次に、スクリプトの文が発火させうるトリガーとルールを挙げる行と、名前がどこで止まるかを伝える行が、宣言にない保存された行をまとめた行の前に続く。`UPDATE OF` のトリガーは、スクリプトの更新が設定する列のものを挙げる（[実行が発火させうるトリガー](#実行が発火させうるトリガー)）。これらの行は、削除のトリガーと、削除が外部キーを通じてほかにすることのトリガーも挙げる。スクリプトは削除をコメントとして持つが、人が削除の文を実行すれば、それらのトリガーは発火する。名前を挙げる行のあとには、`The names are those of a session whose session_replication_role is origin.` の1行が続く。ヘッダーはイベントトリガーを挙げない。スクリプトの文は DDL のコマンドではないので、DDL のイベントを起こさない。ログインのトリガーは、スクリプトを実行するセッションが接続するときに発火し、そのセッションが何を実行するかによらない。
 
   冒頭のコメントのあとには、スキーマの変更を待つテーブルと列を、1行ずつコメントで示す。そのあとに、宣言にない保存された行を持つテーブルのグループをコメントで示す。挙げるテーブルは多くとも5つで、残りは1行で数える（[宣言にない保存された行](#宣言にない保存された行)）。
 - コメントに続く5つの `SET LOCAL` の文は、スクリプトのリテラルの読み方を変える設定を、トランザクションの終わりまで固定する（[スクリプトの値](#スクリプトの値)）。スクリプトが `on_insert` の値を持つときは、コメントが「but those of on_insert」と添えて、それらの値を設定が固定しないことを示す。セッションは、それらの値を自分の設定で読む。
@@ -1276,4 +1284,4 @@ esac
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:218263cb10a20b7591ed8ea2925510a08646202d1cdf1b131b93ffddbe53076d -->
+<!-- i18n-source: plan.md sha256:aab6ef8c3353f81448d59127ca7b9b33769e455cc5f79c3e6bf8efa0797749f6 -->
