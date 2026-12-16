@@ -87,5 +87,6 @@
 | [ADR-0079](ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.ja.md) | 標準出力への書き込みの失敗では実行を失敗させ、標準エラー出力への書き込みの失敗では決して失敗させない | accepted | 2026-12-10 |
 | [ADR-0080](ADR-0080-guarantee-the-rows-that-an-apply-deletes-and-updates-in-every-apply-and-name-the-triggers-that-can-act-beyond-them.ja.md) | apply が削除し更新する行をどの apply でも保証し、その外で働きうるトリガーの名前を挙げる | proposed | 2026-12-16 |
 | [ADR-0081](ADR-0081-name-in-a-plan-the-triggers-the-rules-and-the-event-triggers-that-the-run-can-fire.ja.md) | 実行が発火させうるトリガー・ルール・イベントトリガーの名前を、計画の中で挙げる | accepted | 2026-12-16 |
+| [ADR-0082](ADR-0082-name-the-cause-in-the-errors-where-the-transaction-of-an-apply-or-an-event-trigger-acts.ja.md) | apply のトランザクションやイベントトリガーが動いたところで、エラーに原因を挙げる | accepted | 2026-12-17 |
 
-<!-- i18n-source: README.md sha256:fad532fe2f7cff23d6ac84e14e24bc431b7e5e15e189e1a05f90ee9689529bd5 -->
+<!-- i18n-source: README.md sha256:3103355206f2253fa184e73c958b35c423e2a5e53868e79b579c930972523069 -->
