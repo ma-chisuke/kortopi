@@ -818,6 +818,8 @@ func TestApplyNamesWhatAnEarlierDeletionDidToADeclaredTable(t *testing.T) {
 			const compared = "whose schema decides what the deletions do"
 			for _, tt := range []struct {
 				name, trigger string
+				// setUp follows the tables and the trigger.
+				setUp string
 				// tables are the tables to dump after the failed apply, which
 				// holds the rows of app.a and app.b before it.
 				tables  []string
@@ -843,6 +845,19 @@ func TestApplyNamesWhatAnEarlierDeletionDidToADeclaredTable(t *testing.T) {
 					wantErr: "table app.a, " + compared + ", is named app2.a in the transaction of the apply: " + causes +
 						"renamed schema app to app2 while the apply ran, so nothing was written: find what renames schema app" + amongTail,
 				},
+				{
+					// The pick of app.a finds no relation for another cause, an
+					// event trigger that reads a table that does not exist: the
+					// lock alone does not explain it, so the error of the pick
+					// stays.
+					name: "a declared table that a trigger locks, whose pick finds no other relation", trigger: "LOCK TABLE app.a;",
+					setUp: `CREATE FUNCTION public.read_gone() RETURNS event_trigger LANGUAGE plpgsql AS $e$
+						BEGIN IF current_query() LIKE '%FROM ONLY "app"."a" AS s WHERE NOT EXISTS%' THEN PERFORM FROM public.gone; END IF; END $e$;
+						CREATE EVENT TRIGGER read_gone ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.read_gone();`,
+					tables: []string{"app.a", "app.b"},
+					wantErr: `pick the rows to delete from table app.a: relation "public.gone" does not exist` +
+						eventTriggersHintOf("CREATE TABLE AS", "read_gone (ddl_command_end)"),
+				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					db := database(t, srv)
@@ -852,7 +867,7 @@ func TestApplyNamesWhatAnEarlierDeletionDidToADeclaredTable(t *testing.T) {
 						INSERT INTO app.a VALUES (1), (2);
 						INSERT INTO app.b VALUES (1), (2);
 						CREATE FUNCTION app.change_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN `+tt.trigger+` RETURN NULL; END $$;
-						CREATE TRIGGER b_change_a AFTER DELETE ON app.b FOR EACH STATEMENT EXECUTE FUNCTION app.change_a();`)
+						CREATE TRIGGER b_change_a AFTER DELETE ON app.b FOR EACH STATEMENT EXECUTE FUNCTION app.change_a();`+tt.setUp)
 					dir := writeFiles(t, map[string]string{"app/a.csv": "id\n1\n", "app/b.csv": "id\n1\n"})
 					decl, err := declaration.Load(dir, Parser{})
 					if err != nil {
