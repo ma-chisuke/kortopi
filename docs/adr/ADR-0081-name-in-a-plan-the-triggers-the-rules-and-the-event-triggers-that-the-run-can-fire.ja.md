@@ -166,7 +166,7 @@ SQL として出す計画：
     - `ON DELETE` と `ON UPDATE` の動作ごとの外部キー。
     - 参照元のテーブルのルール。宣言したテーブルの、そのモードがしない種類の書き込みのルールも含む。
     - イベントごとのイベントトリガー。タグのあるものとないものを含む。
-  - `TestNamedTriggersCoverThoseThatFire` は、そうしたスキーマのトリガー・ルール・イベントトリガーのすべてに、自分の名前を記録する関数を持たせる。そして、`--allow-delete` 付きの apply を動かす。計画に出なかった名前が記録されたときは、失敗する。計画の出した名前が記録されなかったときも、失敗する。また、参照する行のない外部キーの文トリガーと、パーティションの間を移る行についての決まりを確かめる。
+  - `TestNamedTriggersCoverThoseThatFire` は、そうしたスキーマのトリガー・ルール・イベントトリガーのすべてに、自分の名前を記録する関数を持たせる。そして、`--allow-delete` 付きの apply を動かす。計画に出なかった名前が記録されたときは、失敗する。計画の出した名前が記録されなかったときも、失敗する。また、参照する行のない外部キーの文トリガーと、パーティションの間を移る行についての決まりを確かめる。宣言したテーブルの、そのモードがしない種類の書き込みのルールについての決まりも確かめる。
   - `TestTriggersOfActionsOnUpdate` は、`ON UPDATE` の動作の名前を確かめる。テーブル自身の外部キー、それぞれの動作、動作がパーティションの間で移す行、動作の働かない外部キー、動作の先にあって名前が止まる2つ目のキーである。
   - `TestTriggers` は、読み取りがテーブルにロックを取らないことも確かめる。
   - `TestTriggersStopWhereTheWalkStops` は、分からないステップと、トリガーが無効な外部キーでの名前を確かめる。
@@ -205,4 +205,4 @@ SQL として出す計画：
 - [Overview of Event Trigger Behavior](https://www.postgresql.org/docs/current/event-trigger-definition.html)：イベントと、それを起こすコマンドについて
 - 利用者向けの説明：[docs/reference/plan.ja.md](../reference/plan.ja.md#実行が発火させうるトリガー)
 
-<!-- i18n-source: ADR-0081-name-in-a-plan-the-triggers-the-rules-and-the-event-triggers-that-the-run-can-fire.md sha256:f3df3005407c6a4dda42e3dbde1e8f690e90a436e24d6a45f6ad9df38a369b96 -->
+<!-- i18n-source: ADR-0081-name-in-a-plan-the-triggers-the-rules-and-the-event-triggers-that-the-run-can-fire.md sha256:479808dcb1b17148f2f697c8959039db639982c2ddf35e0cbabe4834a805d69a -->
