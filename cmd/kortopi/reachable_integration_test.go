@@ -74,12 +74,16 @@ func TestApplyRelationsThatTheDeletionsDropOrRenameCommand(t *testing.T) {
 		"The changes can fire these triggers, and the plan does not show what they do:",
 		"  app.plans: plans_t (DELETE)",
 	)
+	// among ends the advice of the errors of what the transaction of the
+	// apply did.
+	const among = ", among the triggers, the rules, and the constraint triggers of that table and of others, " +
+		"and the event triggers on DDL commands, which the temporary tables of the apply fire, and change it"
 	// renamed is the error of a table that the trigger renamed, moved, or
 	// both: did says what it did, and does what to look for.
 	renamed := func(table, why, now, did, does string) string {
 		return "kortopi: table " + table + ", " + why + ", is named " + now + " in the transaction of the apply: " +
-			"a trigger, a rule, or a constraint trigger deferred to the commit " + did + " while the apply ran, so nothing was written: " +
-			"find the trigger, the rule, or the constraint trigger that " + does + ", on that table or on another, and change it\n" +
+			"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger " + did + " while the apply ran, so nothing was written: " +
+			"find what " + does + among + "\n" +
 			"kortopi: nothing was changed\n"
 	}
 	const compared = "whose schema decides what the deletions do"
@@ -108,9 +112,9 @@ func TestApplyRelationsThatTheDeletionsDropOrRenameCommand(t *testing.T) {
 					flags:  [][]string{nil, {"--max-delete", "1"}},
 					plan:   regionPlan,
 					stderr: "kortopi: table app.orders_us, whose counts the apply reads after the deletions, is gone from the transaction of the apply: " +
-						"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, " +
+						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger dropped it while the apply ran, " +
 						"so the apply cannot tell what the transaction did there, and nothing was written: " +
-						"find the trigger, the rule, or the constraint trigger that drops table app.orders_us, on that table or on another, and change it\n" +
+						"find what drops table app.orders_us" + among + "\n" +
 						"kortopi: nothing was changed\n",
 				},
 				{

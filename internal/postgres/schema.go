@@ -241,11 +241,10 @@ func (s *Session) checkSchema(ctx context.Context) error {
 // droppedError is the error of a table that decides what the deletions do,
 // and that the transaction of the apply dropped while the apply ran: a
 // trigger, a rule, or a constraint trigger deferred to the commit did it,
-// on the table or on another.
+// on the table or on another, or an event trigger (byTransaction).
 func droppedError(name declaration.TableName) error {
 	return fmt.Errorf("table %s, whose schema decides what the deletions do, is gone from the transaction of the apply: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that drops table %s, on that table or on another, and change it", name, name)
+		"%s dropped it while the apply ran, so nothing was written: %s", name, byTransaction, findWhat("drops table "+name.String()))
 }
 
 // errOtherServer is the error of a second session that reached another

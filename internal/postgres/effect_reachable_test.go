@@ -6,6 +6,15 @@ import (
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
 
+// causes are what can change the schema in the transaction of an apply, in
+// its errors (byTransaction).
+const causes = "a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger "
+
+// amongTail ends the advice of the errors of what the transaction of an
+// apply did (findWhat).
+const amongTail = ", among the triggers, the rules, and the constraint triggers of that table and of others, " +
+	"and the event triggers on DDL commands, which the temporary tables of the apply fire, and change it"
+
 // reachableChange names, by rank and then by name, a relation that the
 // transaction dropped, the highest of its tree that is gone; one that it
 // renamed, moved, detached, or attached, or whose schema it renamed; a
@@ -66,22 +75,21 @@ func TestReachableChange(t *testing.T) {
 		compared = "whose schema decides what the deletions do"
 		counted  = "whose counts the apply reads after the deletions"
 		declared = "whose rows the apply compares with the declaration after the deletions"
-		find     = "find the trigger, the rule, or the constraint trigger that "
-		trigger  = "a trigger, a rule, or a constraint trigger deferred to the commit "
+		find     = "find what "
 		again    = "run the apply again, and make schema changes before an apply, not while it runs; if it stops again, "
 		other    = "another session changed the schema while the apply ran: "
 		otherEnd = " after the apply began, which the plan does not show: the apply stops before its commit, and nothing was changed: " +
 			"run the apply again, and make schema changes before an apply, not while it runs"
 	)
 	gone := func(noun, table, why string) string {
-		return noun + " " + table + ", " + why + ", is gone from the transaction of the apply: " + trigger + "dropped it while the apply ran, " +
-			"so the apply cannot tell what the transaction did there, and nothing was written: " + find + "drops " + noun + " " + table + ", on that table or on another, and change it"
+		return noun + " " + table + ", " + why + ", is gone from the transaction of the apply: " + causes + "dropped it while the apply ran, " +
+			"so the apply cannot tell what the transaction did there, and nothing was written: " + find + "drops " + noun + " " + table + amongTail
 	}
 	locked := func(table, why string) string {
 		return "table " + table + ", " + why + ", is locked in ACCESS EXCLUSIVE mode by the transaction of the apply, which did not hold that lock before the first deletion: " +
-			trigger + "took it while the apply ran, as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, " +
+			causes + "took it while the apply ran, as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, " +
 			"so the apply cannot tell what the transaction did to the table, and nothing was written: " +
-			find + "truncates, changes, or locks table " + table + ", on that table or on another, and change it"
+			find + "truncates, changes, or locks table " + table + amongTail
 	}
 	for _, tt := range []struct {
 		name            string
@@ -105,8 +113,8 @@ func TestReachableChange(t *testing.T) {
 			// The partition sorts first, but went with its partitioned table.
 			name: "a partitioned table of the walk and its partition gone", now: seen(dropped(10), dropped(11)),
 			baseline: none, locks: locks(10, 11),
-			want: "table app.orders, " + compared + ", is gone from the transaction of the apply: " + trigger +
-				"dropped it while the apply ran, so nothing was written: " + find + "drops table app.orders, on that table or on another, and change it",
+			want: "table app.orders, " + compared + ", is gone from the transaction of the apply: " + causes +
+				"dropped it while the apply ran, so nothing was written: " + find + "drops table app.orders" + amongTail,
 		},
 		{
 			// Another session replaced the row of the partition, so the version
@@ -133,21 +141,21 @@ func TestReachableChange(t *testing.T) {
 			name:     "two tables renamed",
 			now:      seen(renamedTo(20, name("app", "codes_old"), app, false), renamedTo(10, name("app", "orders_old"), app, false)),
 			baseline: none, locks: locks(10, 20),
-			want: "table app.codes, " + counted + ", is named app.codes_old in the transaction of the apply: " + trigger +
-				"renamed it while the apply ran, so nothing was written: " + find + "renames table app.codes, on that table or on another, and change it",
+			want: "table app.codes, " + counted + ", is named app.codes_old in the transaction of the apply: " + causes +
+				"renamed it while the apply ran, so nothing was written: " + find + "renames table app.codes" + amongTail,
 		},
 		{
 			name: "a table of the walk moved", now: seen(renamedTo(10, name("archive", "orders"), archive, false)),
 			baseline: none, locks: locks(10),
-			want: "table app.orders, " + compared + ", is named archive.orders in the transaction of the apply: " + trigger +
-				"moved it to another schema while the apply ran, so nothing was written: " + find + "moves table app.orders to another schema, on that table or on another, and change it",
+			want: "table app.orders, " + compared + ", is named archive.orders in the transaction of the apply: " + causes +
+				"moved it to another schema while the apply ran, so nothing was written: " + find + "moves table app.orders to another schema" + amongTail,
 		},
 		{
 			name: "a materialized view renamed and moved", now: seen(renamedTo(30, name("archive", "plans"), archive, false)),
 			baseline: none, locks: locks(30),
-			want: "materialized view app.plan_list, " + counted + ", is named archive.plans in the transaction of the apply: " + trigger +
+			want: "materialized view app.plan_list, " + counted + ", is named archive.plans in the transaction of the apply: " + causes +
 				"renamed it and moved it to another schema while the apply ran, so nothing was written: " +
-				find + "renames materialized view app.plan_list and moves it to another schema, on that table or on another, and change it",
+				find + "renames materialized view app.plan_list and moves it to another schema" + amongTail,
 		},
 		{
 			// A lock that the transaction held before the first deletion does
@@ -155,8 +163,8 @@ func TestReachableChange(t *testing.T) {
 			// gone, so the transaction replaced it since.
 			name: "a declared table renamed, with a lock from before the first deletion", now: seen(renamedTo(40, name("app", "regions_old"), app, false)),
 			baseline: locks(40), locks: locks(40),
-			want: "table app.regions, " + declared + ", is named app.regions_old in the transaction of the apply: " + trigger +
-				"renamed it while the apply ran, so nothing was written: " + find + "renames table app.regions, on that table or on another, and change it",
+			want: "table app.regions, " + declared + ", is named app.regions_old in the transaction of the apply: " + causes +
+				"renamed it while the apply ran, so nothing was written: " + find + "renames table app.regions" + amongTail,
 		},
 		{
 			name: "a schema renamed", now: seen(func(now map[uint32]reachableNow) {
@@ -166,36 +174,36 @@ func TestReachableChange(t *testing.T) {
 				}
 			}),
 			baseline: none, locks: exclusiveLocks{relations: map[uint32]bool{}, schemas: map[uint32]bool{app: true}},
-			want: "table app.a_orders_lo, " + compared + ", is named app2.a_orders_lo in the transaction of the apply: " + trigger +
-				"renamed schema app to app2 while the apply ran, so nothing was written: " + find + "renames schema app, on a table of that schema or of another, and change it",
+			want: "table app.a_orders_lo, " + compared + ", is named app2.a_orders_lo in the transaction of the apply: " + causes +
+				"renamed schema app to app2 while the apply ran, so nothing was written: " + find + "renames schema app" + amongTail,
 		},
 		{
 			name: "a partition detached", now: seen(edit(21, func(n *reachableNow) { n.parentKept, n.parent, n.parentName = false, 0, declaration.TableName{} })),
 			baseline: none, locks: locks(20, 21),
-			want: "table app.codes_b, " + counted + ", is no longer a partition of table app.codes in the transaction of the apply: " + trigger +
-				"detached it while the apply ran, so nothing was written: " + find + "detaches table app.codes_b from table app.codes, on that table or on another, and change it",
+			want: "table app.codes_b, " + counted + ", is no longer a partition of table app.codes in the transaction of the apply: " + causes +
+				"detached it while the apply ran, so nothing was written: " + find + "detaches table app.codes_b from table app.codes" + amongTail,
 		},
 		{
 			name: "a partition detached and attached to another table", now: seen(edit(21, func(n *reachableNow) { n.parentKept, n.parent, n.parentName = false, 10, orders.name })),
 			baseline: none, locks: locks(20, 21),
-			want: "table app.codes_b, " + counted + ", is a partition of table app.orders in the transaction of the apply, and no longer of table app.codes: " + trigger +
+			want: "table app.codes_b, " + counted + ", is a partition of table app.orders in the transaction of the apply, and no longer of table app.codes: " + causes +
 				"detached it and attached it to table app.orders while the apply ran, so nothing was written: " +
-				find + "detaches table app.codes_b from table app.codes, on that table or on another, and change it",
+				find + "detaches table app.codes_b from table app.codes" + amongTail,
 		},
 		{
 			name: "a table attached to another", now: seen(edit(40, func(n *reachableNow) { n.parent, n.parentName = 10, orders.name })),
 			baseline: none, locks: locks(40),
-			want: "table app.regions, " + declared + ", is a partition of table app.orders in the transaction of the apply, which it was not before the first deletion: " + trigger +
-				"attached it while the apply ran, so nothing was written: " + find + "attaches table app.regions to table app.orders, on that table or on another, and change it",
+			want: "table app.regions, " + declared + ", is a partition of table app.orders in the transaction of the apply, which it was not before the first deletion: " + causes +
+				"attached it while the apply ran, so nothing was written: " + find + "attaches table app.regions to table app.orders" + amongTail,
 		},
 		{
 			// The partitioned table is locked too, as CREATE TABLE ... PARTITION
 			// OF locks it, but the partition comes first.
 			name: "a partition added", now: seen(), added: []addedPartition{{name: name("app", "orders_new"), parent: 10}},
 			baseline: none, locks: locks(10),
-			want: "table app.orders_new is a partition of table app.orders in the transaction of the apply, which it was not before the first deletion: " + trigger +
+			want: "table app.orders_new is a partition of table app.orders in the transaction of the apply, which it was not before the first deletion: " + causes +
 				"attached it, or created it as a partition, while the apply ran, so the commit would keep a partition of table app.orders that no plan showed, and nothing was written: " +
-				find + "attaches table app.orders_new to table app.orders, or creates it, on that table or on another, and change it",
+				find + "attaches table app.orders_new to table app.orders, or creates it" + amongTail,
 		},
 		{name: "a table of the walk locked", now: seen(), baseline: none, locks: locks(10, 11), want: locked("app.a_orders_lo", compared)},
 		{name: "a declared table locked", now: seen(), baseline: locks(10), locks: locks(10, 40), want: locked("app.regions", declared)},
@@ -212,17 +220,17 @@ func TestReachableChange(t *testing.T) {
 			name: "a name of the transaction or of another session", now: seen(renamedTo(20, name("app", "codes_x"), app, true)),
 			baseline: none, locks: locks(20),
 			want: "table app.codes, " + counted + ", is named app.codes_x in the transaction of the apply, which holds a lock in ACCESS EXCLUSIVE mode on it, " +
-				"and another session changed the table after the apply began, so the apply cannot tell whether a trigger, a rule, " +
-				"or a constraint trigger deferred to the commit or the other session renamed it, and nothing was written: " + again +
-				find + "renames table app.codes, on that table or on another, and change it",
+				"and another session changed the table after the apply began, so the apply cannot tell whether the other session renamed it, " +
+				"or a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger did, and nothing was written: " + again +
+				find + "renames table app.codes" + amongTail,
 		},
 		{
 			name: "a schema name of the transaction or of another session", now: seen(edit(40, func(n *reachableNow) { n.name.Schema = "app2" })),
 			baseline: none, locks: exclusiveLocks{relations: map[uint32]bool{}, schemas: map[uint32]bool{app: true}},
 			want: "table app.regions, " + declared + ", is named app2.regions in the transaction of the apply, which holds a lock in ACCESS EXCLUSIVE mode on its schema, " +
-				"and another session changed the schema after the apply began, so the apply cannot tell whether a trigger, a rule, " +
-				"or a constraint trigger deferred to the commit or the other session renamed schema app to app2, and nothing was written: " + again +
-				find + "renames schema app, on a table of that schema or of another, and change it",
+				"and another session changed the schema after the apply began, so the apply cannot tell whether the other session renamed schema app to app2, " +
+				"or a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger did, and nothing was written: " + again +
+				find + "renames schema app" + amongTail,
 		},
 		{
 			name: "a name of another session", now: seen(renamedTo(21, name("app", "codes_x"), app, true)), baseline: none, locks: none,

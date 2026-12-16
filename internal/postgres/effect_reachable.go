@@ -50,7 +50,8 @@ import (
 // rule, or a constraint trigger deferred to the commit took while the
 // deletions ran, or an event trigger that the temporary table of a deletion
 // fires, as TRUNCATE, LOCK TABLE in its default mode, and many changes of the
-// definition of a table do: the apply stops on it too, but for the relations
+// definition of a table do, and the errors name all four (byTransaction,
+// findWhat): the apply stops on it too, but for the relations
 // of allow_unplanned_changes, where a trigger may empty or refresh the
 // relation on purpose. The counts there see the rows that the transaction
 // deletes, updates, and inserts, and a TRUNCATE or a refresh that sets them
@@ -60,6 +61,31 @@ import (
 // it took. The locks are those of the backend of the apply alone: work that a
 // trigger hands to another session, which commits with the apply, is not
 // seen.
+
+// byTransaction names what can change or lock a relation, or an object of
+// the schema of a table, in the transaction of an apply while it runs, in
+// the errors of the checks after the deletions (ADR-0063, ADR-0082): a
+// trigger, a rule, or a constraint trigger deferred to the commit, which the
+// writes of the apply fire, or an event trigger on DDL commands, which the
+// temporary tables of the apply fire, as the temporary table of the rows of
+// each deletion does.
+const byTransaction = "a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger"
+
+// runAgain is the first step of the advice of an error that cannot tell a
+// change of another session from one of the transaction of the apply: a
+// change of another session does not come back in the next apply, and one
+// of the transaction does.
+const runAgain = "run the apply again, and make schema changes before an apply, not while it runs; if it stops again, "
+
+// findWhat returns the advice of an error of what byTransaction did: to find
+// what does it, among the triggers, the rules, and the constraint triggers
+// of the table that the error names and of the other tables, and the event
+// triggers on DDL commands, and to change it. It is the one list of the
+// places to look of these errors.
+func findWhat(does string) string {
+	return "find what " + does + ", among the triggers, the rules, and the constraint triggers of that table and of others, " +
+		"and the event triggers on DDL commands, which the temporary tables of the apply fire, and change it"
+}
 
 // rowVersion identifies a version of a row of a catalog, by its ctid and its
 // xmin, as text. No version that the transaction saw is pruned while it runs,
@@ -579,10 +605,8 @@ func goneCountsError(noun string, name declaration.TableName) error {
 // goneError is the error of a relation that the transaction of the apply
 // dropped while the apply ran, and that the apply holds for why.
 func goneError(noun string, name declaration.TableName, why string) error {
-	return fmt.Errorf("%s %s, %s, is gone from the transaction of the apply: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, "+
-		"so the apply cannot tell what the transaction did there, and nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that drops %s %s, on that table or on another, and change it", noun, name, why, noun, name)
+	return fmt.Errorf("%s %s, %s, is gone from the transaction of the apply: %s dropped it while the apply ran, "+
+		"so the apply cannot tell what the transaction did there, and nothing was written: %s", noun, name, why, byTransaction, findWhat("drops "+noun+" "+name.String()))
 }
 
 // renamedWhat says what a rename, a move to another schema, or both did to
@@ -603,9 +627,8 @@ func (r reachableRelation) renamedWhat(moved, renamed bool) (did, does string) {
 // plan showed.
 func (r reachableRelation) renamedError(now declaration.TableName, moved, renamed bool) error {
 	did, does := r.renamedWhat(moved, renamed)
-	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit %s while the apply ran, so nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that %s, on that table or on another, and change it", r.noun(), r.name, r.why(), now, did, does)
+	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply: %s %s while the apply ran, so nothing was written: %s",
+		r.noun(), r.name, r.why(), now, byTransaction, did, findWhat(does))
 }
 
 // unclearError is the error of the relation, which has another name or
@@ -615,21 +638,16 @@ func (r reachableRelation) renamedError(now declaration.TableName, moved, rename
 func (r reachableRelation) unclearError(now declaration.TableName, moved, renamed bool) error {
 	did, does := r.renamedWhat(moved, renamed)
 	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply, which holds a lock in ACCESS EXCLUSIVE mode on it, "+
-		"and another session changed the %s after the apply began, so the apply cannot tell whether a trigger, a rule, "+
-		"or a constraint trigger deferred to the commit or the other session %s, and nothing was written: "+
-		"run the apply again, and make schema changes before an apply, not while it runs; if it stops again, "+
-		"find the trigger, the rule, or the constraint trigger that %s, on that table or on another, and change it",
-		r.noun(), r.name, r.why(), now, r.noun(), did, does)
+		"and another session changed the %s after the apply began, so the apply cannot tell whether the other session %s, or %s did, "+
+		"and nothing was written: %s%s", r.noun(), r.name, r.why(), now, r.noun(), did, byTransaction, runAgain, findWhat(does))
 }
 
 // schemaRenamedError is the error of the relation, whose schema the
 // transaction of the apply renamed to schema while the apply ran.
 func (r reachableRelation) schemaRenamedError(schema string) error {
 	now := declaration.TableName{Schema: schema, Name: r.name.Name}
-	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit renamed schema %s to %s while the apply ran, so nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that renames schema %s, on a table of that schema or of another, and change it",
-		r.noun(), r.name, r.why(), now, r.name.Schema, schema, r.name.Schema)
+	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply: %s renamed schema %s to %s while the apply ran, so nothing was written: %s",
+		r.noun(), r.name, r.why(), now, byTransaction, r.name.Schema, schema, findWhat("renames schema "+r.name.Schema))
 }
 
 // unclearSchemaError is the error of the relation, whose schema has the
@@ -639,11 +657,9 @@ func (r reachableRelation) schemaRenamedError(schema string) error {
 func (r reachableRelation) unclearSchemaError(schema string) error {
 	now := declaration.TableName{Schema: schema, Name: r.name.Name}
 	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply, which holds a lock in ACCESS EXCLUSIVE mode on its schema, "+
-		"and another session changed the schema after the apply began, so the apply cannot tell whether a trigger, a rule, "+
-		"or a constraint trigger deferred to the commit or the other session renamed schema %s to %s, and nothing was written: "+
-		"run the apply again, and make schema changes before an apply, not while it runs; if it stops again, "+
-		"find the trigger, the rule, or the constraint trigger that renames schema %s, on a table of that schema or of another, and change it",
-		r.noun(), r.name, r.why(), now, r.name.Schema, schema, r.name.Schema)
+		"and another session changed the schema after the apply began, so the apply cannot tell whether the other session renamed schema %s to %s, "+
+		"or %s did, and nothing was written: %s%s", r.noun(), r.name, r.why(), now, r.name.Schema, schema, byTransaction, runAgain,
+		findWhat("renames schema "+r.name.Schema))
 }
 
 // otherRenamedError is the error of the relation, which another session
@@ -675,19 +691,17 @@ func (r reachableRelation) parentError(now reachableNow) error {
 	switch {
 	case now.parentKept:
 		return fmt.Errorf("%s %s, %s, is a partition of table %s in the transaction of the apply, which it was not before the first deletion: "+
-			"a trigger, a rule, or a constraint trigger deferred to the commit attached it while the apply ran, so nothing was written: "+
-			"find the trigger, the rule, or the constraint trigger that attaches %s %s to table %s, on that table or on another, and change it",
-			r.noun(), r.name, r.why(), now.parentName, r.noun(), r.name, now.parentName)
+			"%s attached it while the apply ran, so nothing was written: %s",
+			r.noun(), r.name, r.why(), now.parentName, byTransaction, findWhat(fmt.Sprintf("attaches %s %s to table %s", r.noun(), r.name, now.parentName)))
 	case now.parent != 0:
 		return fmt.Errorf("%s %s, %s, is a partition of table %s in the transaction of the apply, and no longer of table %s: "+
-			"a trigger, a rule, or a constraint trigger deferred to the commit detached it and attached it to table %s while the apply ran, so nothing was written: "+
-			"find the trigger, the rule, or the constraint trigger that detaches %s %s from table %s, on that table or on another, and change it",
-			r.noun(), r.name, r.why(), now.parentName, r.parentName, now.parentName, r.noun(), r.name, r.parentName)
+			"%s detached it and attached it to table %s while the apply ran, so nothing was written: %s",
+			r.noun(), r.name, r.why(), now.parentName, r.parentName, byTransaction, now.parentName,
+			findWhat(fmt.Sprintf("detaches %s %s from table %s", r.noun(), r.name, r.parentName)))
 	}
 	return fmt.Errorf("%s %s, %s, is no longer a partition of table %s in the transaction of the apply: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit detached it while the apply ran, so nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that detaches %s %s from table %s, on that table or on another, and change it",
-		r.noun(), r.name, r.why(), r.parentName, r.noun(), r.name, r.parentName)
+		"%s detached it while the apply ran, so nothing was written: %s",
+		r.noun(), r.name, r.why(), r.parentName, byTransaction, findWhat(fmt.Sprintf("detaches %s %s from table %s", r.noun(), r.name, r.parentName)))
 }
 
 // addedError is the error of the partition name of the table parent, a
@@ -695,19 +709,15 @@ func (r reachableRelation) parentError(now reachableNow) error {
 // created while the apply ran.
 func addedError(name, parent declaration.TableName) error {
 	return fmt.Errorf("table %s is a partition of table %s in the transaction of the apply, which it was not before the first deletion: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit attached it, or created it as a partition, while the apply ran, "+
-		"so the commit would keep a partition of table %s that no plan showed, and nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that attaches table %s to table %s, or creates it, on that table or on another, and change it",
-		name, parent, parent, name, parent)
+		"%s attached it, or created it as a partition, while the apply ran, so the commit would keep a partition of table %s that no plan showed, "+
+		"and nothing was written: %s", name, parent, byTransaction, parent, findWhat(fmt.Sprintf("attaches table %s to table %s, or creates it", name, parent)))
 }
 
 // lockedError is the error of the relation, which the transaction of the
 // apply locked in ACCESS EXCLUSIVE mode while the apply ran.
 func (r reachableRelation) lockedError() error {
 	return fmt.Errorf("%s %s, %s, is locked in ACCESS EXCLUSIVE mode by the transaction of the apply, which did not hold that lock before the first deletion: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit took it while the apply ran, "+
-		"as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, "+
-		"so the apply cannot tell what the transaction did to the %s, and nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that truncates, changes, or locks %s %s, on that table or on another, and change it",
-		r.noun(), r.name, r.why(), r.noun(), r.noun(), r.name)
+		"%s took it while the apply ran, as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, "+
+		"so the apply cannot tell what the transaction did to the %s, and nothing was written: %s",
+		r.noun(), r.name, r.why(), byTransaction, r.noun(), findWhat(fmt.Sprintf("truncates, changes, or locks %s %s", r.noun(), r.name)))
 }
