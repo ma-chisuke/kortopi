@@ -162,3 +162,4 @@ This refines ADR-0029:
 - [Overview of Trigger Behavior](https://www.postgresql.org/docs/current/trigger-definition.html), for what fires a trigger, the order by name, and a row that moves between partitions
 - [pg_trigger](https://www.postgresql.org/docs/current/catalog-pg-trigger.html), [pg_rewrite](https://www.postgresql.org/docs/current/catalog-pg-rewrite.html), and [pg_event_trigger](https://www.postgresql.org/docs/current/catalog-pg-event-trigger.html), which the read queries
 - [Event Trigger Firing Matrix](https://www.postgresql.org/docs/current/event-trigger-matrix.html), for the commands that raise each event
+- The reference for users: [docs/reference/plan.md](../reference/plan.md#the-triggers-that-a-run-can-fire)

@@ -516,6 +516,7 @@ kortopi: table facility.room_types has row-level security, so the role "planner"
 - 宣言したテーブルごとに、セーブポイントの中で一時テーブルを作って宣言の行を読み込み、本物のテーブルと比べる。削除の波及は、すべてのテーブルの宣言の行を読むので、一時テーブルは計画が終わるまで残る。
 - 削除する行があるときは、それを参照する外部キーを問い合わせでたどり、たどり着いた行を識別子でもう1つの一時テーブルに控える。行は削除しない。
 - 挿入する行か更新する行が値を書く、シーケンスを持つ列については、列の最大の値と、シーケンスの位置を読む。`nextval` も `setval` も呼ばない。
+- 書き込む行があるときは、実行が発火させうるトリガー・ルール・イベントトリガーをカタログから読む。そのためのロックは取らない（[実行が発火させうるトリガー](#実行が発火させうるトリガー)）。
 - ふつうのテーブルは `ONLY` を付けて読むので、そのテーブルを継承するテーブルの行は数えない。パーティションテーブルは全体を読む。宣言した名前がビュー・外部テーブル・シーケンスを指していればエラーである。
 
 PostgreSQL は、一時テーブルの作成のそれぞれを DDL のコマンドとみなす。テーブル `pg_temp.kortopi_1` の `CREATE TABLE AS` などである。そのため、`ON ddl_command_end` のような DDL のコマンドのイベントトリガーが、計画のセッションの中で、そのロールで、作成ごとに動く。
@@ -527,6 +528,7 @@ kortopi: create the temporary table of table billing.payment_methods: ERROR: per
 
 関数が書いたものは、計画とともにロールバックされる。apply も同じように一時テーブルを作り、関数が書いたものはそのコミットとともに残る。
 関数のすることをロールに許すか、セッションの一時テーブルを関数の対象から外す。
+書き込む計画は、そうしたイベントトリガーの名前を挙げる（[実行が発火させうるトリガー](#実行が発火させうるトリガー)）。
 
 計画を止めるには Ctrl-C を押すか、SIGTERM を送る。
 kortopi は動いている文のキャンセルをサーバーに求め、トランザクションをロールバックし、接続を閉じ、終了コード 1 で終わる。
@@ -591,6 +593,7 @@ Plan: 3 to insert, 2 to update, 1 to delete in 3 tables.
 | `2 stored rows are not declared, which mode upsert does not delete` | モード `upsert` か `insert` のテーブルが持ち、宣言にない保存された行。モードはそれをどれも削除しない（[宣言にない保存された行](#宣言にない保存された行)）。 |
 | `sequence catalog.plans_id_seq of column id: next value 3 -> 4` | 行が値を書く列のシーケンスと、apply がそれをどこまで進めるか（[シーケンス](#シーケンス)）。 |
 | `Plan: 3 to insert, 2 to update, 1 to delete in 3 tables.` | 計画全体の件数と、計画に含まれる宣言したテーブルの数。 |
+| `The changes can fire these triggers, and the plan does not show what they do:` | 実行が発火させうるトリガー・ルール・イベントトリガー。続く行がそれらを挙げる（[実行が発火させうるトリガー](#実行が発火させうるトリガー)）。 |
 
 テーブルは、スキーマ、テーブル名の順に並べる。
 テーブルの中では、挿入する行、更新する行、削除する行の順に並べ、それぞれを照合キーで並べる。
@@ -852,7 +855,7 @@ Through foreign keys ON DELETE NO ACTION or RESTRICT, 15 rows make the deletions
 What the deletions do through 6 foreign keys is not known.
 ```
 
-計画は外部キーをたどるが、ほかのテーブルの行を消す、変える、または挿入するトリガー・ルール・コミットまで遅らせた制約トリガーはたどれない。
+計画は外部キーをたどるが、ほかのテーブルの行を消す、変える、または挿入するトリガー・ルール・コミットまで遅らせた制約トリガーはたどれない。その実行が発火させうるものは、名前を挙げる（[実行が発火させうるトリガー](#実行が発火させうるトリガー)）。
 `kortopi.toml` の `allow_unplanned_changes` が、計画の示すものを超えて削除が行を変えてよいテーブルを挙げるとき（[宣言のファイル](declaration.ja.md#計画を超えて変わってよいテーブル)）、外部キーの行のあとの多くとも3行が、次のようにそれを伝える。
 
 ```text
@@ -872,6 +875,79 @@ A partition is checked with the partitioned table at the top of its tree, so all
 削除が消す宣言した行や、削除が宣言した列を設定する宣言した行は、まとまりの行ではなく誤りである。計画は失敗し、その行と、それを宣言したファイルを挙げる（[kortopi apply](apply.ja.md#削除とぶつかる宣言した行)）。
 モード `insert` のテーブルは、保存された行をキーだけで比べる。そのため、そこで保存された行が誤りになるのは、削除がそのキーの列を設定するときだけであり、ほかの列の変更はまとまりの行になる。
 [kortopi apply](apply.ja.md#削除の安全策) は、削除の上限にこの件数を使う。参照される列の更新には件数を示さない。
+
+### 実行が発火させうるトリガー
+
+計画は、トリガー・ルール・イベントトリガーをたどれない。それらの関数はコードだからである。
+書き込む計画は、その実行が発火させうるものの名前を挙げる。場所は、計画をまとめる行、削除がほかの行にすることをまとめた行、`allow_unplanned_changes` のテーブルの行のあとである。
+
+```text
+Plan: 1 to insert, 1 to update, 1 to delete in 1 table.
+Through foreign keys, the deletion also deletes 2 rows and changes 1 row.
+The changes can fire these triggers and rules, and the plan does not show what they do:
+  catalog.plans: plans_audit (INSERT, UPDATE, DELETE), plans_touch (UPDATE)
+  billing.invoices, through a foreign key: invoices_stamp (UPDATE), rule invoices_redirect (UPDATE)
+  billing.subscriptions, through a foreign key: subscriptions_log (DELETE)
+The run can fire these event triggers, and the plan does not show what they do: ddl_audit (ddl_command_end), greet (login).
+```
+
+- 1行目は、その下の行が持つものに応じて、`these triggers`・`these rules`・`these triggers and rules` のどれかを言う。
+- 続いて、実行がトリガーかルールを発火させうるテーブルごとに1行を置く。最初は計画が書くテーブルで、計画の順に置く。それぞれのあとに、独自のトリガーを持つそのパーティションをスキーマ・名前の順に置く。次に、外部キーだけが着くテーブルをスキーマ・名前の順に置き、`, through a foreign key` を付ける。計画が書き、外部キーも着くテーブルは、最初の群の中に1行だけ置き、両方の種類を書く。
+- 1つの行は、そのテーブルのトリガーを名前の順に挙げる。PostgreSQL は、同じ種類のトリガーをこの順に発火させる。そのあとにルールを挙げ、それぞれに `rule` という言葉を付ける。それぞれの名前のあとには、それを発火させうる実行の書き込みの種類を、`INSERT`・`UPDATE`・`DELETE` の順に書く。
+- 最後の行は、イベントトリガーを名前の順に挙げ、それぞれにそのイベントを付ける。
+- 一覧は切らない。名前はスキーマやテーブルの名前と同じように出し、出力の形に使う文字を含むときは二重引用符で囲む（[値と名前](#値と名前)）。
+- 挙げる名前のない計画は、これらの行を出さない。挿入・更新・削除する行のない計画も出さず、名前も読まない。これらの行は終了コードを変えず、どれも `Plan:` や `Not declared:` で始まらない。
+
+宣言したテーブルの書き込みについて、計画は次のものを挙げる。
+
+- 計画が行を持つ書き込みの種類（`INSERT`・`UPDATE`・`DELETE`）ごとの、そのトリガー。apply は行のない種類の文を送らないので、その種類のトリガーは発火しない。
+- 特定の列の `UPDATE OF` のトリガー。更新がそのどれかの列を設定するときに挙げる。apply は、値の変わらない列も含めて比べるすべての列を設定するので、そうした列のトリガーも挙げる（[kortopi apply](apply.ja.md#分かっている制限)）。SQL として出す計画は値の違う列だけを設定し、それらの列のトリガーを挙げる（[スクリプトの読み方](#スクリプトの読み方)）。格納される生成列は、それが読む列とともに変わる。そのため、生成列の `UPDATE OF` のトリガーも数える。
+- 条件 `WHEN` を持つトリガー（発火しうるからである）と、チームが作った制約トリガー。
+- 宣言したパーティションテーブルでは、すべての深さのパーティションの行トリガー。計画は、どのパーティションが行を受け取るかを知らないからである。パーティションがパーティションテーブルから受け継いだトリガーは、それを定義するテーブルとともに1度だけ挙げる。パーティションの文トリガーは挙げない。PostgreSQL が発火させるのは、文が指すテーブルの文トリガーだからである。
+- 更新がパーティションテーブルのパーティションキーの列を変えるとき、PostgreSQL は削除と挿入で行を別のパーティションへ移しうる。そのときは、パーティションの `DELETE` と `INSERT` の行トリガーを、その種類で挙げる。式であるパーティションキーは、すべての更新で変わるものとして数える。
+
+外部キーの動作については、次のものを挙げる。
+
+- 削除をたどる処理（[削除がほかの行にすること](#削除がほかの行にすること)）がすべての段で出会う外部キーのうち、動作が書き込むものについて、その参照元のテーブルのトリガー。`ON DELETE CASCADE` では `DELETE` のトリガー、`SET NULL` と `SET DEFAULT` では `UPDATE` のトリガーである。`UPDATE OF` は、動作が設定する列に限る。
+- PostgreSQL は、削除する行ごとに、そうした動作を参照元のテーブルへの文として実行する。その行を参照する行がないときも実行する。そのため、そうした外部キーのたびにテーブルの文トリガーを挙げる。行トリガーは、動作が変える行をたどる処理が数えるところでだけ挙げる。
+- `SET NULL` か `SET DEFAULT` が行を別のパーティションへ移しうるところでは、計画の更新と同じく、パーティションの `DELETE` と `INSERT` の行トリガー。
+- 計画の更新が値を変える列を参照し、動作 `ON UPDATE CASCADE`・`SET NULL`・`SET DEFAULT` を持つ外部キーごとに、その参照元のテーブルの `UPDATE` のトリガー。行トリガーも文トリガーも挙げ、`UPDATE OF` はキーの列に限る。計画はそうした動作の行を数えず、その先のものは挙げない。キーの列が参照元のテーブルのパーティションキーにあるときは、そのパーティションの `DELETE` と `INSERT` の行トリガーも挙げる。
+- 参照元のテーブルのルール。動作の書き込みの種類について挙げる。宣言したテーブルのルールで、そのモードの書き込みが発火させるものは、代わりに計画を止める（[宣言のファイル](declaration.ja.md#ルールを持つテーブル)）。外部キーが着く宣言したテーブルは、そのモードがしない種類の書き込みのルールを持ちうる。そのルールは挙げる。
+
+イベントトリガーは、そのイベントを実行が起こすときに挙げる。
+
+- `ddl_command_start` と `ddl_command_end`。トリガーにタグがないか、タグが `CREATE TABLE`・`CREATE TABLE AS`・`DROP TABLE` のどれかであるときである。これらは、実行が一時テーブルのために送るコマンドである（[セッションに要るもの](#セッションに要るもの)）。
+- `sql_drop`。トリガーにタグがないか、タグが `DROP TABLE` であるときである。
+- `login`。PostgreSQL 17 以降にあり、実行の接続ごとに発火する。
+
+行は、実行がそれらを発火させうると言う。実行が一時テーブルに `DROP TABLE` を送るのは、日付か時刻の型の列を持つ宣言したテーブルのときだけであり、行はそうした実行とほかの実行を区別しないからである。
+ログインのトリガーは、計画がそれを挙げる時点ですでに発火している。それは独自のトランザクションで動くので、計画のロールバックはそれを取り消さない。削除をする apply の2つ目の接続では、もう1度発火する。
+書き込む行のない計画は、イベントトリガーを挙げない。DDL のコマンドのトリガーはその一時テーブルについて発火しているが、その実行はロールバックで終わる。apply でも同じであり、トリガーが書いたものも一緒にロールバックされる。
+
+計画は次のものを挙げない。
+
+- 無効なトリガー・ルール・イベントトリガーと、`session_replication_role` が `replica` のセッションでだけ発火するもの（`ENABLE REPLICA`）。名前は、apply が求める `origin` のセッションのものである（[kortopi apply](apply.ja.md#session_replication_role)）。`ENABLE ALWAYS` で有効にしたものは挙げる。
+- 外部キーを守る PostgreSQL のトリガー、`TRUNCATE` のトリガー、実行がしない種類の書き込みのトリガー。
+- `table_rewrite` のようなほかのイベントのイベントトリガーと、タグがほかのコマンドを挙げるイベントトリガー。セッションの設定 `event_triggers` が `off` のときは、イベントトリガーは発火せず、どれも挙げない。この設定は PostgreSQL 17 以降にある。
+- トリガーが無効な外部キーについてのもの。PostgreSQL はその動作を働かせない。
+- 挙げたトリガーやルールがさらに発火させるものと、`ON UPDATE` の動作の先で発火するもの。後者は、その動作が変える列を参照する外部キーの動作である。
+
+挙げる名前は、3つの場合に、実際に発火するものより多くなる。1つ目は宣言したパーティションテーブルのすべてのパーティションの行トリガーで、行が行くのはその一部である。2つ目は `sql_drop` のイベントトリガーで、実行がテーブルを削除しない場合もある。3つ目はパーティションの間の移動の行トリガーで、行が移らない場合もある。
+
+たどる処理のステップの波及が分からないときも（ロールが参照元のテーブルを読めないときなど）、PostgreSQL は動作を働かせる。そのため、そのステップのテーブルの行トリガーと文トリガーを動作の種類で挙げ、その先のものは挙げない。名前がそこで止まることを、もう1行が伝える。
+
+```text
+The changes can fire these triggers, and the plan does not show what they do:
+  billing.invoices, through a foreign key: invoices_log (DELETE), invoices_stamp (DELETE)
+Where the plan cannot tell what a foreign key reaches, it names no trigger.
+```
+
+計画は、削除をたどる処理のあとに、自分のスナップショットの中で名前を読む。読む先はどのロールも読めるカタログであり、そのためにロックは取らない。
+ほかのセッションが読み取りのあとに作るトリガーは挙げない。そのセッションが加える外部キーをたどらないのと同じである。
+
+計画は、トリガー・ルール・イベントトリガーがすることを示さない。
+apply の前に、それらのコードを読む。psql の `\d catalog.plans` はテーブルのトリガーとルールを一覧にし、`\dy` はイベントトリガーを一覧にし、`\sf` はトリガーが実行する関数を示す。
+apply の計画も、書き込みの前に同じものを挙げる。`--allow-delete` がないときも挙げ、apply が省く削除のトリガーもほかと一緒に挙げる（[kortopi apply](apply.ja.md#出力の読み方)）。
 
 ### 値と名前
 
@@ -959,6 +1035,8 @@ INSERT INTO "facility"."rooms" ("id", "room_type", "note") VALUES
   ```text
   The script does not check or report what the deletions change beyond the plan; an apply reports it, and counts its deletions against --max-delete.
   ```
+
+  次に、実行が発火させうるトリガー・ルール・イベントトリガーを挙げる行が続く。`UPDATE OF` のトリガーは、スクリプトの更新が設定する列のものを挙げる。そのあとに、`The names are those of a session whose session_replication_role is origin.` の1行が続く（[実行が発火させうるトリガー](#実行が発火させうるトリガー)）。スクリプトの文は DDL のコマンドを送らない。そのため、スクリプトを実行するセッションで発火するイベントトリガーは、ログインのトリガーだけである。
 
   冒頭のコメントのあとには、スキーマの変更を待つテーブルと列を、1行ずつコメントで示す。そのあとに、宣言にない保存された行を持つテーブルのグループをコメントで示す。挙げるテーブルは多くとも5つで、残りは1行で数える（[宣言にない保存された行](#宣言にない保存された行)）。
 - コメントに続く5つの `SET LOCAL` の文は、スクリプトのリテラルの読み方を変える設定を、トランザクションの終わりまで固定する（[スクリプトの値](#スクリプトの値)）。スクリプトが `on_insert` の値を持つときは、コメントが「but those of on_insert」と添えて、それらの値を設定が固定しないことを示す。セッションは、それらの値を自分の設定で読む。
@@ -1097,6 +1175,7 @@ kortopi: write the plan as SQL: table s.t: column "v" holds a value that is not 
 - 各文が書く行の数を計画と照らし合わせず、適用のようにコミットの前に宣言したテーブルをもう一度比べることもしない（[kortopi apply](apply.ja.md#書き込みの行数)）。トランザクションは実行する側のものであり、kortopi は文とそのコミットの間に手順を挟めないからである。行が計画と違うデータベースでは、行の見つからない更新や削除は、エラーなしに何も変えない。挿入がキーで失敗することもある。文のすることを変えるトリガーや、計画のあとに作られたルール、たとえば宣言した値を書き換えるトリガーにも、次の計画まで気づかない。計画のときにあるルールは、計画を止める（[宣言のファイル](declaration.ja.md#ルールを持つテーブル)）。
 - `--max-delete` を当てはめず、挿入と更新のあとで削除の外部キーをもう一度たどることも、削除がしたことを確かめることもしない。`allow_unplanned_changes` のテーブルで削除が計画を超えて変えたものも報告しない。
 - 更新は値の違う列だけを設定する。そのため、要るのはそれらの列に対する `UPDATE` だけであり、`UPDATE OF` のトリガーもそれらの列でしか働かない。
+- 適用と違い、スクリプトを実行するセッションの `session_replication_role` を確かめない。冒頭のコメントの名前は、`origin` のセッションに当てはまる。`replica` のセッションは、`ENABLE REPLICA` か `ENABLE ALWAYS` で有効にしたトリガーとルールだけを発火させ、外部キーの動作を働かせない。
 - 1つの文で1行を更新する。適用は、テーブルの行を1つの文で更新する。PostgreSQL は、遅らせていない外部キーと、遅らせていなくても `DEFERRABLE` な一意制約を、各文の終わりに検査する。そのため、テーブルのすべての行が変わって初めて成り立つ変更は、適用では動き、スクリプトでは失敗する。そうした一意制約の値を2つの行で入れ替える変更や、同じテーブルのほかの行が参照する値（親カテゴリのコードなど）をその参照と一緒に変える変更である。1つのトランザクションで実行すれば、スクリプトは失敗し、何も変えない。対処は2つある。apply を実行するか、制約を `DEFERRABLE` と宣言し、更新より前の `SET CONSTRAINTS ... DEFERRED` によって、スクリプトのトランザクションの中で遅らせるかである。遅らせられない一意制約は行ごとに検査される。そのため、その値の入れ替えは適用でもできない。
 - 順序と遅らせるキーは、`--allow-delete` のある適用と同じく削除も数えて決める。そのため、削除のコメントを外しても、スクリプトの順序は正しいままである。
 - 適用が拒む外部キーの循環も、エラーにしない。そのテーブルは名前の順に置き、その上にコメントを置く。コメントは、どの外部キーで文が失敗しうるかを示し、そのどれかを `DEFERRABLE` にするように示す。削除があるときだけ適用がその循環を拒むなら、コメントは、`--allow-delete` のある適用はそれを拒み、ない適用は拒まないと示す。
@@ -1196,4 +1275,4 @@ esac
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:d00a1cb4de4db82b8861c56249c45ef27fc8c0fc3ca29ed59547a23e854c60a8 -->
+<!-- i18n-source: plan.md sha256:7e6b3190aba8722632ae8226e576d089df25d65fb968374edafcd28289b3ebcd -->

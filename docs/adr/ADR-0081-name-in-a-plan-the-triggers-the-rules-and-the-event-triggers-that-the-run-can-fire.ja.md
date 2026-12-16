@@ -183,5 +183,6 @@ SQL として出す計画：
 - [Overview of Trigger Behavior](https://www.postgresql.org/docs/current/trigger-definition.html)：何がトリガーを発火させるか、名前の順序、パーティションの間を移る行について
 - [pg_trigger](https://www.postgresql.org/docs/current/catalog-pg-trigger.html)、[pg_rewrite](https://www.postgresql.org/docs/current/catalog-pg-rewrite.html)、[pg_event_trigger](https://www.postgresql.org/docs/current/catalog-pg-event-trigger.html)：読み取りが問い合わせるカタログ
 - [Event Trigger Firing Matrix](https://www.postgresql.org/docs/current/event-trigger-matrix.html)：それぞれのイベントを起こすコマンドについて
+- 利用者向けの説明：[docs/reference/plan.ja.md](../reference/plan.ja.md#実行が発火させうるトリガー)
 
-<!-- i18n-source: ADR-0081-name-in-a-plan-the-triggers-the-rules-and-the-event-triggers-that-the-run-can-fire.md sha256:b25b11159ae813e791b64c2a660afb523a80a3a14ab83e9f05b806f5f940a07a -->
+<!-- i18n-source: ADR-0081-name-in-a-plan-the-triggers-the-rules-and-the-event-triggers-that-the-run-can-fire.md sha256:060d6217e4abfbd85dcc3ff70168f306ae35841d6b1dce585d328ad3d19a917d -->
