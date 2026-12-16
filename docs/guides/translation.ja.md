@@ -337,5 +337,8 @@
 | link that leaves the repository, ask again（リンクを） | リポジトリの外へのリンク、問い合わせ直す |
 | status code（HTTP の） | ステータスコード |
 | note（通ったチェックの。`task.sh` がその行の下に出す） | 注記 |
+| guarantee（apply がコミットの時点で責任を持つこと）, outside the guarantee | 保証、保証の外 |
+| name（設定ファイルでテーブルを、計画の出力でトリガーを） | 挙げる、名前を挙げる |
+| fire（トリガー、ルールが・を）, fire（外部キーの動作が・を） | 発火する・発火させる、働く・働かせる |
 
-<!-- i18n-source: translation.md sha256:a217488b9c871aa09236078a4929cbcdbb87b6909a4bba6a424d709b170ae018 -->
+<!-- i18n-source: translation.md sha256:ea663b824735d544a14bad4f74b1712b42483525d291d497fe7172de93a47c28 -->

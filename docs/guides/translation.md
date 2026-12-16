@@ -337,3 +337,6 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | link that leaves the repository, ask again (for a link) | リポジトリの外へのリンク、問い合わせ直す |
 | status code (of HTTP) | ステータスコード |
 | note (of a check that passed, that `task.sh` prints under its line) | 注記 |
+| guarantee (what an apply answers for at its commit), outside the guarantee | 保証、保証の外 |
+| name (a table in the settings file, or a trigger in the output of a plan) | 挙げる、名前を挙げる |
+| fire (a trigger, a rule), fire (an action of a foreign key) | 発火する・発火させる、働く・働かせる |
