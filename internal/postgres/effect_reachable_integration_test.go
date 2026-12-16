@@ -874,3 +874,39 @@ func TestApplyNamesWhatAnEarlierDeletionDidToADeclaredTable(t *testing.T) {
 		})
 	}
 }
+
+// An event trigger on DDL commands that the temporary table of a deletion
+// fires, and that locks another partition of the tree of a declared
+// partition, stops the apply with the error of the lock, which names the
+// event triggers among what can take it (ADR-0082). It has a database of its
+// own, since an event trigger fires for every session of its database.
+func TestApplyNamesTheEventTriggersAmongTheCausesOfALock(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, regionsSchema+`CREATE FUNCTION app.lock_us_on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$
+				BEGIN IF current_query() LIKE '%FROM ONLY%' THEN LOCK TABLE app.orders_us; END IF; END $$;
+				CREATE EVENT TRIGGER lock_us_on_ddl ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION app.lock_us_on_ddl();`)
+			dir := writeFiles(t, map[string]string{"app/orders_eu.csv": "id,region\n"})
+			decl, err := declaration.Load(dir, Parser{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tables := []string{"app.orders_eu", "app.orders_us"}
+			before := dump(t, db, tables...)
+			settings := config.New(map[declaration.TableName]config.Table{tn("app", "orders_eu"): {Mode: config.ModeSync}})
+			_, err = applyWith(t, db, decl, settings, apply.Options{AllowDelete: true, MaxDelete: apply.DefaultMaxDelete})
+			want := "table app.orders_us, whose counts the apply reads after the deletions, is locked in ACCESS EXCLUSIVE mode by the transaction of the apply, " +
+				"which did not hold that lock before the first deletion: " + causes + "took it while the apply ran, " +
+				"as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, " +
+				"so the apply cannot tell what the transaction did to the table, and nothing was written: " +
+				"find what truncates, changes, or locks table app.orders_us" + amongTail
+			if err == nil || err.Error() != want {
+				t.Errorf("apply: %v\nwant %s", err, want)
+			}
+			if got := dump(t, db, tables...); !slices.Equal(got, before) {
+				t.Errorf("rows after the failed apply: %v, want %v", got, before)
+			}
+		})
+	}
+}
