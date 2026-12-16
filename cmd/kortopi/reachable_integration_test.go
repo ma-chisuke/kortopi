@@ -43,6 +43,8 @@ func TestApplyRelationsThatTheDeletionsDropOrRenameCommand(t *testing.T) {
 		"  0 to insert, 0 to update, 1 to delete",
 		"",
 		"Plan: 0 to insert, 0 to update, 1 to delete in 1 table.",
+		"The changes can fire these triggers, and the plan does not show what they do:",
+		"  app.orders_eu: orders_eu_drop_us (DELETE)",
 	)
 	// plans holds the plans and the orders that reference them, none of them
 	// the plan legacy, and a trigger of the deletion of the plans that runs
@@ -69,6 +71,8 @@ func TestApplyRelationsThatTheDeletionsDropOrRenameCommand(t *testing.T) {
 		"  0 to insert, 0 to update, 1 to delete",
 		"",
 		"Plan: 0 to insert, 0 to update, 1 to delete in 1 table.",
+		"The changes can fire these triggers, and the plan does not show what they do:",
+		"  app.plans: plans_t (DELETE)",
 	)
 	// renamed is the error of a table that the trigger renamed, moved, or
 	// both: did says what it did, and does what to look for.

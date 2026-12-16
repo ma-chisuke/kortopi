@@ -62,6 +62,8 @@ type fakeSession struct {
 	// beyond holds what CheckEffect returns for the tables of
 	// allow_unplanned_changes that it gets.
 	beyond []apply.Unplanned
+	// triggers is what Triggers returns.
+	triggers plan.Triggers
 
 	described []declaration.TableName
 	// calls holds every call after Describe, such as "Diff app.plans".
@@ -225,6 +227,12 @@ func (s *fakeSession) Unplanned(_ context.Context, names []declaration.TableName
 		out[i] = plan.UnplannedTable{Name: n, Missing: s.missing[n]}
 	}
 	return out, nil
+}
+
+// Triggers returns what triggers holds. It records no call: the tests of
+// plan.Build show when it is called.
+func (s *fakeSession) Triggers(context.Context, []plan.TableWrites) (plan.Triggers, error) {
+	return s.triggers, nil
 }
 
 // DiffAgain returns what left holds for the table, or what a database leaves

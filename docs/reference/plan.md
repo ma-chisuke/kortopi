@@ -514,6 +514,7 @@ In the database, a plan does the following and nothing else:
 - For each declared table, it creates a temporary table inside a savepoint, loads the declared rows into it, and compares them with the real table. The temporary tables stay until the plan ends, because the effect of the deletions reads the declared rows of every table.
 - When rows are to be deleted, it follows the foreign keys that reference them with queries, and keeps the rows that it reaches, by their identities, in one more temporary table. It deletes no row.
 - For a column with a sequence that its rows to insert or to update write values into, it reads the largest value of the column and where the sequence stands. It calls neither `nextval` nor `setval`.
+- When it has rows to write, it reads from the catalogs the triggers, the rules, and the event triggers that its run can fire, without a lock ([The triggers that a run can fire](#the-triggers-that-a-run-can-fire)).
 - It reads an ordinary table with `ONLY`, so the rows of a table that inherits from it are not counted, and a partitioned table as a whole. A view, a foreign table, or a sequence under a declared name is an error.
 
 PostgreSQL takes the creation of each temporary table for a DDL command, such as `CREATE TABLE AS` of a table `pg_temp.kortopi_1`, so an event trigger on DDL commands, such as one `ON ddl_command_end`, fires for it, in the session of the plan, with its role.
@@ -525,6 +526,7 @@ kortopi: create the temporary table of table billing.payment_methods: ERROR: per
 
 What the function writes is rolled back with the plan, and commits with an apply, which creates its temporary tables in the same way.
 Let the role do what the function does, or let the function leave the temporary tables of the session alone.
+A plan that writes names such event triggers ([The triggers that a run can fire](#the-triggers-that-a-run-can-fire)).
 
 Press Ctrl-C to stop a plan, or send it SIGTERM.
 kortopi asks the server to cancel the statement that runs, rolls the transaction back, closes the connection, and exits with status 1:
@@ -589,6 +591,7 @@ Plan: 3 to insert, 2 to update, 1 to delete in 3 tables.
 | `2 stored rows are not declared, which mode upsert does not delete` | The stored rows that a table of mode `upsert` or `insert` holds and the declaration lacks, none of which the mode deletes ([Stored rows that the declaration lacks](#stored-rows-that-the-declaration-lacks)). |
 | `sequence catalog.plans_id_seq of column id: next value 3 -> 4` | The sequence of a column that the rows write values into, and where an apply would move it ([Sequences](#sequences)). |
 | `Plan: 3 to insert, 2 to update, 1 to delete in 3 tables.` | The counts of the whole plan, and the number of declared tables in it. |
+| `The changes can fire these triggers, and the plan does not show what they do:` | The triggers, the rules, and the event triggers that the run can fire, on the lines that follow ([The triggers that a run can fire](#the-triggers-that-a-run-can-fire)). |
 
 Tables are sorted by schema and then by name.
 Within a table, the rows to insert come first, then the rows to update, then the rows to delete, each sorted by the match key.
@@ -845,7 +848,7 @@ Through foreign keys ON DELETE NO ACTION or RESTRICT, 15 rows make the deletions
 What the deletions do through 6 foreign keys is not known.
 ```
 
-A plan follows foreign keys, and cannot follow a trigger, a rule, or a constraint trigger deferred to the commit that deletes, changes, or inserts rows of other tables.
+A plan follows foreign keys, and cannot follow a trigger, a rule, or a constraint trigger deferred to the commit that deletes, changes, or inserts rows of other tables: it names the ones that its run can fire ([The triggers that a run can fire](#the-triggers-that-a-run-can-fire)).
 When `allow_unplanned_changes` in `kortopi.toml` names tables whose rows the deletions may change beyond what the plan shows ([Declaration files](declaration.md#tables-that-may-change-beyond-the-plan)), up to three lines after those of the foreign keys say so:
 
 ```text
@@ -865,6 +868,88 @@ A partition is checked with the partitioned table at the top of its tree, so all
 A declared row that the deletions would delete, or whose declared column they would set, is a mistake, not a line of the block: the plan fails, and names the row and the file that declares it ([kortopi apply](apply.md#declared-rows-in-the-way)).
 A table of mode `insert` compares a stored row by its key alone, so there a stored row is a mistake only when the deletions would set a column of its key; a change of another column is a line of the block.
 [kortopi apply](apply.md#the-guards-on-deletions) uses these counts for its limit on deletions, and an update of a referenced column shows no count.
+
+### The triggers that a run can fire
+
+A plan cannot follow a trigger, a rule, or an event trigger: their functions are code.
+A plan that writes names the ones that its run can fire, after the lines that sum up the plan, what the deletions also do, and the tables of `allow_unplanned_changes`, and before the line of the stored rows that the declaration lacks ([Stored rows that the declaration lacks](#stored-rows-that-the-declaration-lacks)):
+
+```text
+Plan: 1 to insert, 1 to update, 1 to delete in 1 table.
+Through foreign keys, the deletion also deletes 2 rows and changes 1 row.
+The changes can fire these triggers and rules, and the plan does not show what they do:
+  catalog.plans: plans_audit (INSERT, UPDATE, DELETE), plans_touch (UPDATE)
+  billing.invoices, through a foreign key: invoices_stamp (UPDATE), rule invoices_redirect (UPDATE)
+  billing.subscriptions, through a foreign key: subscriptions_log (DELETE)
+The run can fire these event triggers, and the plan does not show what they do: ddl_audit (ddl_command_end), greet (login).
+```
+
+- The first line says `these triggers`, `these rules`, or `these triggers and rules`, after what the lines under it hold.
+- A line follows for each table whose triggers or rules the run can fire. The tables that the plan writes come first, in the order of the plan, each followed by its partitions that carry triggers of their own, by schema and then by name. The tables that only a foreign key reaches come next, by schema and then by name, with `, through a foreign key`. A table that the plan writes and that a foreign key reaches too has one line, among the first, with the kinds of both.
+- A line names the triggers of its table in the order of their names, which is the order in which PostgreSQL fires those of one kind, and after them its rules, each with the word `rule`. After each name come the kinds of write of the run that can fire it, in the order `INSERT`, `UPDATE`, `DELETE`.
+- The last line names the event triggers in the order of their names, each with its event. The plan as SQL leaves it out ([Read the script](#read-the-script)).
+- No list is cut. A name prints as the name of a schema or a table does, in double quotes when it holds a character that the layout uses ([Values and names](#values-and-names)).
+- A plan without a name to print prints none of these lines, but for the line that says where the names stop, which it prints also alone (at the end of this section). A plan without a row to insert, update, or delete prints none of them, and does not read the names. The lines change no exit status, and none of them begins with `Plan:` or `Not declared:`.
+
+The plan names, for the writes of the declared tables:
+
+- The triggers of each kind of write that the plan has rows of: `INSERT`, `UPDATE`, or `DELETE`. An apply sends no statement of a kind without rows, so no trigger of that kind fires.
+- A trigger `UPDATE OF` certain columns when the update sets one of them. An apply sets every compared column, also one whose value stays the same, so a trigger of such a column is named ([kortopi apply](apply.md#known-limits)). The plan as SQL sets only the columns that differ, and names the triggers of those ([Read the script](#read-the-script)). A stored generated column changes with the columns that it reads, so a trigger `UPDATE OF` the generated column counts too.
+- A trigger with a condition `WHEN`, which can fire, and a constraint trigger that the team created.
+- For a declared partitioned table, the row triggers of its partitions, at every depth, since the plan does not know which partition gets a row. A statement trigger of a partition is not named: PostgreSQL fires the statement triggers of the table that the statement names, and not those of its partitions. A trigger that partitions have from a partitioned table is named once, with the highest table that has it among the table of the statement and its partitions.
+- Where an update changes a column of the partition key of a partitioned table, PostgreSQL can move the row to another partition, with a deletion and an insertion. The row triggers of `DELETE` and of `INSERT` of the partitions are named then, with those kinds. A partition key that is an expression counts as changed by every update.
+
+For the actions of foreign keys:
+
+- For each foreign key that the walk of the deletions meets ([What the deletions also do](#what-the-deletions-also-do)), at every level, and whose action writes, the triggers of its referencing table: of `DELETE` for `ON DELETE CASCADE`, and of `UPDATE` for `SET NULL` and `SET DEFAULT`, with `UPDATE OF` held to the columns that the action sets.
+- PostgreSQL runs such an action as a statement on the referencing table for each row that the deletion deletes, also where no row references it. So the statement triggers of the table are named for every such key, and its row triggers only where the walk counts rows that the action changes.
+- Where `SET NULL` or `SET DEFAULT` can move a row to another partition, the row triggers of `DELETE` and of `INSERT` of the partitions, as for an update of the plan.
+- For each foreign key, of another table or of the table itself, that references a column whose value an update of the plan changes, with the action `ON UPDATE CASCADE`, `SET NULL`, or `SET DEFAULT`, the triggers of `UPDATE` of its referencing table, row triggers and statement triggers, since a plan does not count the rows of such an action, with `UPDATE OF` held to the columns of the key. Where a column of the key is in a partition key of the referencing table, or the partition key is an expression, the row triggers of `DELETE` and of `INSERT` of its partitions are named too.
+- The names stop at the referencing table of an action `ON UPDATE`: a plan does not follow the actions `ON UPDATE`, so the triggers behind a key that references the columns that such an action changes, or a stored generated column that reads one, are not named. Where such a key exists, whatever its own action, the line that says where the names stop is printed, as for a step of `SET NULL` or `SET DEFAULT` whose columns another key references ([What the deletions also do](#what-the-deletions-also-do)).
+- The rules of a referencing table, for the kind of write of the action. A rule of a declared table that a write of its mode would fire stops the plan instead ([Declaration files](declaration.md#a-table-with-a-rule)). A declared table that a foreign key reaches can have a rule for a kind of write that its mode never makes: that rule is named.
+
+Event triggers are named when their event is one that a run raises:
+
+- `ddl_command_start` and `ddl_command_end`, when the trigger has no tags, or one of `CREATE TABLE`, `CREATE TABLE AS`, and `DROP TABLE`, the commands that a run sends for its temporary tables ([What the session needs](#what-the-session-needs)).
+- `sql_drop`, when the trigger has no tags, or the tag `DROP TABLE`.
+- `login`, which PostgreSQL 17 and later have, and which fires for each connection of the run.
+
+The line says that the run can fire them: a run drops a temporary table only for a declared table with a column of a date or time type, and the line does not tell such a run from another.
+A trigger on login has fired by the time a plan names it, in a transaction of its own that the rollback of the plan does not undo, and for the second connection of an apply that deletes, it fires once more.
+A plan without a row to write names no event trigger, although the triggers on DDL commands fired for its temporary tables: its run ends with a rollback, also as an apply, so what they wrote is rolled back with it.
+
+The plan does not name:
+
+- A trigger, a rule, or an event trigger that is disabled, or that fires only in a session whose `session_replication_role` is `replica` (`ENABLE REPLICA`). The names are those of a session of `origin`, which an apply requires ([kortopi apply](apply.md#session_replication_role)). One enabled with `ENABLE ALWAYS` is named.
+- The triggers of PostgreSQL that enforce foreign keys, a trigger of `TRUNCATE`, and a trigger of a kind of write that the run does not make.
+- An event trigger of another event, such as `table_rewrite`, or whose tags name other commands. Where the setting `event_triggers` of the session is `off`, which PostgreSQL 17 and later have, no event trigger fires, and none is named.
+- Anything for a foreign key whose triggers of the action are disabled, or that is not enforced (`NOT ENFORCED`, which PostgreSQL 18 and later have): PostgreSQL runs no action of it.
+- What a named trigger or rule fires in turn, and what fires behind an action `ON UPDATE`: the actions of the foreign keys that reference the columns that it changes.
+
+The names are more than what fires in these cases:
+
+- The row triggers of every partition of a declared partitioned table, where the rows go to some.
+- The event triggers on `sql_drop`, and those on DDL commands whose only tag is `DROP TABLE`, where a run drops no table.
+- The row triggers of a move between partitions, where no row moves.
+- The row triggers of a table that an action `ON UPDATE` or a step that is not known reaches, where no row references the values that change.
+- The triggers of the deletions, in the plan of an apply without `--allow-delete`, which leaves the deletions out, and in the header of the plan as SQL, which holds them as comments.
+
+Where a step of the walk has an effect that is not known, as when the role may not read the referencing table, PostgreSQL runs the action all the same: the row triggers and the statement triggers of the table of the step are named, for the kind of the action, and nothing behind it. One more line says that the names stop there, also where it has no name before it, and the plan as SQL has it too:
+
+```text
+The changes can fire these triggers, and the plan does not show what they do:
+  billing.invoices, through a foreign key: invoices_log (DELETE), invoices_stamp (DELETE)
+Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there.
+```
+
+The same line is printed where the names stop behind an action `ON UPDATE`, as the list of the actions of foreign keys above says.
+
+The plan reads the names after the walk of the deletions, in its snapshot, from catalogs that every role may read, and takes no lock for them.
+A trigger that another session creates after the read is not named, as a foreign key that it adds is not walked.
+
+The plan does not show what a trigger, a rule, or an event trigger does.
+Read their code before an apply: `\d catalog.plans` in psql lists the triggers and the rules of a table, `\dy` lists the event triggers, and `\sf` shows the function that a trigger runs.
+The plan of an apply names the same ones, before its writes, also without `--allow-delete`, where the triggers of the deletions that it leaves out are named with the rest ([kortopi apply](apply.md#read-the-output)).
 
 ### Values and names
 
@@ -947,7 +1032,7 @@ INSERT INTO "facility"."rooms" ("id", "room_type", "note") VALUES
 
 ### Read the script
 
-- The header says where the script comes from: the data directory, and the database by its name alone, never a host, a user, or a password. It is the difference at the moment of the plan, and its counts are those of the plan, with the lines that sum up what the deletions also do through foreign keys, the lines of `allow_unplanned_changes` ([What the deletions also do](#what-the-deletions-also-do)), and the stored rows that the declaration lacks. When the setting covers a table, one more line says `The script does not check or report what the deletions change beyond the plan; an apply reports it, and counts its deletions against --max-delete.` After the header come the tables and the columns that wait for a schema change, one comment line each, and after them, as comments, the group of the tables that hold stored rows that the declaration lacks, with five tables at most and a line that counts the others ([Stored rows that the declaration lacks](#stored-rows-that-the-declaration-lacks)).
+- The header says where the script comes from: the data directory, and the database by its name alone, never a host, a user, or a password. It is the difference at the moment of the plan, and its counts are those of the plan, with the lines that sum up what the deletions also do through foreign keys, the lines of `allow_unplanned_changes` ([What the deletions also do](#what-the-deletions-also-do)), and the stored rows that the declaration lacks. When the setting covers a table, one more line says `The script does not check or report what the deletions change beyond the plan; an apply reports it, and counts its deletions against --max-delete.` The lines that name the triggers and the rules that the statements can fire come next, before the line of the stored rows that the declaration lacks, with the triggers `UPDATE OF` of the columns that the updates of the script set, and the line that says where the names stop ([The triggers that a run can fire](#the-triggers-that-a-run-can-fire)). They name the triggers of the deletions too, and of what the deletions do through foreign keys, although the script holds the deletions as comments: those fire once a person runs the statements of the deletions. After a line of names comes `The names are those of a session whose session_replication_role is origin.` The header names no event trigger: the statements of the script are no DDL commands, so they raise none of the events of DDL, and a trigger on login fires when the session that runs the script connects, whatever it runs. After the header come the tables and the columns that wait for a schema change, one comment line each, and after them, as comments, the group of the tables that hold stored rows that the declaration lacks, with five tables at most and a line that counts the others ([Stored rows that the declaration lacks](#stored-rows-that-the-declaration-lacks)).
 - After a comment, five `SET LOCAL` statements pin, until the end of the transaction, the settings that change how a literal of the script reads ([Values in the script](#values-in-the-script)). When the script holds values of `on_insert`, the comment says that the settings make the values mean what they meant to the plan "but those of on_insert", which the session reads in its own settings.
 - When an apply would defer foreign keys of a cycle, a `SET CONSTRAINTS ... DEFERRED` follows ([kortopi apply](apply.md#foreign-keys-and-cycles)). It names each key in the schema of the table that defines it, also the partitioned table whose key a declared partition holds, so the role that runs the script needs `USAGE` on that schema, which the plan does not check. When another table of the schema has a constraint of the same name that is not deferrable, the plan fails with the error of an apply ([kortopi apply](apply.md#a-constraint-of-the-same-name)).
 - A cycle that an apply would refuse gets a comment instead, which names its tables and each of its keys once, and says that when the rows of the tables need each other in turn, some statements fail on these keys whatever the order.
@@ -1083,6 +1168,7 @@ The script makes the changes of an apply, in its order, but it does not do what 
 - It does not hold the number of rows that each statement writes to the plan, and it does not compare the declared tables again before the commit, as an apply does ([kortopi apply](apply.md#the-counts-of-the-writes)): the transaction is yours, and kortopi has no step between the statements and its commit. Against a database whose rows differ from the plan, an update or a deletion that finds no row changes nothing, without an error, and an insert can fail on a key. A trigger, or a rule created after the plan, that changes what a statement does, such as a trigger that rewrites a declared value, goes unnoticed until the next plan: a rule that exists when the plan runs stops the plan ([Declaration files](declaration.md#a-table-with-a-rule)).
 - It does not apply `--max-delete`, it does not follow the foreign keys of the deletions again after the inserts and updates, and it does not check what the deletions did, nor report what they change beyond the plan in the tables of `allow_unplanned_changes`.
 - An update sets only the columns that differ, so it needs `UPDATE` on those columns alone, and fires `UPDATE OF` triggers for those columns alone.
+- It does not check the `session_replication_role` of the session that runs it, as an apply does. The names of its header hold for a session of `origin`: a session of `replica` fires only the triggers and the rules enabled with `ENABLE REPLICA` or `ENABLE ALWAYS`, and runs no action of a foreign key.
 - It updates one row in each statement, where an apply updates the rows of a table in one statement. PostgreSQL checks a foreign key that is not deferred, and a unique constraint that is `DEFERRABLE` even while it is not deferred, at the end of each statement. So a change that holds only once every row of a table has changed works in an apply and fails in the script: two rows that swap the values of such a unique constraint, or a value that other rows of the same table reference, such as the code of a parent category, changed together with those references. Run in one transaction, the script then fails and changes nothing. Run an apply instead, or make the constraint `DEFERRABLE` and defer it in the transaction of the script, with `SET CONSTRAINTS ... DEFERRED` before the updates. A unique constraint that is not deferrable is checked row by row, so two rows cannot swap its values in an apply either.
 - The order and the deferrals count the deletions, as for an apply with `--allow-delete`, so the script stays in order when you uncomment them.
 - A cycle of foreign keys that an apply refuses is no error. Its tables stand in the order of their names, under a comment that says which foreign keys may make statements fail, and to declare one of them `DEFERRABLE`. When only the deletions make an apply refuse the cycle, the comment says that an apply with `--allow-delete` refuses it and one without it does not.

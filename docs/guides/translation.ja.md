@@ -340,5 +340,6 @@
 | guarantee（apply がコミットの時点で責任を持つこと）, outside the guarantee | 保証、保証の外 |
 | name（設定ファイルでテーブルを、計画の出力でトリガーを） | 挙げる、名前を挙げる |
 | fire（トリガー、ルールが・を）, fire（外部キーの動作が・を） | 発火する・発火させる、働く・働かせる |
+| row trigger, statement trigger（`FOR EACH ROW`、`FOR EACH STATEMENT`） | 行トリガー、文トリガー |
 
-<!-- i18n-source: translation.md sha256:ea663b824735d544a14bad4f74b1712b42483525d291d497fe7172de93a47c28 -->
+<!-- i18n-source: translation.md sha256:be559625da212122a0229e8bea2dc93454e8a287ca844e21ba31d4389156f087 -->

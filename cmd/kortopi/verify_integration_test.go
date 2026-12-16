@@ -111,6 +111,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  0 to insert, 1 to update",
 						"",
 						"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  o.label: label_norm (UPDATE)",
 					),
 					wantErr: lines(
 						`kortopi: {dir}/o/label.csv: after the writes of the apply, table o.label still differs from the declaration in 1 row to update: `+
@@ -131,6 +133,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  0 to insert, 1 to update",
 						"",
 						"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  o.label: label_norm (UPDATE)",
 						"",
 						"Applied: 0 inserted, 1 updated, 0 deleted.",
 					),
@@ -176,6 +180,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  3 to insert, 0 to update",
 						"",
 						"Plan: 3 to insert, 0 to update, 0 to delete in 1 table.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  app.t: skip (INSERT)",
 					),
 					wantErr: lines(
 						"kortopi: the insert into table app.t inserted 2 rows, but its pick took 3 rows: a trigger BEFORE INSERT that returns NULL, "+
@@ -206,6 +212,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  0 to insert, 1 to update",
 						"",
 						"Plan: 1 to insert, 1 to update, 0 to delete in 2 tables.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  a.x: touch (INSERT)",
 						"",
 						"Applied: 1 inserted, 0 updated, 0 deleted.",
 						"Fewer than planned: 1 row to update of b.y held its declared values already, after the other writes of the apply.",
@@ -230,6 +238,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  1 to insert, 0 to update",
 						"",
 						"Plan: 1 to insert, 0 to update, 0 to delete in 2 tables.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  a.x: touch (INSERT)",
 						"1 table without changes is not shown.",
 					),
 					wantErr: lines(
@@ -264,6 +274,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  0 to insert, 1 to update",
 						"",
 						"Plan: 1 to insert, 1 to update, 0 to delete in 2 tables.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  a.x: touch (INSERT)",
 					),
 					wantErr: lines("kortopi: the update of table b.y found 2 rows that differ from the declaration, but the plan has 1: "+
 						"another write of the apply changed declared rows of the table after the plan, through a trigger of this table or of another, "+
@@ -284,6 +296,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  1 to insert",
 						"",
 						"Plan: 1 to insert, 0 to update, 0 to delete in 1 table.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  o.label: label_norm (INSERT)",
 						"",
 						"Applied: 1 inserted, 0 updated, 0 deleted.",
 					),
@@ -339,6 +353,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  0 to insert, 1 to update, 1 to delete",
 						"",
 						"Plan: 0 to insert, 1 to update, 1 to delete in 1 table.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  app.t: swap (UPDATE)",
 					),
 					wantErr: lines(
 						"kortopi: {dir}/app/t.csv: after the writes of the apply, table app.t holds as many rows that the declaration lacks as the plan shows, "+
@@ -420,6 +436,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  0 to insert, 0 to update, 1 to delete",
 						"",
 						"Plan: 0 to insert, 0 to update, 1 to delete in 1 table.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  app.t: tombstone (DELETE)",
 					),
 					wantErr: lines(
 						"kortopi: after its first deletion, the database counted 1 insertion in table app.t for the transaction, and the plan counted 0: "+
@@ -448,6 +466,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"",
 						"Plan: 0 to insert, 0 to update, 1 to delete in 1 table.",
 						"The deletion may also delete, update, or insert rows of app.t beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  app.t: tombstone (DELETE)",
 					),
 					wantErr: lines(
 						"kortopi: {dir}/app/t.csv: after the writes of the apply, table app.t still differs from the declaration in 1 row to delete: - id=-9: "+
@@ -491,6 +511,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  0 to insert, 1 to update",
 						"",
 						"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  app.plan: justify (UPDATE)",
 					),
 					wantErr: lines(
 						`kortopi: {dir}/app/plan.csv: after the writes of the apply, table app.plan still differs from the declaration in 1 row to update: ~ id=1  span: "1 mon" -> "30 days": `+

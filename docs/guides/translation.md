@@ -340,3 +340,4 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | guarantee (what an apply answers for at its commit), outside the guarantee | 保証、保証の外 |
 | name (a table in the settings file, or a trigger in the output of a plan) | 挙げる、名前を挙げる |
 | fire (a trigger, a rule), fire (an action of a foreign key) | 発火する・発火させる、働く・働かせる |
+| row trigger, statement trigger (`FOR EACH ROW`, `FOR EACH STATEMENT`) | 行トリガー、文トリガー |

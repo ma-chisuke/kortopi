@@ -62,10 +62,15 @@ func TestApplyInsertionsWhereTheDeletionsReachCommand(t *testing.T) {
 				"Plan: 0 to insert, 0 to update, 1 to delete in 1 table.",
 				"Through foreign keys, the deletion also deletes 1 row.",
 			)
+			// The plan names the trigger that inserts the row (ADR-0081).
+			names := lines(
+				"The changes can fire these triggers, and the plan does not show what they do:",
+				"  app.orders, through a foreign key: keep_order (DELETE)",
+			)
 
 			without := writeFiles(t, with(declared, map[string]string{"kortopi.toml": sync}))
 			code, stdout, stderr := runTest(t, append([]string{"apply", "--dir", without, "--allow-delete"}, e.conn...), e.dialects(t))
-			checkRun(t, code, stdout, stderr, exitError, planText,
+			checkRun(t, code, stdout, stderr, exitError, planText+names,
 				"kortopi: after its first deletion, the database counted 1 insertion in table app.orders for the transaction, and the plan counted 0: "+
 					"a trigger, a rule, or a constraint trigger deferred to the commit inserted rows into the table, which the deletions reach, "+
 					"or attempted to in a block that it rolled back, which the count holds too, so nothing was written: "+
@@ -79,7 +84,7 @@ func TestApplyInsertionsWhereTheDeletionsReachCommand(t *testing.T) {
 			dir := writeFiles(t, with(declared, map[string]string{"kortopi.toml": "allow_unplanned_changes = [\"app.orders\"]\n\n" + sync}))
 			planWith := planText + lines(
 				"The deletion may also delete, update, or insert rows of app.orders beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.",
-			)
+			) + names
 			code, stdout, stderr = runTest(t, append([]string{"apply", "--dir", dir, "--allow-delete"}, e.conn...), e.dialects(t))
 			checkRun(t, code, stdout, stderr, exitOK, planWith+lines(
 				"",

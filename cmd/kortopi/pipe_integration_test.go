@@ -349,7 +349,11 @@ func TestApplyWhoseStandardErrorReaderHasGone(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if want := planOfStatus + "\nApplied: 0 inserted, 1 updated, 0 deleted.\n"; string(out) != want {
+			names := lines(
+				"The changes can fire these triggers, and the plan does not show what they do:",
+				"  m.status: warn (UPDATE)",
+			)
+			if want := planOfStatus + names + "\nApplied: 0 inserted, 1 updated, 0 deleted.\n"; string(out) != want {
 				t.Errorf("stdout =\n%s\nwant\n%s", out, want)
 			}
 			if got, want := db.Query(t, rowsOfStatus)[0][0], "open=Open paid=Paid in full"; got != want {

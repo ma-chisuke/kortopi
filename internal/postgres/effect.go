@@ -60,6 +60,7 @@ func (s *Session) Effects(ctx context.Context, names []declaration.TableName) (_
 	if s.export {
 		return plan.Effects{}, errExport
 	}
+	s.effectMet = nil
 	roots := make([]*loadedTable, len(names))
 	deletes := false
 	for i, name := range names {
@@ -113,7 +114,7 @@ func (s *Session) Effects(ctx context.Context, names []declaration.TableName) (_
 			})
 		}
 		out.Conflicts = w.conflicts
-		s.effect, s.effectUpdates, s.effectMoves, s.effectGone = w.table, w.updates, w.moves, w.gone
+		s.effect, s.effectUpdates, s.effectMoves, s.effectGone, s.effectMet = w.table, w.updates, w.moves, w.gone, w.met
 		// The tables whose schema decides what the deletions do: those with
 		// rows to delete, and the referencing tables of every foreign key that
 		// the walk met, at every level (ADR-0048).
@@ -195,6 +196,41 @@ type walk struct {
 	// edges holds, for the effect of each table by its number, the edge of
 	// each step, in the order of the steps, which link reads.
 	edges map[int][]edge
+	// met holds each foreign key with an action that writes that the walk
+	// met, for the names of the triggers that the run can fire (ADR-0081).
+	met []metKey
+}
+
+// metKey is a foreign key ON DELETE CASCADE, SET NULL, or SET DEFAULT that
+// the walk met, also one that reaches no row: PostgreSQL runs its action as
+// a statement on the referencing relation for each row that a deletion
+// takes away, so the statement triggers of the relation fire all the same
+// (ADR-0081).
+type metKey struct {
+	// fromOID is the referencing relation, onDelete the action, and set the
+	// columns that SET NULL or SET DEFAULT sets.
+	fromOID  uint32
+	onDelete string
+	set      []string
+	// rows is true when the walk counted rows that the action deletes or
+	// updates, so that the row triggers of the relation can fire.
+	rows bool
+	// unknown says why what the key does is not known, or is Known, and
+	// disabled is true when its triggers of the deletion do not fire, so
+	// that PostgreSQL runs no action, also where the walk has another reason
+	// first.
+	unknown  plan.Unknown
+	disabled bool
+}
+
+// meet records that the walk met e, a foreign key with an action that
+// writes, and whether it counted rows that the action writes.
+func (w *walk) meet(e edge, rows bool, unknown plan.Unknown) {
+	k := metKey{fromOID: e.fromOID, onDelete: e.onDelete, rows: rows, unknown: unknown, disabled: e.triggersDisabled}
+	if e.onDelete == "SET NULL" || e.onDelete == "SET DEFAULT" {
+		k.set = e.set
+	}
+	w.met = append(w.met, k)
 }
 
 // goneFirst counts the pairs of the most updates of the table at the top
@@ -432,6 +468,7 @@ func (w *walk) cascade(ctx context.Context, i int, root *loadedTable, effect *pl
 			step := w.step(e, lv)
 			if step.Unknown = w.unknown(e, root, lv); step.Unknown != plan.Known {
 				w.add(effect, i, step, e)
+				w.meet(e, false, step.Unknown)
 				continue
 			}
 			r := w.refsOf(e)
@@ -447,6 +484,7 @@ func (w *walk) cascade(ctx context.Context, i int, root *loadedTable, effect *pl
 			if err != nil {
 				return nil, err
 			}
+			w.meet(e, n > 0, plan.Known)
 			if n > 0 {
 				step.Rows = n
 				w.add(effect, i, step, e)
@@ -481,6 +519,9 @@ func (w *walk) others(ctx context.Context, i int, root *loadedTable, lv int, l l
 		step := w.step(e, lv)
 		if step.Unknown = w.unknown(e, root, lv); step.Unknown != plan.Known {
 			w.add(effect, i, step, e)
+			if changes {
+				w.meet(e, false, step.Unknown)
+			}
 			continue
 		}
 		r := w.refsOf(e)
@@ -488,6 +529,7 @@ func (w *walk) others(ctx context.Context, i int, root *loadedTable, lv int, l l
 			return err
 		}
 		var n int
+		var updates int64
 		var err error
 		switch {
 		case changes:
@@ -515,7 +557,7 @@ func (w *walk) others(ctx context.Context, i int, root *loadedTable, lv int, l l
 			}
 			n, err = w.insert(ctx, r, root, i, lv, kindChanged, "NOT ("+strings.Join(conflicting, " OR ")+")")
 			if err == nil {
-				err = w.countUpdates(ctx, r, root, i, lv)
+				updates, err = w.countUpdates(ctx, r, root, i, lv)
 			}
 			if err == nil && n > 0 {
 				step.OnUpdate, step.OnUpdateTable, err = w.onUpdate(ctx, e)
@@ -523,6 +565,9 @@ func (w *walk) others(ctx context.Context, i int, root *loadedTable, lv int, l l
 					step.Unknown = plan.FollowsOnUpdate
 				}
 			}
+			// The action updates every row that references a row that a
+			// deletion takes away, also one that a cascade deletes after it.
+			w.meet(e, n > 0 || updates > 0, step.Unknown)
 		case fails:
 			n, err = w.insert(ctx, r, root, i, lv, kindBlocking, "true")
 			for _, c := range r.covers {
@@ -545,19 +590,19 @@ func (w *walk) others(ctx context.Context, i int, root *loadedTable, lv int, l l
 }
 
 // countUpdates adds to the most updates of the table at the top of the
-// relation of r one for each row of r that references a row of level lv:
-// the action of the foreign key fires once for each row that a deletion
-// takes away, and updates each row that references it, also a row that a
-// cascade or the plan deletes too, when PostgreSQL runs the action first,
-// and a row that another action changed already.
-func (w *walk) countUpdates(ctx context.Context, r refs, root *loadedTable, i, lv int) error {
+// relation of r one for each row of r that references a row of level lv,
+// and returns their number: the action of the foreign key fires once for
+// each row that a deletion takes away, and updates each row that references
+// it, also a row that a cascade or the plan deletes too, when PostgreSQL
+// runs the action first, and a row that another action changed already.
+func (w *walk) countUpdates(ctx context.Context, r refs, root *loadedTable, i, lv int) (int64, error) {
 	var n int64
 	if err := w.tx.QueryRow(ctx, "SELECT pg_catalog.count(*) FROM "+r.from()+" WHERE "+w.referencing(r, root, i, lv)).Scan(&n); err != nil {
-		return fmt.Errorf("follow foreign key %q of table %s: %w", r.e.name, r.e.table, err)
+		return 0, fmt.Errorf("follow foreign key %q of table %s: %w", r.e.name, r.e.table, err)
 	}
 	w.updates[r.e.top] += n
 	if n == 0 {
-		return nil
+		return 0, nil
 	}
 	if lv == 0 {
 		// The rows of level 0 are the rows to delete of root, which its own
@@ -569,7 +614,7 @@ func (w *walk) countUpdates(ctx context.Context, r refs, root *loadedTable, i, l
 			var m int64
 			if err := w.tx.QueryRow(ctx, "SELECT pg_catalog.count(*) FROM "+r.from()+" WHERE "+c.in()+" AND NOT ("+c.matched()+") AND "+
 				w.referencing(r, root, i, lv)).Scan(&m); err != nil {
-				return fmt.Errorf("follow foreign key %q of table %s: %w", r.e.name, r.e.table, err)
+				return 0, fmt.Errorf("follow foreign key %q of table %s: %w", r.e.name, r.e.table, err)
 			}
 			if m > 0 {
 				w.gone = append(w.gone, goneFirst{top: r.e.top, first: c.lt.meta.name, then: root.meta.name, pairs: m})
@@ -577,7 +622,7 @@ func (w *walk) countUpdates(ctx context.Context, r refs, root *loadedTable, i, l
 		}
 	}
 	if w.moves[r.e.top] {
-		return nil
+		return n, nil
 	}
 	// A row moves only within the tree of the relation that the action
 	// updates: a partitioned table of it whose key holds a column that the
@@ -588,10 +633,10 @@ func (w *walk) countUpdates(ctx context.Context, r refs, root *loadedTable, i, l
 			WHERE pt.partexprs IS NOT NULL OR EXISTS (SELECT FROM pg_catalog.unnest(pt.partattrs::pg_catalog.int2[]) AS k(attnum)
 				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = pt.partrelid AND a.attnum = k.attnum
 				WHERE a.attname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[])))`, r.e.fromOID, r.e.set).Scan(&moves); err != nil {
-		return fmt.Errorf("read the partition keys of table %s: %w", r.e.table, err)
+		return 0, fmt.Errorf("read the partition keys of table %s: %w", r.e.table, err)
 	}
 	w.moves[r.e.top] = moves
-	return nil
+	return n, nil
 }
 
 // step returns the step of e from level lv.

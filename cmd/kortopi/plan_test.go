@@ -47,7 +47,21 @@ var (
 	newPlan = map[declaration.TableName]plan.TableDiff{plans: {
 		Inserts: []plan.Row{{Key: []plan.Value{{Text: "2"}}, Values: []plan.Value{{Text: "Gold"}}}},
 	}}
+
+	// plansTriggers names a trigger of app.plans and an event trigger, which
+	// the run of newPlan can fire (ADR-0081).
+	plansTriggers = plan.Triggers{
+		Tables: []plan.TriggerTable{{Name: plans, Names: []plan.Trigger{
+			{Name: "plans_audit", Kinds: plan.WriteKinds{Insert: true}, SQLKinds: plan.WriteKinds{Insert: true}},
+		}}},
+		Events: []plan.EventTrigger{{Name: "record_ddl", Event: "ddl_command_end"}},
+	}
 )
+
+// plansTriggerLines is how a plan prints plansTriggers.
+const plansTriggerLines = "The changes can fire these triggers, and the plan does not show what they do:\n" +
+	"  app.plans: plans_audit (INSERT)\n" +
+	"The run can fire these event triggers, and the plan does not show what they do: record_ddl (ddl_command_end).\n"
 
 // with returns files with the files of more added.
 func with(files, more map[string]string) map[string]string {
@@ -237,6 +251,18 @@ func TestRunPlan(t *testing.T) {
 			session:     &fakeSession{diffs: newPlan},
 			wantCode:    exitChanges,
 			wantStdout:  insertGold,
+			wantConnect: true,
+		},
+		{
+			// The names of the triggers and the event triggers that the run
+			// can fire follow the summary, and change no exit status
+			// (ADR-0081).
+			name:        "changes with triggers, with exit code",
+			files:       twoTables,
+			args:        []string{"--exit-code"},
+			session:     &fakeSession{diffs: newPlan, triggers: plansTriggers},
+			wantCode:    exitChanges,
+			wantStdout:  strings.Replace(insertGold, "1 table without", plansTriggerLines+"1 table without", 1),
 			wantConnect: true,
 		},
 		{

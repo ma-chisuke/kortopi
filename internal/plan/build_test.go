@@ -45,10 +45,15 @@ type fakeDB struct {
 	// another table exists and is no partition. unplannedErr makes it fail.
 	unplanned    map[declaration.TableName]UnplannedTable
 	unplannedErr error
+	// triggers is what Triggers returns, and triggersErr makes it fail.
+	triggers    Triggers
+	triggersErr error
 
 	describes [][]declaration.TableName
-	// unplannedCalls holds the names of each call of Unplanned.
+	// unplannedCalls holds the names of each call of Unplanned, and
+	// triggerCalls what each call of Triggers got.
 	unplannedCalls [][]declaration.TableName
+	triggerCalls   [][]TableWrites
 	requests       []DiffRequest
 	counted        []declaration.TableName
 	// checked holds the values of each call of CheckValues.
@@ -80,6 +85,11 @@ func (f *fakeDB) Unplanned(_ context.Context, names []declaration.TableName) ([]
 		}
 	}
 	return out, nil
+}
+
+func (f *fakeDB) Triggers(_ context.Context, writes []TableWrites) (Triggers, error) {
+	f.triggerCalls = append(f.triggerCalls, slices.Clone(writes))
+	return f.triggers, f.triggersErr
 }
 
 func (f *fakeDB) Effects(_ context.Context, names []declaration.TableName) (Effects, error) {
