@@ -117,7 +117,7 @@ This refines ADR-0029:
 - Good, because an event trigger, which belongs to no table, shows in the plan of every run that writes.
 - Good, because the lines grow with the tables that the plan writes and reaches, and a database without triggers sees no new line.
 - Bad, because a plan of a table with triggers gains lines on every run, for triggers that mostly do what the team wants.
-- Bad, because the lines name more than fires in three cases: the row triggers of every partition of a declared partitioned table, where the rows go to some; the event triggers on `sql_drop`, where a run drops no table; and the row triggers of a move between partitions, where no row moves.
+- Bad, because the lines name more than fires in four cases: the row triggers of every partition of a declared partitioned table, where the rows go to some; the event triggers on `sql_drop`, where a run drops no table; the row triggers of a move between partitions, where no row moves; and the row triggers of a table that an action `ON UPDATE` or a step that is not known reaches, where no row references the values that change.
 - Bad, because the names stop at the first trigger and at the first action `ON UPDATE`: what a named trigger fires in turn, and a second key behind an action `ON UPDATE`, are not named.
 - Bad, because no list is cut: a declared partitioned table whose partitions each carry a trigger of their own gets a line for each.
 - Bad, because a plan without a row to write names no event trigger, though the triggers on DDL commands ran for its temporary tables, and a login trigger ran for its connection, in a transaction of its own that the rollback of the plan does not undo.
@@ -131,6 +131,8 @@ This refines ADR-0029:
 - Integration tests against PostgreSQL 15 to 18 in `make check-all`, in `internal/postgres`:
   - `TestTriggers` reads the names from a schema with a trigger of each kind, row and statement triggers, a trigger `UPDATE OF`, a trigger with a condition, a disabled trigger, one that fires only in a session of `replica`, and one that fires always, a constraint trigger, the triggers of a partitioned table and of its partitions, a foreign key of each action `ON DELETE` and `ON UPDATE`, a rule of a referencing table, and event triggers of each event, with and without tags.
   - `TestNamedTriggersCoverThoseThatFire` gives every trigger, rule, and event trigger of such a schema a function that records its name, runs an apply with `--allow-delete`, and fails when a name was recorded that the plan did not print, or when the plan printed a name that was not recorded. It holds the rule of the statement triggers of a key without referencing rows, and of a row that moves between partitions.
+  - `TestTriggersOfActionsOnUpdate` holds the names of the actions `ON UPDATE`: a key of the table itself, each action, a row that an action moves between partitions, and a key that runs no action.
+  - `TestTriggers` also holds that the read takes no lock on a table.
   - `TestTriggersStopWhereTheWalkStops` holds the names at a step that is not known, and at a key whose triggers are disabled.
   - `TestEventTriggersOfARunThatRollsBack` holds that what an event trigger on DDL commands wrote is rolled back with a plan, and with a plan and an apply without a row to write, and that what a login trigger wrote stays.
 - `TestPlanNamesTheTriggersThatCanFire` in `cmd/kortopi`, which ADR-0080 names, runs `plan`, `plan --format sql`, and `apply` against each version, and compares the whole output.
