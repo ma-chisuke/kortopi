@@ -549,7 +549,7 @@ func TestRender(t *testing.T) {
 			// tables of the plan first, a partition after its table, and the
 			// relations that only foreign keys reach after them; by name in
 			// each, rules last. A trigger UPDATE OF a column that only the
-			// plan as SQL leaves unset is named, and a relation whose names
+			// plan as SQL leaves unset is named, and a partition whose names
 			// no kind of write fires gets no line (ADR-0081).
 			name: "triggers",
 			plan: &Plan{
@@ -569,6 +569,9 @@ func TestRender(t *testing.T) {
 							{Name: "categories_rank", Kinds: WriteKinds{Update: true}},
 							{Name: "categories_audit", Kinds: WriteKinds{Insert: true, Update: true, Delete: true}, SQLKinds: WriteKinds{Insert: true, Update: true, Delete: true}},
 							{Name: "Categories Name", Kinds: WriteKinds{Update: true}, SQLKinds: WriteKinds{Update: true}},
+						}},
+						{Name: name("shop", "categories_new"), Names: []Trigger{
+							{Name: "new_row", Kinds: WriteKinds{Insert: true, Delete: true}, SQLKinds: WriteKinds{Insert: true, Delete: true}},
 						}},
 						{Name: name("shop", "categories_old"), Names: []Trigger{{Name: "old_only"}}},
 						{Name: name("shop", "items"), Reached: true, Names: []Trigger{

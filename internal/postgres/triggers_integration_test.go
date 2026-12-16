@@ -110,6 +110,9 @@ CREATE TRIGGER marks_delete AFTER DELETE ON t.marks_two FOR EACH ROW EXECUTE FUN
 CREATE TABLE t.prices (id int PRIMARY KEY, plan_price int REFERENCES t.plans (price) ON UPDATE CASCADE);
 INSERT INTO t.prices VALUES (1, 20);
 CREATE TRIGGER prices_row AFTER UPDATE ON t.prices FOR EACH ROW EXECUTE FUNCTION t.noop();
+CREATE TABLE t.tags (id int PRIMARY KEY, plan_id int REFERENCES t.plans ON DELETE CASCADE);
+INSERT INTO t.tags VALUES (1, 3), (2, 1);
+CREATE RULE tags_log AS ON DELETE TO t.tags DO ALSO INSERT INTO t.log VALUES ('tags_log');
 
 CREATE EVENT TRIGGER ev_start ON ddl_command_start EXECUTE FUNCTION t.ev();
 CREATE EVENT TRIGGER ev_end_tags ON ddl_command_end WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION t.ev();
@@ -210,11 +213,12 @@ func triggersPlan(t *testing.T, db testDB, cfg *pgx.ConnConfig, files map[string
 // levels, with the statement triggers of a key without referencing rows;
 // those of an action ON UPDATE CASCADE, with the row triggers of a move to
 // another partition; and the event triggers whose events a run raises. A
-// disabled trigger or rule, one of replica, a trigger of TRUNCATE, and a
-// trigger of a kind of write that the run does not make are not named. Where
-// the setting event_triggers is off, no event trigger is named. A second
-// plan of the session, without deletions, names none of the foreign keys
-// that the walk of the first met.
+// declared table of mode upsert that a cascade reaches has its rule ON
+// DELETE named, which its own writes never fire. A disabled trigger or rule,
+// one of replica, a trigger of TRUNCATE, and a trigger of a kind of write
+// that the run does not make are not named. Where the setting event_triggers
+// is off, no event trigger is named. A second plan of the session, without
+// deletions, names none of the foreign keys that the walk of the first met.
 func TestTriggers(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -228,9 +232,14 @@ func TestTriggers(t *testing.T) {
 			files := map[string]string{
 				"t/events.csv": "id,at,name\n1,5,A\n2,15,b\n3,15,c\n",
 				"t/plans.csv":  "id,name,price\n1,one,10\n2,TWO,20\n4,four,40\n",
+				"t/tags.csv":   "id,plan_id\n2,1\n",
 			}
-			modes := map[declaration.TableName]config.Mode{tn("t", "events"): config.ModeUpsert, tn("t", "plans"): config.ModeSync}
-			tables := []declaration.Table{csvTable("t", "events", "id", "at", "name"), csvTable("t", "plans", "id", "name", "price")}
+			modes := map[declaration.TableName]config.Mode{
+				tn("t", "events"): config.ModeUpsert, tn("t", "plans"): config.ModeSync, tn("t", "tags"): config.ModeUpsert,
+			}
+			tables := []declaration.Table{
+				csvTable("t", "events", "id", "at", "name"), csvTable("t", "plans", "id", "name", "price"), csvTable("t", "tags", "id", "plan_id"),
+			}
 			text, sql := triggersPlan(t, db, db.Config, files, modes, tables...)
 			lines := func(plans string, events bool) []string {
 				lines := []string{
@@ -245,6 +254,7 @@ func TestTriggers(t *testing.T) {
 					"  t.marks_two, through a foreign key: marks_delete (DELETE)",
 					"  t.notes, through a foreign key: notes_stmt (UPDATE)",
 					"  t.subs, through a foreign key: subs_row (DELETE), subs_stmt (DELETE), rule subs_log (DELETE)",
+					"  t.tags, through a foreign key: rule tags_log (DELETE)",
 				}
 				if !events {
 					return lines
@@ -269,6 +279,7 @@ func TestTriggers(t *testing.T) {
 					t.Errorf("the names of a plan with event_triggers off end with %q, want no event trigger", last)
 				}
 			}
+
 			// A second plan of one session, which inserts and deletes nothing,
 			// names the triggers of its own writes alone, and none of the keys
 			// that the walk of the deletions of the first plan met.
@@ -469,6 +480,9 @@ CREATE TRIGGER marks_delete AFTER DELETE ON c.marks_two FOR EACH ROW EXECUTE FUN
 CREATE TABLE c.prices (id int PRIMARY KEY, plan_price int REFERENCES c.plans (price) ON UPDATE CASCADE);
 INSERT INTO c.prices VALUES (1, 20);
 CREATE TRIGGER prices_ar AFTER UPDATE ON c.prices FOR EACH ROW EXECUTE FUNCTION c.rec();
+CREATE TABLE c.tags (id int PRIMARY KEY, plan_id int REFERENCES c.plans ON DELETE CASCADE);
+INSERT INTO c.tags VALUES (1, 3), (2, 1);
+CREATE RULE tags_log AS ON DELETE TO c.tags DO ALSO INSERT INTO c.fired VALUES ('tags_log', 'DELETE');
 
 CREATE FUNCTION c.ev_start() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO c.fired VALUES ('ev_start', 'EVENT'); END $$;
 CREATE FUNCTION c.ev_end() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO c.fired VALUES ('ev_end', 'EVENT'); END $$;
@@ -529,11 +543,13 @@ func printedNames(t *testing.T, lines []string) map[string][]string {
 // --allow-delete is named by the plan that the apply prints, with the kind
 // of write that fired it (ADR-0081): the statement triggers of a foreign
 // key without referencing rows, the row triggers of DELETE and INSERT of a
-// row that moves to another partition, and a trigger UPDATE OF a compared
-// column whose value stays the same, among them. A disabled trigger or
-// rule, one of replica, a trigger of TRUNCATE, a trigger UPDATE OF a column
-// that no update sets, and the statement trigger of a partition, whose
-// partitioned table the statement names, fire nothing and are not named.
+// row that moves to another partition, a trigger UPDATE OF a compared
+// column whose value stays the same, and the rule ON DELETE of a declared
+// table of mode upsert that a cascade reaches, among them. A disabled
+// trigger or rule, one of replica, a trigger of TRUNCATE, a trigger UPDATE
+// OF a column that no update sets, and the statement trigger of a
+// partition, whose partitioned table the statement names, fire nothing and
+// are not named.
 // This schema holds none of the cases where the names are more than fires,
 // so every name that the plan prints fired too.
 func TestNamedTriggersCoverThoseThatFire(t *testing.T) {
@@ -548,12 +564,13 @@ func TestNamedTriggersCoverThoseThatFire(t *testing.T) {
 			dir := writeFiles(t, map[string]string{
 				"c/events.csv": "id,at,name\n1,5,A\n2,15,b\n3,15,c\n200,15,z\n201,15,y\n",
 				"c/plans.csv":  "id,name,price,starts\n1,one,10,2026-01-01\n2,TWO,20,2026-01-01\n4,four,40,2026-01-01\n",
+				"c/tags.csv":   "id,plan_id\n2,1\n",
 			})
 			decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
-				csvTable("c", "events", "id", "at", "name"), csvTable("c", "plans", "id", "name", "price", "starts"),
+				csvTable("c", "events", "id", "at", "name"), csvTable("c", "plans", "id", "name", "price", "starts"), csvTable("c", "tags", "id", "plan_id"),
 			}}
 			settings := config.New(map[declaration.TableName]config.Table{
-				tn("c", "events"): {Mode: config.ModeUpsert}, tn("c", "plans"): {Mode: config.ModeSync},
+				tn("c", "events"): {Mode: config.ModeUpsert}, tn("c", "plans"): {Mode: config.ModeSync}, tn("c", "tags"): {Mode: config.ModeUpsert},
 			})
 			r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: true, MaxDelete: 100})
 			if err != nil {
@@ -582,6 +599,11 @@ func TestNamedTriggersCoverThoseThatFire(t *testing.T) {
 					}
 				}
 			}
+			// The rule of the declared table of mode upsert, which its own
+			// writes never fire, is named, and the cascade fires it.
+			if !slices.Contains(printed["tags_log"], "DELETE") || !slices.Contains(fired["tags_log"], "DELETE") {
+				t.Errorf("the rule tags_log: named on %v, fired on %v, want DELETE in both", printed["tags_log"], fired["tags_log"])
+			}
 			if t.Failed() {
 				t.Logf("the names of the plan:\n%s", strings.Join(lines, "\n"))
 			}
@@ -597,7 +619,7 @@ func TestNamedTriggersCoverThoseThatFire(t *testing.T) {
 // of them: the sequence that it moves, which no rollback takes back, says
 // so. The trigger on login, which PostgreSQL 17 and later have, runs for
 // each connection of the run in a transaction of its own, before the run:
-// its rows stay.
+// its rows stay, one for each connection, two for an apply that deletes.
 func TestEventTriggersOfARunThatRollsBack(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -682,6 +704,28 @@ func TestEventTriggersOfARunThatRollsBack(t *testing.T) {
 			}
 			if calls() <= before {
 				t.Errorf("the trigger on ddl_command_end did not fire in the plan and the apply without a row to write")
+			}
+
+			// An apply that deletes opens a second connection for its check of
+			// the deletions, and the trigger on login writes once for each of
+			// its two connections. What the trigger on ddl_command_end wrote
+			// commits with the apply.
+			dir = writeFiles(t, map[string]string{"e/plans.csv": "id,name\n"})
+			r, err = applyWith(t, db, &declaration.Declaration{Dir: dir, Tables: []declaration.Table{table}},
+				config.New(map[declaration.TableName]config.Table{table.Name: {Mode: config.ModeSync}}), apply.Options{AllowDelete: true, MaxDelete: 100})
+			if err != nil || !r.Committed {
+				t.Fatalf("apply that deletes = %+v, %v, want a commit", r, err)
+			}
+			got := fired()
+			if got["ev_end"] == "" {
+				t.Errorf("rows of the event triggers after an apply that deletes = %v, want rows of ev_end, which commit with the apply", got)
+			}
+			delete(got, "ev_end")
+			if srv.Major >= loginSince {
+				wantFired["ev_login"] = "5"
+			}
+			if !maps.Equal(got, wantFired) {
+				t.Errorf("rows of the event triggers after an apply that deletes = %v, want %v and rows of ev_end", got, wantFired)
 			}
 		})
 	}
