@@ -281,11 +281,14 @@ func deferredError(failed string, pgErr *pgconn.PgError) error {
 // RESTRICT or ON UPDATE RESTRICT refuses the deletion or the update of a row
 // that rows still reference with restrictViolation from PostgreSQL 18, and
 // with foreignKeyViolation before it, as NO ACTION does on every version.
+// undefinedTable is that of a relation that a statement names and that does
+// not exist, also where its schema does not exist.
 const (
 	foreignKeyViolation = "23503"
 	restrictViolation   = "23001"
 	uniqueViolation     = "23505"
 	exclusionViolation  = "23P01"
+	undefinedTable      = "42P01"
 )
 
 // refusedByKey reports whether err is the error of a foreign key that

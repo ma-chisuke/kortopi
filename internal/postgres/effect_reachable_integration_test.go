@@ -804,3 +804,73 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 		})
 	}
 }
+
+// A declared table with rows to delete that a trigger of an earlier deletion
+// of the apply renames, moves to another schema, or drops, or whose schema it
+// renames, stops the apply where it picks the rows of the table by its name,
+// with the error of the check of ADR-0063, which reads the table again
+// before the pick in the same round trip, rather than the bare error of
+// PostgreSQL, such as relation "app.a" does not exist (ADR-0082). Nothing was
+// written.
+func TestApplyNamesWhatAnEarlierDeletionDidToADeclaredTable(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			const compared = "whose schema decides what the deletions do"
+			for _, tt := range []struct {
+				name, trigger string
+				// tables are the tables to dump after the failed apply, which
+				// holds the rows of app.a and app.b before it.
+				tables  []string
+				wantErr string
+			}{
+				{
+					name: "a declared table that a trigger renames", trigger: "ALTER TABLE app.a RENAME TO a_old;", tables: []string{"app.a", "app.b"},
+					wantErr: "table app.a, " + compared + ", is named app.a_old in the transaction of the apply: " + causes +
+						"renamed it while the apply ran, so nothing was written: find what renames table app.a" + amongTail,
+				},
+				{
+					name: "a declared table that a trigger moves to another schema", trigger: "ALTER TABLE app.a SET SCHEMA archive;", tables: []string{"app.a", "app.b"},
+					wantErr: "table app.a, " + compared + ", is named archive.a in the transaction of the apply: " + causes +
+						"moved it to another schema while the apply ran, so nothing was written: find what moves table app.a to another schema" + amongTail,
+				},
+				{
+					name: "a declared table that a trigger drops", trigger: "DROP TABLE app.a;", tables: []string{"app.a", "app.b"},
+					wantErr: "table app.a, " + compared + ", is gone from the transaction of the apply: " + causes +
+						"dropped it while the apply ran, so nothing was written: find what drops table app.a" + amongTail,
+				},
+				{
+					name: "a declared table whose schema a trigger renames", trigger: "ALTER SCHEMA app RENAME TO app2;", tables: []string{"app.a", "app.b"},
+					wantErr: "table app.a, " + compared + ", is named app2.a in the transaction of the apply: " + causes +
+						"renamed schema app to app2 while the apply ran, so nothing was written: find what renames schema app" + amongTail,
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, `CREATE SCHEMA app; CREATE SCHEMA archive;
+						CREATE TABLE app.a (id integer PRIMARY KEY);
+						CREATE TABLE app.b (id integer PRIMARY KEY);
+						INSERT INTO app.a VALUES (1), (2);
+						INSERT INTO app.b VALUES (1), (2);
+						CREATE FUNCTION app.change_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN `+tt.trigger+` RETURN NULL; END $$;
+						CREATE TRIGGER b_change_a AFTER DELETE ON app.b FOR EACH STATEMENT EXECUTE FUNCTION app.change_a();`)
+					dir := writeFiles(t, map[string]string{"app/a.csv": "id\n1\n", "app/b.csv": "id\n1\n"})
+					decl, err := declaration.Load(dir, Parser{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					before := dump(t, db, tt.tables...)
+					settings := config.New(map[declaration.TableName]config.Table{
+						tn("app", "a"): {Mode: config.ModeSync}, tn("app", "b"): {Mode: config.ModeSync},
+					})
+					_, err = applyWith(t, db, decl, settings, apply.Options{AllowDelete: true, MaxDelete: apply.DefaultMaxDelete})
+					if err == nil || err.Error() != tt.wantErr {
+						t.Errorf("apply: %v\nwant %s", err, tt.wantErr)
+					}
+					if got := dump(t, db, tt.tables...); !slices.Equal(got, before) {
+						t.Errorf("rows after the failed apply: %v, want %v", got, before)
+					}
+				})
+			}
+		})
+	}
+}

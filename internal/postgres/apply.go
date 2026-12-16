@@ -425,10 +425,18 @@ func (s *Session) Delete(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 	if s.deleted == nil {
 		s.deleted = make(map[declaration.TableName]int)
 	}
-	s.deleted[lt.meta.name] = len(s.deleted)
 	picked := s.nextTemp()
+	var prepare []batchStatement
 	pick := batchStatement{what: "pick the rows to delete from table " + lt.meta.name.String(), sql: lt.c.pickDeletesSQL(picked)}
-	return s.write(ctx, lt, "delete from", []batchStatement{pick}, lt.c.deleteSQL(picked))
+	// A deletion after the first reads the table again before its pick,
+	// which finds it by its name: a trigger of an earlier deletion may have
+	// renamed, moved, or dropped it (ADR-0082).
+	if check := s.reachableCheck(lt.meta.oid); len(s.deleted) > 0 && check != nil {
+		prepare = check.statements()
+		pick.explain = check.explain(s.reachableLocks)
+	}
+	s.deleted[lt.meta.name] = len(s.deleted)
+	return s.write(ctx, lt, "delete from", append(prepare, pick), lt.c.deleteSQL(picked))
 }
 
 // checkDeletes returns an error when the role may not delete from a loaded
@@ -752,6 +760,9 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 		if s.afterFailedWrite != nil {
 			s.afterFailedWrite()
 		}
+		if explained := explainFailed(prepare, failed, err); explained != nil {
+			return apply.Count{}, failedBefore(ctx, first, explained)
+		}
 		readCtx, cancel := context.WithTimeout(ctx, s.readWait())
 		defer cancel()
 		facts := s.failureFacts(readCtx, lt, verb, isWrite, err)
@@ -759,6 +770,22 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 		return apply.Count{}, failedBefore(ctx, first, err)
 	}
 	return apply.Count{Picked: int(pick.RowsAffected()), Wrote: int(wrote.RowsAffected())}, nil
+}
+
+// explainFailed returns the error that the statement of prepare that
+// failed, which failed names, gives in place of err, its error of
+// PostgreSQL (batchStatement), or nil.
+func explainFailed(prepare []batchStatement, failed string, err error) error {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return nil
+	}
+	for _, p := range prepare {
+		if p.what == failed && p.explain != nil {
+			return p.explain(pgErr)
+		}
+	}
+	return nil
 }
 
 // failedBefore returns err, the error of a step of an apply that failed

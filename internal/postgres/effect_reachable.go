@@ -4,6 +4,10 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
@@ -316,15 +320,24 @@ func (s *Session) readReachable(ctx context.Context) ([]reachableRelation, error
 	return out, nil
 }
 
+// exclusiveLocksSQL selects the relations and the schemas of the database
+// that the transaction holds a lock in ACCESS EXCLUSIVE mode on, whether
+// each is a schema, and its OID, where filter, a condition on the OID,
+// holds.
+func exclusiveLocksSQL(filter string) string {
+	return `SELECT l.locktype = 'object', COALESCE(l.relation, l.objid)
+		FROM pg_catalog.pg_locks AS l
+		WHERE l.pid = pg_catalog.pg_backend_pid() AND l.granted AND l.mode = 'AccessExclusiveLock'
+			AND l.database = (SELECT d.oid FROM pg_catalog.pg_database AS d WHERE d.datname = pg_catalog.current_database())
+			AND (l.locktype = 'relation' OR l.locktype = 'object' AND l.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND l.objsubid = 0)
+			AND ` + filter
+}
+
 // readExclusiveLocks reads the relations and the schemas of the database that
 // the transaction holds a lock in ACCESS EXCLUSIVE mode on.
 func (s *Session) readExclusiveLocks(ctx context.Context) (exclusiveLocks, error) {
 	locks := exclusiveLocks{relations: make(map[uint32]bool), schemas: make(map[uint32]bool)}
-	rows, err := s.tx.Query(ctx, `SELECT l.locktype = 'object', COALESCE(l.relation, l.objid)
-		FROM pg_catalog.pg_locks AS l
-		WHERE l.pid = pg_catalog.pg_backend_pid() AND l.granted AND l.mode = 'AccessExclusiveLock'
-			AND l.database = (SELECT d.oid FROM pg_catalog.pg_database AS d WHERE d.datname = pg_catalog.current_database())
-			AND (l.locktype = 'relation' OR l.locktype = 'object' AND l.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND l.objsubid = 0)`)
+	rows, err := s.tx.Query(ctx, exclusiveLocksSQL("true"))
 	if err != nil {
 		return exclusiveLocks{}, fmt.Errorf("read the locks of the transaction: %w", err)
 	}
@@ -445,6 +458,126 @@ func (s *Session) readReachableAgain(ctx context.Context) (map[uint32]reachableN
 	return out, nil
 }
 
+// reachableCheck reads one relation of the set again in the batch of a
+// write, before the pick of a deletion after the first, which finds the
+// table by its name: a trigger of an earlier deletion of the apply may have
+// renamed it, moved it to another schema, dropped it, or renamed its schema,
+// and the pick then fails with an error of PostgreSQL that names no cause,
+// such as relation "app.a" does not exist (ADR-0082). The read runs in the
+// round trip of the write, so it costs none of its own, and the pick that
+// fails ends the transaction, which can read nothing after it.
+type reachableCheck struct {
+	relation reachableRelation
+	// now is the relation as the read saw it, and locks the locks in ACCESS
+	// EXCLUSIVE mode of the transaction on it and on its schema; read is
+	// true once both came.
+	now        reachableNow
+	locks      exclusiveLocks
+	read, held bool
+}
+
+// reachableCheck returns the check of the relation oid, or nil where the
+// first read did not see it.
+func (s *Session) reachableCheck(oid uint32) *reachableCheck {
+	for _, r := range s.reachable {
+		if r.oid == oid {
+			return &reachableCheck{relation: r, locks: exclusiveLocks{relations: make(map[uint32]bool), schemas: make(map[uint32]bool)}}
+		}
+	}
+	return nil
+}
+
+// statements returns the reads of the check: the query of readReachableAgain
+// for the relation alone, and the locks of the transaction on it and on its
+// schema, each with its parameters as text.
+func (c *reachableCheck) statements() []batchStatement {
+	r := c.relation
+	oids := func(oids ...uint32) []byte {
+		parts := make([]string, len(oids))
+		for i, oid := range oids {
+			parts[i] = strconv.FormatUint(uint64(oid), 10)
+		}
+		return []byte("{" + strings.Join(parts, ",") + "}")
+	}
+	texts := func(v string) []byte {
+		return []byte(`{"` + strings.ReplaceAll(strings.ReplaceAll(v, `\`, `\\`), `"`, `\"`) + `"}`)
+	}
+	what := "read table " + r.name.String() + " again before the pick of its rows to delete"
+	return []batchStatement{
+		{
+			what: what, sql: reachableAgainSQL(),
+			params: [][]byte{
+				oids(r.oid), texts(r.row.ctid), texts(r.row.xmin),
+				oids(r.namespace), texts(r.namespaceRow.ctid), texts(r.namespaceRow.xmin), oids(r.parent),
+			},
+			read: c.readRelation,
+		},
+		{
+			what: "read the locks of the transaction on table " + r.name.String() + " before the pick of its rows to delete",
+			sql:  exclusiveLocksSQL("COALESCE(l.relation, l.objid) = ANY ($1::pg_catalog.oid[])"), params: [][]byte{oids(r.oid, r.namespace)},
+			read: c.readLocks,
+		},
+	}
+}
+
+// readRelation reads the row of the query of readReachableAgain, in text.
+func (c *reachableCheck) readRelation(res *pgconn.Result) {
+	if len(res.Rows) != 1 || len(res.Rows[0]) != 12 {
+		return
+	}
+	row := res.Rows[0]
+	flag := func(i int) bool { return string(row[i]) == "t" }
+	oid := func(i int) uint32 {
+		n, _ := strconv.ParseUint(string(row[i]), 10, 32)
+		return uint32(n)
+	}
+	c.now = reachableNow{
+		present: flag(1), kept: flag(2), exists: flag(3), namespace: oid(4),
+		name:          declaration.TableName{Schema: string(row[5]), Name: string(row[6])},
+		namespaceKept: flag(7), parentKept: flag(8), parent: oid(9),
+		parentName: declaration.TableName{Schema: string(row[10]), Name: string(row[11])},
+	}
+	c.read = true
+}
+
+// readLocks reads the rows of exclusiveLocksSQL, in text.
+func (c *reachableCheck) readLocks(res *pgconn.Result) {
+	for _, row := range res.Rows {
+		if len(row) != 2 {
+			return
+		}
+		n, err := strconv.ParseUint(string(row[1]), 10, 32)
+		if err != nil {
+			return
+		}
+		if string(row[0]) == "t" {
+			c.locks.schemas[uint32(n)] = true
+		} else {
+			c.locks.relations[uint32(n)] = true
+		}
+	}
+	c.held = true
+}
+
+// explain returns the explain of the pick: where the pick finds no relation
+// of the name of the table, as also where its schema has another name, and
+// the check read the relation first, the error of reachableChange, which says
+// what the transaction or another session did to it, with baseline, the
+// locks before the first deletion. A lock alone explains no such error, and
+// the pick keeps its own.
+func (c *reachableCheck) explain(baseline exclusiveLocks) func(*pgconn.PgError) error {
+	return func(err *pgconn.PgError) error {
+		if !c.read || !c.held || err.Code != undefinedTable {
+			return nil
+		}
+		f, ok := firstReachableFinding([]reachableRelation{c.relation}, map[uint32]reachableNow{c.relation.oid: c.now}, nil, baseline, c.locks, nil)
+		if !ok || f.rank == rankLocked {
+			return nil
+		}
+		return f.err
+	}
+}
+
 // addedPartitions returns the partitions of the relations of the set that
 // are not in it. The first read walked down from every relation of the set,
 // so every partition of one that it saw is in the set: such a partition is
@@ -538,6 +671,17 @@ type reachableFinding struct {
 func reachableChange(before []reachableRelation, now map[uint32]reachableNow, added []addedPartition, baseline, locks exclusiveLocks,
 	objects []reachableFinding,
 ) error {
+	if f, ok := firstReachableFinding(before, now, added, baseline, locks, objects); ok {
+		return f.err
+	}
+	return nil
+}
+
+// firstReachableFinding returns the first finding of reachableChange, and
+// whether it found one.
+func firstReachableFinding(before []reachableRelation, now map[uint32]reachableNow, added []addedPartition, baseline, locks exclusiveLocks,
+	objects []reachableFinding,
+) (reachableFinding, bool) {
 	byOID := make(map[uint32]reachableRelation, len(before))
 	for _, r := range before {
 		byOID[r.oid] = r
@@ -597,7 +741,7 @@ func reachableChange(before []reachableRelation, now map[uint32]reachableNow, ad
 	}
 	found = append(found, objects...)
 	if len(found) == 0 {
-		return nil
+		return reachableFinding{}, false
 	}
 	first := found[0]
 	for _, f := range found[1:] {
@@ -605,7 +749,7 @@ func reachableChange(before []reachableRelation, now map[uint32]reachableNow, ad
 			first = f
 		}
 	}
-	return first.err
+	return first, true
 }
 
 // goneError is the error of the relation, which the transaction of the apply
