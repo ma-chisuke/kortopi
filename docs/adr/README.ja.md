@@ -85,5 +85,6 @@
 | [ADR-0077](ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.ja.md) | 割り込みのあと kortopi が送らなかった文のエラーを省き、割り込まれた書き出しを結果の行で終える | accepted | 2026-12-10 |
 | [ADR-0078](ADR-0078-ignore-sigpipe-and-report-a-write-to-a-pipe-whose-reader-has-gone-as-any-other-failed-write.ja.md) | SIGPIPE を無視し、読み手がいなくなったパイプへの書き込みをほかの失敗した書き込みと同じく報告する | accepted | 2026-12-10 |
 | [ADR-0079](ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.ja.md) | 標準出力への書き込みの失敗では実行を失敗させ、標準エラー出力への書き込みの失敗では決して失敗させない | accepted | 2026-12-10 |
+| [ADR-0080](ADR-0080-guarantee-the-rows-that-an-apply-deletes-and-updates-in-every-apply-and-name-the-triggers-that-can-act-beyond-them.ja.md) | apply が削除し更新する行をどの apply でも保証し、その外で働きうるトリガーの名前を挙げる | proposed | 2026-12-16 |
 
-<!-- i18n-source: README.md sha256:00eda52f00778605b46185a5c04c16ff0cca61b6b89ea1e8329acce7e0bb1775 -->
+<!-- i18n-source: README.md sha256:62e08c7ce18306d0312678978b70488260c6cb7378f32ec9e782a98c6bddd127 -->
