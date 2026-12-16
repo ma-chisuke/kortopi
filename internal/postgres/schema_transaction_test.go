@@ -77,6 +77,12 @@ func TestTransactionFindings(t *testing.T) {
 			want: made(`dropped trigger "audit" of table app.orders`, `drops trigger "audit" of table app.orders`, ", and made 1 more change to that schema"),
 		},
 		{
+			// The counter of oids wrapped around between the two: the drop
+			// still comes first.
+			name: "a trigger dropped and created again with a lower oid", before: reading(one, audit), after: reading(one, trigger(49, "audit", "t", "O")), rank: rankObject,
+			want: made(`dropped trigger "audit" of table app.orders`, `drops trigger "audit" of table app.orders`, ", and made 1 more change to that schema"),
+		},
+		{
 			name: "a trigger disabled", before: reading(one, audit), after: reading(one, trigger(50, "audit", "t", "D")), rank: rankObject,
 			want: made(`disabled trigger "audit" of table app.orders`, `disables trigger "audit" of table app.orders`, ""),
 		},
