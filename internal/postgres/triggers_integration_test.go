@@ -3,6 +3,7 @@
 package postgres
 
 import (
+	"context"
 	"maps"
 	"regexp"
 	"slices"
@@ -136,9 +137,47 @@ CREATE EVENT TRIGGER ev_login ON login EXECUTE FUNCTION t.hello();
 // on login.
 const loginSince = 17
 
+// lockWatch is the session of a plan, which reads the locks on relations
+// outside pg_catalog that its transaction holds before and after its read of
+// the names.
+type lockWatch struct {
+	*Session
+	read          bool
+	before, after []string
+}
+
+// Triggers reads the names between two reads of the locks.
+func (w *lockWatch) Triggers(ctx context.Context, writes []plan.TableWrites) (plan.Triggers, error) {
+	before, err := w.locks(ctx)
+	if err != nil {
+		return plan.Triggers{}, err
+	}
+	names, err := w.Session.Triggers(ctx, writes)
+	if err != nil {
+		return names, err
+	}
+	w.read, w.before = true, before
+	w.after, err = w.locks(ctx)
+	return names, err
+}
+
+// locks returns each lock on a relation outside pg_catalog that the
+// transaction of the session holds, as "relation mode".
+func (w *lockWatch) locks(ctx context.Context) ([]string, error) {
+	rows, err := w.tx.Query(ctx, `SELECT l.relation::regclass::text || ' ' || l.mode
+		FROM pg_locks AS l JOIN pg_class AS c ON c.oid = l.relation
+		WHERE l.locktype = 'relation' AND l.pid = pg_backend_pid() AND c.relnamespace <> 'pg_catalog'::regnamespace
+		ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
 // triggersPlan builds the plan of the tables of files, with the modes of
 // modes, in a session of cfg, and returns its lines of the names as text
-// and as SQL.
+// and as SQL. It fails the test when the read of the names takes a lock on
+// a relation outside pg_catalog (ADR-0081).
 func triggersPlan(t *testing.T, db testDB, cfg *pgx.ConnConfig, files map[string]string, modes map[declaration.TableName]config.Mode,
 	tables ...declaration.Table) (text, sql []string) {
 	t.Helper()
@@ -148,9 +187,16 @@ func triggersPlan(t *testing.T, db testDB, cfg *pgx.ConnConfig, files map[string
 		settings[name] = config.Table{Mode: mode}
 	}
 	decl := &declaration.Declaration{Dir: dir, Tables: tables}
-	p, err := plan.Build(t.Context(), decl, config.New(settings), db.sessionWith(t, cfg, dir), plan.Options{})
+	watch := &lockWatch{Session: db.sessionWith(t, cfg, dir)}
+	p, err := plan.Build(t.Context(), decl, config.New(settings), watch, plan.Options{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	switch {
+	case watch.read && len(watch.before) == 0:
+		t.Error("the session held no lock on a relation before the read of the names, so the watch of the locks sees nothing")
+	case !slices.Equal(watch.before, watch.after):
+		t.Errorf("the read of the names took locks: before\n  %s\nafter\n  %s", strings.Join(watch.before, "\n  "), strings.Join(watch.after, "\n  "))
 	}
 	return p.TriggerLines(false), p.TriggerLines(true)
 }
@@ -608,6 +654,196 @@ func TestEventTriggersOfARunThatRollsBack(t *testing.T) {
 			}
 			if calls() <= before {
 				t.Errorf("the trigger on ddl_command_end did not fire in the plan and the apply without a row to write")
+			}
+		})
+	}
+}
+
+// onUpdateSchema has the declared table u.plans, whose plan inserts,
+// updates the column code, and deletes, and which foreign keys of its own
+// reach: ON DELETE SET NULL through parent_id and ON UPDATE CASCADE through
+// parent_code. Other tables reference its column code with ON UPDATE SET
+// NULL, ON UPDATE SET DEFAULT, ON UPDATE CASCADE into a table partitioned
+// by an expression of the key, which moves the row, ON UPDATE SET NULL into
+// a table partitioned by an expression of another column, which moves no
+// row, and ON UPDATE CASCADE through a key whose trigger of the action is
+// disabled.
+// Every trigger records its name and its kind of write into u.fired.
+const onUpdateSchema = `
+CREATE SCHEMA u;
+CREATE TABLE u.fired (name text, op text);
+CREATE FUNCTION u.rec() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	INSERT INTO u.fired VALUES (TG_NAME, TG_OP);
+	IF TG_LEVEL = 'ROW' AND TG_WHEN = 'BEFORE' THEN
+		RETURN NEW;
+	END IF;
+	RETURN NULL;
+END $$;
+
+CREATE TABLE u.plans (id int PRIMARY KEY, code text NOT NULL UNIQUE,
+	parent_id int REFERENCES u.plans ON DELETE SET NULL,
+	parent_code text REFERENCES u.plans (code) ON UPDATE CASCADE);
+INSERT INTO u.plans VALUES (1, 'one', NULL, NULL), (2, 'two', NULL, NULL), (3, 'three', NULL, NULL), (5, 'five', 3, 'two');
+CREATE TRIGGER plans_ins AFTER INSERT ON u.plans FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER plans_del AFTER DELETE ON u.plans FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER plans_stmt AFTER INSERT OR UPDATE OR DELETE ON u.plans FOR EACH STATEMENT EXECUTE FUNCTION u.rec();
+CREATE TRIGGER plans_upd_code AFTER UPDATE OF code ON u.plans FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER plans_upd_parent AFTER UPDATE OF parent_id ON u.plans FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER plans_upd_pcode AFTER UPDATE OF parent_code ON u.plans FOR EACH ROW EXECUTE FUNCTION u.rec();
+
+CREATE TABLE u.nulls (id int PRIMARY KEY, plan_code text REFERENCES u.plans (code) ON UPDATE SET NULL);
+INSERT INTO u.nulls VALUES (1, 'two');
+CREATE TRIGGER nulls_set AFTER UPDATE OF plan_code ON u.nulls FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER nulls_id AFTER UPDATE OF id ON u.nulls FOR EACH ROW EXECUTE FUNCTION u.rec();
+
+CREATE TABLE u.defaults (id int PRIMARY KEY, plan_code text DEFAULT 'one' REFERENCES u.plans (code) ON UPDATE SET DEFAULT);
+INSERT INTO u.defaults VALUES (1, 'two');
+CREATE TRIGGER defaults_set AFTER UPDATE OF plan_code ON u.defaults FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER defaults_stmt BEFORE UPDATE ON u.defaults FOR EACH STATEMENT EXECUTE FUNCTION u.rec();
+
+CREATE TABLE u.off (id int PRIMARY KEY, plan_code text CONSTRAINT off_plan_code_fkey REFERENCES u.plans (code) ON UPDATE CASCADE);
+INSERT INTO u.off VALUES (1, 'two');
+CREATE TRIGGER off_row AFTER UPDATE ON u.off FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER off_stmt AFTER UPDATE ON u.off FOR EACH STATEMENT EXECUTE FUNCTION u.rec();
+DO $$
+DECLARE
+	action name;
+BEGIN
+	SELECT t.tgname INTO STRICT action
+	FROM pg_catalog.pg_trigger AS t
+	JOIN pg_catalog.pg_constraint AS c ON c.oid = t.tgconstraint
+	JOIN pg_catalog.pg_proc AS p ON p.oid = t.tgfoid
+	WHERE c.conname = 'off_plan_code_fkey' AND p.proname = 'RI_FKey_cascade_upd';
+	EXECUTE format('ALTER TABLE u.plans DISABLE TRIGGER %I', action);
+END $$;
+
+CREATE TABLE u.parts (id int, plan_code text REFERENCES u.plans (code) ON UPDATE CASCADE) PARTITION BY LIST ((plan_code || ''));
+CREATE TABLE u.parts_two PARTITION OF u.parts FOR VALUES IN ('two');
+CREATE TABLE u.parts_rest PARTITION OF u.parts DEFAULT;
+INSERT INTO u.parts VALUES (1, 'two');
+CREATE TRIGGER parts_ins AFTER INSERT ON u.parts FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER parts_bupd BEFORE UPDATE ON u.parts FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER parts_aupd AFTER UPDATE ON u.parts FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER parts_upd AFTER UPDATE ON u.parts FOR EACH STATEMENT EXECUTE FUNCTION u.rec();
+CREATE TRIGGER parts_del AFTER DELETE ON u.parts_two FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER parts_rest_stmt AFTER INSERT ON u.parts_rest FOR EACH STATEMENT EXECUTE FUNCTION u.rec();
+
+CREATE TABLE u.spread (id int, plan_code text REFERENCES u.plans (code) ON UPDATE SET NULL) PARTITION BY LIST ((id % 2));
+CREATE TABLE u.spread_even PARTITION OF u.spread FOR VALUES IN (0);
+CREATE TABLE u.spread_odd PARTITION OF u.spread FOR VALUES IN (1);
+INSERT INTO u.spread VALUES (1, 'two');
+CREATE TRIGGER spread_set AFTER UPDATE OF plan_code ON u.spread FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER spread_del AFTER DELETE ON u.spread FOR EACH ROW EXECUTE FUNCTION u.rec();
+`
+
+// looseKey is a foreign key NOT ENFORCED with ON UPDATE CASCADE, which
+// PostgreSQL 18 and later allow.
+const looseKey = `
+CREATE TABLE u.loose (id int PRIMARY KEY, plan_code text REFERENCES u.plans (code) ON UPDATE CASCADE NOT ENFORCED);
+INSERT INTO u.loose VALUES (1, 'two');
+CREATE TRIGGER loose_row AFTER UPDATE ON u.loose FOR EACH ROW EXECUTE FUNCTION u.rec();
+CREATE TRIGGER loose_stmt AFTER UPDATE ON u.loose FOR EACH STATEMENT EXECUTE FUNCTION u.rec();
+`
+
+// The names of the actions ON UPDATE, and of a table that the plan writes
+// and that foreign keys reach too (ADR-0081), from a plan and from a real
+// apply with --allow-delete, whose triggers record what fired:
+//
+//   - u.plans has one line, among the first, with the kinds of its own
+//     writes and those of its keys: the trigger UPDATE OF parent_id, which
+//     SET NULL of a deletion sets, and the trigger UPDATE OF parent_code,
+//     which ON UPDATE CASCADE of its own key sets;
+//   - ON UPDATE SET NULL and SET DEFAULT name the triggers UPDATE OF the
+//     columns of their keys, and the statement triggers;
+//   - an action into a table partitioned by an expression names the row
+//     triggers of DELETE and INSERT of the partitions, since a key that is
+//     an expression counts as changed by every update: the row of u.parts
+//     moves, and that of u.spread does not;
+//   - a key whose trigger of the action is disabled, or that is NOT ENFORCED,
+//     names nothing, and nothing of its table fires.
+//
+// Every name that fired is named with the kind of write that fired it, and
+// every name is recorded, but for the trigger AFTER UPDATE of the row that
+// moves between partitions, since PostgreSQL turns such an update into a
+// deletion and an insertion, and for the trigger AFTER DELETE of the row
+// that does not move.
+func TestTriggersOfActionsOnUpdate(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, onUpdateSchema)
+			if srv.Major >= enforcedSince {
+				db.Exec(t, looseKey)
+			}
+			files := map[string]string{"u/plans.csv": "id,code\n1,one\n2,TWO\n4,four\n5,five\n"}
+			table := csvTable("u", "plans", "id", "code")
+			modes := map[declaration.TableName]config.Mode{table.Name: config.ModeSync}
+			want := []string{
+				"The changes can fire these triggers, and the plan does not show what they do:",
+				"  u.plans: plans_del (DELETE), plans_ins (INSERT), plans_stmt (INSERT, UPDATE, DELETE), " +
+					"plans_upd_code (UPDATE), plans_upd_parent (UPDATE), plans_upd_pcode (UPDATE)",
+				"  u.defaults, through a foreign key: defaults_set (UPDATE), defaults_stmt (UPDATE)",
+				"  u.nulls, through a foreign key: nulls_set (UPDATE)",
+				"  u.parts, through a foreign key: parts_aupd (UPDATE), parts_bupd (UPDATE), parts_ins (INSERT), parts_upd (UPDATE)",
+				"  u.parts_two, through a foreign key: parts_del (DELETE)",
+				"  u.spread, through a foreign key: spread_del (DELETE), spread_set (UPDATE)",
+			}
+			text, sql := triggersPlan(t, db, db.Config, files, modes, table)
+			checkLines(t, "the names of a plan", text, want)
+			checkLines(t, "the names of the plan as SQL", sql, want)
+
+			db.Exec(t, "TRUNCATE u.fired")
+			dir := writeFiles(t, files)
+			r, err := applyWith(t, db, &declaration.Declaration{Dir: dir, Tables: []declaration.Table{table}},
+				config.New(map[declaration.TableName]config.Table{table.Name: {Mode: config.ModeSync}}), apply.Options{AllowDelete: true, MaxDelete: 100})
+			if err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if !r.Committed {
+				t.Fatalf("the apply did not commit: %+v", r)
+			}
+			checkLines(t, "the names of the plan of the apply", r.Plan.TriggerLines(false), want)
+			printed := printedNames(t, want)
+			fired := make(map[string][]string)
+			for _, row := range db.Query(t, "SELECT DISTINCT name, op FROM u.fired ORDER BY name, op") {
+				fired[row[0]] = append(fired[row[0]], row[1])
+			}
+			for name, ops := range fired {
+				for _, op := range ops {
+					if !slices.Contains(printed[name], op) {
+						t.Errorf("%s fired on %s, and the plan does not name it so", name, op)
+					}
+				}
+			}
+			// The row of u.parts moves to another partition, so PostgreSQL
+			// fires parts_del and parts_ins in place of parts_aupd. The row of
+			// u.spread stays in its partition.
+			notFired := map[string]bool{"parts_aupd": true, "spread_del": true}
+			for name, kinds := range printed {
+				for _, kind := range kinds {
+					if got := slices.Contains(fired[name], kind); got == notFired[name] {
+						t.Errorf("the plan names %s on %s, which fired: %v, want %v", name, kind, got, !notFired[name])
+					}
+				}
+			}
+			// What the actions did: the disabled one and the one NOT ENFORCED
+			// nothing.
+			rows := map[string]string{
+				"SELECT tableoid::regclass::text, plan_code FROM u.spread": "u.spread_odd NULL",
+				"SELECT tableoid::regclass::text, plan_code FROM u.parts":  "u.parts_rest TWO",
+				"SELECT plan_code FROM u.nulls":                            "NULL",
+				"SELECT plan_code FROM u.defaults":                         "one",
+				"SELECT plan_code FROM u.off":                              "two",
+				"SELECT parent_id, parent_code FROM u.plans WHERE id = 5":  "NULL TWO",
+			}
+			if srv.Major >= enforcedSince {
+				rows["SELECT plan_code FROM u.loose"] = "two"
+			}
+			for query, want := range rows {
+				if got := strings.Join(db.Query(t, query)[0], " "); got != want {
+					t.Errorf("%s after the apply: %q, want %q", query, got, want)
+				}
 			}
 		})
 	}
