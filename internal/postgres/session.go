@@ -246,6 +246,12 @@ type Session struct {
 	unplannedOIDs  []uint32
 	reachable      []reachableRelation
 	reachableLocks exclusiveLocks
+	// schemaBefore is the schema of the tables of effectRelations as the
+	// transaction saw it before its first write, which PrepareDeletes read,
+	// and schemaAfter the same after the deletions, which checkReachable
+	// read, and which checkSchema compares with the newest catalogs
+	// (ADR-0082).
+	schemaBefore, schemaAfter *schemaReading
 	// deleted holds the order of the tables whose rows Delete deleted.
 	deleted map[declaration.TableName]int
 	// references holds the table that each foreign key of the loaded tables

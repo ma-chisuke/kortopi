@@ -421,9 +421,9 @@ func TestApplyStopsOnRelationsThatTheDeletionsDropOrRename(t *testing.T) {
 					name:   "a table of the walk, on which a trigger creates a trigger",
 					schema: plansSchema, setUp: onTable("app.plans", "CREATE TRIGGER noop AFTER INSERT ON app.orders FOR EACH ROW EXECUTE FUNCTION app.after_delete();"),
 					files: plans, modes: planModes, tables: []string{"app.plans", "app.orders"},
-					wantErr: `another session changed the schema while the apply ran: it dropped or renamed trigger "noop" of table app.orders after the apply began, ` +
-						"so the deletions may have done other than the plan shows: the apply stops before its commit, and nothing was changed: " +
-						"run the apply again, and make schema changes before an apply, not while it runs",
+					wantErr: "the transaction of the apply changed the schema of the tables that the deletions reach: " + causes +
+						`created trigger "noop" of table app.orders while the apply ran, so the deletions may have done other than the plan shows: ` +
+						`the apply stops before its commit, and nothing was changed: find what creates trigger "noop" of table app.orders` + amongTail,
 				},
 				{
 					name:   "a table of the walk, which a trigger renames",

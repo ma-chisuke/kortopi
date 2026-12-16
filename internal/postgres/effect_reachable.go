@@ -353,9 +353,23 @@ func (s *Session) readExclusiveLocks(ctx context.Context) (exclusiveLocks, error
 // has another name, schema, or partitioned table above it there, has a
 // partition that it did not have, or is locked in ACCESS EXCLUSIVE mode by
 // the transaction, which did not hold that lock then (reachableChange).
+//
+// It reads again the schema that decides what the deletions do, which
+// PrepareDeletes read before the first write, and adds what the transaction
+// changed of it (transactionFindings).
 func (s *Session) checkReachable(ctx context.Context) error {
+	var objects []reachableFinding
+	if s.schemaBefore != nil {
+		after, err := s.readSchema(ctx, s.schemaBefore.relations)
+		if err != nil {
+			return fmt.Errorf("the check after the deletions, which compares the schema of the tables that they reach, failed, so the apply stops, and nothing was changed: "+
+				"read the foreign keys, the triggers, the rules, and the partitions of the tables in the snapshot of the apply: %w", err)
+		}
+		s.schemaAfter = &after
+		objects = transactionFindings(*s.schemaBefore, after)
+	}
 	if len(s.reachable) == 0 {
-		return nil
+		return reachableChange(nil, nil, nil, exclusiveLocks{}, exclusiveLocks{}, objects)
 	}
 	now, err := s.readReachableAgain(ctx)
 	if err != nil {
@@ -369,7 +383,7 @@ func (s *Session) checkReachable(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return reachableChange(s.reachable, now, added, s.reachableLocks, locks)
+	return reachableChange(s.reachable, now, added, s.reachableLocks, locks, objects)
 }
 
 // reachableAgainSQL returns the query of readReachableAgain, from the OIDs of
@@ -470,12 +484,15 @@ func (s *Session) addedPartitions(ctx context.Context) ([]addedPartition, error)
 
 // The ranks of what reachableChange finds, in the order of the error: what
 // the transaction of the apply did, from a relation that it dropped to one
-// that it locked; then a name that it or another session changed, which the
-// check cannot tell apart; then a name that another session changed.
+// that it locked, with a change of an object of the schema of a table before
+// a lock, which the change can explain, as DROP TRIGGER takes that lock; then
+// a name, or an object, that it or another session changed, which the check
+// cannot tell apart; then a name that another session changed.
 const (
 	rankGone = iota
 	rankChanged
 	rankAdded
+	rankObject
 	rankLocked
 	rankUnclear
 	rankOther
@@ -515,7 +532,12 @@ type reachableFinding struct {
 //     mode on: the transaction or the other session changed the name;
 //   - the same without such a lock, which a rename, a move, and a rename of a
 //     schema take: another session changed the name.
-func reachableChange(before []reachableRelation, now map[uint32]reachableNow, added []addedPartition, baseline, locks exclusiveLocks) error {
+//
+// objects are what the transaction changed of the schema of the tables that
+// the deletions reach (transactionFindings), which come with their ranks.
+func reachableChange(before []reachableRelation, now map[uint32]reachableNow, added []addedPartition, baseline, locks exclusiveLocks,
+	objects []reachableFinding,
+) error {
 	byOID := make(map[uint32]reachableRelation, len(before))
 	for _, r := range before {
 		byOID[r.oid] = r
@@ -573,6 +595,7 @@ func reachableChange(before []reachableRelation, now map[uint32]reachableNow, ad
 		p := byOID[a.parent]
 		add(rankAdded, a.name, addedError(a.name, p.name))
 	}
+	found = append(found, objects...)
 	if len(found) == 0 {
 		return nil
 	}

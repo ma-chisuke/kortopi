@@ -69,6 +69,9 @@ const (
 // that they reach.
 type schemaObject struct {
 	kind int
+	// oid is the OID of the row of the object in its catalog, which a
+	// rename keeps: 0 for a partition, which its tables identify.
+	oid uint32
 	// relid is the table of the object: the referencing table of a foreign
 	// key, the partitioned table of a partition, the table of a trigger or of
 	// a rule. other is the referenced table of a foreign key, or the
@@ -79,8 +82,9 @@ type schemaObject struct {
 	// from another, on a partition.
 	derived bool
 	// def is the definition of the object, in the columns of its catalog
-	// that decide what it does, as text.
-	def string
+	// that decide what it does, as text, and enabled, for a trigger or a
+	// rule, when it fires (tgenabled, ev_enabled), which is not in def.
+	def, enabled string
 	// table and otherTable name relid and other.
 	table, otherTable declaration.TableName
 }
@@ -88,6 +92,21 @@ type schemaObject struct {
 // key identifies an object in both readings of the schema.
 func (o schemaObject) key() string {
 	return strconv.Itoa(o.kind) + "|" + strconv.FormatUint(uint64(o.relid), 10) + "|" + strconv.FormatUint(uint64(o.other), 10) + "|" + o.name
+}
+
+// identity identifies an object in two readings of the same transaction,
+// across a rename: by the OID of its row, or by its tables for a partition.
+func (o schemaObject) identity() string {
+	if o.oid == 0 {
+		return o.key()
+	}
+	return strconv.Itoa(o.kind) + "|" + strconv.FormatUint(uint64(o.oid), 10)
+}
+
+// version is what a reading holds of an object, but its OID: two versions
+// of the row of one object differ in it.
+func (o schemaObject) version() string {
+	return o.name + "|" + o.def + "|" + o.enabled + "|" + strconv.FormatUint(uint64(o.relid), 10) + "|" + strconv.FormatUint(uint64(o.other), 10)
 }
 
 // schemaReading is what one connection read: the server and the database,
@@ -99,6 +118,11 @@ type schemaReading struct {
 	objects map[string]schemaObject
 	tables  map[uint32]bool
 	names   map[uint32]declaration.TableName
+	// relations are the tables that the reading began from, and rows every
+	// row of an object, where two versions of the row of one object, which
+	// the transaction of the apply can see, are two rows (transactionChange).
+	relations []uint32
+	rows      []schemaObject
 }
 
 // detachPending is the definition of a partition that DETACH PARTITION ...
@@ -114,7 +138,8 @@ const detachPending = "(t)"
 // and of the other constraints; the rules; and the unique keys, the primary
 // keys, and the exclusion constraints that are deferrable, by the name of the
 // constraint and with the triggers that check them, which PostgreSQL names
-// by their OID. A first row names the server and the database, and a row
+// by their OID. Each object has the OID of its row, and a trigger or a rule
+// says apart from its definition when it fires. A first row names the server and the database, and a row
 // for each table gives its OID and, where the connection sees the table, its
 // name: a table of $1 that the transaction of the apply dropped has no name
 // there. Both connections run the same query: the
@@ -133,50 +158,52 @@ func schemaSQL(major int) string {
 			SELECT h.inhrelid FROM t
 			JOIN pg_catalog.pg_class AS p ON p.oid = t.relid AND p.relkind = 'p'
 			JOIN pg_catalog.pg_inherits AS h ON h.inhparent = t.relid
-		), o(kind, relid, other, name, derived, def) AS (
-			SELECT ` + strconv.Itoa(schemaForeignKey) + `, co.conrelid, co.confrelid, co.conname::pg_catalog.text, co.conparentid <> 0,
+		), o(kind, oid, relid, other, name, derived, def, enabled) AS (
+			SELECT ` + strconv.Itoa(schemaForeignKey) + `, co.oid, co.conrelid, co.confrelid, co.conname::pg_catalog.text, co.conparentid <> 0,
 				ROW(co.confdeltype, co.confupdtype, co.confmatchtype, co.conkey, co.confkey, co.confdelsetcols, co.conpfeqop,
 					co.condeferrable, co.condeferred` + enforced + `,
 					ARRAY(SELECT tg.tgname::pg_catalog.text || ' ' || tg.tgenabled::pg_catalog.text FROM pg_catalog.pg_trigger AS tg
-						WHERE tg.tgconstraint = co.oid ORDER BY 1))::pg_catalog.text
+						WHERE tg.tgconstraint = co.oid ORDER BY 1))::pg_catalog.text, ''
 			FROM pg_catalog.pg_constraint AS co
 			WHERE co.contype = 'f' AND (co.conrelid IN (SELECT relid FROM t) OR co.confrelid IN (SELECT relid FROM t))
 			UNION ALL
-			SELECT ` + strconv.Itoa(schemaPartition) + `, h.inhparent, h.inhrelid, '', false, ROW(h.inhdetachpending)::pg_catalog.text
+			SELECT ` + strconv.Itoa(schemaPartition) + `, 0::pg_catalog.oid, h.inhparent, h.inhrelid, '', false, ROW(h.inhdetachpending)::pg_catalog.text, ''
 			FROM pg_catalog.pg_inherits AS h
 			JOIN pg_catalog.pg_class AS p ON p.oid = h.inhparent AND p.relkind = 'p'
 			WHERE h.inhparent IN (SELECT relid FROM t)
 			UNION ALL
-			SELECT ` + strconv.Itoa(schemaTrigger) + `, tg.tgrelid, 0::pg_catalog.oid, tg.tgname::pg_catalog.text, tg.tgparentid <> 0,
-				ROW(tg.tgfoid, tg.tgtype, tg.tgenabled, tg.tgisinternal, tg.tgconstraint, tg.tgdeferrable, tg.tginitdeferred,
-					tg.tgnargs, tg.tgattr, tg.tgargs, tg.tgqual::pg_catalog.text, tg.tgoldtable, tg.tgnewtable)::pg_catalog.text
+			SELECT ` + strconv.Itoa(schemaTrigger) + `, tg.oid, tg.tgrelid, 0::pg_catalog.oid, tg.tgname::pg_catalog.text, tg.tgparentid <> 0,
+				ROW(tg.tgfoid, tg.tgtype, tg.tgisinternal, tg.tgconstraint, tg.tgdeferrable, tg.tginitdeferred,
+					tg.tgnargs, tg.tgattr, tg.tgargs, tg.tgqual::pg_catalog.text, tg.tgoldtable, tg.tgnewtable)::pg_catalog.text,
+				tg.tgenabled::pg_catalog.text
 			FROM pg_catalog.pg_trigger AS tg
 			WHERE tg.tgrelid IN (SELECT relid FROM t)
 				AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint AS ck WHERE ck.oid = tg.tgconstraint AND ck.contype IN ('f', 'u', 'p', 'x'))
 			UNION ALL
-			SELECT ` + strconv.Itoa(schemaConstraint) + `, co.conrelid, 0::pg_catalog.oid, co.conname::pg_catalog.text, co.conparentid <> 0,
+			SELECT ` + strconv.Itoa(schemaConstraint) + `, co.oid, co.conrelid, 0::pg_catalog.oid, co.conname::pg_catalog.text, co.conparentid <> 0,
 				ROW(co.contype, co.conkey, co.conexclop, co.condeferrable, co.condeferred,
 					ARRAY(SELECT ROW(tg.tgtype, tg.tgenabled, tg.tgdeferrable, tg.tginitdeferred)::pg_catalog.text FROM pg_catalog.pg_trigger AS tg
-						WHERE tg.tgconstraint = co.oid ORDER BY 1))::pg_catalog.text
+						WHERE tg.tgconstraint = co.oid ORDER BY 1))::pg_catalog.text, ''
 			FROM pg_catalog.pg_constraint AS co
 			WHERE co.contype IN ('u', 'p', 'x') AND co.condeferrable AND co.conrelid IN (SELECT relid FROM t)
 			UNION ALL
-			SELECT ` + strconv.Itoa(schemaRule) + `, r.ev_class, 0::pg_catalog.oid, r.rulename::pg_catalog.text, false,
-				ROW(r.ev_type, r.ev_enabled, r.is_instead, r.ev_qual::pg_catalog.text, r.ev_action::pg_catalog.text)::pg_catalog.text
+			SELECT ` + strconv.Itoa(schemaRule) + `, r.oid, r.ev_class, 0::pg_catalog.oid, r.rulename::pg_catalog.text, false,
+				ROW(r.ev_type, r.is_instead, r.ev_qual::pg_catalog.text, r.ev_action::pg_catalog.text)::pg_catalog.text,
+				r.ev_enabled::pg_catalog.text
 			FROM pg_catalog.pg_rewrite AS r
 			WHERE r.ev_class IN (SELECT relid FROM t)
 		)
-		SELECT ` + strconv.Itoa(schemaServer) + `, 0::pg_catalog.oid, 0::pg_catalog.oid,
+		SELECT ` + strconv.Itoa(schemaServer) + `, 0::pg_catalog.oid, 0::pg_catalog.oid, 0::pg_catalog.oid,
 			pg_catalog.pg_postmaster_start_time()::pg_catalog.text || ' ' || pg_catalog.current_database()::pg_catalog.text,
-			false, '', '', '', '', ''
+			false, '', '', '', '', '', ''
 		UNION ALL
-		SELECT ` + strconv.Itoa(schemaTable) + `, t.relid, 0::pg_catalog.oid, '', false, '',
+		SELECT ` + strconv.Itoa(schemaTable) + `, 0::pg_catalog.oid, t.relid, 0::pg_catalog.oid, '', false, '', '',
 			COALESCE(tn.nspname::pg_catalog.text, ''), COALESCE(tc.relname::pg_catalog.text, ''), '', ''
 		FROM t
 		LEFT JOIN pg_catalog.pg_class AS tc ON tc.oid = t.relid
 		LEFT JOIN pg_catalog.pg_namespace AS tn ON tn.oid = tc.relnamespace
 		UNION ALL
-		SELECT o.kind, o.relid, o.other, o.name, o.derived, o.def, n.nspname::pg_catalog.text, c.relname::pg_catalog.text,
+		SELECT o.kind, o.oid, o.relid, o.other, o.name, o.derived, o.def, o.enabled, n.nspname::pg_catalog.text, c.relname::pg_catalog.text,
 			COALESCE(other_n.nspname::pg_catalog.text, ''), COALESCE(other_c.relname::pg_catalog.text, '')
 		FROM o
 		JOIN pg_catalog.pg_class AS c ON c.oid = o.relid
@@ -187,15 +214,21 @@ func schemaSQL(major int) string {
 
 // readSchema runs schemaSQL in the transaction of s.
 func (s *Session) readSchema(ctx context.Context, relations []uint32) (schemaReading, error) {
-	r := schemaReading{objects: make(map[string]schemaObject), tables: make(map[uint32]bool), names: make(map[uint32]declaration.TableName)}
 	rows, err := s.tx.Query(ctx, schemaSQL(s.major), relations)
 	if err != nil {
 		return schemaReading{}, err
 	}
+	return scanSchema(rows, relations)
+}
+
+// scanSchema reads the rows of schemaSQL, which began from relations.
+func scanSchema(rows pgx.Rows, relations []uint32) (schemaReading, error) {
 	defer rows.Close()
+	r := schemaReading{objects: make(map[string]schemaObject), tables: make(map[uint32]bool), names: make(map[uint32]declaration.TableName),
+		relations: relations}
 	for rows.Next() {
 		var o schemaObject
-		if err := rows.Scan(&o.kind, &o.relid, &o.other, &o.name, &o.derived, &o.def,
+		if err := rows.Scan(&o.kind, &o.oid, &o.relid, &o.other, &o.name, &o.derived, &o.def, &o.enabled,
 			&o.table.Schema, &o.table.Name, &o.otherTable.Schema, &o.otherTable.Name); err != nil {
 			return schemaReading{}, err
 		}
@@ -209,6 +242,7 @@ func (s *Session) readSchema(ctx context.Context, relations []uint32) (schemaRea
 			}
 		default:
 			r.objects[o.key()] = o
+			r.rows = append(r.rows, o)
 		}
 	}
 	return r, rows.Err()
@@ -229,6 +263,11 @@ func (s *Session) checkSchema(ctx context.Context) error {
 	now, err := s.readNewestSchema(ctx)
 	if err != nil {
 		return err
+	}
+	// checkReachable read the same after the deletions, where the apply read
+	// it before its first write, from the same tables.
+	if s.schemaAfter != nil && slices.Equal(s.schemaAfter.relations, s.effectRelations) {
+		return compareSchema(*s.schemaAfter, now)
 	}
 	snapshot, err := s.readSchema(ctx, s.effectRelations)
 	if err != nil {
@@ -627,7 +666,7 @@ func schemaChanges(snapshot, now schemaReading) []schemaChange {
 		switch {
 		case !ok:
 			changes = append(changes, schemaChange{object: o, added: true})
-		case was.def != o.def:
+		case was.def != o.def || was.enabled != o.enabled:
 			changes = append(changes, schemaChange{object: o})
 		}
 	}
@@ -636,7 +675,15 @@ func schemaChanges(snapshot, now schemaReading) []schemaChange {
 			changes = append(changes, schemaChange{object: o, removed: true})
 		}
 	}
-	moved := func(relid uint32) bool { return snapshot.tables[relid] != now.tables[relid] }
+	order := changeOrder(snapshot, now)
+	slices.SortFunc(changes, func(a, b schemaChange) int { return order(a.object, b.object) })
+	return changes
+}
+
+// changeOrder returns the order of the changes of objects between two
+// readings, a and b, which schemaChanges gives.
+func changeOrder(a, b schemaReading) func(x, y schemaObject) int {
+	moved := func(relid uint32) bool { return a.tables[relid] != b.tables[relid] }
 	// rank sorts an object of a partition that came or went last, and an
 	// object that PostgreSQL made from another before it. The partitions of
 	// a partitioned partition that came or went are objects of it too: the
@@ -650,14 +697,12 @@ func schemaChanges(snapshot, now schemaReading) []schemaChange {
 		}
 		return 0
 	}
-	slices.SortFunc(changes, func(a, b schemaChange) int {
-		x, y := a.object, b.object
+	return func(x, y schemaObject) int {
 		return cmp.Or(cmp.Compare(rank(x), rank(y)), cmp.Compare(x.kind, y.kind),
 			cmp.Compare(x.table.Schema, y.table.Schema), cmp.Compare(x.table.Name, y.table.Name), cmp.Compare(x.name, y.name),
 			cmp.Compare(x.otherTable.Schema, y.otherTable.Schema), cmp.Compare(x.otherTable.Name, y.otherTable.Name),
 			cmp.Compare(x.relid, y.relid), cmp.Compare(x.other, y.other))
-	})
-	return changes
+	}
 }
 
 // text says what another session did to the object. The comparison goes by

@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/ma-chisuke/kortopi/internal/declaration"
@@ -71,6 +72,7 @@ func TestReachableChange(t *testing.T) {
 		return l
 	}
 	none := locks()
+	errObject := errors.New("an object of the schema")
 	const (
 		compared = "whose schema decides what the deletions do"
 		counted  = "whose counts the apply reads after the deletions"
@@ -96,7 +98,10 @@ func TestReachableChange(t *testing.T) {
 		now             map[uint32]reachableNow
 		added           []addedPartition
 		baseline, locks exclusiveLocks
-		want            string
+		// objects are what the transaction changed of the schema of the
+		// tables, which transactionFindings gives with their ranks.
+		objects []reachableFinding
+		want    string
 	}{
 		{name: "nothing changed", now: seen(), baseline: none, locks: none},
 		{
@@ -206,6 +211,31 @@ func TestReachableChange(t *testing.T) {
 				find + "attaches table app.orders_new to table app.orders, or creates it" + amongTail,
 		},
 		{name: "a table of the walk locked", now: seen(), baseline: none, locks: locks(10, 11), want: locked("app.a_orders_lo", compared)},
+		{
+			// DROP TRIGGER takes the lock: the change of the object explains it.
+			name: "a table locked, and an object of the schema that the transaction changed", now: seen(), baseline: none, locks: locks(10),
+			objects: []reachableFinding{{rank: rankObject, name: name("app", "plans"), err: errObject}},
+			want:    errObject.Error(),
+		},
+		{
+			name: "a partition added, and an object of the schema that the transaction changed", now: seen(),
+			added: []addedPartition{{name: name("app", "orders_new"), parent: 10}}, baseline: none, locks: none,
+			objects: []reachableFinding{{rank: rankObject, name: name("app", "a"), err: errObject}},
+			want: "table app.orders_new is a partition of table app.orders in the transaction of the apply, which it was not before the first deletion: " + causes +
+				"attached it, or created it as a partition, while the apply ran, so the commit would keep a partition of table app.orders that no plan showed, and nothing was written: " +
+				find + "attaches table app.orders_new to table app.orders, or creates it" + amongTail,
+		},
+		{
+			name: "a table locked, and an object that the transaction and another session changed", now: seen(), baseline: none, locks: locks(40),
+			objects: []reachableFinding{{rank: rankUnclear, name: name("app", "a"), err: errObject}},
+			want:    locked("app.regions", declared),
+		},
+		{
+			name: "an object that the transaction and another session changed, and a name of another session", now: seen(renamedTo(21, name("app", "codes_x"), app, true)),
+			baseline: none, locks: none,
+			objects: []reachableFinding{{rank: rankUnclear, name: name("app", "z"), err: errObject}},
+			want:    errObject.Error(),
+		},
 		{name: "a declared table locked", now: seen(), baseline: locks(10), locks: locks(10, 40), want: locked("app.regions", declared)},
 		{
 			// The version of the first read is still there: another session
@@ -250,7 +280,7 @@ func TestReachableChange(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			err := reachableChange(all, tt.now, tt.added, tt.baseline, tt.locks)
+			err := reachableChange(all, tt.now, tt.added, tt.baseline, tt.locks, tt.objects)
 			switch {
 			case tt.want == "" && err != nil:
 				t.Errorf("reachableChange() = %v, want nil", err)
