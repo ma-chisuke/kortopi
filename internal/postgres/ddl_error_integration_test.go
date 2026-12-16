@@ -140,8 +140,8 @@ func TestDDLErrorsNameTheEventTriggersThatCanFire(t *testing.T) {
 // the session reads them after the rollback, before the advice of the
 // error, and nothing is changed; an interrupt after the failure, which ends
 // the read, leaves the error of PostgreSQL alone (ADR-0082). The event
-// trigger refuses the pick of the rows to delete alone, which reads the
-// table with ONLY.
+// trigger refuses a pick that reads the table with ONLY, and the apply has
+// rows to delete alone.
 func TestApplyNamesTheEventTriggersOfAFailedPick(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
