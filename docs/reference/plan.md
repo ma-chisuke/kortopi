@@ -518,11 +518,17 @@ In the database, a plan does the following and nothing else:
 - It reads an ordinary table with `ONLY`, so the rows of a table that inherits from it are not counted, and a partitioned table as a whole. A view, a foreign table, or a sequence under a declared name is an error.
 
 PostgreSQL takes the creation of each temporary table for a DDL command, such as `CREATE TABLE AS` of a table `pg_temp.kortopi_1`, so an event trigger on DDL commands, such as one `ON ddl_command_end`, fires for it, in the session of the plan, with its role.
-A function of such a trigger that does what the role may not do fails the plan, with the error of PostgreSQL:
+A function of such a trigger that does what the role may not do fails the plan, with the error of PostgreSQL and a hint that names the event triggers that can fire for the command, each with its event:
 
 ```text
-kortopi: create the temporary table of table billing.payment_methods: ERROR: permission denied for table ddl_log (SQLSTATE 42501)
+kortopi: create the temporary table of table billing.payment_methods: ERROR: permission denied for table ddl_log (SQLSTATE 42501) (hint: the event triggers on DDL commands fire for the temporary tables of a run, and these can fire for CREATE TABLE AS: log_ddl (ddl_command_end))
 ```
+
+The hint names, by name, the event triggers that are enabled for a session whose `session_replication_role` is `origin`, whose event the command raises, and that have no tags or the tag of the command.
+The commands are `CREATE TABLE AS`, for the temporary tables of the declared rows, the values of `on_insert`, and the rows that an apply picks to write, `CREATE TABLE`, for the table of the effect of the deletions and for the text of the declared rows whose relative times kortopi checks, and `DROP TABLE`, for that table of text, which raises `sql_drop` too.
+The hint says `can fire`: kortopi does not know whether one of them made the command fail, so it names them also where the command failed for another cause.
+Where none can fire, or where the read of the event triggers fails, the error of PostgreSQL comes alone.
+An apply whose pick fails in the same way reads them after the rollback of its transaction, and gives the same hint, before the advice of the error.
 
 What the function writes is rolled back with the plan, and commits with an apply, which creates its temporary tables in the same way.
 Let the role do what the function does, or let the function leave the temporary tables of the session alone.
