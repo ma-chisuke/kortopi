@@ -57,7 +57,7 @@ The lines:
 - Where a step of the walk of the deletions has an effect that is not known (ADR-0039), the walk goes no further there, and the names stop with it: the triggers of the table of the step are named, and nothing behind it. One more line says so: `Where the plan cannot tell what a foreign key reaches, it names no trigger.`
 - No list is cut. The lines name every trigger: a name that is left out is the one that a team would have needed.
 - A name is printed as a plan prints the name of a constraint, with the same escapes.
-- A plan without a trigger, a rule, or an event trigger to name prints none of these lines. A plan without a row to insert, update, or delete prints none either, and does not read the names: its run ends with a rollback, also as an apply, so what an event trigger wrote for its temporary tables is rolled back with it.
+- A plan without a trigger, a rule, or an event trigger to name prints none of these lines, but for the line of a step that is not known: it is printed wherever the names stop, also alone. A plan without a row to insert, update, or delete prints none either, and does not read the names: its run ends with a rollback, also as an apply, so what an event trigger wrote for its temporary tables is rolled back with it.
 - The plan of an apply is the plan (ADR-0051): it prints the lines before its writes, also without `--allow-delete`, where the triggers of the deletions that it leaves out are named with the rest.
 - The lines change no exit status. They begin with none of the words that the reference gives to scripts, `Plan:` and `Not declared:`.
 
@@ -66,7 +66,7 @@ A trigger of a table that the plan writes:
 - For a table with rows to insert, a trigger of `INSERT`; with rows to update, a trigger of `UPDATE`; with rows to delete, a trigger of `DELETE`. An apply sends no statement of a kind without rows, so no trigger of that kind fires.
 - The trigger is not internal, and fires in a session whose `session_replication_role` is `origin`, as an apply requires: `tgenabled` is `O` or `A`. A constraint trigger that a team created counts; the triggers that enforce a foreign key do not.
 - A trigger `UPDATE OF` certain columns is named when the update sets one of them. An apply sets every compared column (ADR-0026), and the plan as SQL only the columns that differ (ADR-0029), so each form names its own.
-- For a declared partitioned table, the triggers of its partitions at every depth are named too, since the plan does not know which partition holds a row. A trigger that a partition has from its partitioned table is named once, with the table that defines it.
+- For a declared partitioned table, the row triggers of its partitions at every depth are named too, since the plan does not know which partition holds a row. A statement trigger of a partition is not named: PostgreSQL fires the statement triggers of the table that the statement names, and not those of its partitions. A trigger that partitions have from a partitioned table is named once, with the highest table that has it among the table of the statement and its partitions.
 - Where an update of the plan changes the value of a column of a partition key of the tree of a declared partitioned table, PostgreSQL can move the row to another partition with a deletion and an insertion: the row triggers of `DELETE` and of `INSERT` of the partitions are named too, with those kinds. A key that is an expression counts as changed by every update.
 - A trigger with a condition is named: it can fire.
 
@@ -76,7 +76,7 @@ A trigger of a table that a foreign key reaches:
 - PostgreSQL runs the action as a statement on the referencing table for each row that is deleted, also where no row references it. So a statement trigger of the referencing table is named for every such key that the walk meets, and a row trigger only where the walk counts rows.
 - For a step whose rows the walk cannot count (ADR-0039), PostgreSQL runs the action all the same: the row triggers of its table are named with the statement triggers. For a key whose triggers are disabled, PostgreSQL runs no action, so nothing is named for it, and the line above is not printed for it.
 - Where `SET NULL` or `SET DEFAULT` can move a row to another partition, as the walk knows (ADR-0053), the row triggers of `DELETE` and of `INSERT` of the partitions are named too.
-- An update of the plan that changes the value of a column that a foreign key of another table references, with the action `ON UPDATE CASCADE`, `SET NULL`, or `SET DEFAULT`, fires that action: the triggers of `UPDATE` of the referencing table are named, row triggers and statement triggers, since a plan does not count the rows of such an action, with `UPDATE OF` held to the columns of the key. Where a column of the key is in a partition key of the referencing table, the row triggers of `DELETE` and of `INSERT` of its partitions are named too. The names stop at that table: a plan does not follow the actions `ON UPDATE` (ADR-0027), and a key that references the columns that such an action changes is not followed.
+- An update of the plan that changes the value of a column that a foreign key references, of another table or of the table itself, with the action `ON UPDATE CASCADE`, `SET NULL`, or `SET DEFAULT`, fires that action: the triggers of `UPDATE` of the referencing table are named, row triggers and statement triggers, since a plan does not count the rows of such an action, with `UPDATE OF` held to the columns of the key. Where a column of the key is in a partition key of the referencing table, the row triggers of `DELETE` and of `INSERT` of its partitions are named too. The names stop at that table: a plan does not follow the actions `ON UPDATE` (ADR-0027), and a key that references the columns that such an action changes is not followed. A key whose triggers of the action are disabled, or that is not enforced, runs no action, and nothing is named for it.
 - The partitions of a referencing table count as those of a table that the plan writes.
 
 Rules:
@@ -102,7 +102,8 @@ The queries:
 
 The plan as SQL:
 
-- The header of the script holds the same lines as comments, after those of `allow_unplanned_changes`, with the triggers `UPDATE OF` that its own updates fire.
+- The header of the script holds the lines of the triggers and the rules as comments, after those of `allow_unplanned_changes`, with the triggers `UPDATE OF` that its own updates fire, and the line of a step that is not known.
+- The header leaves out the line of the event triggers. The statements of the script are no DDL commands, so they raise none of those events, and a login is the doing of the session that runs the script.
 - The script fires what a session that runs it fires. A session with another `session_replication_role` fires other triggers, and the header says for which setting the names hold: `The names are those of a session whose session_replication_role is origin.`
 
 This refines ADR-0029:
@@ -116,7 +117,7 @@ This refines ADR-0029:
 - Good, because an event trigger, which belongs to no table, shows in the plan of every run that writes.
 - Good, because the lines grow with the tables that the plan writes and reaches, and a database without triggers sees no new line.
 - Bad, because a plan of a table with triggers gains lines on every run, for triggers that mostly do what the team wants.
-- Bad, because the lines name more than fires in three cases: the triggers of every partition of a declared partitioned table, where the rows go to some; the event triggers on `sql_drop`, where a run drops no table; and the row triggers of a move between partitions, where no row moves.
+- Bad, because the lines name more than fires in three cases: the row triggers of every partition of a declared partitioned table, where the rows go to some; the event triggers on `sql_drop`, where a run drops no table; and the row triggers of a move between partitions, where no row moves.
 - Bad, because the names stop at the first trigger and at the first action `ON UPDATE`: what a named trigger fires in turn, and a second key behind an action `ON UPDATE`, are not named.
 - Bad, because no list is cut: a declared partitioned table whose partitions each carry a trigger of their own gets a line for each.
 - Bad, because a plan without a row to write names no event trigger, though the triggers on DDL commands ran for its temporary tables, and a login trigger ran for its connection, in a transaction of its own that the rollback of the plan does not undo.
@@ -129,7 +130,9 @@ This refines ADR-0029:
 - `TestWrite` in `internal/script` holds the comments of the header in `triggers.golden`.
 - Integration tests against PostgreSQL 15 to 18 in `make check-all`, in `internal/postgres`:
   - `TestTriggers` reads the names from a schema with a trigger of each kind, row and statement triggers, a trigger `UPDATE OF`, a trigger with a condition, a disabled trigger, one that fires only in a session of `replica`, and one that fires always, a constraint trigger, the triggers of a partitioned table and of its partitions, a foreign key of each action `ON DELETE` and `ON UPDATE`, a rule of a referencing table, and event triggers of each event, with and without tags.
-  - `TestNamedTriggersCoverThoseThatFire` gives every trigger, rule, and event trigger of such a schema a function that records its name, runs an apply with `--allow-delete`, and fails when a name was recorded that the plan did not print. It holds the rule of the statement triggers of a key without referencing rows, and of a row that moves between partitions.
+  - `TestNamedTriggersCoverThoseThatFire` gives every trigger, rule, and event trigger of such a schema a function that records its name, runs an apply with `--allow-delete`, and fails when a name was recorded that the plan did not print, or when the plan printed a name that was not recorded. It holds the rule of the statement triggers of a key without referencing rows, and of a row that moves between partitions.
+  - `TestTriggersStopWhereTheWalkStops` holds the names at a step that is not known, and at a key whose triggers are disabled.
+  - `TestEventTriggersOfARunThatRollsBack` holds that what an event trigger on DDL commands wrote is rolled back with a plan, and with a plan and an apply without a row to write, and that what a login trigger wrote stays.
 - `TestPlanNamesTheTriggersThatCanFire` in `cmd/kortopi`, which ADR-0080 names, runs `plan`, `plan --format sql`, and `apply` against each version, and compares the whole output.
 
 ## Pros and Cons of the Options
@@ -161,5 +164,5 @@ This refines ADR-0029:
 
 - [Overview of Trigger Behavior](https://www.postgresql.org/docs/current/trigger-definition.html), for what fires a trigger, the order by name, and a row that moves between partitions
 - [pg_trigger](https://www.postgresql.org/docs/current/catalog-pg-trigger.html), [pg_rewrite](https://www.postgresql.org/docs/current/catalog-pg-rewrite.html), and [pg_event_trigger](https://www.postgresql.org/docs/current/catalog-pg-event-trigger.html), which the read queries
-- [Event Trigger Firing Matrix](https://www.postgresql.org/docs/current/event-trigger-matrix.html), for the commands that raise each event
+- [Overview of Event Trigger Behavior](https://www.postgresql.org/docs/current/event-trigger-definition.html), for the events and the commands that raise them
 - The reference for users: [docs/reference/plan.md](../reference/plan.md#the-triggers-that-a-run-can-fire)
