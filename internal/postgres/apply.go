@@ -377,7 +377,7 @@ func (s *Session) Insert(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 	}
 	table := lt.meta.name
 	picked, values := s.nextTemp(), ""
-	prepare := []batchStatement{{what: "pick the rows to insert into table " + table.String(), sql: lt.c.pickInsertsSQL(picked)}}
+	prepare := []batchStatement{{what: "pick the rows to insert into table " + table.String(), sql: lt.c.pickInsertsSQL(picked), command: createTableAs}}
 	if len(lt.c.onInsert) > 0 {
 		// The values of on_insert are read in the pinned settings, as a plan
 		// reads them, into one row typed like their columns (ADR-0035).
@@ -387,7 +387,10 @@ func (s *Session) Insert(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 			columns[i] = tempColumn{name: col.name, typed: true}
 		}
 		prepare = append(prepare,
-			batchStatement{what: "create the temporary table of the values of on_insert of table " + table.String(), sql: createDeclaredSQL(values, table, columns)},
+			batchStatement{
+				what: "create the temporary table of the values of on_insert of table " + table.String(), sql: createDeclaredSQL(values, table, columns),
+				command: createTableAs,
+			},
 			batchStatement{what: "read the values of on_insert of table " + table.String(), sql: lt.c.insertValuesSQL(values)})
 	}
 	return s.write(ctx, lt, "insert into", prepare, lt.c.insertSQL(picked, values))
@@ -402,7 +405,7 @@ func (s *Session) Update(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 		return apply.Count{}, err
 	}
 	picked := s.nextTemp()
-	pick := batchStatement{what: "pick the rows to update in table " + lt.meta.name.String(), sql: lt.c.pickUpdatesSQL(picked)}
+	pick := batchStatement{what: "pick the rows to update in table " + lt.meta.name.String(), sql: lt.c.pickUpdatesSQL(picked), command: createTableAs}
 	return s.write(ctx, lt, "update", []batchStatement{pick}, lt.c.updateSQL(picked))
 }
 
@@ -427,7 +430,7 @@ func (s *Session) Delete(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 	}
 	picked := s.nextTemp()
 	var prepare []batchStatement
-	pick := batchStatement{what: "pick the rows to delete from table " + lt.meta.name.String(), sql: lt.c.pickDeletesSQL(picked)}
+	pick := batchStatement{what: "pick the rows to delete from table " + lt.meta.name.String(), sql: lt.c.pickDeletesSQL(picked), command: createTableAs}
 	// A deletion after the first reads the table again before its pick,
 	// which finds it by its name: a trigger of an earlier deletion may have
 	// renamed, moved, or dropped it (ADR-0082).
@@ -766,10 +769,36 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 		readCtx, cancel := context.WithTimeout(ctx, s.readWait())
 		defer cancel()
 		facts := s.failureFacts(readCtx, lt, verb, isWrite, err)
-		err = s.referencedChange(ctx, lt.writeFailure(failed, isWrite, verb, err, facts), false)
+		failure := lt.writeFailure(failed, isWrite, verb, err, facts)
+		s.nameCommandTriggers(readCtx, prepare, failed, failure)
+		err = s.referencedChange(ctx, failure, false)
 		return apply.Count{}, failedBefore(ctx, first, err)
 	}
 	return apply.Count{Picked: int(pick.RowsAffected()), Wrote: int(wrote.RowsAffected())}, nil
+}
+
+// nameCommandTriggers gives failure, the error of a write whose statement
+// that failed, which failed names, is a DDL command of kortopi of prepare,
+// the event triggers that can have fired for the command, which it reads
+// outside the transaction, once that has ended, within the deadline of ctx
+// (ADR-0082). A read that fails leaves failure as it was.
+func (s *Session) nameCommandTriggers(ctx context.Context, prepare []batchStatement, failed string, failure error) {
+	var we *writeError
+	if !errors.As(failure, &we) {
+		return
+	}
+	for _, p := range prepare {
+		if p.what != failed || p.command == "" {
+			continue
+		}
+		if !s.endFailed(ctx) {
+			return
+		}
+		if triggers := commandTriggers(ctx, s.queryOutside, p.command); len(triggers) > 0 {
+			we.hint = eventTriggersHint(p.command, triggers)
+		}
+		return
+	}
 }
 
 // explainFailed returns the error that the statement of prepare that
@@ -1158,6 +1187,10 @@ type writeError struct {
 	// this one and gives betweenAdvice at the end of its line, so this one
 	// leaves it out (Session.lost, ADR-0072).
 	adviceAfterLoss bool
+	// hint is a hint of kortopi on a cause that it cannot be sure of, after
+	// what PostgreSQL said, as the event triggers that can have fired for a
+	// statement that is a DDL command (nameCommandTriggers).
+	hint string
 }
 
 // refersToMissing reports whether err is a foreign key that refuses a row
@@ -1187,6 +1220,9 @@ func (e *writeError) Error() string {
 	}
 	if e.err.ConstraintName != "" {
 		b.WriteString(" (constraint: " + e.err.ConstraintName + ")")
+	}
+	if e.hint != "" {
+		b.WriteString(" (hint: " + e.hint + ")")
 	}
 	advice := e.advice
 	switch {

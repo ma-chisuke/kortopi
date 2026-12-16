@@ -122,13 +122,16 @@ func commitSQL(values [][2]string) (string, error) {
 // parameters as text, and read, which gets its result where the statement
 // ran, also when a later statement failed. explain can give the error of
 // the apply when the statement fails with err, in place of the error of the
-// statement, or return nil.
+// statement, or return nil. command is the command tag of a statement that
+// is a DDL command, the creation of a temporary table, which fires the
+// event triggers on DDL commands (ddlError).
 type batchStatement struct {
 	what    string
 	sql     string
 	params  [][]byte
 	read    func(*pgconn.Result)
 	explain func(err *pgconn.PgError) error
+	command string
 }
 
 // execWrite runs write, a statement of an apply that writes rows of a

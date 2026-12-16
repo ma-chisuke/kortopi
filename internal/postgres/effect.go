@@ -87,7 +87,7 @@ func (s *Session) Effects(ctx context.Context, names []declaration.TableName) (_
 		if _, err := tx.Exec(ctx, "CREATE TEMPORARY TABLE "+w.table+" (rel pg_catalog.oid NOT NULL, via pg_catalog.oid NOT NULL, "+
 			"tid pg_catalog.tid NOT NULL, root pg_catalog.int4 NOT NULL, level pg_catalog.int4 NOT NULL, kind pg_catalog.text NOT NULL, "+
 			"UNIQUE (rel, tid, kind)) ON COMMIT DROP"); err != nil {
-			return fmt.Errorf("create the table of the effect of the deletions: %w", err)
+			return &ddlError{command: createTable, err: fmt.Errorf("create the table of the effect of the deletions: %w", err)}
 		}
 		levels := make([][]level, len(roots))
 		for i, lt := range roots {

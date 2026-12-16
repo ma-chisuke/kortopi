@@ -111,7 +111,7 @@ func (s *Session) readValue(ctx context.Context, name declaration.TableName, col
 	var reason string
 	err := s.savepoint(ctx, false, func(tx pgx.Tx) error {
 		temp := s.nextTemp()
-		if err := s.create(ctx, tx, declaration.Table{Name: name}, createDeclaredSQL(temp, name, []tempColumn{{name: col.name, typed: true}})); err != nil {
+		if err := s.create(ctx, tx, declaration.Table{Name: name}, createTableAs, createDeclaredSQL(temp, name, []tempColumn{{name: col.name, typed: true}})); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, "INSERT INTO "+temp+" ("+quoteIdent(col.name)+") VALUES ("+col.literal+")")

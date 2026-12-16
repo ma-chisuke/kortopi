@@ -638,12 +638,32 @@ var runTags = map[string][]string{
 }
 
 // readEventTriggers reads the event triggers that a run can fire, sorted by
-// name: those enabled in a session whose session_replication_role is
-// origin, evtenabled O or A, whose event a run raises (runTags), without
-// tags or with one of the tags of the run. Where the setting event_triggers
-// of the session is off, no event trigger fires.
+// name (eventTriggers).
 func (s *Session) readEventTriggers(ctx context.Context) ([]plan.EventTrigger, error) {
-	rows, err := s.tx.Query(ctx, `SELECT e.evtname::pg_catalog.text, e.evtevent::pg_catalog.text,
+	return eventTriggers(ctx, s.tx.Query, runTags)
+}
+
+// commandTags returns the events of runTags that the DDL command of kortopi
+// with the command tag command raises, each with that tag alone: the events
+// of the event triggers that the command can have fired.
+func commandTags(command string) map[string][]string {
+	out := make(map[string][]string)
+	for event, raised := range runTags {
+		if slices.Contains(raised, command) {
+			out[event] = []string{command}
+		}
+	}
+	return out
+}
+
+// eventTriggers reads through query the event triggers that can fire for
+// tags, the command tags of the DDL commands of a run by event, sorted by
+// name: those enabled in a session whose session_replication_role is
+// origin, evtenabled O or A, whose event tags holds, without tags or with
+// one of the tags of the event. Where the setting event_triggers of the
+// session is off, no event trigger fires.
+func eventTriggers(ctx context.Context, query func(context.Context, string, ...any) (pgx.Rows, error), tags map[string][]string) ([]plan.EventTrigger, error) {
+	rows, err := query(ctx, `SELECT e.evtname::pg_catalog.text, e.evtevent::pg_catalog.text,
 			COALESCE(e.evttags, '{}'::pg_catalog.text[])
 		FROM pg_catalog.pg_event_trigger AS e
 		WHERE e.evtenabled IN ('O', 'A') AND COALESCE(pg_catalog.current_setting('event_triggers', true), 'on') <> 'off'`)
@@ -654,12 +674,12 @@ func (s *Session) readEventTriggers(ctx context.Context) ([]plan.EventTrigger, e
 	var out []plan.EventTrigger
 	for rows.Next() {
 		var e plan.EventTrigger
-		var tags []string
-		if err := rows.Scan(&e.Name, &e.Event, &tags); err != nil {
+		var evtTags []string
+		if err := rows.Scan(&e.Name, &e.Event, &evtTags); err != nil {
 			return nil, fmt.Errorf("read the event triggers: %w", err)
 		}
-		raised, ok := runTags[e.Event]
-		if ok && (len(tags) == 0 || slices.ContainsFunc(tags, func(tag string) bool {
+		raised, ok := tags[e.Event]
+		if ok && (len(evtTags) == 0 || slices.ContainsFunc(evtTags, func(tag string) bool {
 			return slices.ContainsFunc(raised, func(r string) bool { return strings.EqualFold(r, tag) })
 		})) {
 			out = append(out, e)
