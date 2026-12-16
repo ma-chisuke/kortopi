@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 )
@@ -106,7 +108,7 @@ type firedName struct {
 //     deletion and an insertion;
 //   - the triggers and the rules of the referencing relation of each foreign
 //     key ON DELETE CASCADE, SET NULL, or SET DEFAULT that the walk of the
-//     last call of Effects met: its statement triggers for every such key,
+//     deletions of the plan met: its statement triggers for every such key,
 //     also one without referencing rows, and its row triggers where the walk
 //     counted rows or could not count them. A key whose triggers are
 //     disabled runs no action and fires nothing;
@@ -114,7 +116,9 @@ type firedName struct {
 //     each foreign key ON UPDATE CASCADE, SET NULL, or SET DEFAULT that
 //     references a column whose value an update of writes changes, row and
 //     statement triggers: the plan does not count the rows of such an
-//     action, nor follow a key behind it (ADR-0027);
+//     action, nor follow a key behind it (ADR-0027). Where such a key
+//     exists, whatever its action, the names stop, as they stop at a step
+//     of the walk whose effect is not known, and Stopped says so;
 //   - the event triggers that kortopi's commands raise: a DDL command on a
 //     temporary table, and the login of a connection.
 //
@@ -168,6 +172,11 @@ func (s *Session) Triggers(ctx context.Context, writes []plan.TableWrites) (_ pl
 		return plan.Triggers{}, err
 	}
 	firings = append(firings, actions...)
+	behind, err := s.keysBehind(ctx, actions)
+	if err != nil {
+		return plan.Triggers{}, err
+	}
+	out.Stopped = out.Stopped || behind
 
 	roots := make([]uint32, 0, len(firings))
 	for _, f := range firings {
@@ -361,11 +370,10 @@ func triggerTables(rels map[uint32]*treeRelation, trees map[uint32][]uint32, wri
 // onUpdateActions returns an update of the referencing relation of each
 // foreign key ON UPDATE CASCADE, SET NULL, or SET DEFAULT that references a
 // column whose value an update of writes changes, for the tables of
-// written, their OIDs: a column of the table, of a partition of it, or of a
-// partitioned table above it, or a generated column that reads one.
-// PostgreSQL runs the action of the key when the value of a referenced
-// column changes, and an action sets the columns of the key. A key whose
-// triggers of the update do not fire in a session of origin runs no action.
+// written, their OIDs. PostgreSQL runs the action of the key when the value
+// of a referenced column changes, and an action sets the columns of the
+// key. A key whose triggers of the update do not fire in a session of
+// origin runs no action.
 func (s *Session) onUpdateActions(ctx context.Context, written []uint32, writes []plan.TableWrites) ([]firing, error) {
 	var oids []uint32
 	var columns []string
@@ -377,11 +385,81 @@ func (s *Session) onUpdateActions(ctx context.Context, written []uint32, writes 
 	if len(oids) == 0 {
 		return nil, nil
 	}
+	rows, err := s.keysOfChangedColumns(ctx, oids, columns, ` AND co.confupdtype IN ('c', 'n', 'd')
+			AND EXISTS (WITH RECURSIVE made(oid) AS (
+					SELECT co.oid
+					UNION ALL SELECT c2.oid FROM pg_catalog.pg_constraint AS c2 JOIN made ON c2.conparentid = made.oid
+				)
+				SELECT FROM pg_catalog.pg_trigger AS tg
+				JOIN made ON tg.tgconstraint = made.oid
+				JOIN pg_catalog.pg_proc AS fn ON fn.oid = tg.tgfoid
+				WHERE tg.tgenabled IN ('O', 'A')
+					AND fn.proname IN ('RI_FKey_cascade_upd', 'RI_FKey_setnull_upd', 'RI_FKey_setdefault_upd'))`)
+	if err != nil {
+		return nil, fmt.Errorf("read the foreign keys that reference the columns that the updates change: %w", err)
+	}
+	defer rows.Close()
+	var out []firing
+	for rows.Next() {
+		var oid uint32
+		f := firing{kind: writeUpdate, rows: true, rules: true}
+		if err := rows.Scan(&oid, &f.rel, &f.set); err != nil {
+			return nil, fmt.Errorf("read the foreign keys that reference the columns that the updates change: %w", err)
+		}
+		f.sqlSet, f.moves = f.set, f.set
+		out = append(out, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the foreign keys that reference the columns that the updates change: %w", err)
+	}
+	return out, nil
+}
+
+// keysBehind reports whether a foreign key, whatever its action, references
+// a column that one of actions, the updates of the actions ON UPDATE, sets.
+// The plan does not follow such a key (ADR-0027), so the names stop at the
+// referencing relation of the action, as they stop at a step of the walk of
+// the deletions whose columns another key references (plan.FollowsOnUpdate).
+func (s *Session) keysBehind(ctx context.Context, actions []firing) (bool, error) {
+	var oids []uint32
+	var columns []string
+	for _, f := range actions {
+		for _, c := range f.set {
+			oids, columns = append(oids, f.rel), append(columns, c)
+		}
+	}
+	if len(oids) == 0 {
+		return false, nil
+	}
+	rows, err := s.keysOfChangedColumns(ctx, oids, columns, "")
+	if err != nil {
+		return false, fmt.Errorf("read the foreign keys that reference the columns that the actions ON UPDATE change: %w", err)
+	}
+	defer rows.Close()
+	behind := rows.Next()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("read the foreign keys that reference the columns that the actions ON UPDATE change: %w", err)
+	}
+	return behind, nil
+}
+
+// keysOfChangedColumns reads, by OID, each foreign key that PostgreSQL
+// enforces and that references a column whose value changes, with its
+// referencing relation and the columns of the key in their order. oids and
+// columns pair a relation with a name of its column that changes. A key
+// references a column of the relation, of a partition of it, or of a
+// partitioned table above it, or a generated column that reads one; a key
+// of a partitioned table is read once, from the partitioned table. The
+// query walks pg_inherits, which locks nothing, where pg_partition_tree
+// takes a lock on each partition. where holds more conditions on the key,
+// co.
+func (s *Session) keysOfChangedColumns(ctx context.Context, oids []uint32, columns []string, where string) (pgx.Rows, error) {
 	enforced := ""
 	if s.major >= enforcedSince {
 		enforced = " AND co.conenforced"
 	}
-	rows, err := s.tx.Query(ctx, `WITH RECURSIVE changed(relid, name) AS (
+	return s.tx.Query(ctx, `WITH RECURSIVE changed(relid, name) AS (
 			SELECT c.relid, c.name FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.oid[]), pg_catalog.unnest($2::pg_catalog.text[])) AS c(relid, name)
 		), down(top, relid) AS (
 			SELECT c.relid, c.relid FROM changed AS c
@@ -403,38 +481,11 @@ func (s *Session) onUpdateActions(ctx context.Context, written []uint32, writes 
 				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = co.conrelid AND a.attnum = k.attnum ORDER BY k.i)
 		FROM referenced AS f
 		JOIN pg_catalog.pg_constraint AS co ON co.confrelid = f.relid
-		WHERE co.contype = 'f' AND co.conparentid = 0 AND co.confupdtype IN ('c', 'n', 'd')`+enforced+`
+		WHERE co.contype = 'f' AND co.conparentid = 0`+enforced+`
 			AND EXISTS (SELECT FROM pg_catalog.unnest(co.confkey) AS k(attnum)
 				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = co.confrelid AND a.attnum = k.attnum
-				WHERE `+changesWith("a", "ARRAY(SELECT c.name FROM changed AS c WHERE c.relid = f.top)")+`)
-			AND EXISTS (WITH RECURSIVE made(oid) AS (
-					SELECT co.oid
-					UNION ALL SELECT c2.oid FROM pg_catalog.pg_constraint AS c2 JOIN made ON c2.conparentid = made.oid
-				)
-				SELECT FROM pg_catalog.pg_trigger AS tg
-				JOIN made ON tg.tgconstraint = made.oid
-				JOIN pg_catalog.pg_proc AS fn ON fn.oid = tg.tgfoid
-				WHERE tg.tgenabled IN ('O', 'A')
-					AND fn.proname IN ('RI_FKey_cascade_upd', 'RI_FKey_setnull_upd', 'RI_FKey_setdefault_upd'))
+				WHERE `+changesWith("a", "ARRAY(SELECT c.name FROM changed AS c WHERE c.relid = f.top)")+`)`+where+`
 		ORDER BY co.oid`, oids, columns)
-	if err != nil {
-		return nil, fmt.Errorf("read the foreign keys that reference the columns that the updates change: %w", err)
-	}
-	defer rows.Close()
-	var out []firing
-	for rows.Next() {
-		var oid uint32
-		f := firing{kind: writeUpdate, rows: true, rules: true}
-		if err := rows.Scan(&oid, &f.rel, &f.set); err != nil {
-			return nil, fmt.Errorf("read the foreign keys that reference the columns that the updates change: %w", err)
-		}
-		f.sqlSet, f.moves = f.set, f.set
-		out = append(out, f)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read the foreign keys that reference the columns that the updates change: %w", err)
-	}
-	return out, nil
 }
 
 // changesWith returns the condition that the column attr, an alias of

@@ -761,7 +761,12 @@ CREATE TRIGGER loose_stmt AFTER UPDATE ON u.loose FOR EACH STATEMENT EXECUTE FUN
 //     an expression counts as changed by every update: the row of u.parts
 //     moves, and that of u.spread does not;
 //   - a key whose trigger of the action is disabled, or that is NOT ENFORCED,
-//     names nothing, and nothing of its table fires.
+//     names nothing, and nothing of its table fires;
+//   - behind an action, a second key, of any action, that references a
+//     column that the action sets, or a stored generated column that reads
+//     one, stops the names: the line says so, and the trigger of the table
+//     of the second key, which the plan does not name, fires. Without such a
+//     key, no line says so.
 //
 // Every name that fired is named with the kind of write that fired it, and
 // every name is recorded, but for the trigger AFTER UPDATE of the row that
@@ -844,6 +849,65 @@ func TestTriggersOfActionsOnUpdate(t *testing.T) {
 				if got := strings.Join(db.Query(t, query)[0], " "); got != want {
 					t.Errorf("%s after the apply: %q, want %q", query, got, want)
 				}
+			}
+
+			// A second key behind an action ON UPDATE: the names stop at the
+			// referencing table of the action, and the line says so. Without
+			// such a key, no line.
+			db.Exec(t, `
+				CREATE SCHEMA k;
+				CREATE TABLE k.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+				INSERT INTO k.a VALUES (1, 'one');
+				CREATE TABLE k.b (id int PRIMARY KEY, a_code text UNIQUE REFERENCES k.a (code) ON UPDATE CASCADE,
+					upper_code text GENERATED ALWAYS AS (upper(a_code)) STORED UNIQUE);
+				INSERT INTO k.b (id, a_code) VALUES (1, 'one');
+				CREATE TRIGGER b_row AFTER UPDATE ON k.b FOR EACH ROW EXECUTE FUNCTION u.rec();
+				CREATE TABLE k.c (id int PRIMARY KEY, b_code text);
+				INSERT INTO k.c VALUES (1, 'one');
+				CREATE TRIGGER c_row AFTER UPDATE ON k.c FOR EACH ROW EXECUTE FUNCTION u.rec();
+			`)
+			files = map[string]string{"k/a.csv": "id,code\n1,uno\n"}
+			table = csvTable("k", "a", "id", "code")
+			modes = map[declaration.TableName]config.Mode{table.Name: config.ModeSync}
+			names := []string{
+				"The changes can fire these triggers, and the plan does not show what they do:",
+				"  k.b, through a foreign key: b_row (UPDATE)",
+			}
+			stopped := append(slices.Clone(names), "Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there.")
+			text, sql = triggersPlan(t, db, db.Config, files, modes, table)
+			checkLines(t, "the names of an action without a key behind it", text, names)
+			checkLines(t, "the names of an action without a key behind it, as SQL", sql, names)
+
+			// A key of any action, here NO ACTION, that references a stored
+			// generated column that reads a column that the action sets.
+			db.Exec(t, `CREATE TABLE k.d (id int PRIMARY KEY, b_upper text REFERENCES k.b (upper_code))`)
+			text, sql = triggersPlan(t, db, db.Config, files, modes, table)
+			checkLines(t, "the names of an action with a key behind its generated column", text, stopped)
+			checkLines(t, "the names of an action with a key behind its generated column, as SQL", sql, stopped)
+			db.Exec(t, `DROP TABLE k.d`)
+
+			// A key ON UPDATE CASCADE behind the action: the plan names nothing
+			// of k.c, whose trigger fires.
+			db.Exec(t, `ALTER TABLE k.c ADD FOREIGN KEY (b_code) REFERENCES k.b (a_code) ON UPDATE CASCADE`)
+			text, sql = triggersPlan(t, db, db.Config, files, modes, table)
+			checkLines(t, "the names of an action with a key behind it", text, stopped)
+			checkLines(t, "the names of an action with a key behind it, as SQL", sql, stopped)
+			db.Exec(t, "TRUNCATE u.fired")
+			dir = writeFiles(t, files)
+			r, err = applyWith(t, db, &declaration.Declaration{Dir: dir, Tables: []declaration.Table{table}},
+				config.New(map[declaration.TableName]config.Table{table.Name: {Mode: config.ModeSync}}), apply.Options{})
+			if err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if !r.Committed {
+				t.Fatalf("the apply did not commit: %+v", r)
+			}
+			checkLines(t, "the names of the plan of the apply with a key behind an action", r.Plan.TriggerLines(false), stopped)
+			if got, want := db.Query(t, "SELECT string_agg(name || ' ' || op, ', ' ORDER BY name) FROM u.fired")[0][0], "b_row UPDATE, c_row UPDATE"; got != want {
+				t.Errorf("the triggers that fired behind the action: %s, want %s", got, want)
+			}
+			if got, want := db.Query(t, "SELECT b_code FROM k.c")[0][0], "uno"; got != want {
+				t.Errorf("the row of k.c after the apply: %s, want %s", got, want)
 			}
 		})
 	}

@@ -38,9 +38,11 @@ type Triggers struct {
 	Tables []TriggerTable
 	// Events holds the event triggers that the run can fire.
 	Events []EventTrigger
-	// Stopped is true when the walk of the deletions met a step whose effect
-	// is not known (ADR-0039), but for a foreign key whose triggers are
-	// disabled, which runs no action: the names stop there.
+	// Stopped is true where the names stop: the walk of the deletions met a
+	// step whose effect is not known (ADR-0039), but for a foreign key whose
+	// triggers are disabled, which runs no action, or another foreign key
+	// references a column that an action ON UPDATE of an update of the plan
+	// sets, which the plan does not follow (ADR-0027).
 	Stopped bool
 }
 
@@ -120,9 +122,9 @@ const (
 //     only foreign keys reach: its triggers by name, and then its rules by
 //     name, each with the word rule, and each followed by the kinds of write
 //     that can fire it;
-//   - when the walk of the deletions stopped at a step whose effect is not
-//     known, a line that says that the names stop there, also without a
-//     name before it;
+//   - where the names stop, at a step of the walk of the deletions whose
+//     effect is not known or behind an action ON UPDATE, a line that says
+//     so, also without a name before it;
 //   - for the plan as text, a line of the event triggers, by name, each with
 //     its event. The header of the plan as SQL has none: the statements of
 //     the script are no DDL commands, and a login is the doing of the session
