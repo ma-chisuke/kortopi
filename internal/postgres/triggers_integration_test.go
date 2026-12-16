@@ -315,14 +315,14 @@ func TestTriggersStopWhereTheWalkStops(t *testing.T) {
 			checkLines(t, "the names where the role may not read a referencing table", text, []string{
 				"The changes can fire these triggers, and the plan does not show what they do:",
 				"  s.hidden, through a foreign key: hidden_row (DELETE), hidden_stmt (DELETE)",
-				"Where the plan cannot tell what a foreign key reaches, it names no trigger.",
+				"Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there.",
 			})
 			text, _ = triggersPlan(t, db, db.Config, files, modes, csvTable("s", "kinds", "id"))
 			checkLines(t, "the names of a key whose triggers are disabled", text, nil)
 
 			// A referencing table without a trigger, which the role may not
 			// read, gives the line of the stop alone, in both forms.
-			stop := []string{"Where the plan cannot tell what a foreign key reaches, it names no trigger."}
+			stop := []string{"Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there."}
 			files["s/groups.csv"] = "id\n1\n"
 			modes[tn("s", "groups")] = config.ModeSync
 			text, sql := triggersPlan(t, db, reader, files, modes, csvTable("s", "groups", "id"))

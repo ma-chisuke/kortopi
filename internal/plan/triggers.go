@@ -104,7 +104,7 @@ type EventTrigger struct {
 // The lines of the names (ADR-0081).
 const (
 	triggersLine = "The changes can fire these %s, and the plan does not show what they do:"
-	stoppedLine  = "Where the plan cannot tell what a foreign key reaches, it names no trigger."
+	stoppedLine  = "Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there."
 	eventsLine   = "The run can fire these event triggers, and the plan does not show what they do: "
 )
 

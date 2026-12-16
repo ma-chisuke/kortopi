@@ -175,7 +175,7 @@ func TestApplyEffectOfDeletions(t *testing.T) {
 				"",
 				"Plan: 0 to insert, 0 to update, 1 to delete in 1 table.",
 				"What the deletion does through 1 foreign key is not known.",
-				"Where the plan cannot tell what a foreign key reaches, it names no trigger.",
+				"Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there.",
 			),
 				`kortopi: the deletion of rows of m.kind reaches rows of b.facts through foreign key "facts_kind_fkey", ON DELETE SET NULL, `+
 					`and the role may not use schema "b", so what the deletion does to them cannot be counted for the limit on deletions: `+

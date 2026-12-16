@@ -338,7 +338,7 @@ func TestApplyDeletesWithSelectOnTheDeclaredColumns(t *testing.T) {
 				"",
 				"Plan: 0 to insert, 0 to update, 2 to delete in 1 table.",
 				"What the deletions do through 1 foreign key is not known.",
-				"Where the plan cannot tell what a foreign key reaches, it names no trigger.",
+				"Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there.",
 			),
 				`kortopi: the deletion of rows of m.node reaches rows of m.node through foreign key "node_parent_id_fkey", ON DELETE CASCADE, `+
 					"and the role may not read m.node as a whole, so what the deletion does to them cannot be counted for the limit on deletions: "+

@@ -1,6 +1,6 @@
 -- Written by kortopi from the data directory data, against the database shop.
 -- It is the difference at the moment of the plan: 0 to insert, 0 to update, 1 to delete in 1 table.
--- Where the plan cannot tell what a foreign key reaches, it names no trigger.
+-- Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there.
 -- Run the statements in one transaction.
 
 -- These settings make the values below mean what they meant to the plan. SET LOCAL keeps them until the end of the transaction.

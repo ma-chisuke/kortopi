@@ -71,14 +71,14 @@ func TestTriggerLines(t *testing.T) {
 			text: []string{
 				"The changes can fire these triggers, and the plan does not show what they do:",
 				"  app.subs, through a foreign key: subs_row (INSERT, UPDATE, DELETE)",
-				"Where the plan cannot tell what a foreign key reaches, it names no trigger.",
+				"Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there.",
 			},
 		},
 		{
 			// The line of the stop stands also without a name before it.
 			name:     "stopped without names",
 			triggers: Triggers{Stopped: true},
-			text:     []string{"Where the plan cannot tell what a foreign key reaches, it names no trigger."},
+			text:     []string{"Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there."},
 		},
 		{
 			// Event triggers alone, by name. The plan as SQL names none: its
@@ -100,10 +100,10 @@ func TestTriggerLines(t *testing.T) {
 			text: []string{
 				"The changes can fire these triggers, and the plan does not show what they do:",
 				"  app.plans: plans_price (UPDATE)",
-				"Where the plan cannot tell what a foreign key reaches, it names no trigger.",
+				"Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there.",
 				"The run can fire these event triggers, and the plan does not show what they do: ddl_audit (ddl_command_end).",
 			},
-			sql: []string{"Where the plan cannot tell what a foreign key reaches, it names no trigger."},
+			sql: []string{"Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there."},
 		},
 	}
 	for _, tt := range tests {
