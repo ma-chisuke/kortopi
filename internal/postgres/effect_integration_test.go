@@ -177,6 +177,9 @@ func formatConflict(c plan.Conflict) string {
 		if r.Cascaded {
 			rows[i] += " (cascaded)"
 		}
+		if r.InTheWay {
+			rows[i] += " (in the way)"
+		}
 	}
 	line := fmt.Sprintf("%s.%s(%s) %s -> %s", c.Table, c.Constraint, strings.Join(c.Columns, ","), c.OnDelete, c.References)
 	if len(c.Set) > 0 {

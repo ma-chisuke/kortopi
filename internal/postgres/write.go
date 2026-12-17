@@ -117,18 +117,30 @@ func commitSQL(values [][2]string) (string, error) {
 // batchStatement is a statement of the batch of a write, with what an error
 // of it says that the statement did, as in "pick the rows to insert into
 // table app.t".
+//
+// A statement of prepare that reads, before the pick, has params, its
+// parameters as text, and read, which gets its result where the statement
+// ran, also when a later statement failed. explain can give the error of
+// the apply when the statement fails with err, in place of the error of the
+// statement, or return nil. command is the command tag of a statement that
+// is a DDL command, the creation of a temporary table, which fires the
+// event triggers on DDL commands (ddlError).
 type batchStatement struct {
-	what string
-	sql  string
+	what    string
+	sql     string
+	params  [][]byte
+	read    func(*pgconn.Result)
+	explain func(err *pgconn.PgError) error
+	command string
 }
 
 // execWrite runs write, a statement of an apply that writes rows of a
 // table, with the settings that the session had before kortopi pinned them,
-// and returns the command tags of the first statement of prepare, the pick,
-// and of write (ADR-0037). The statements of prepare run
-// first, in the pinned settings: they pick the rows that write writes, with
-// the conditions of the plan, so that every value is compared as the plan
-// compared it. The settings are pinned again after write, for what the apply
+// and returns the command tags of the first statement of prepare without a
+// read, the pick, and of write (ADR-0037). The statements of prepare run
+// first, in the pinned settings: those with a read read the catalogs, and
+// the others pick the rows that write writes, with the conditions of the
+// plan, so that every value is compared as the plan compared it. The settings are pinned again after write, for what the apply
 // reads next. All of it goes to the server in one round trip, and every
 // setting is local to the transaction.
 //
@@ -143,9 +155,13 @@ type batchStatement struct {
 func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write batchStatement) (pick, wrote pgconn.CommandTag, failed string, isWrite bool, _ error) {
 	b := &pgconn.Batch{}
 	whats := make([]string, 0, len(prepare)+3)
-	for _, p := range prepare {
-		b.ExecParams(p.sql, nil, nil, nil, nil)
+	picked := len(prepare)
+	for i, p := range prepare {
+		b.ExecParams(p.sql, p.params, nil, nil, nil)
 		whats = append(whats, p.what)
+		if p.read == nil && picked == len(prepare) {
+			picked = i
+		}
 	}
 	queueSettings(b, s.sessionSettings)
 	b.ExecParams(write.sql, nil, nil, nil, nil)
@@ -153,9 +169,18 @@ func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write
 	whats = append(whats, "set the settings of the session to "+write.what, write.what,
 		"pin the settings of the session again after the statement to "+write.what)
 	results, err := s.tx.Conn().PgConn().ExecBatch(ctx, b).ReadAll()
+	for i, r := range results {
+		if i < len(prepare) && prepare[i].read != nil && r.Err == nil {
+			prepare[i].read(r)
+		}
+	}
 	written := len(prepare) + 1
 	if err == nil {
-		return results[0].CommandTag, results[written].CommandTag, "", false, nil
+		var pick pgconn.CommandTag
+		if picked < len(prepare) {
+			pick = results[picked].CommandTag
+		}
+		return pick, results[written].CommandTag, "", false, nil
 	}
 	if pgErr := (*pgconn.PgError)(nil); !errors.As(err, &pgErr) || !fromPostgreSQL(pgErr) {
 		return pgconn.CommandTag{}, pgconn.CommandTag{}, write.what, false, err

@@ -1285,10 +1285,93 @@ func TestWriteFailureOfAWrittenNull(t *testing.T) {
 			t.Errorf("advice of %s in %s =\n%s\nwant\n%s", tt.err.ColumnName+tt.err.DataTypeName, tt.verb, got, tt.want)
 		}
 	}
-	// A column of the table itself gets the advice of the declaration.
-	own := &pgconn.PgError{Routine: serverRoutine, Code: notNullViolation, SchemaName: "s", TableName: "t", ColumnName: "name"}
-	if got := lt.advice(own, "insert into", writeFacts{known: true}); got != `column "name" gets no value: declare the column, or give it a default` {
-		t.Errorf("advice of a column of the table = %s", got)
+}
+
+// NULL in a column of the table itself names each cause that is left: a
+// trigger of the statement, always; in an insert, the default of a column
+// that neither the declaration nor on_insert names; in an update, the
+// actions ON UPDATE SET NULL and SET DEFAULT of the foreign keys of the
+// table to itself that the read after the failure found, or any such key
+// when the read failed; and the expression of a generated column. A column
+// without a default that nothing names, which a plan stops on, keeps the
+// advice to give it a value.
+func TestOwnNullAdvice(t *testing.T) {
+	op := equality{kind: compareOperator, schema: "pg_catalog", op: "="}
+	meta := &tableMeta{
+		name: declaration.TableName{Schema: "app", Name: "rooms"},
+		columns: []columnMeta{
+			{name: "id", notNull: true}, {name: "label", notNull: true}, {name: "note", notNull: true, hasDefault: true},
+			{name: "made", notNull: true}, {name: "g", notNull: true, generated: true, hasDefault: true}, {name: "floor", notNull: true},
+		},
+		partitions: []declaration.TableName{{Schema: "app", Name: "rooms_1"}},
+	}
+	lt := &loadedTable{
+		meta: meta, settingsFile: "data/kortopi.toml",
+		c: &comparison{key: []column{{name: "id", eq: op}}, compare: []column{{name: "label", eq: op}}, onInsert: []insertColumn{{name: "floor", literal: "'1'"}}},
+	}
+	null := func(table, column string) *pgconn.PgError {
+		return &pgconn.PgError{Routine: serverRoutine, Code: notNullViolation, SchemaName: "app", TableName: table, ColumnName: column}
+	}
+	const (
+		find        = "find the trigger among those that the plan names, and change it"
+		referencing = "change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference; if it stops again, " + find
+	)
+	selfKeys := writeFacts{known: true, selfKeys: []string{"rooms_parent_fkey", "rooms_twin_fkey"}, selfActions: []string{"n", "d"}}
+	for _, tt := range []struct {
+		name  string
+		err   *pgconn.PgError
+		verb  string
+		facts writeFacts
+		want  string
+	}{
+		{
+			"a declared column in an insert", null("rooms", "label"), "insert into", writeFacts{},
+			`the insert wrote NULL into column "label" of table app.rooms, which does not allow it, through a trigger of the insert, ` +
+				"since each row to insert gives the column a value: " + find,
+		},
+		{
+			"a column of on_insert in a partition", null("rooms_1", "floor"), "insert into", writeFacts{},
+			`the insert wrote NULL into column "floor" of table app.rooms, which does not allow it, through a trigger of the insert, ` +
+				"since each row to insert gives the column a value: " + find,
+		},
+		{
+			"an undeclared column with a default", null("rooms", "note"), "insert into", writeFacts{},
+			`the insert wrote NULL into column "note" of table app.rooms, which does not allow it, through the default of the column or of its domain, ` +
+				"since neither the declaration nor on_insert names the column, or through a trigger of the insert: " +
+				`declare the column, give it a value in on_insert of [tables."app.rooms"] in data/kortopi.toml, or give it a default that is not NULL in the schema; ` +
+				"if it stops again, " + find,
+		},
+		{
+			"an undeclared column without a default", null("rooms", "made"), "insert into", writeFacts{},
+			`column "made" gets no value: declare the column, or give it a default`,
+		},
+		{
+			"a generated column", null("rooms", "g"), "update", writeFacts{known: true},
+			`the update wrote NULL into column "g" of table app.rooms, which does not allow it, through the expression of the generated column, ` +
+				"from the other values of the row: change the declared values that the expression reads, or the expression; " +
+				"if it stops again, find what writes those values, such as a trigger that the plan names, and change it",
+		},
+		{
+			"foreign keys of the table to itself", null("rooms", "label"), "update", selfKeys,
+			`the update wrote NULL into column "label" of table app.rooms, which does not allow it, through ` +
+				`ON UPDATE SET NULL of foreign key "rooms_parent_fkey" of the table to itself, or ` +
+				`ON UPDATE SET DEFAULT of foreign key "rooms_twin_fkey" of the table to itself, with a default that is NULL or missing, ` +
+				"in a row that references a row to update, or through a trigger of the update: " + referencing,
+		},
+		{
+			"no foreign key of the table to itself", null("rooms", "note"), "update", writeFacts{known: true},
+			`the update wrote NULL into column "note" of table app.rooms, which does not allow it, through a trigger of the update, ` +
+				"since the update writes no NULL itself, and no foreign key of the table to itself sets the column ON UPDATE: " + find,
+		},
+		{
+			"a read that failed", null("rooms", "label"), "update", writeFacts{},
+			`the update wrote NULL into column "label" of table app.rooms, which does not allow it, through an action of a foreign key of the table to itself ` +
+				"that references a row to update, ON UPDATE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger of the update: " + referencing,
+		},
+	} {
+		if got := lt.advice(tt.err, tt.verb, tt.facts); got != tt.want {
+			t.Errorf("%s:\n%s\nwant\n%s", tt.name, got, tt.want)
+		}
 	}
 }
 

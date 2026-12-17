@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -21,15 +22,45 @@ import (
 // The binary has none: a configuration gets it in the tests alone.
 type tripGuard struct {
 	report func(string)
+	// outside, when it is not nil, gets each statement that a session sends
+	// while no transaction is open on the server, whole.
+	outside func(string)
 }
 
 // guardTrips gives cfg a tripGuard that fails t on each round trip that it
-// reports.
+// reports, and, as t ends, on each statement that a session sent while no
+// transaction was open and that names an operator that the search path
+// finds (unqualifiedOperators): such a statement runs in the settings of
+// the session, which kortopi does not pin there (ADR-0055). The check runs
+// as t ends, so that the parser, which takes up to a second to start, does
+// not slow a read that a test times.
 func guardTrips(t *testing.T, cfg *pgx.ConnConfig) {
 	t.Helper()
-	cfg.Tracer = tripGuard{report: func(trip string) {
-		t.Errorf("a session sent %s: send a statement outside a transaction in one round trip (queryOutside, ADR-0072)", trip)
-	}}
+	var mu sync.Mutex
+	outside := make(map[string]bool)
+	cfg.Tracer = tripGuard{
+		report: func(trip string) {
+			t.Errorf("a session sent %s: send a statement outside a transaction in one round trip (queryOutside, ADR-0072)", trip)
+		},
+		outside: func(sql string) {
+			mu.Lock()
+			defer mu.Unlock()
+			outside[sql] = true
+		},
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, sql := range slices.Sorted(maps.Keys(outside)) {
+			switch found, err := unqualifiedOperators(sql); {
+			case err != nil:
+				t.Errorf("the guard could not parse a statement that a session sent outside a transaction: %v: %s", err, shortQuery(sql))
+			case len(found) > 0:
+				t.Errorf("a session sent outside a transaction a statement whose operators the search path of the session finds, %s: "+
+					"write each as OPERATOR(pg_catalog.op) (ADR-0055): %s", strings.Join(found, ", "), shortQuery(sql))
+			}
+		}
+	})
 }
 
 // TraceQueryStart and TraceQueryEnd make tripGuard a pgx.QueryTracer, which
@@ -53,7 +84,7 @@ func (g tripGuard) TraceConnectEnd(_ context.Context, data pgx.TraceConnectEndDa
 	if data.Err != nil || data.Conn == nil || data.Conn.Config().DefaultQueryExecMode != pgx.QueryExecModeDescribeExec {
 		return
 	}
-	watch := &tripWatch{report: g.report, status: data.Conn.PgConn().TxStatus()}
+	watch := &tripWatch{report: g.report, outside: g.outside, status: data.Conn.PgConn().TxStatus()}
 	data.Conn.PgConn().Frontend().Trace(watch, pgproto3.TracerOptions{SuppressTimestamps: true})
 }
 
@@ -65,8 +96,13 @@ func (g tripGuard) TraceConnectEnd(_ context.Context, data pgx.TraceConnectEndDa
 // binds a statement that an earlier round trip parsed, is half of a
 // statement in two round trips, which something between kortopi and the
 // server can break by handing the server connection over between them.
+//
+// It also hands outside each statement that the client sends while the
+// server is idle outside a transaction: the Parse of such a round trip, and
+// a simple query.
 type tripWatch struct {
-	report func(string)
+	report  func(string)
+	outside func(string)
 
 	mu     sync.Mutex
 	status byte
@@ -105,6 +141,13 @@ func (w *tripWatch) Write(p []byte) (int, error) {
 	case "Parse":
 		w.trip.parsed = true
 		w.trip.query = parsedQuery(detail)
+		if w.trip.idle && w.outside != nil {
+			w.outside(parsedStatement(detail))
+		}
+	case "Query":
+		if w.status == 'I' && w.outside != nil {
+			w.outside(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(detail), `"`), `"`))
+		}
 	case "Bind":
 		w.trip.bound = w.trip.bound || !w.trip.parsed
 	case "Describe":
@@ -125,17 +168,28 @@ func (w *tripWatch) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// parsedQuery returns the statement of the trace of a Parse, whose detail
-// is its name and its statement, each in double quotes, and the types of its
-// parameters: the name has no quote. The statement is on one line, and cut
-// after 120 bytes.
+// parsedQuery returns the statement of the trace of a Parse
+// (parsedStatement), on one line, and cut after 120 bytes.
 func parsedQuery(detail string) string {
+	return shortQuery(parsedStatement(detail))
+}
+
+// parsedStatement returns the statement of the trace of a Parse, whose
+// detail is its name and its statement, each in double quotes, and the types
+// of its parameters: the name has no quote.
+func parsedStatement(detail string) string {
 	query := strings.TrimSpace(detail)
 	_, rest, _ := strings.Cut(strings.TrimPrefix(query, `"`), `" "`)
 	if end := strings.LastIndex(rest, `" `); end >= 0 {
 		query = rest[:end]
 	}
-	query = strings.Join(strings.Fields(query), " ")
+	return query
+}
+
+// shortQuery returns the statement sql on one line, and cut after 120
+// bytes.
+func shortQuery(sql string) string {
+	query := strings.Join(strings.Fields(sql), " ")
 	if len(query) > 120 {
 		query = query[:120] + "..."
 	}
@@ -147,7 +201,8 @@ func parsedQuery(detail string) string {
 // does a query in two round trips in a transaction; the two round trips of a
 // query outside one fail, also in a transaction of the driver after
 // something between kortopi and the server answered that no transaction is
-// open.
+// open. It hands on each statement sent while no transaction is open, whole,
+// for the check of its operators, and none sent in a transaction.
 func TestTripWatch(t *testing.T) {
 	t.Parallel()
 
@@ -168,30 +223,35 @@ func TestTripWatch(t *testing.T) {
 	describeOnly := trace(parse, describeS, sync, parsed)
 	runOnly := trace(bind, describeP, execute, sync)
 	firstOfTwo, secondOfTwo := "the first of two", "the second of two"
+	query, begin := "SELECT $1::pg_catalog.int8", "BEGIN"
 	tests := []struct {
-		name  string
-		trace []string
-		want  []string
+		name    string
+		trace   []string
+		want    []string
+		outside []string
 	}{
-		{"one round trip outside a transaction", trace(idle, parse, bind, describeP, execute, sync, parsed, idle), nil},
-		{"two round trips in a transaction", slices.Concat(trace(idle, simple, inTx), describeOnly, trace(inTx), runOnly, trace(inTx)), nil},
-		{"a simple query outside a transaction", trace(idle, simple, idle), nil},
+		{"one round trip outside a transaction", trace(idle, parse, bind, describeP, execute, sync, parsed, idle), nil, []string{query}},
+		{"two round trips in a transaction", slices.Concat(trace(idle, simple, inTx), describeOnly, trace(inTx), runOnly, trace(inTx)), nil, []string{begin}},
+		{"a simple query outside a transaction", trace(idle, simple, idle), nil, []string{begin}},
 		{
 			"two round trips outside a transaction",
-			slices.Concat(trace(idle), describeOnly, trace(idle), runOnly, trace(idle)), []string{firstOfTwo, secondOfTwo},
+			slices.Concat(trace(idle), describeOnly, trace(idle), runOnly, trace(idle)), []string{firstOfTwo, secondOfTwo}, []string{query},
 		},
 		{
 			"two round trips in a transaction that the server no longer has",
-			slices.Concat(trace(inTx), describeOnly, trace(idle), runOnly, trace(idle)), []string{secondOfTwo},
+			slices.Concat(trace(inTx), describeOnly, trace(idle), runOnly, trace(idle)), []string{secondOfTwo}, nil,
 		},
 	}
 	for _, tt := range tests {
-		var got []string
-		w := &tripWatch{report: func(trip string) { got = append(got, trip) }}
+		var got, outside []string
+		w := &tripWatch{report: func(trip string) { got = append(got, trip) }, outside: func(sql string) { outside = append(outside, sql) }}
 		for _, m := range tt.trace {
 			if _, err := w.Write([]byte(m)); err != nil {
 				t.Fatal(err)
 			}
+		}
+		if !slices.Equal(outside, tt.outside) {
+			t.Errorf("%s: the guard handed on %q as statements outside a transaction, want %q", tt.name, outside, tt.outside)
 		}
 		if len(got) != len(tt.want) {
 			t.Errorf("%s: the guard reported %q, want %d round trips", tt.name, got, len(tt.want))

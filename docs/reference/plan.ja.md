@@ -520,11 +520,17 @@ kortopi: table facility.room_types has row-level security, so the role "planner"
 - ふつうのテーブルは `ONLY` を付けて読むので、そのテーブルを継承するテーブルの行は数えない。パーティションテーブルは全体を読む。宣言した名前がビュー・外部テーブル・シーケンスを指していればエラーである。
 
 PostgreSQL は、一時テーブルの作成のそれぞれを DDL のコマンドとみなす。テーブル `pg_temp.kortopi_1` の `CREATE TABLE AS` などである。そのため、`ON ddl_command_end` のような DDL のコマンドのイベントトリガーが、計画のセッションの中で、そのロールで、作成ごとに動く。
-そうしたトリガーの関数がロールにできないことをすれば、計画は PostgreSQL のエラーで失敗する。
+そうしたトリガーの関数がロールにできないことをすれば、計画は PostgreSQL のエラーで失敗する。エラーにはヒントが付き、そのコマンドで発火しうるイベントトリガーを、それぞれのイベントとともに挙げる。
 
 ```text
-kortopi: create the temporary table of table billing.payment_methods: ERROR: permission denied for table ddl_log (SQLSTATE 42501)
+kortopi: create the temporary table of table billing.payment_methods: ERROR: permission denied for table ddl_log (SQLSTATE 42501) (hint: the event triggers on DDL commands fire for the temporary tables of a run, and these can fire for CREATE TABLE AS: log_ddl (ddl_command_end))
 ```
+
+ヒントが名前を挙げるのは、`session_replication_role` が `origin` のセッションで有効なイベントトリガーのうち、コマンドが起こすイベントのもので、タグがないかコマンドのタグを持つものである。
+コマンドは3つある。1つ目は `CREATE TABLE AS` であり、宣言した行の一時テーブル、`on_insert` の値、apply が書く行を選ぶものに使う。2つ目は `CREATE TABLE` であり、削除の波及のテーブルと、kortopi が相対的な時刻を確かめる宣言した行の文字列に使う。3つ目は、その文字列のテーブルの `DROP TABLE` であり、これは `sql_drop` も起こす。
+ヒントは `can fire` と言う。そのどれかがコマンドを失敗させたかどうかを、kortopi は知らない。そのため、コマンドがほかの原因で失敗した場合も、それらを挙げる。
+発火しうるものがないときと、イベントトリガーの読み取りが失敗したときは、PostgreSQL のエラーだけが出る。
+apply の行の選択が同じように失敗したときは、apply はトランザクションをロールバックしてからそれらを読み、同じヒントをエラーの助言の前に付ける。
 
 関数が書いたものは、計画とともにロールバックされる。apply も同じように一時テーブルを作り、関数が書いたものはそのコミットとともに残る。
 関数のすることをロールに許すか、セッションの一時テーブルを関数の対象から外す。
@@ -1284,4 +1290,4 @@ esac
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:aab6ef8c3353f81448d59127ca7b9b33769e455cc5f79c3e6bf8efa0797749f6 -->
+<!-- i18n-source: plan.md sha256:ca9f0bbb4a209ab8b1854b5bfc7b0c510d6daf2b196837a37e5f9c6232fbed41 -->

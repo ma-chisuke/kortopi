@@ -28,9 +28,16 @@ kortopi: data/seed.sql:2: the table name room_types has no schema: write it with
 kortopi: flag --max-delete needs --allow-delete, without which an apply deletes no row: add --allow-delete, or remove --max-delete
 ```
 
+Advice of two steps in order is the one place for a semicolon: where the second step is for the case that the first does not help, the second follows the first after `; if it stops again,`, inside the last part (ADR-0083).
+A semicolon stands nowhere else.
+
+```text
+kortopi: update table app.categories: null value in column "parent_code" of relation "categories" violates not-null constraint (detail: Failing row contains (2, novels, null).): the update wrote NULL into column "parent_code" of table app.categories, which does not allow it, through ON UPDATE SET NULL of foreign key "categories_parent_code_fkey" of the table to itself, in a row that references a row to update, or through a trigger of the update: change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference; if it stops again, find the trigger among those that the plan names, and change it
+```
+
 ## The rest
 
 - A message never repeats a value that may hold a password: a value of a flag, an argument, a connection string, or a variable of libpq that the driver cannot read. It names the flag or the variable instead (ADR-0024).
 - A name of a flag has two dashes, as the help writes it: `--schema`.
-- An error of PostgreSQL keeps its message, its detail, and its hint, written as `(detail: ...)` and `(hint: ...)`, and kortopi adds its own part after them. The part is `: <what to do>` where kortopi knows the cause, as for a statement of an apply. It is `(hint: ...)` where it adds to an error of PostgreSQL whose cause it cannot be sure of, as for a row of a CSV file with more fields than its header, or a cast to a type that does not exist yet.
+- An error of PostgreSQL keeps its message, its detail, and its hint, written as `(detail: ...)` and `(hint: ...)`, and kortopi adds its own part after them. kortopi replaces a hint of PostgreSQL with its own only where the hint names a step that kortopi refuses, such as another `DateStyle` (ADR-0083). The part is `: <what to do>` where kortopi knows the cause, as for a statement of an apply. It is `(hint: ...)` where it adds to an error of PostgreSQL whose cause it cannot be sure of, as for a row of a CSV file with more fields than its header, or a cast to a type that does not exist yet.
 - A message that a test pins changes together with its test and with the reference that quotes it, in `docs/reference/`.

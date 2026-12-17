@@ -4,6 +4,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
@@ -50,7 +55,8 @@ import (
 // rule, or a constraint trigger deferred to the commit took while the
 // deletions ran, or an event trigger that the temporary table of a deletion
 // fires, as TRUNCATE, LOCK TABLE in its default mode, and many changes of the
-// definition of a table do: the apply stops on it too, but for the relations
+// definition of a table do, and the errors name all four (byTransaction,
+// findWhat): the apply stops on it too, but for the relations
 // of allow_unplanned_changes, where a trigger may empty or refresh the
 // relation on purpose. The counts there see the rows that the transaction
 // deletes, updates, and inserts, and a TRUNCATE or a refresh that sets them
@@ -60,6 +66,31 @@ import (
 // it took. The locks are those of the backend of the apply alone: work that a
 // trigger hands to another session, which commits with the apply, is not
 // seen.
+
+// byTransaction names what can change or lock a relation, or an object of
+// the schema of a table, in the transaction of an apply while it runs, in
+// the errors of the checks after the deletions (ADR-0063, ADR-0082): a
+// trigger, a rule, or a constraint trigger deferred to the commit, which the
+// writes of the apply fire, or an event trigger on DDL commands, which the
+// temporary tables of the apply fire, as the temporary table of the rows of
+// each deletion does.
+const byTransaction = "a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger"
+
+// runAgain is the first step of the advice of an error that cannot tell a
+// change of another session from one of the transaction of the apply: a
+// change of another session does not come back in the next apply, and one
+// of the transaction does.
+const runAgain = "run the apply again, and make schema changes before an apply, not while it runs; if it stops again, "
+
+// findWhat returns the advice of an error of what byTransaction did: to find
+// what does it, among the triggers, the rules, and the constraint triggers
+// of the table that the error names and of the other tables, and the event
+// triggers on DDL commands, and to change it. It is the one list of the
+// places to look of these errors.
+func findWhat(does string) string {
+	return "find what " + does + ", among the triggers, the rules, and the constraint triggers of that table and of others, " +
+		"and the event triggers on DDL commands, which the temporary tables of the apply fire, and change it"
+}
 
 // rowVersion identifies a version of a row of a catalog, by its ctid and its
 // xmin, as text. No version that the transaction saw is pruned while it runs,
@@ -290,15 +321,24 @@ func (s *Session) readReachable(ctx context.Context) ([]reachableRelation, error
 	return out, nil
 }
 
+// exclusiveLocksSQL selects the relations and the schemas of the database
+// that the transaction holds a lock in ACCESS EXCLUSIVE mode on, whether
+// each is a schema, and its OID, where filter, a condition on the OID,
+// holds.
+func exclusiveLocksSQL(filter string) string {
+	return `SELECT l.locktype = 'object', COALESCE(l.relation, l.objid)
+		FROM pg_catalog.pg_locks AS l
+		WHERE l.pid = pg_catalog.pg_backend_pid() AND l.granted AND l.mode = 'AccessExclusiveLock'
+			AND l.database = (SELECT d.oid FROM pg_catalog.pg_database AS d WHERE d.datname = pg_catalog.current_database())
+			AND (l.locktype = 'relation' OR l.locktype = 'object' AND l.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND l.objsubid = 0)
+			AND ` + filter
+}
+
 // readExclusiveLocks reads the relations and the schemas of the database that
 // the transaction holds a lock in ACCESS EXCLUSIVE mode on.
 func (s *Session) readExclusiveLocks(ctx context.Context) (exclusiveLocks, error) {
 	locks := exclusiveLocks{relations: make(map[uint32]bool), schemas: make(map[uint32]bool)}
-	rows, err := s.tx.Query(ctx, `SELECT l.locktype = 'object', COALESCE(l.relation, l.objid)
-		FROM pg_catalog.pg_locks AS l
-		WHERE l.pid = pg_catalog.pg_backend_pid() AND l.granted AND l.mode = 'AccessExclusiveLock'
-			AND l.database = (SELECT d.oid FROM pg_catalog.pg_database AS d WHERE d.datname = pg_catalog.current_database())
-			AND (l.locktype = 'relation' OR l.locktype = 'object' AND l.classid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND l.objsubid = 0)`)
+	rows, err := s.tx.Query(ctx, exclusiveLocksSQL("true"))
 	if err != nil {
 		return exclusiveLocks{}, fmt.Errorf("read the locks of the transaction: %w", err)
 	}
@@ -327,9 +367,23 @@ func (s *Session) readExclusiveLocks(ctx context.Context) (exclusiveLocks, error
 // has another name, schema, or partitioned table above it there, has a
 // partition that it did not have, or is locked in ACCESS EXCLUSIVE mode by
 // the transaction, which did not hold that lock then (reachableChange).
+//
+// It reads again the schema that decides what the deletions do, which
+// PrepareDeletes read before the first write, and adds what the transaction
+// changed of it (transactionFindings).
 func (s *Session) checkReachable(ctx context.Context) error {
+	var objects []reachableFinding
+	if s.schemaBefore != nil {
+		after, err := s.readSchema(ctx, s.schemaBefore.relations)
+		if err != nil {
+			return fmt.Errorf("the check after the deletions, which compares the schema of the tables that they reach, failed, so the apply stops, and nothing was changed: "+
+				"read the foreign keys, the triggers, the rules, and the partitions of the tables in the snapshot of the apply: %w", err)
+		}
+		s.schemaAfter = &after
+		objects = transactionFindings(*s.schemaBefore, after)
+	}
 	if len(s.reachable) == 0 {
-		return nil
+		return reachableChange(nil, nil, nil, exclusiveLocks{}, exclusiveLocks{}, objects)
 	}
 	now, err := s.readReachableAgain(ctx)
 	if err != nil {
@@ -343,7 +397,7 @@ func (s *Session) checkReachable(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return reachableChange(s.reachable, now, added, s.reachableLocks, locks)
+	return reachableChange(s.reachable, now, added, s.reachableLocks, locks, objects)
 }
 
 // reachableAgainSQL returns the query of readReachableAgain, from the OIDs of
@@ -405,6 +459,131 @@ func (s *Session) readReachableAgain(ctx context.Context) (map[uint32]reachableN
 	return out, nil
 }
 
+// reachableCheck reads one relation of the set again in the batch of a
+// write, before the pick of a deletion after the first, which finds the
+// table by its name: a trigger of an earlier deletion of the apply may have
+// renamed it, moved it to another schema, dropped it, or renamed its schema,
+// and the pick then fails with an error of PostgreSQL that names no cause,
+// such as relation "app.a" does not exist (ADR-0082). The read runs in the
+// round trip of the write, so it costs none of its own, and the pick that
+// fails ends the transaction, which can read nothing after it.
+type reachableCheck struct {
+	relation reachableRelation
+	// now is the relation as the read saw it, and locks the locks in ACCESS
+	// EXCLUSIVE mode of the transaction on it and on its schema; read is
+	// true once both came.
+	now        reachableNow
+	locks      exclusiveLocks
+	read, held bool
+}
+
+// reachableCheck returns the check of the relation oid, or nil where the
+// first read did not see it.
+func (s *Session) reachableCheck(oid uint32) *reachableCheck {
+	for _, r := range s.reachable {
+		if r.oid == oid {
+			return &reachableCheck{relation: r, locks: exclusiveLocks{relations: make(map[uint32]bool), schemas: make(map[uint32]bool)}}
+		}
+	}
+	return nil
+}
+
+// statements returns the reads of the check: the query of readReachableAgain
+// for the relation alone, and the locks of the transaction on it and on its
+// schema, each with its parameters as text.
+func (c *reachableCheck) statements() []batchStatement {
+	r := c.relation
+	oids := func(oids ...uint32) []byte {
+		parts := make([]string, len(oids))
+		for i, oid := range oids {
+			parts[i] = strconv.FormatUint(uint64(oid), 10)
+		}
+		return []byte("{" + strings.Join(parts, ",") + "}")
+	}
+	texts := func(v string) []byte {
+		return []byte(`{"` + strings.ReplaceAll(strings.ReplaceAll(v, `\`, `\\`), `"`, `\"`) + `"}`)
+	}
+	what := "read table " + r.name.String() + " again before the pick of its rows to delete"
+	return []batchStatement{
+		{
+			what: what, sql: reachableAgainSQL(),
+			params: [][]byte{
+				oids(r.oid), texts(r.row.ctid), texts(r.row.xmin),
+				oids(r.namespace), texts(r.namespaceRow.ctid), texts(r.namespaceRow.xmin), oids(r.parent),
+			},
+			read: c.readRelation,
+		},
+		{
+			what: "read the locks of the transaction on table " + r.name.String() + " before the pick of its rows to delete",
+			sql:  exclusiveLocksSQL("COALESCE(l.relation, l.objid) = ANY ($1::pg_catalog.oid[])"), params: [][]byte{oids(r.oid, r.namespace)},
+			read: c.readLocks,
+		},
+	}
+}
+
+// readRelation reads the row of the query of readReachableAgain, in text.
+func (c *reachableCheck) readRelation(res *pgconn.Result) {
+	if len(res.Rows) != 1 || len(res.Rows[0]) != 12 {
+		return
+	}
+	row := res.Rows[0]
+	flag := func(i int) bool { return string(row[i]) == "t" }
+	oid := func(i int) uint32 {
+		n, _ := strconv.ParseUint(string(row[i]), 10, 32)
+		return uint32(n)
+	}
+	c.now = reachableNow{
+		present: flag(1), kept: flag(2), exists: flag(3), namespace: oid(4),
+		name:          declaration.TableName{Schema: string(row[5]), Name: string(row[6])},
+		namespaceKept: flag(7), parentKept: flag(8), parent: oid(9),
+		parentName: declaration.TableName{Schema: string(row[10]), Name: string(row[11])},
+	}
+	c.read = true
+}
+
+// readLocks reads the rows of exclusiveLocksSQL, in text.
+func (c *reachableCheck) readLocks(res *pgconn.Result) {
+	for _, row := range res.Rows {
+		if len(row) != 2 {
+			return
+		}
+		n, err := strconv.ParseUint(string(row[1]), 10, 32)
+		if err != nil {
+			return
+		}
+		if string(row[0]) == "t" {
+			c.locks.schemas[uint32(n)] = true
+		} else {
+			c.locks.relations[uint32(n)] = true
+		}
+	}
+	c.held = true
+}
+
+// explain returns the explain of the pick: where the pick finds no relation
+// of the name of the table, as also where its schema has another name, and
+// the check read the relation first, the error of reachableChange, which says
+// what the transaction or another session did to it, with baseline, the
+// locks before the first deletion, among the findings after which the name
+// finds no relation: a drop, a rename, a move to another schema, or a rename
+// of the schema (reachableFinding.lost). Another finding, as a lock alone, or
+// a partition detached or attached, leaves the name of the table to the
+// relation, so it explains no such error, which can come from another
+// relation, such as one that an event trigger reads: the pick keeps its own.
+func (c *reachableCheck) explain(baseline exclusiveLocks) func(*pgconn.PgError) error {
+	return func(err *pgconn.PgError) error {
+		if !c.read || !c.held || err.Code != undefinedTable {
+			return nil
+		}
+		found := reachableFindings([]reachableRelation{c.relation}, map[uint32]reachableNow{c.relation.oid: c.now}, nil, baseline, c.locks, nil)
+		f, ok := firstFinding(slices.DeleteFunc(found, func(f reachableFinding) bool { return !f.lost }))
+		if !ok {
+			return nil
+		}
+		return f.err
+	}
+}
+
 // addedPartitions returns the partitions of the relations of the set that
 // are not in it. The first read walked down from every relation of the set,
 // so every partition of one that it saw is in the set: such a partition is
@@ -444,22 +623,29 @@ func (s *Session) addedPartitions(ctx context.Context) ([]addedPartition, error)
 
 // The ranks of what reachableChange finds, in the order of the error: what
 // the transaction of the apply did, from a relation that it dropped to one
-// that it locked; then a name that it or another session changed, which the
-// check cannot tell apart; then a name that another session changed.
+// that it locked, with a change of an object of the schema of a table before
+// a lock, which the change can explain, as DROP TRIGGER takes that lock; then
+// a name, or an object, that it or another session changed, which the check
+// cannot tell apart; then a name that another session changed.
 const (
 	rankGone = iota
 	rankChanged
 	rankAdded
+	rankObject
 	rankLocked
 	rankUnclear
 	rankOther
 )
 
-// reachableFinding is what reachableChange found of one relation.
+// reachableFinding is what reachableChange found of one relation. lost is
+// true where the name of the relation before the first deletion finds no
+// relation since: the relation was dropped, renamed, or moved to another
+// schema, or its schema was renamed.
 type reachableFinding struct {
 	rank int
 	name declaration.TableName
 	err  error
+	lost bool
 }
 
 // reachableChange returns the error of the first that it finds of the
@@ -489,7 +675,22 @@ type reachableFinding struct {
 //     mode on: the transaction or the other session changed the name;
 //   - the same without such a lock, which a rename, a move, and a rename of a
 //     schema take: another session changed the name.
-func reachableChange(before []reachableRelation, now map[uint32]reachableNow, added []addedPartition, baseline, locks exclusiveLocks) error {
+//
+// objects are what the transaction changed of the schema of the tables that
+// the deletions reach (transactionFindings), which come with their ranks.
+func reachableChange(before []reachableRelation, now map[uint32]reachableNow, added []addedPartition, baseline, locks exclusiveLocks,
+	objects []reachableFinding,
+) error {
+	if f, ok := firstFinding(reachableFindings(before, now, added, baseline, locks, objects)); ok {
+		return f.err
+	}
+	return nil
+}
+
+// reachableFindings returns every finding of reachableChange, unordered.
+func reachableFindings(before []reachableRelation, now map[uint32]reachableNow, added []addedPartition, baseline, locks exclusiveLocks,
+	objects []reachableFinding,
+) []reachableFinding {
 	byOID := make(map[uint32]reachableRelation, len(before))
 	for _, r := range before {
 		byOID[r.oid] = r
@@ -502,12 +703,17 @@ func reachableChange(before []reachableRelation, now map[uint32]reachableNow, ad
 	add := func(rank int, name declaration.TableName, err error) {
 		found = append(found, reachableFinding{rank: rank, name: name, err: err})
 	}
+	// lose adds a finding after which the name of the relation finds no
+	// relation.
+	lose := func(rank int, name declaration.TableName, err error) {
+		found = append(found, reachableFinding{rank: rank, name: name, err: err, lost: true})
+	}
 	for _, r := range before {
 		n := now[r.oid]
 		if gone(r) {
 			// A partition of a relation that is gone went with it.
 			if p, ok := byOID[r.parent]; !ok || !gone(p) {
-				add(rankGone, r.name, r.goneError())
+				lose(rankGone, r.name, r.goneError())
 			}
 			continue
 		}
@@ -519,21 +725,21 @@ func reachableChange(before []reachableRelation, now map[uint32]reachableNow, ad
 		if moved || renamed {
 			switch {
 			case !n.kept:
-				add(rankChanged, r.name, r.renamedError(n.name, moved, renamed))
+				lose(rankChanged, r.name, r.renamedError(n.name, moved, renamed))
 			case locks.relations[r.oid]:
-				add(rankUnclear, r.name, r.unclearError(n.name, moved, renamed))
+				lose(rankUnclear, r.name, r.unclearError(n.name, moved, renamed))
 			default:
-				add(rankOther, r.name, r.otherRenamedError(n.name, moved, renamed))
+				lose(rankOther, r.name, r.otherRenamedError(n.name, moved, renamed))
 			}
 		}
 		if !moved && n.name.Schema != r.name.Schema {
 			switch {
 			case !n.namespaceKept:
-				add(rankChanged, r.name, r.schemaRenamedError(n.name.Schema))
+				lose(rankChanged, r.name, r.schemaRenamedError(n.name.Schema))
 			case locks.schemas[r.namespace]:
-				add(rankUnclear, r.name, r.unclearSchemaError(n.name.Schema))
+				lose(rankUnclear, r.name, r.unclearSchemaError(n.name.Schema))
 			default:
-				add(rankOther, r.name, otherSessionError(fmt.Sprintf("it renamed schema %s to %s", r.name.Schema, n.name.Schema)))
+				lose(rankOther, r.name, otherSessionError(fmt.Sprintf("it renamed schema %s to %s", r.name.Schema, n.name.Schema)))
 			}
 		}
 		if !n.parentKept || n.parent != 0 && n.parent != r.parent {
@@ -547,8 +753,14 @@ func reachableChange(before []reachableRelation, now map[uint32]reachableNow, ad
 		p := byOID[a.parent]
 		add(rankAdded, a.name, addedError(a.name, p.name))
 	}
+	return append(found, objects...)
+}
+
+// firstFinding returns the first of found by rank, then by name, and of two
+// alike the one that comes first in found, and whether found holds one.
+func firstFinding(found []reachableFinding) (reachableFinding, bool) {
 	if len(found) == 0 {
-		return nil
+		return reachableFinding{}, false
 	}
 	first := found[0]
 	for _, f := range found[1:] {
@@ -556,7 +768,7 @@ func reachableChange(before []reachableRelation, now map[uint32]reachableNow, ad
 			first = f
 		}
 	}
-	return first.err
+	return first, true
 }
 
 // goneError is the error of the relation, which the transaction of the apply
@@ -579,10 +791,8 @@ func goneCountsError(noun string, name declaration.TableName) error {
 // goneError is the error of a relation that the transaction of the apply
 // dropped while the apply ran, and that the apply holds for why.
 func goneError(noun string, name declaration.TableName, why string) error {
-	return fmt.Errorf("%s %s, %s, is gone from the transaction of the apply: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, "+
-		"so the apply cannot tell what the transaction did there, and nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that drops %s %s, on that table or on another, and change it", noun, name, why, noun, name)
+	return fmt.Errorf("%s %s, %s, is gone from the transaction of the apply: %s dropped it while the apply ran, "+
+		"so the apply cannot tell what the transaction did there, and nothing was written: %s", noun, name, why, byTransaction, findWhat("drops "+noun+" "+name.String()))
 }
 
 // renamedWhat says what a rename, a move to another schema, or both did to
@@ -603,9 +813,8 @@ func (r reachableRelation) renamedWhat(moved, renamed bool) (did, does string) {
 // plan showed.
 func (r reachableRelation) renamedError(now declaration.TableName, moved, renamed bool) error {
 	did, does := r.renamedWhat(moved, renamed)
-	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit %s while the apply ran, so nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that %s, on that table or on another, and change it", r.noun(), r.name, r.why(), now, did, does)
+	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply: %s %s while the apply ran, so nothing was written: %s",
+		r.noun(), r.name, r.why(), now, byTransaction, did, findWhat(does))
 }
 
 // unclearError is the error of the relation, which has another name or
@@ -615,21 +824,16 @@ func (r reachableRelation) renamedError(now declaration.TableName, moved, rename
 func (r reachableRelation) unclearError(now declaration.TableName, moved, renamed bool) error {
 	did, does := r.renamedWhat(moved, renamed)
 	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply, which holds a lock in ACCESS EXCLUSIVE mode on it, "+
-		"and another session changed the %s after the apply began, so the apply cannot tell whether a trigger, a rule, "+
-		"or a constraint trigger deferred to the commit or the other session %s, and nothing was written: "+
-		"run the apply again, and make schema changes before an apply, not while it runs; if it stops again, "+
-		"find the trigger, the rule, or the constraint trigger that %s, on that table or on another, and change it",
-		r.noun(), r.name, r.why(), now, r.noun(), did, does)
+		"and another session changed the %s after the apply began, so the apply cannot tell whether the other session %s, or %s did, "+
+		"and nothing was written: %s%s", r.noun(), r.name, r.why(), now, r.noun(), did, byTransaction, runAgain, findWhat(does))
 }
 
 // schemaRenamedError is the error of the relation, whose schema the
 // transaction of the apply renamed to schema while the apply ran.
 func (r reachableRelation) schemaRenamedError(schema string) error {
 	now := declaration.TableName{Schema: schema, Name: r.name.Name}
-	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit renamed schema %s to %s while the apply ran, so nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that renames schema %s, on a table of that schema or of another, and change it",
-		r.noun(), r.name, r.why(), now, r.name.Schema, schema, r.name.Schema)
+	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply: %s renamed schema %s to %s while the apply ran, so nothing was written: %s",
+		r.noun(), r.name, r.why(), now, byTransaction, r.name.Schema, schema, findWhat("renames schema "+r.name.Schema))
 }
 
 // unclearSchemaError is the error of the relation, whose schema has the
@@ -639,11 +843,9 @@ func (r reachableRelation) schemaRenamedError(schema string) error {
 func (r reachableRelation) unclearSchemaError(schema string) error {
 	now := declaration.TableName{Schema: schema, Name: r.name.Name}
 	return fmt.Errorf("%s %s, %s, is named %s in the transaction of the apply, which holds a lock in ACCESS EXCLUSIVE mode on its schema, "+
-		"and another session changed the schema after the apply began, so the apply cannot tell whether a trigger, a rule, "+
-		"or a constraint trigger deferred to the commit or the other session renamed schema %s to %s, and nothing was written: "+
-		"run the apply again, and make schema changes before an apply, not while it runs; if it stops again, "+
-		"find the trigger, the rule, or the constraint trigger that renames schema %s, on a table of that schema or of another, and change it",
-		r.noun(), r.name, r.why(), now, r.name.Schema, schema, r.name.Schema)
+		"and another session changed the schema after the apply began, so the apply cannot tell whether the other session renamed schema %s to %s, "+
+		"or %s did, and nothing was written: %s%s", r.noun(), r.name, r.why(), now, r.name.Schema, schema, byTransaction, runAgain,
+		findWhat("renames schema "+r.name.Schema))
 }
 
 // otherRenamedError is the error of the relation, which another session
@@ -675,19 +877,17 @@ func (r reachableRelation) parentError(now reachableNow) error {
 	switch {
 	case now.parentKept:
 		return fmt.Errorf("%s %s, %s, is a partition of table %s in the transaction of the apply, which it was not before the first deletion: "+
-			"a trigger, a rule, or a constraint trigger deferred to the commit attached it while the apply ran, so nothing was written: "+
-			"find the trigger, the rule, or the constraint trigger that attaches %s %s to table %s, on that table or on another, and change it",
-			r.noun(), r.name, r.why(), now.parentName, r.noun(), r.name, now.parentName)
+			"%s attached it while the apply ran, so nothing was written: %s",
+			r.noun(), r.name, r.why(), now.parentName, byTransaction, findWhat(fmt.Sprintf("attaches %s %s to table %s", r.noun(), r.name, now.parentName)))
 	case now.parent != 0:
 		return fmt.Errorf("%s %s, %s, is a partition of table %s in the transaction of the apply, and no longer of table %s: "+
-			"a trigger, a rule, or a constraint trigger deferred to the commit detached it and attached it to table %s while the apply ran, so nothing was written: "+
-			"find the trigger, the rule, or the constraint trigger that detaches %s %s from table %s, on that table or on another, and change it",
-			r.noun(), r.name, r.why(), now.parentName, r.parentName, now.parentName, r.noun(), r.name, r.parentName)
+			"%s detached it and attached it to table %s while the apply ran, so nothing was written: %s",
+			r.noun(), r.name, r.why(), now.parentName, r.parentName, byTransaction, now.parentName,
+			findWhat(fmt.Sprintf("detaches %s %s from table %s", r.noun(), r.name, r.parentName)))
 	}
 	return fmt.Errorf("%s %s, %s, is no longer a partition of table %s in the transaction of the apply: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit detached it while the apply ran, so nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that detaches %s %s from table %s, on that table or on another, and change it",
-		r.noun(), r.name, r.why(), r.parentName, r.noun(), r.name, r.parentName)
+		"%s detached it while the apply ran, so nothing was written: %s",
+		r.noun(), r.name, r.why(), r.parentName, byTransaction, findWhat(fmt.Sprintf("detaches %s %s from table %s", r.noun(), r.name, r.parentName)))
 }
 
 // addedError is the error of the partition name of the table parent, a
@@ -695,19 +895,15 @@ func (r reachableRelation) parentError(now reachableNow) error {
 // created while the apply ran.
 func addedError(name, parent declaration.TableName) error {
 	return fmt.Errorf("table %s is a partition of table %s in the transaction of the apply, which it was not before the first deletion: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit attached it, or created it as a partition, while the apply ran, "+
-		"so the commit would keep a partition of table %s that no plan showed, and nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that attaches table %s to table %s, or creates it, on that table or on another, and change it",
-		name, parent, parent, name, parent)
+		"%s attached it, or created it as a partition, while the apply ran, so the commit would keep a partition of table %s that no plan showed, "+
+		"and nothing was written: %s", name, parent, byTransaction, parent, findWhat(fmt.Sprintf("attaches table %s to table %s, or creates it", name, parent)))
 }
 
 // lockedError is the error of the relation, which the transaction of the
 // apply locked in ACCESS EXCLUSIVE mode while the apply ran.
 func (r reachableRelation) lockedError() error {
 	return fmt.Errorf("%s %s, %s, is locked in ACCESS EXCLUSIVE mode by the transaction of the apply, which did not hold that lock before the first deletion: "+
-		"a trigger, a rule, or a constraint trigger deferred to the commit took it while the apply ran, "+
-		"as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, "+
-		"so the apply cannot tell what the transaction did to the %s, and nothing was written: "+
-		"find the trigger, the rule, or the constraint trigger that truncates, changes, or locks %s %s, on that table or on another, and change it",
-		r.noun(), r.name, r.why(), r.noun(), r.noun(), r.name)
+		"%s took it while the apply ran, as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, "+
+		"so the apply cannot tell what the transaction did to the %s, and nothing was written: %s",
+		r.noun(), r.name, r.why(), byTransaction, r.noun(), findWhat(fmt.Sprintf("truncates, changes, or locks %s %s", r.noun(), r.name)))
 }

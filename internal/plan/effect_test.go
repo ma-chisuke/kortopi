@@ -241,6 +241,7 @@ func TestBuildConflicts(t *testing.T) {
 					{Key: []Value{{Text: "2"}}, GoesColumns: []string{"code"}, Goes: []Value{{Text: "old"}}},
 					{Key: []Value{{Text: "4"}}, Insert: true, GoesColumns: []string{"code"}, Goes: []Value{{Text: "old"}}},
 					{Key: []Value{{Text: "5"}}, GoesColumns: []string{"id"}, Goes: []Value{{Text: "8"}}, Cascaded: true},
+					{Key: []Value{{Text: "6"}}, GoesColumns: []string{"id"}, Goes: []Value{{Text: "2"}}, Cascaded: true, InTheWay: true},
 				},
 			},
 			{
@@ -262,7 +263,8 @@ func TestBuildConflicts(t *testing.T) {
 			"or give it a default in the schema",
 		`data/b/u.csv: declared rows of table b.u reference rows that the deletions remove, through foreign key "u_t" (t_code) to table a.t, ` +
 			"so ON DELETE CASCADE would delete them too, and the declaration contradicts itself: " +
-			"id=2 references code=old, id=4 (to insert) references code=old, id=5 references id=8 (a row that ON DELETE CASCADE deletes), and 4 more: " +
+			"id=2 references code=old, id=4 (to insert) references code=old, id=5 references id=8 (a row that ON DELETE CASCADE deletes), " +
+			"id=6 references id=2 (a declared row that ON DELETE CASCADE deletes), and 3 more: " +
 			"remove these rows from the declaration too, or point them at rows that stay",
 		`data/b/u.csv: the declared row of table b.u references a row that the deletions remove, through foreign key "u_t2" (t_code) to table a.t, ` +
 			`so ON DELETE SET NULL would set its declared column "t_code" to NULL, and the declaration contradicts itself: id=2 references code=old: ` +

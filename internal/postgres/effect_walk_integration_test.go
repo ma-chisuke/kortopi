@@ -198,10 +198,69 @@ func TestEffectsOfRowsThatThePlanChanges(t *testing.T) {
 				"m.plan 2 CASCADE m.order_tag.order_tag_order_id_fkey(order_id) -> t.orders: 1",
 			})
 			checkLines(t, "conflicts", conflicts, []string{
-				"m.node.node_parent_id_fkey(parent_id) CASCADE -> m.node: 1: 3 -> id=2",
+				// Node 3 is in the way, and the walk goes on from it to node 4,
+				// which references it, and is in the way too.
+				"m.node.node_parent_id_fkey(parent_id) CASCADE -> m.node: 2: 3 -> id=2; 4 -> id=3 (cascaded) (in the way)",
 				"m.plan_feature.plan_feature_plan_id_fkey(plan_id) CASCADE -> m.plan: 2: 2 -> code=legacy; 3 -> code=legacy",
 				"m.order_tag.order_tag_order_id_fkey(order_id) CASCADE -> t.orders: 1: 2 -> id=2 (cascaded)",
 				"m.room.room_kind_fkey(kind) SET NULL -> m.kind set kind: 2: 1 -> code=old; 3 (insert) -> code=old",
+			})
+		})
+	}
+}
+
+// The walk goes on from a declared row that a cascade would delete, so one
+// plan names every declared row in the way behind it, at every level and in
+// every table, also through SET NULL, and the rows of one foreign key and
+// declared table make one conflict, with the first rows and the count of
+// all (issue 159): the subtree of a category that a table to itself
+// declares, as in the report, and a deeper one, whose rows the conflict
+// cuts at five, and a subtree across tables, a region, its cities, their
+// streets, and the shops on them.
+func TestEffectsNameEveryDeclaredRowInTheWay(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, `
+				CREATE SCHEMA ref;
+				CREATE TABLE ref.category (code text PRIMARY KEY, parent text REFERENCES ref.category (code) ON DELETE CASCADE);
+				INSERT INTO ref.category VALUES ('food', NULL), ('old', NULL), ('old_sub', 'old'), ('old_sub_sub', 'old_sub'),
+					('gone', NULL), ('g1', 'gone'), ('g2', 'g1'), ('g3', 'g2'), ('g4', 'g3'), ('g5', 'g4'), ('g6', 'g5');
+				CREATE TABLE ref.region (code text PRIMARY KEY);
+				INSERT INTO ref.region VALUES ('east'), ('west');
+				CREATE TABLE ref.city (id int PRIMARY KEY, region text NOT NULL REFERENCES ref.region ON DELETE CASCADE);
+				INSERT INTO ref.city VALUES (1, 'east'), (2, 'west'), (3, 'west');
+				CREATE TABLE ref.street (id int PRIMARY KEY, city int NOT NULL REFERENCES ref.city ON DELETE CASCADE);
+				INSERT INTO ref.street VALUES (1, 1), (2, 2), (3, 3), (4, 3);
+				CREATE TABLE ref.shop (id int PRIMARY KEY, street int REFERENCES ref.street ON DELETE SET NULL);
+				INSERT INTO ref.shop VALUES (1, 2), (2, 4);
+			`)
+			dir := writeFiles(t, map[string]string{
+				// The category old goes, and its subtree stays declared; so
+				// does the subtree of gone, six levels deep.
+				"ref/category.csv": "code,parent\nfood,\nold_sub,old\nold_sub_sub,old_sub\ng1,gone\ng2,g1\ng3,g2\ng4,g3\ng5,g4\ng6,g5\n",
+				// The region west goes. City 2 stays declared, and city 3 goes
+				// with it; streets 2 and 4 stay declared, on cities 2 and 3,
+				// and street 3 goes; shop 1 stays declared on street 2.
+				"ref/region.csv": "code\neast\n",
+				"ref/city.csv":   "id,region\n1,east\n2,west\n",
+				"ref/street.csv": "id,city\n1,1\n2,2\n4,3\n",
+				"ref/shop.csv":   "id,street\n1,2\n",
+			})
+			s := db.session(t, dir)
+			_, conflicts := effectOf(t, s, []plan.DiffRequest{
+				request(t, s, csvTable("ref", "category", "code", "parent"), nil, config.ModeSync),
+				request(t, s, csvTable("ref", "city", "id", "region"), nil, config.ModeUpsert),
+				request(t, s, csvTable("ref", "region", "code"), nil, config.ModeSync),
+				request(t, s, csvTable("ref", "shop", "id", "street"), nil, config.ModeUpsert),
+				request(t, s, csvTable("ref", "street", "id", "city"), nil, config.ModeUpsert),
+			})
+			checkLines(t, "conflicts", conflicts, []string{
+				"ref.category.category_parent_fkey(parent) CASCADE -> ref.category: 8: g1 -> code=gone; old_sub -> code=old; " +
+					"g2 -> code=g1 (cascaded) (in the way); old_sub_sub -> code=old_sub (cascaded) (in the way); g3 -> code=g2 (cascaded) (in the way)",
+				"ref.city.city_region_fkey(region) CASCADE -> ref.region: 1: 2 -> code=west",
+				"ref.street.street_city_fkey(city) CASCADE -> ref.city: 2: 2 -> id=2 (cascaded) (in the way); 4 -> id=3 (cascaded)",
+				"ref.shop.shop_street_fkey(street) SET NULL -> ref.street set street: 1: 1 -> id=2 (cascaded) (in the way)",
 			})
 		})
 	}

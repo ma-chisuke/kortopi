@@ -78,45 +78,45 @@ func TestApplyStopsOnRelationsThatTheDeletionsDropOrRename(t *testing.T) {
 			)
 			dropped := func(table string) string {
 				return "table " + table + ", " + compared + ", is gone from the transaction of the apply: " +
-					"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so nothing was written: " +
-					"find the trigger, the rule, or the constraint trigger that drops table " + table + ", on that table or on another, and change it"
+					"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger dropped it while the apply ran, so nothing was written: " +
+					"find what drops table " + table + amongTail
 			}
 			gone := func(noun, table, why string) string {
 				return noun + " " + table + ", " + why + ", is gone from the transaction of the apply: " +
-					"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, " +
+					"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger dropped it while the apply ran, " +
 					"so the apply cannot tell what the transaction did there, and nothing was written: " +
-					"find the trigger, the rule, or the constraint trigger that drops " + noun + " " + table + ", on that table or on another, and change it"
+					"find what drops " + noun + " " + table + amongTail
 			}
 			goneCounts := func(noun, table string) string { return gone(noun, table, counted) }
 			// detached is the error of a partition that a trigger detached.
 			detached := func(why, table, parent string) string {
 				return "table " + table + ", " + why + ", is no longer a partition of table " + parent + " in the transaction of the apply: " +
-					"a trigger, a rule, or a constraint trigger deferred to the commit detached it while the apply ran, so nothing was written: " +
-					"find the trigger, the rule, or the constraint trigger that detaches table " + table + " from table " + parent + ", on that table or on another, and change it"
+					"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger detached it while the apply ran, so nothing was written: " +
+					"find what detaches table " + table + " from table " + parent + amongTail
 			}
 			// added is the error of a partition that a trigger attached or
 			// created.
 			added := func(table, parent string) string {
 				return "table " + table + " is a partition of table " + parent + " in the transaction of the apply, which it was not before the first deletion: " +
-					"a trigger, a rule, or a constraint trigger deferred to the commit attached it, or created it as a partition, while the apply ran, " +
+					"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger attached it, or created it as a partition, while the apply ran, " +
 					"so the commit would keep a partition of table " + parent + " that no plan showed, and nothing was written: " +
-					"find the trigger, the rule, or the constraint trigger that attaches table " + table + " to table " + parent + ", or creates it, on that table or on another, and change it"
+					"find what attaches table " + table + " to table " + parent + ", or creates it" + amongTail
 			}
 			// locked is the error of a table that a trigger locked in ACCESS
 			// EXCLUSIVE mode.
 			locked := func(why, table string) string {
 				return "table " + table + ", " + why + ", is locked in ACCESS EXCLUSIVE mode by the transaction of the apply, which did not hold that lock before the first deletion: " +
-					"a trigger, a rule, or a constraint trigger deferred to the commit took it while the apply ran, " +
+					"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger took it while the apply ran, " +
 					"as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, " +
 					"so the apply cannot tell what the transaction did to the table, and nothing was written: " +
-					"find the trigger, the rule, or the constraint trigger that truncates, changes, or locks table " + table + ", on that table or on another, and change it"
+					"find what truncates, changes, or locks table " + table + amongTail
 			}
 			// renamed is the error of a relation that a trigger renamed, moved,
 			// or both: did says what the trigger did, and does what to look for.
 			renamed := func(why, table, now, did, does string) string {
 				return "table " + table + ", " + why + ", is named " + now + " in the transaction of the apply: " +
-					"a trigger, a rule, or a constraint trigger deferred to the commit " + did + " while the apply ran, so nothing was written: " +
-					"find the trigger, the rule, or the constraint trigger that " + does + ", on that table or on another, and change it"
+					"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger " + did + " while the apply ran, so nothing was written: " +
+					"find what " + does + amongTail
 			}
 			// onTable runs body once after the deletion of the rows of table.
 			onTable := func(table, body string) string {
@@ -364,8 +364,8 @@ func TestApplyStopsOnRelationsThatTheDeletionsDropOrRename(t *testing.T) {
 					schema: regionsSchema, setUp: onTable("app.orders_eu", "ALTER SCHEMA app RENAME TO app2;"),
 					files: regions, modes: regionModes, tables: regionTables,
 					wantErr: "table app.orders, " + counted + ", is named app2.orders in the transaction of the apply: " +
-						"a trigger, a rule, or a constraint trigger deferred to the commit renamed schema app to app2 while the apply ran, so nothing was written: " +
-						"find the trigger, the rule, or the constraint trigger that renames schema app, on a table of that schema or of another, and change it",
+						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger renamed schema app to app2 while the apply ran, so nothing was written: " +
+						"find what renames schema app" + amongTail,
 				},
 				{
 					// The comparison of the schema compares the partitions of a
@@ -421,9 +421,9 @@ func TestApplyStopsOnRelationsThatTheDeletionsDropOrRename(t *testing.T) {
 					name:   "a table of the walk, on which a trigger creates a trigger",
 					schema: plansSchema, setUp: onTable("app.plans", "CREATE TRIGGER noop AFTER INSERT ON app.orders FOR EACH ROW EXECUTE FUNCTION app.after_delete();"),
 					files: plans, modes: planModes, tables: []string{"app.plans", "app.orders"},
-					wantErr: `another session changed the schema while the apply ran: it dropped or renamed trigger "noop" of table app.orders after the apply began, ` +
-						"so the deletions may have done other than the plan shows: the apply stops before its commit, and nothing was changed: " +
-						"run the apply again, and make schema changes before an apply, not while it runs",
+					wantErr: "the transaction of the apply changed the schema of the tables that the deletions reach: " + causes +
+						`created trigger "noop" of table app.orders while the apply ran, so the deletions may have done other than the plan shows: ` +
+						`the apply stops before its commit, and nothing was changed: find what creates trigger "noop" of table app.orders` + amongTail,
 				},
 				{
 					name:   "a table of the walk, which a trigger renames",
@@ -638,9 +638,9 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 					"run the apply again, and make schema changes before an apply, not while it runs"
 			)
 			unclear := "table app.orders_us, " + counted + ", is named app.orders_us_x in the transaction of the apply, which holds a lock in ACCESS EXCLUSIVE mode on it, " +
-				"and another session changed the table after the apply began, so the apply cannot tell whether a trigger, a rule, " +
-				"or a constraint trigger deferred to the commit or the other session renamed it, and nothing was written: " + again +
-				"find the trigger, the rule, or the constraint trigger that renames table app.orders_us, on that table or on another, and change it"
+				"and another session changed the table after the apply began, so the apply cannot tell whether the other session renamed it, " +
+				"or a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger did, and nothing was written: " + again +
+				"find what renames table app.orders_us" + amongTail
 			for _, tt := range []struct {
 				name string
 				// setUp follows regionsSchema. trigger runs after the deletion of
@@ -661,9 +661,9 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 					name:    "a partition that a trigger drops after another session granted on it",
 					trigger: "DROP TABLE app.orders_us;", concurrent: "GRANT SELECT ON app.orders_us TO PUBLIC", orders: "app.orders",
 					wantErr: "table app.orders_us, " + counted + ", is gone from the transaction of the apply: " +
-						"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, " +
+						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger dropped it while the apply ran, " +
 						"so the apply cannot tell what the transaction did there, and nothing was written: " +
-						"find the trigger, the rule, or the constraint trigger that drops table app.orders_us, on that table or on another, and change it",
+						"find what drops table app.orders_us" + amongTail,
 				},
 				{
 					name:    "a partition that a trigger renames after another session granted on it",
@@ -694,9 +694,9 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 					name:    "a schema that a trigger renames after another session granted on it",
 					trigger: "ALTER SCHEMA app RENAME TO app2;", concurrent: "GRANT USAGE ON SCHEMA app TO PUBLIC", orders: "app.orders",
 					wantErr: "table app.orders, " + counted + ", is named app2.orders in the transaction of the apply, which holds a lock in ACCESS EXCLUSIVE mode on its schema, " +
-						"and another session changed the schema after the apply began, so the apply cannot tell whether a trigger, a rule, " +
-						"or a constraint trigger deferred to the commit or the other session renamed schema app to app2, and nothing was written: " + again +
-						"find the trigger, the rule, or the constraint trigger that renames schema app, on a table of that schema or of another, and change it",
+						"and another session changed the schema after the apply began, so the apply cannot tell whether the other session renamed schema app to app2, " +
+						"or a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger did, and nothing was written: " + again +
+						"find what renames schema app" + amongTail,
 				},
 				{
 					// The attach locks the table that it attaches, which is not in
@@ -707,17 +707,17 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 					concurrent: "CREATE SCHEMA staging; CREATE TABLE staging.orders_asia (id integer, region text, PRIMARY KEY (id, region)); INSERT INTO staging.orders_asia VALUES (9, 'asia')",
 					orders:     "app.orders", tables: []string{"staging.orders_asia"},
 					wantErr: "table staging.orders_asia is a partition of table app.orders in the transaction of the apply, which it was not before the first deletion: " +
-						"a trigger, a rule, or a constraint trigger deferred to the commit attached it, or created it as a partition, while the apply ran, " +
+						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger attached it, or created it as a partition, while the apply ran, " +
 						"so the commit would keep a partition of table app.orders that no plan showed, and nothing was written: " +
-						"find the trigger, the rule, or the constraint trigger that attaches table staging.orders_asia to table app.orders, or creates it, on that table or on another, and change it",
+						"find what attaches table staging.orders_asia to table app.orders, or creates it" + amongTail,
 				},
 				{
 					name:       "a partition that a trigger moves to a schema that another session created",
 					trigger:    "ALTER TABLE app.orders_us SET SCHEMA newsch;",
 					concurrent: "CREATE SCHEMA newsch", orders: "app.orders",
 					wantErr: "table app.orders_us, " + counted + ", is named newsch.orders_us in the transaction of the apply: " +
-						"a trigger, a rule, or a constraint trigger deferred to the commit moved it to another schema while the apply ran, so nothing was written: " +
-						"find the trigger, the rule, or the constraint trigger that moves table app.orders_us to another schema, on that table or on another, and change it",
+						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger moved it to another schema while the apply ran, so nothing was written: " +
+						"find what moves table app.orders_us to another schema" + amongTail,
 				},
 				{
 					// The move before the first deletion is a known limit, but the
@@ -727,9 +727,9 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 					trigger:    "DROP TABLE newsch.orders_us;",
 					concurrent: "CREATE SCHEMA newsch", orders: "app.orders",
 					wantErr: "table newsch.orders_us, " + counted + ", is gone from the transaction of the apply: " +
-						"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, " +
+						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger dropped it while the apply ran, " +
 						"so the apply cannot tell what the transaction did there, and nothing was written: " +
-						"find the trigger, the rule, or the constraint trigger that drops table newsch.orders_us, on that table or on another, and change it",
+						"find what drops table newsch.orders_us" + amongTail,
 				},
 				{
 					// The partitioned table of the other session has a partition, so
@@ -741,8 +741,8 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 					concurrent: "CREATE TABLE app.logs (what text) PARTITION BY LIST (what); CREATE TABLE app.logs_new PARTITION OF app.logs FOR VALUES IN ('new')",
 					unplanned:  []declaration.TableName{tn("app", "log")}, orders: "app.orders", tables: []string{"app.log"},
 					wantErr: "table app.log, " + counted + ", is a partition of table app.logs in the transaction of the apply, which it was not before the first deletion: " +
-						"a trigger, a rule, or a constraint trigger deferred to the commit attached it while the apply ran, so nothing was written: " +
-						"find the trigger, the rule, or the constraint trigger that attaches table app.log to table app.logs, on that table or on another, and change it",
+						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger attached it while the apply ran, so nothing was written: " +
+						"find what attaches table app.log to table app.logs" + amongTail,
 				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
@@ -800,6 +800,127 @@ func TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletion
 						t.Errorf("rows after the failed apply: %v, want %v", got, before)
 					}
 				})
+			}
+		})
+	}
+}
+
+// A declared table with rows to delete that a trigger of an earlier deletion
+// of the apply renames, moves to another schema, or drops, or whose schema it
+// renames, stops the apply where it picks the rows of the table by its name,
+// with the error of the check of ADR-0063, which reads the table again
+// before the pick in the same round trip, rather than the bare error of
+// PostgreSQL, such as relation "app.a" does not exist (ADR-0082). Nothing was
+// written.
+func TestApplyNamesWhatAnEarlierDeletionDidToADeclaredTable(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			const compared = "whose schema decides what the deletions do"
+			for _, tt := range []struct {
+				name, trigger string
+				// setUp follows the tables and the trigger.
+				setUp string
+				// tables are the tables to dump after the failed apply, which
+				// holds the rows of app.a and app.b before it.
+				tables  []string
+				wantErr string
+			}{
+				{
+					name: "a declared table that a trigger renames", trigger: "ALTER TABLE app.a RENAME TO a_old;", tables: []string{"app.a", "app.b"},
+					wantErr: "table app.a, " + compared + ", is named app.a_old in the transaction of the apply: " + causes +
+						"renamed it while the apply ran, so nothing was written: find what renames table app.a" + amongTail,
+				},
+				{
+					name: "a declared table that a trigger moves to another schema", trigger: "ALTER TABLE app.a SET SCHEMA archive;", tables: []string{"app.a", "app.b"},
+					wantErr: "table app.a, " + compared + ", is named archive.a in the transaction of the apply: " + causes +
+						"moved it to another schema while the apply ran, so nothing was written: find what moves table app.a to another schema" + amongTail,
+				},
+				{
+					name: "a declared table that a trigger drops", trigger: "DROP TABLE app.a;", tables: []string{"app.a", "app.b"},
+					wantErr: "table app.a, " + compared + ", is gone from the transaction of the apply: " + causes +
+						"dropped it while the apply ran, so nothing was written: find what drops table app.a" + amongTail,
+				},
+				{
+					name: "a declared table whose schema a trigger renames", trigger: "ALTER SCHEMA app RENAME TO app2;", tables: []string{"app.a", "app.b"},
+					wantErr: "table app.a, " + compared + ", is named app2.a in the transaction of the apply: " + causes +
+						"renamed schema app to app2 while the apply ran, so nothing was written: find what renames schema app" + amongTail,
+				},
+				{
+					// The pick of app.a finds no relation for another cause, an
+					// event trigger that reads a table that does not exist: the
+					// lock alone does not explain it, so the error of the pick
+					// stays.
+					name: "a declared table that a trigger locks, whose pick finds no other relation", trigger: "LOCK TABLE app.a;",
+					setUp: `CREATE FUNCTION public.read_gone() RETURNS event_trigger LANGUAGE plpgsql AS $e$
+						BEGIN IF current_query() LIKE '%FROM ONLY "app"."a" AS s WHERE NOT EXISTS%' THEN PERFORM FROM public.gone; END IF; END $e$;
+						CREATE EVENT TRIGGER read_gone ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.read_gone();`,
+					tables: []string{"app.a", "app.b"},
+					wantErr: `pick the rows to delete from table app.a: relation "public.gone" does not exist` +
+						eventTriggersHintOf("CREATE TABLE AS", "read_gone (ddl_command_end)"),
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, `CREATE SCHEMA app; CREATE SCHEMA archive;
+						CREATE TABLE app.a (id integer PRIMARY KEY);
+						CREATE TABLE app.b (id integer PRIMARY KEY);
+						INSERT INTO app.a VALUES (1), (2);
+						INSERT INTO app.b VALUES (1), (2);
+						CREATE FUNCTION app.change_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN `+tt.trigger+` RETURN NULL; END $$;
+						CREATE TRIGGER b_change_a AFTER DELETE ON app.b FOR EACH STATEMENT EXECUTE FUNCTION app.change_a();`+tt.setUp)
+					dir := writeFiles(t, map[string]string{"app/a.csv": "id\n1\n", "app/b.csv": "id\n1\n"})
+					decl, err := declaration.Load(dir, Parser{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					before := dump(t, db, tt.tables...)
+					settings := config.New(map[declaration.TableName]config.Table{
+						tn("app", "a"): {Mode: config.ModeSync}, tn("app", "b"): {Mode: config.ModeSync},
+					})
+					_, err = applyWith(t, db, decl, settings, apply.Options{AllowDelete: true, MaxDelete: apply.DefaultMaxDelete})
+					if err == nil || err.Error() != tt.wantErr {
+						t.Errorf("apply: %v\nwant %s", err, tt.wantErr)
+					}
+					if got := dump(t, db, tt.tables...); !slices.Equal(got, before) {
+						t.Errorf("rows after the failed apply: %v, want %v", got, before)
+					}
+				})
+			}
+		})
+	}
+}
+
+// An event trigger on DDL commands that the temporary table of a deletion
+// fires, and that locks another partition of the tree of a declared
+// partition, stops the apply with the error of the lock, which names the
+// event triggers among what can take it (ADR-0082). It has a database of its
+// own, since an event trigger fires for every session of its database.
+func TestApplyNamesTheEventTriggersAmongTheCausesOfALock(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, regionsSchema+`CREATE FUNCTION app.lock_us_on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$
+				BEGIN IF current_query() LIKE '%FROM ONLY%' THEN LOCK TABLE app.orders_us; END IF; END $$;
+				CREATE EVENT TRIGGER lock_us_on_ddl ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION app.lock_us_on_ddl();`)
+			dir := writeFiles(t, map[string]string{"app/orders_eu.csv": "id,region\n"})
+			decl, err := declaration.Load(dir, Parser{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tables := []string{"app.orders_eu", "app.orders_us"}
+			before := dump(t, db, tables...)
+			settings := config.New(map[declaration.TableName]config.Table{tn("app", "orders_eu"): {Mode: config.ModeSync}})
+			_, err = applyWith(t, db, decl, settings, apply.Options{AllowDelete: true, MaxDelete: apply.DefaultMaxDelete})
+			want := "table app.orders_us, whose counts the apply reads after the deletions, is locked in ACCESS EXCLUSIVE mode by the transaction of the apply, " +
+				"which did not hold that lock before the first deletion: " + causes + "took it while the apply ran, " +
+				"as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, " +
+				"so the apply cannot tell what the transaction did to the table, and nothing was written: " +
+				"find what truncates, changes, or locks table app.orders_us" + amongTail
+			if err == nil || err.Error() != want {
+				t.Errorf("apply: %v\nwant %s", err, want)
+			}
+			if got := dump(t, db, tables...); !slices.Equal(got, before) {
+				t.Errorf("rows after the failed apply: %v, want %v", got, before)
 			}
 		})
 	}

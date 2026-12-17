@@ -84,7 +84,7 @@ func (s *Session) Diff(ctx context.Context, req plan.DiffRequest) (_ plan.TableD
 		if err := s.checkRelativeTimes(ctx, tx, table, c, dateTimeColumns(meta, table)); err != nil {
 			return err
 		}
-		if err := s.create(ctx, tx, table, createDeclaredSQL(c.declared, table.Name, columns)); err != nil {
+		if err := s.create(ctx, tx, table, createTableAs, createDeclaredSQL(c.declared, table.Name, columns)); err != nil {
 			return err
 		}
 		if _, err := s.load(ctx, tx, table, c.declared); err != nil {
@@ -504,7 +504,7 @@ func (s *Session) CountRows(ctx context.Context, table declaration.Table) (_ int
 	var n int64
 	err = s.savepoint(ctx, false, func(tx pgx.Tx) error {
 		temp := s.nextTemp()
-		if err := s.create(ctx, tx, table, createTextSQL(temp, table.Columns)); err != nil {
+		if err := s.create(ctx, tx, table, createTable, createTextSQL(temp, table.Columns)); err != nil {
 			return err
 		}
 		var err error
@@ -539,7 +539,9 @@ func (s *Session) nextTemp() string {
 // When f failed, and the connection closed during f or an interrupt
 // cancelled ctx, the rollback is not sent, and the error of f alone says
 // what happened: the error of the rollback is no second finding
-// (rolledBack).
+// (rolledBack). When f failed in a DDL command of kortopi, after the
+// rollback, the error names the event triggers that can have fired for the
+// command (nameEventTriggers).
 func (s *Session) savepoint(ctx context.Context, keep bool, f func(tx pgx.Tx) error) error {
 	if s.closed || s.committed {
 		return errors.New("the session has ended")
@@ -559,6 +561,7 @@ func (s *Session) savepoint(ctx context.Context, keep bool, f func(tx pgx.Tx) er
 	if _, err := s.tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+name+"; RELEASE SAVEPOINT "+name); err != nil {
 		return rolledBack(ferr, fmt.Errorf("roll back to the savepoint: %w", err))
 	}
+	s.nameEventTriggers(ctx, ferr)
 	return ferr
 }
 
@@ -624,7 +627,9 @@ func isCanceled(err error) bool {
 	return !wraps && !joins && !matches && errors.Is(err, context.Canceled)
 }
 
-// create runs the statement that creates the temporary table of table.
+// create runs the statement that creates the temporary table of table, a
+// DDL command whose command tag is command, and returns its error as a
+// ddlError.
 //
 // The statement names the columns of the table that the catalogs of the run
 // show, which the run read in its snapshot, without a lock on the table. A
@@ -632,14 +637,14 @@ func isCanceled(err error) bool {
 // from the newest catalogs, which the statement reads: it leaves the storage
 // of the table as it is (ADR-0047), and the statement fails on the name
 // (columnChange).
-func (s *Session) create(ctx context.Context, tx pgx.Tx, table declaration.Table, sql string) error {
+func (s *Session) create(ctx context.Context, tx pgx.Tx, table declaration.Table, command, sql string) error {
 	if _, err := tx.Exec(ctx, sql); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "25006" {
 			// read_only_sql_transaction: checkTemporary did not see it coming.
 			return s.temporaryError("the transaction is read-only")
 		}
-		return s.columnChange(table.Name, fmt.Errorf("create the temporary table of table %s: %w", table.Name, err))
+		return &ddlError{command: command, err: s.columnChange(table.Name, fmt.Errorf("create the temporary table of table %s: %w", table.Name, err))}
 	}
 	return nil
 }
@@ -896,7 +901,7 @@ func (s *Session) checkRelativeTimes(ctx context.Context, tx pgx.Tx, table decla
 		return nil
 	}
 	temp := s.nextTemp()
-	if err := s.create(ctx, tx, table, createTextSQL(temp, table.Columns)); err != nil {
+	if err := s.create(ctx, tx, table, createTable, createTextSQL(temp, table.Columns)); err != nil {
 		return err
 	}
 	if _, err := s.load(ctx, tx, table, temp); err != nil {
@@ -908,7 +913,7 @@ func (s *Session) checkRelativeTimes(ctx context.Context, tx pgx.Tx, table decla
 	}
 	// The savepoint keeps what it made; this table is no longer needed.
 	if _, err := tx.Exec(ctx, "DROP TABLE "+temp); err != nil {
-		return fmt.Errorf("drop the text of the declared rows of table %s: %w", table.Name, err)
+		return &ddlError{command: dropTable, err: fmt.Errorf("drop the text of the declared rows of table %s: %w", table.Name, err)}
 	}
 	errs := make([]error, 0, len(found))
 	for _, f := range found {

@@ -274,8 +274,8 @@ func TestOnInsertMistakes(t *testing.T) {
 				"correct the name, or apply the schema change that adds the column\n")
 			code, stdout, stderr = e.command(t, "apply", "--dir", pending)
 			checkRun(t, code, stdout, stderr, exitError, "",
-				"kortopi: "+filepath.Join(pending, "kortopi.toml")+`: on_insert of table facility.rooms names column "floor", which the table does not have yet: `+
-					"apply the schema change first, and then the rows\n"+
+				"kortopi: "+filepath.Join(pending, "kortopi.toml")+`: on_insert of table facility.rooms names column "floor", which the table does not have: `+
+					"apply the schema change that adds the column first, and then the rows, or remove the column from on_insert, if the schema dropped it\n"+
 					"kortopi: nothing was changed\n")
 
 			// A column that on_insert names in another case, and one that the

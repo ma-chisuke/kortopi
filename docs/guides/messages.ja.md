@@ -28,11 +28,18 @@ kortopi: data/seed.sql:2: the table name room_types has no schema: write it with
 kortopi: flag --max-delete needs --allow-delete, without which an apply deletes no row: add --allow-delete, or remove --max-delete
 ```
 
+順に試す2つの手順の助言だけは、セミコロンを使う。2つ目の手順が1つ目で解決しないときのものなら、それを1つ目のあとに `; if it stops again,` で続け、最後の部分の中に置く（ADR-0083）。
+セミコロンはほかのどこにも置かない。
+
+```text
+kortopi: update table app.categories: null value in column "parent_code" of relation "categories" violates not-null constraint (detail: Failing row contains (2, novels, null).): the update wrote NULL into column "parent_code" of table app.categories, which does not allow it, through ON UPDATE SET NULL of foreign key "categories_parent_code_fkey" of the table to itself, in a row that references a row to update, or through a trigger of the update: change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference; if it stops again, find the trigger among those that the plan names, and change it
+```
+
 ## そのほかの決まり
 
 - メッセージは、パスワードを含みうる値を繰り返さない。フラグの値・引数・接続文字列・ドライバーが読めない libpq の環境変数の値である。代わりに、そのフラグや環境変数の名前を示す（ADR-0024）。
 - フラグの名前は、ヘルプと同じく2つのダッシュで書く。`--schema` である。
-- PostgreSQL のエラーは、そのメッセージ・詳細・ヒントを `(detail: ...)` と `(hint: ...)` の形で保ち、kortopi は自分の部分をそのあとに足す。apply の文のように kortopi が原因を知っているときは、その部分を `: <what to do>` とする。原因を確かには言えない PostgreSQL のエラーに足すときは、`(hint: ...)` とする。見出しの行より多くのフィールドを持つ CSV ファイルの行や、まだない型へのキャストがその例である。
+- PostgreSQL のエラーは、そのメッセージ・詳細・ヒントを `(detail: ...)` と `(hint: ...)` の形で保ち、kortopi は自分の部分をそのあとに足す。PostgreSQL のヒントを kortopi が自分のヒントに代えるのは、別の `DateStyle` のように、kortopi が拒む手順をそのヒントが挙げるときだけである（ADR-0083）。apply の文のように kortopi が原因を知っているときは、その部分を `: <what to do>` とする。原因を確かには言えない PostgreSQL のエラーに足すときは、`(hint: ...)` とする。見出しの行より多くのフィールドを持つ CSV ファイルの行や、まだない型へのキャストがその例である。
 - テストが固定しているメッセージを変えるときは、そのテストと、それを引用する `docs/reference/` の説明も一緒に変える。
 
-<!-- i18n-source: messages.md sha256:ffcd144d7d29ddc8b980ae1ce0a78e2e7330a748be76368e0444efa35b8907bb -->
+<!-- i18n-source: messages.md sha256:86598dd4ff73a5a539b8096c2bc8c685e2dec153d2709d661a4d1043a6e02242 -->

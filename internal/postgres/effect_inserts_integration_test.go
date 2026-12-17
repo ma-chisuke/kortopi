@@ -124,9 +124,9 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 			// reads, and that a trigger dropped.
 			goneCounts := func(table string) string {
 				return "table " + table + ", whose counts the apply reads after the deletions, is gone from the transaction of the apply: " +
-					"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, " +
+					"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger dropped it while the apply ran, " +
 					"so the apply cannot tell what the transaction did there, and nothing was written: " +
-					"find the trigger, the rule, or the constraint trigger that drops table " + table + ", on that table or on another, and change it"
+					"find what drops table " + table + amongTail
 			}
 			// afterDelete runs body once after the deletion of the plans.
 			afterDelete := func(body string) string {
@@ -351,10 +351,10 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 						CREATE TRIGGER wipe BEFORE DELETE ON app.plans FOR EACH STATEMENT EXECUTE FUNCTION app.wipe();`,
 					files: withPro,
 					wantErr: "table app.orders, whose schema decides what the deletions do, is locked in ACCESS EXCLUSIVE mode by the transaction of the apply, " +
-						"which did not hold that lock before the first deletion: a trigger, a rule, or a constraint trigger deferred to the commit took it while the apply ran, " +
+						"which did not hold that lock before the first deletion: a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger took it while the apply ran, " +
 						"as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, " +
 						"so the apply cannot tell what the transaction did to the table, and nothing was written: " +
-						"find the trigger, the rule, or the constraint trigger that truncates, changes, or locks table app.orders, on that table or on another, and change it",
+						"find what truncates, changes, or locks table app.orders" + amongTail,
 				},
 				{
 					// The setting keeps the rules of the counts, which a TRUNCATE
@@ -436,8 +436,8 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 					name:  "a table that the deletions reach, which a trigger drops",
 					setUp: afterDelete("DROP TABLE app.orders;"),
 					wantErr: "table app.orders, whose schema decides what the deletions do, is gone from the transaction of the apply: " +
-						"a trigger, a rule, or a constraint trigger deferred to the commit dropped it while the apply ran, so nothing was written: " +
-						"find the trigger, the rule, or the constraint trigger that drops table app.orders, on that table or on another, and change it",
+						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger dropped it while the apply ran, so nothing was written: " +
+						"find what drops table app.orders" + amongTail,
 				},
 				{
 					// A REFRESH MATERIALIZED VIEW without CONCURRENTLY sets the

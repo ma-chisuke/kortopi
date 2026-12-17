@@ -745,6 +745,17 @@ kortopi: data/m/plan_feature.csv: declared rows of table m.plan_feature referenc
 ```
 
 The declaration deletes a row that rows of its own still need, through a foreign key whose action would delete them or set their declared columns ([kortopi apply](apply.md#declared-rows-in-the-way)).
+The error names the declared rows behind a declared row in the way too, at every level, so one plan names them all.
+
+### A date in another date order
+
+```text
+kortopi: data/ref/holidays.csv:2: column "day": date/time field value out of range: "14/07/2026" (hint: kortopi reads dates in the date order MDY, as 11/19/2026 for November 19, and a file cannot set another order: write dates as YYYY-MM-DD)
+```
+
+kortopi reads every value in the date order `MDY` ([How values are compared](comparison.md#the-settings-of-the-session)), so `14/07/2026` has 14 as its month.
+PostgreSQL gives such an error the hint to change `DateStyle`, which a file cannot do, so kortopi gives its own hint in its place: in a CSV file, in a SQL file, and in a value of `on_insert`.
+Write dates as `YYYY-MM-DD`, which reads the same in every date order.
 
 ### A word for the current time in a CSV file
 

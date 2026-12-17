@@ -747,6 +747,17 @@ kortopi: data/m/plan_feature.csv: declared rows of table m.plan_feature referenc
 ```
 
 宣言は、自分の宣言した行がまだ必要とする行を削除している。その外部キーの動作は、宣言した行を消すか、その宣言した列を設定する（[kortopi apply](apply.ja.md#削除とぶつかる宣言した行)）。
+エラーは、削除とぶつかる宣言した行の先にある宣言した行も、どの段のものも挙げる。そのため、1回の計画がそれらをすべて挙げる。
+
+### 別の日付の順序の日付
+
+```text
+kortopi: data/ref/holidays.csv:2: column "day": date/time field value out of range: "14/07/2026" (hint: kortopi reads dates in the date order MDY, as 11/19/2026 for November 19, and a file cannot set another order: write dates as YYYY-MM-DD)
+```
+
+kortopi は、どの値も日付の順序 `MDY` で読む（[値の比べ方](comparison.ja.md#セッションの設定)）。そのため、`14/07/2026` の月は 14 になる。
+PostgreSQL は、そうしたエラーに `DateStyle` を変えるヒントを付けるが、ファイルはそれを変えられない。そのため、kortopi はその代わりに自分のヒントを付ける。CSV ファイル・SQL ファイル・`on_insert` の値のどれでもそうする。
+日付は `YYYY-MM-DD` と書く。この形は、どの日付の順序でも同じに読める。
 
 ### CSV ファイルの中の現在の時刻を表す語
 
@@ -766,4 +777,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:987b2c55b5a5212f3bf2a6c5cf29e377d33fcd62e690d2fa70e3e8f52464a6e9 -->
+<!-- i18n-source: declaration.md sha256:76eb92ae316b0a0a9b6cce9969159cd51ab9184c5ee617af56e97c375a5004f2 -->

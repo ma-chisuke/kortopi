@@ -110,7 +110,10 @@ func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
 //     the walk, every relation of their partition trees, the tables of
 //     allow_unplanned_changes with their partitions, which the lock alone
 //     does not stop, and the declared tables with their partitions
-//     (checkReachable, ADR-0063);
+//     (checkReachable, ADR-0063); and the transaction created, dropped,
+//     renamed, or changed none of the foreign keys, the partitions, the
+//     triggers, and the rules of the tables that the deletions reach since
+//     before its first write, as two readings in it show (ADR-0082);
 //   - the foreign keys, the partitions, the triggers, and the rules of the
 //     tables that the deletions reach are those that the catalogs of the
 //     snapshot show, by the newest catalogs, which a second session reads
@@ -135,10 +138,11 @@ func (s *Session) writtenRows(ctx context.Context) (relationCounts, error) {
 //     leaves it, or a REFRESH MATERIALIZED VIEW without CONCURRENTLY (ADR-0053).
 //
 // The first finds a relation that a trigger, a rule, or a constraint trigger
-// deferred to the commit dropped, renamed, moved, detached, attached, or
-// changed in another way that takes such a lock, such as TRUNCATE, while the
-// apply ran, and comes first, so that what such a change takes away from the
-// comparison of the schema is not named as a change of another session, and
+// deferred to the commit, or an event trigger, dropped, renamed, moved,
+// detached, attached, or changed in another way that takes such a lock, such
+// as TRUNCATE, while the apply ran, or an object of the schema that one
+// changed, and comes first, so that such a change is not named as the
+// opposite change of another session in the comparison of the schema, and
 // a detach, which moves the counts of a partition to another partitioned
 // table, is not named as counts that differ from the plan. The second
 // finds a foreign key, a partition, a trigger, or a rule that another
@@ -277,11 +281,14 @@ func deferredError(failed string, pgErr *pgconn.PgError) error {
 // RESTRICT or ON UPDATE RESTRICT refuses the deletion or the update of a row
 // that rows still reference with restrictViolation from PostgreSQL 18, and
 // with foreignKeyViolation before it, as NO ACTION does on every version.
+// undefinedTable is that of a relation that a statement names and that does
+// not exist, also where its schema does not exist.
 const (
 	foreignKeyViolation = "23503"
 	restrictViolation   = "23001"
 	uniqueViolation     = "23505"
 	exclusionViolation  = "23P01"
+	undefinedTable      = "42P01"
 )
 
 // refusedByKey reports whether err is the error of a foreign key that
@@ -297,12 +304,17 @@ func refusedByKey(err *pgconn.PgError) bool {
 // deletes and updates, which CheckEffect compares with the effect of the
 // deletions: with track_counts off, PostgreSQL counts none, and every
 // deletion would look like one that did less than the plan counted.
+//
+// In the same round trip, it reads the schema that decides what the
+// deletions do, as the transaction sees it before its first write, which
+// CheckEffect reads again after the deletions, to tell what the transaction
+// itself changed of it (ADR-0082).
 func (s *Session) PrepareDeletes(ctx context.Context) (err error) {
 	defer s.explainWait(ctx, &err)
 	if !s.apply {
 		return errNotApply
 	}
-	counts, err := s.trackCounts(ctx)
+	counts, err := s.readBeforeWrites(ctx)
 	if err != nil || counts == "on" {
 		return err
 	}
@@ -311,13 +323,49 @@ func (s *Session) PrepareDeletes(ctx context.Context) (err error) {
 		"which PostgreSQL keeps only with track_counts on: apply in a session that leaves track_counts on, as it is by default", counts)
 }
 
-// trackCounts returns the setting track_counts of the session: with it off,
+// trackCountsSQL reads the setting track_counts of the session: with it off,
 // PostgreSQL counts none of the rows that the transaction writes, which
 // writtenRows reads.
+const trackCountsSQL = "SELECT pg_catalog.current_setting('track_counts')"
+
+// trackCounts returns the setting track_counts of the session.
 func (s *Session) trackCounts(ctx context.Context) (string, error) {
 	var counts string
-	if err := s.tx.QueryRow(ctx, "SELECT pg_catalog.current_setting('track_counts')").Scan(&counts); err != nil {
+	if err := s.tx.QueryRow(ctx, trackCountsSQL).Scan(&counts); err != nil {
 		return "", fmt.Errorf("read track_counts: %w", err)
+	}
+	return counts, nil
+}
+
+// readBeforeWrites returns the setting track_counts of the session, and
+// keeps the schema of the tables of the last walk of Effects as the
+// transaction sees it, in s.schemaBefore, reading both in one batch.
+func (s *Session) readBeforeWrites(ctx context.Context) (string, error) {
+	if len(s.effectRelations) == 0 {
+		return s.trackCounts(ctx)
+	}
+	relations := slices.Clone(s.effectRelations)
+	b := &pgx.Batch{}
+	b.Queue(trackCountsSQL)
+	b.Queue(schemaSQL(s.major), relations)
+	br := s.tx.SendBatch(ctx, b)
+	var counts string
+	if err := br.QueryRow().Scan(&counts); err != nil {
+		_ = br.Close()
+		return "", fmt.Errorf("read track_counts: %w", err)
+	}
+	rows, err := br.Query()
+	if err == nil {
+		var before schemaReading
+		if before, err = scanSchema(rows, relations); err == nil {
+			s.schemaBefore = &before
+		}
+	}
+	if cerr := br.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", fmt.Errorf("read the foreign keys, the triggers, the rules, and the partitions of the tables that the deletions reach, before the first write: %w", err)
 	}
 	return counts, nil
 }

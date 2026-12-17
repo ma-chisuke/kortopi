@@ -377,7 +377,7 @@ func (s *Session) Insert(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 	}
 	table := lt.meta.name
 	picked, values := s.nextTemp(), ""
-	prepare := []batchStatement{{what: "pick the rows to insert into table " + table.String(), sql: lt.c.pickInsertsSQL(picked)}}
+	prepare := []batchStatement{{what: "pick the rows to insert into table " + table.String(), sql: lt.c.pickInsertsSQL(picked), command: createTableAs}}
 	if len(lt.c.onInsert) > 0 {
 		// The values of on_insert are read in the pinned settings, as a plan
 		// reads them, into one row typed like their columns (ADR-0035).
@@ -387,7 +387,10 @@ func (s *Session) Insert(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 			columns[i] = tempColumn{name: col.name, typed: true}
 		}
 		prepare = append(prepare,
-			batchStatement{what: "create the temporary table of the values of on_insert of table " + table.String(), sql: createDeclaredSQL(values, table, columns)},
+			batchStatement{
+				what: "create the temporary table of the values of on_insert of table " + table.String(), sql: createDeclaredSQL(values, table, columns),
+				command: createTableAs,
+			},
 			batchStatement{what: "read the values of on_insert of table " + table.String(), sql: lt.c.insertValuesSQL(values)})
 	}
 	return s.write(ctx, lt, "insert into", prepare, lt.c.insertSQL(picked, values))
@@ -402,7 +405,7 @@ func (s *Session) Update(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 		return apply.Count{}, err
 	}
 	picked := s.nextTemp()
-	pick := batchStatement{what: "pick the rows to update in table " + lt.meta.name.String(), sql: lt.c.pickUpdatesSQL(picked)}
+	pick := batchStatement{what: "pick the rows to update in table " + lt.meta.name.String(), sql: lt.c.pickUpdatesSQL(picked), command: createTableAs}
 	return s.write(ctx, lt, "update", []batchStatement{pick}, lt.c.updateSQL(picked))
 }
 
@@ -425,10 +428,18 @@ func (s *Session) Delete(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 	if s.deleted == nil {
 		s.deleted = make(map[declaration.TableName]int)
 	}
-	s.deleted[lt.meta.name] = len(s.deleted)
 	picked := s.nextTemp()
-	pick := batchStatement{what: "pick the rows to delete from table " + lt.meta.name.String(), sql: lt.c.pickDeletesSQL(picked)}
-	return s.write(ctx, lt, "delete from", []batchStatement{pick}, lt.c.deleteSQL(picked))
+	var prepare []batchStatement
+	pick := batchStatement{what: "pick the rows to delete from table " + lt.meta.name.String(), sql: lt.c.pickDeletesSQL(picked), command: createTableAs}
+	// A deletion after the first reads the table again before its pick,
+	// which finds it by its name: a trigger of an earlier deletion may have
+	// renamed, moved, or dropped it (ADR-0082).
+	if check := s.reachableCheck(lt.meta.oid); len(s.deleted) > 0 && check != nil {
+		prepare = check.statements()
+		pick.explain = check.explain(s.reachableLocks)
+	}
+	s.deleted[lt.meta.name] = len(s.deleted)
+	return s.write(ctx, lt, "delete from", append(prepare, pick), lt.c.deleteSQL(picked))
 }
 
 // checkDeletes returns an error when the role may not delete from a loaded
@@ -752,13 +763,63 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 		if s.afterFailedWrite != nil {
 			s.afterFailedWrite()
 		}
+		if explained := explainFailed(prepare, failed, err); explained != nil {
+			return apply.Count{}, failedBefore(ctx, first, explained)
+		}
 		readCtx, cancel := context.WithTimeout(ctx, s.readWait())
 		defer cancel()
 		facts := s.failureFacts(readCtx, lt, verb, isWrite, err)
-		err = s.referencedChange(ctx, lt.writeFailure(failed, isWrite, verb, err, facts), false)
+		failure := lt.writeFailure(failed, isWrite, verb, err, facts)
+		s.nameCommandTriggers(readCtx, prepare, failed, failure)
+		err = s.referencedChange(ctx, failure, false)
 		return apply.Count{}, failedBefore(ctx, first, err)
 	}
 	return apply.Count{Picked: int(pick.RowsAffected()), Wrote: int(wrote.RowsAffected())}, nil
+}
+
+// nameCommandTriggers gives failure, the error of a write whose statement
+// that failed, which failed names, is a DDL command of kortopi of prepare,
+// the event triggers that can have fired for the command, which it reads
+// outside the transaction, once that has ended, within the deadline of ctx
+// (ADR-0082). A read that fails leaves failure as it was.
+//
+// At a done context, as after an interrupt, it reads nothing and leaves the
+// rollback to Close (ADR-0043), as failureFacts does: the driver would break
+// the connection at a rollback under a done context, and Close could then
+// not tell that the server ended the session.
+func (s *Session) nameCommandTriggers(ctx context.Context, prepare []batchStatement, failed string, failure error) {
+	var we *writeError
+	if ctx.Err() != nil || !errors.As(failure, &we) {
+		return
+	}
+	for _, p := range prepare {
+		if p.what != failed || p.command == "" {
+			continue
+		}
+		if !s.endFailed(ctx) {
+			return
+		}
+		if triggers := commandTriggers(ctx, s.queryOutside, p.command); len(triggers) > 0 {
+			we.hint = eventTriggersHint(p.command, triggers)
+		}
+		return
+	}
+}
+
+// explainFailed returns the error that the statement of prepare that
+// failed, which failed names, gives in place of err, its error of
+// PostgreSQL (batchStatement), or nil.
+func explainFailed(prepare []batchStatement, failed string, err error) error {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return nil
+	}
+	for _, p := range prepare {
+		if p.what == failed && p.explain != nil {
+			return p.explain(pgErr)
+		}
+	}
+	return nil
 }
 
 // failedBefore returns err, the error of a step of an apply that failed
@@ -808,6 +869,11 @@ type writeFacts struct {
 	// action is the action ON DELETE of the foreign key that refused a
 	// deletion, as pg_constraint.confdeltype holds it.
 	action string
+	// selfKeys and selfActions hold, for NULL that an update wrote into a
+	// column of the table, the names of the foreign keys of the table to
+	// itself whose action ON UPDATE SET NULL or SET DEFAULT sets the column,
+	// and their actions, as pg_constraint.confupdtype holds them.
+	selfKeys, selfActions []string
 }
 
 // failureFacts reads what the catalogs tell of the cause of err, the error
@@ -849,6 +915,9 @@ func (s *Session) failureFacts(ctx context.Context, lt *loadedTable, verb string
 			return s.queryRowOutside(ctx, foreignKeyActionSQL, pgErr.SchemaName, pgErr.TableName, pgErr.ConstraintName)
 		}
 		dest = []any{&facts.action}
+	case lt.ownNull(pgErr) && verb == "update":
+		row = func() pgx.Row { return s.queryRowOutside(ctx, selfNullKeysSQL, lt.meta.oid, pgErr.ColumnName) }
+		dest = []any{&facts.selfKeys, &facts.selfActions}
 	default:
 		return writeFacts{}
 	}
@@ -930,6 +999,34 @@ var foreignKeyActionSQL = `SELECT co.confdeltype::pg_catalog.text
 	JOIN pg_catalog.pg_namespace AS n ON n.oid` + op("=") + `c.relnamespace
 	WHERE n.nspname` + op("=") + `$1 AND c.relname` + op("=") + `$2 AND co.conname` + op("=") + `$3 AND co.contype` + op("=") + `'f'`
 
+// selfNullKeysSQL reads, for the table $1 and a name of its columns $2, the
+// names of the foreign keys of the table to itself whose action ON UPDATE SET
+// NULL or SET DEFAULT sets the column, and their actions: a key whose
+// referencing and referenced relations are both in the tree of the table,
+// read once, where it was created, and whose triggers of the action fire in
+// a session of origin, without which PostgreSQL runs no action. It is a read
+// after a failure (failureFacts), so its operators are qualified.
+var selfNullKeysSQL = partitionTreeSQL + `
+	SELECT COALESCE(pg_catalog.array_agg(co.conname::pg_catalog.text ORDER BY co.conname), '{}'),
+		COALESCE(pg_catalog.array_agg(co.confupdtype::pg_catalog.text ORDER BY co.conname), '{}')
+	FROM pg_catalog.pg_constraint AS co
+	WHERE co.contype` + op("=") + `'f' AND co.conparentid` + op("=") + `0
+		AND (co.confupdtype` + op("=") + `'n' OR co.confupdtype` + op("=") + `'d')
+		AND EXISTS (SELECT FROM tree WHERE tree.relid` + op("=") + `co.conrelid)
+		AND EXISTS (SELECT FROM tree WHERE tree.relid` + op("=") + `co.confrelid)
+		AND EXISTS (SELECT FROM pg_catalog.unnest(co.conkey) AS k(attnum)
+			JOIN pg_catalog.pg_attribute AS a ON a.attrelid` + op("=") + `co.conrelid AND a.attnum` + op("=") + `k.attnum
+			WHERE a.attname::pg_catalog.text` + op("=") + `$2::pg_catalog.text)
+		AND EXISTS (WITH RECURSIVE made(oid) AS (
+				SELECT co.oid
+				UNION ALL SELECT c2.oid FROM pg_catalog.pg_constraint AS c2 JOIN made ON c2.conparentid` + op("=") + `made.oid
+			)
+			SELECT FROM pg_catalog.pg_trigger AS tg
+			JOIN made ON tg.tgconstraint` + op("=") + `made.oid
+			JOIN pg_catalog.pg_proc AS fn ON fn.oid` + op("=") + `tg.tgfoid
+			WHERE (tg.tgenabled` + op("=") + `'O' OR tg.tgenabled` + op("=") + `'A')
+				AND (fn.proname` + op("=") + `'RI_FKey_setnull_upd' OR fn.proname` + op("=") + `'RI_FKey_setdefault_upd'))`
+
 // advice says what to do about the error of PostgreSQL in the statement verb
 // on the table, as adviceFor does, with what the table and facts tell of
 // the cause.
@@ -939,6 +1036,8 @@ func (lt *loadedTable) advice(err *pgconn.PgError, verb string, facts writeFacts
 		return writtenNullAdvice(err, verb)
 	case err.Code == notNullViolation && err.ColumnName == "" && err.DataTypeName != "":
 		return lt.domainNullAdvice(err, verb)
+	case lt.ownNull(err) && (verb == "insert into" || verb == "update"):
+		return lt.ownNullAdvice(err, verb, facts)
 	case err.Code == foreignKeyViolation && verb == "delete from" && facts.action == "d":
 		return setDefaultAdvice(err)
 	case err.Code == foreignKeyViolation && verb == "delete from" && !facts.known:
@@ -1010,6 +1109,71 @@ func writtenNullAdvice(err *pgconn.PgError, verb string) string {
 			"change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference"
 	}
 	return "the " + verbNoun(verb) + " wrote NULL into " + what + ", which does not allow it, through a trigger: change the trigger"
+}
+
+// ownNull reports whether err is NULL in a column of the table itself, or of
+// a partition of it, which PostgreSQL names with its table.
+func (lt *loadedTable) ownNull(err *pgconn.PgError) bool {
+	return err.Code == notNullViolation && err.ColumnName != "" && (err.TableName == "" || lt.owns(err))
+}
+
+// ownNullAdvice says what to do about NULL that the insert or the update
+// verb wrote into a column of the table itself, and names each cause that
+// is left, with the step that tells them apart (ADR-0083). A plan stops on a
+// declared NULL in a NOT NULL column, and on such a column without a
+// default that neither the declaration nor on_insert names, and a value of
+// on_insert is never NULL (ADR-0035), so what the statement gives is not the
+// cause. These are left:
+//
+//   - a trigger of the statement can write NULL into a row that it writes,
+//     and the plan names the triggers that the changes can fire (ADR-0081);
+//   - a generated column, which no statement sets, gets NULL from its
+//     expression, and no action of a foreign key sets it;
+//   - a new row takes the default of a column that neither the declaration
+//     nor on_insert names, or of its domain, which can be NULL;
+//   - an update fires the action ON UPDATE SET NULL or SET DEFAULT of a
+//     foreign key of the table to itself, which writes into the rows that
+//     reference a row to update: the keys that facts name, or, when the read
+//     of facts failed, any such key. An update writes no default itself.
+//
+// A column without a default that nothing names, which only a run without
+// the checks of a plan meets, gets the advice to give it a value.
+func (lt *loadedTable) ownNullAdvice(err *pgconn.PgError, verb string, facts writeFacts) string {
+	col := err.ColumnName
+	m, _ := lt.meta.column(col)
+	head := fmt.Sprintf("the %s wrote NULL into column %q of table %s, which does not allow it, through ", verbNoun(verb), col, lt.meta.name)
+	trigger := "a trigger of the " + verbNoun(verb)
+	findTrigger := "find the trigger among those that the plan names, and change it"
+	referencing := "change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference; " +
+		"if it stops again, " + findTrigger
+	given := lt.declares(col) || verb == "insert into" && slices.ContainsFunc(lt.c.onInsert, func(c insertColumn) bool { return c.name == col })
+	switch {
+	case m.generated:
+		return head + "the expression of the generated column, from the other values of the row: " +
+			"change the declared values that the expression reads, or the expression; " +
+			"if it stops again, find what writes those values, such as a trigger that the plan names, and change it"
+	case verb == "update" && !facts.known:
+		return head + "an action of a foreign key of the table to itself that references a row to update, " +
+			"ON UPDATE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through " + trigger + ": " + referencing
+	case verb == "update" && len(facts.selfKeys) > 0:
+		keys := make([]string, len(facts.selfKeys))
+		for i, k := range facts.selfKeys {
+			keys[i] = fmt.Sprintf("ON UPDATE SET NULL of foreign key %q of the table to itself", k)
+			if i < len(facts.selfActions) && facts.selfActions[i] == "d" {
+				keys[i] = fmt.Sprintf("ON UPDATE SET DEFAULT of foreign key %q of the table to itself, with a default that is NULL or missing", k)
+			}
+		}
+		return head + strings.Join(keys, ", or ") + ", in a row that references a row to update, or through " + trigger + ": " + referencing
+	case verb == "update":
+		return head + trigger + ", since the update writes no NULL itself, and no foreign key of the table to itself sets the column ON UPDATE: " + findTrigger
+	case given:
+		return head + trigger + ", since each row to insert gives the column a value: " + findTrigger
+	case m.hasDefault:
+		return head + "the default of the column or of its domain, since neither the declaration nor on_insert names the column, or through " + trigger + ": " +
+			fmt.Sprintf("declare the column, give it a value in on_insert of [tables.%s] in %s, or give it a default that is not NULL in the schema; if it stops again, ",
+				strconv.Quote(lt.meta.name.String()), lt.settingsFile) + findTrigger
+	}
+	return fmt.Sprintf("column %q gets no value: declare the column, or give it a default", col)
 }
 
 // owns reports whether the table of err, which PostgreSQL names by its
@@ -1131,6 +1295,10 @@ type writeError struct {
 	// this one and gives betweenAdvice at the end of its line, so this one
 	// leaves it out (Session.lost, ADR-0072).
 	adviceAfterLoss bool
+	// hint is a hint of kortopi on a cause that it cannot be sure of, after
+	// what PostgreSQL said, as the event triggers that can have fired for a
+	// statement that is a DDL command (nameCommandTriggers).
+	hint string
 }
 
 // refersToMissing reports whether err is a foreign key that refuses a row
@@ -1160,6 +1328,9 @@ func (e *writeError) Error() string {
 	}
 	if e.err.ConstraintName != "" {
 		b.WriteString(" (constraint: " + e.err.ConstraintName + ")")
+	}
+	if e.hint != "" {
+		b.WriteString(" (hint: " + e.hint + ")")
 	}
 	advice := e.advice
 	switch {

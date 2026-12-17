@@ -270,9 +270,12 @@ func TestDeclaredRowsInTheWay(t *testing.T) {
 				"m/plan_feature.csv": "id,plan_id,feature\n1,1,a\n2,2,b\n3,2,c\n",
 				"m/node.csv":         "id,parent_id,name\n1,,root\n3,2,a1\n4,3,a11\n5,1,b\n",
 			})
-			mistakes := "kortopi: " + filepath.Join(dir, "m", "node.csv") + `: the declared row of table m.node references a row that the deletions remove, ` +
-				`through foreign key "node_parent_id_fkey" (parent_id) to table m.node, so ON DELETE CASCADE would delete it too, ` +
-				"and the declaration contradicts itself: id=3 references id=2: remove the row from the declaration too, or point it at a row that stays\n" +
+			// Node 3 is in the way, and so is node 4 below it, which one error
+			// names too.
+			mistakes := "kortopi: " + filepath.Join(dir, "m", "node.csv") + `: declared rows of table m.node reference rows that the deletions remove, ` +
+				`through foreign key "node_parent_id_fkey" (parent_id) to table m.node, so ON DELETE CASCADE would delete them too, ` +
+				"and the declaration contradicts itself: id=3 references id=2 and id=4 references id=3 (a declared row that ON DELETE CASCADE deletes): " +
+				"remove these rows from the declaration too, or point them at rows that stay\n" +
 				"kortopi: " + filepath.Join(dir, "m", "plan_feature.csv") + `: declared rows of table m.plan_feature reference rows that the deletions remove, ` +
 				`through foreign key "plan_feature_plan_id_fkey" (plan_id) to table m.plan, so ON DELETE CASCADE would delete them too, ` +
 				"and the declaration contradicts itself: id=2 references code=legacy and id=3 references code=legacy: " +
