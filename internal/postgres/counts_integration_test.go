@@ -484,8 +484,12 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 // comes after the one of a.cat or before it, and a trigger of the insert of
 // m.plans that inserts the declared row of m.plan_features. An insert into
 // a table of mode insert still stops, since the comparison does not read
-// the values beyond its key, and so does a deletion in a declared partition
-// whose row a trigger moved to another partition.
+// the values beyond its key, and so does one with values of on_insert, which
+// the comparison does not read either, and a deletion in a declared
+// partition whose row a trigger moved to another partition. The line
+// "Fewer than planned" names the writes that found their rows written. The
+// cascade of an update into a column of the match key holds the same in
+// each mode.
 func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -512,11 +516,17 @@ func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
 					// one of a.cat comes first, and its trigger deletes the
 					// label first, unless the label table sorts after a.cat.
 					wantDeleted, wantUneven := 1, []apply.Uneven{{Table: tn("a", label), Kind: apply.KindDelete, Wrote: 0, Planned: 1}}
+					wantPrinted := "\nApplied: 0 inserted, 0 updated, 1 deleted.\n" +
+						"Fewer than planned: 1 row to delete from a.aa_label was gone already, after the other writes of the apply.\n"
 					if label == "zz_label" {
 						wantDeleted, wantUneven = 2, nil
+						wantPrinted = "\nApplied: 0 inserted, 0 updated, 2 deleted.\n"
 					}
 					if err != nil || r.Deleted != wantDeleted || len(r.Unplanned) != 0 || fmt.Sprint(r.Uneven) != fmt.Sprint(wantUneven) {
 						t.Fatalf("apply = %+v, %v, want %d deleted, and uneven %v", r, err, wantDeleted, wantUneven)
+					}
+					if got := printed(t, r); got != wantPrinted {
+						t.Errorf("apply printed:\n%q\nwant:\n%q", got, wantPrinted)
 					}
 					if got := fmt.Sprint(db.Query(t, "SELECT string_agg(code, ' ') FROM a.cat UNION ALL SELECT string_agg(cat_code, ' ') FROM a."+label)); got != "[[x] [x]]" {
 						t.Errorf("rows after the apply: %s", got)
@@ -635,12 +645,25 @@ func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
 					}
 				})
 			}
-			for _, mode := range []config.Mode{config.ModeSync, config.ModeInsert} {
-				t.Run("an insert, in mode "+string(mode), func(t *testing.T) {
+			for _, tt := range []struct {
+				name  string
+				table config.Table
+				// stops is the cause of the insert that stops, or "".
+				stops string
+			}{
+				{name: "in mode sync", table: config.Table{Mode: config.ModeSync}},
+				{name: "in mode insert", table: config.Table{Mode: config.ModeInsert}, stops: "the table has mode insert, whose values beyond the key the comparison does not read"},
+				{
+					name:  "with values of on_insert",
+					table: config.Table{Mode: config.ModeUpsert, OnInsert: []config.InsertValue{{Column: "note", Value: "from on_insert"}}},
+					stops: "the insert gives its rows values of on_insert, which the comparison does not read",
+				},
+			} {
+				t.Run("an insert, "+tt.name, func(t *testing.T) {
 					db := database(t, srv)
 					db.Exec(t, `CREATE SCHEMA m;
 						CREATE TABLE m.plans (code text PRIMARY KEY);
-						CREATE TABLE m.plan_features (plan_code text REFERENCES m.plans (code), feature text, PRIMARY KEY (plan_code, feature));
+						CREATE TABLE m.plan_features (plan_code text REFERENCES m.plans (code), feature text, note text, PRIMARY KEY (plan_code, feature));
 						CREATE FUNCTION m.add_basic() RETURNS trigger LANGUAGE plpgsql AS $$
 						BEGIN INSERT INTO m.plan_features VALUES (NEW.code, 'basic'); RETURN NEW; END $$;
 						CREATE TRIGGER plans_basic AFTER INSERT ON m.plans FOR EACH ROW EXECUTE FUNCTION m.add_basic();`)
@@ -649,12 +672,12 @@ func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
 						csvTable("m", "plans", "code"), csvTable("m", "plan_features", "plan_code", "feature"),
 					}}
 					settings := config.New(map[declaration.TableName]config.Table{
-						tn("m", "plans"): {Mode: config.ModeSync}, tn("m", "plan_features"): {Mode: mode},
+						tn("m", "plans"): {Mode: config.ModeSync}, tn("m", "plan_features"): tt.table,
 					})
 					r, err := applyWith(t, db, decl, settings, apply.Options{})
 					rows := fmt.Sprint(db.Query(t, "SELECT string_agg(code, ' ') FROM m.plans UNION ALL SELECT string_agg(plan_code || '/' || feature, ' ') FROM m.plan_features"))
-					if mode == config.ModeInsert {
-						want := writtenBefore("m.plan_features", "the table has mode insert, whose values beyond the key the comparison does not read")
+					if tt.stops != "" {
+						want := writtenBefore("m.plan_features", tt.stops)
 						if err == nil || err.Error() != want {
 							t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
 						}
@@ -670,62 +693,152 @@ func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
 					if rows != "[[pro] [pro/basic]]" {
 						t.Errorf("rows after the apply: %s", rows)
 					}
+					want := "\nApplied: 1 inserted, 0 updated, 0 deleted.\n" +
+						"Fewer than planned: 1 row to insert into m.plan_features was there already, after the other writes of the apply.\n"
+					if got := printed(t, r); got != want {
+						t.Errorf("apply printed:\n%q\nwant:\n%q", got, want)
+					}
 				})
 			}
 		})
 	}
 }
 
-// A trigger of an insert that deletes a row of one table and updates a row
-// of another stops an apply without --allow-delete, with one error that
-// names both tables (ADR-0084). With both named in allow_unplanned_changes,
-// the apply commits, and reports what the database counted there.
+// A trigger of each kind of write of an apply, an insert, an update, and a
+// deletion, with and without --allow-delete, that deletes or updates a row
+// of another table, a row of its own table that the declaration lacks, or
+// a row that the declaration lacks in another declared table of mode
+// upsert, stops the apply with one error that names the table (ADR-0084).
+// With the table named in allow_unplanned_changes, the apply commits, and
+// reports what the database counted there. A deletion, which runs only
+// with --allow-delete, writes a table of mode sync, whose rows that the
+// declaration lacks the plan deletes, so its trigger has no row of its own
+// table to change beyond the plan.
 func TestApplyStopsOnRowsThatATriggerOfAWriteChanges(t *testing.T) {
 	const schema = `CREATE SCHEMA app;
-		CREATE TABLE app.t (id int PRIMARY KEY);
-		CREATE TABLE app.log (id int PRIMARY KEY);
-		CREATE TABLE app.stat (id int PRIMARY KEY, n int NOT NULL);
-		INSERT INTO app.log VALUES (1), (2); INSERT INTO app.stat VALUES (1, 0);
-		CREATE FUNCTION app.on_insert() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN DELETE FROM app.log WHERE id = 1; UPDATE app.stat SET n = n + 1; RETURN NEW; END $$;
-		CREATE TRIGGER t_insert AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.on_insert();`
-	const rows = `SELECT string_agg(id::text, ' ') FROM app.t UNION ALL SELECT string_agg(id::text, ' ' ORDER BY id) FROM app.log
-		UNION ALL SELECT string_agg(n::text, ' ') FROM app.stat`
+		CREATE TABLE app.t (id int PRIMARY KEY, v text);
+		CREATE TABLE app.d (id int PRIMARY KEY, v text);
+		CREATE TABLE app.other (id int PRIMARY KEY, v text);
+		CREATE TABLE app.u (id int PRIMARY KEY, v text);
+		INSERT INTO app.t VALUES (2, 'old'), (9, 'lacked');
+		INSERT INTO app.d VALUES (1, 'a'), (8, 'gone');
+		INSERT INTO app.other VALUES (1, 'a');
+		INSERT INTO app.u VALUES (1, 'a'), (9, 'lacked');
+		CREATE FUNCTION app.act() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF pg_catalog.pg_trigger_depth() > 1 THEN RETURN NULL; END IF;
+			{action};
+			RETURN NULL;
+		END $$;
+		CREATE TRIGGER act AFTER {event} ON app.{table} FOR EACH ROW EXECUTE FUNCTION app.act();`
+	type write struct {
+		name, event, table string
+		files              map[string]string
+		tables             []declaration.Table
+		modes              map[declaration.TableName]config.Table
+		allowDelete        bool
+		// applied is the line of what the statements of the apply wrote.
+		applied string
+		// own is the table of the trigger, whose row that the declaration
+		// lacks the trigger can change, or "" for a table of mode sync.
+		own string
+		// updates is the number of updates of the plan in own.
+		updates int
+	}
+	u := csvTable("app", "u", "id", "v")
+	var writes []write
+	for _, allowDelete := range []bool{false, true} {
+		writes = append(writes,
+			write{
+				name: fmt.Sprint("an insert, allow delete ", allowDelete), event: "INSERT", table: "t", allowDelete: allowDelete,
+				files:  map[string]string{"app/t.csv": "id,v\n1,new\n2,old\n", "app/u.csv": "id,v\n1,a\n"},
+				tables: []declaration.Table{csvTable("app", "t", "id", "v"), u}, applied: "Applied: 1 inserted, 0 updated, 0 deleted.", own: "app.t",
+			},
+			write{
+				name: fmt.Sprint("an update, allow delete ", allowDelete), event: "UPDATE", table: "t", allowDelete: allowDelete,
+				files:  map[string]string{"app/t.csv": "id,v\n2,new\n", "app/u.csv": "id,v\n1,a\n"},
+				tables: []declaration.Table{csvTable("app", "t", "id", "v"), u}, applied: "Applied: 0 inserted, 1 updated, 0 deleted.", own: "app.t", updates: 1,
+			})
+	}
+	writes = append(writes, write{
+		name: "a deletion", event: "DELETE", table: "d", allowDelete: true,
+		files:   map[string]string{"app/d.csv": "id,v\n1,a\n", "app/u.csv": "id,v\n1,a\n"},
+		tables:  []declaration.Table{csvTable("app", "d", "id", "v"), u},
+		modes:   map[declaration.TableName]config.Table{tn("app", "d"): {Mode: config.ModeSync}},
+		applied: "Applied: 0 inserted, 0 updated, 1 deleted.",
+	})
+	type target struct {
+		name, table string
+		id          int
+	}
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
-			for _, named := range []bool{false, true} {
-				t.Run(fmt.Sprint("named ", named), func(t *testing.T) {
-					db := database(t, srv)
-					db.Exec(t, schema)
-					dir := writeFiles(t, map[string]string{"app/t.csv": "id\n1\n"})
-					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{csvTable("app", "t", "id")}}
-					var settings *config.Settings
-					if named {
-						settings = config.New(nil, tn("app", "log"), tn("app", "stat"))
-					}
-					r, err := applyWith(t, db, decl, settings, apply.Options{MaxDelete: apply.DefaultMaxDelete})
-					if named {
-						want := []apply.Unplanned{{Table: tn("app", "log"), Deleted: 1}, {Table: tn("app", "stat"), Updates: 1}}
-						if err != nil || r.Inserted != 1 || fmt.Sprint(r.Unplanned) != fmt.Sprint(want) {
-							t.Fatalf("apply = %+v, %v, want 1 inserted, and unplanned %v", r, err, want)
+			for _, w := range writes {
+				targets := []target{{"a row of another table", "app.other", 1}, {"a row that the declaration lacks in a table of mode upsert", "app.u", 9}}
+				if w.own != "" {
+					targets = append(targets, target{"a row of its own table that the declaration lacks", w.own, 9})
+				}
+				for _, tg := range targets {
+					for _, deletes := range []bool{true, false} {
+						action, verb := fmt.Sprintf("UPDATE %s SET v = 'changed' WHERE id = %d", tg.table, tg.id), "updates"
+						if deletes {
+							action, verb = fmt.Sprintf("DELETE FROM %s WHERE id = %d", tg.table, tg.id), "deletes"
 						}
-						if got := fmt.Sprint(db.Query(t, rows)); got != "[[1] [2] [1]]" {
-							t.Errorf("rows after the apply: %s", got)
+						for _, named := range []bool{false, true} {
+							t.Run(fmt.Sprintf("%s, a trigger that %s %s, named %v", w.name, verb, tg.name, named), func(t *testing.T) {
+								db := database(t, srv)
+								db.Exec(t, strings.NewReplacer("{action}", action, "{event}", w.event, "{table}", w.table).Replace(schema))
+								dir := writeFiles(t, w.files)
+								decl := &declaration.Declaration{Dir: dir, Tables: w.tables}
+								name := declaration.TableName{Schema: "app", Name: strings.TrimPrefix(tg.table, "app.")}
+								var unplanned []declaration.TableName
+								if named {
+									unplanned = append(unplanned, name)
+								}
+								settings := config.New(w.modes, unplanned...)
+								target := fmt.Sprintf("SELECT coalesce((SELECT v FROM %s WHERE id = %d), 'gone')", tg.table, tg.id)
+								r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: w.allowDelete, MaxDelete: apply.DefaultMaxDelete})
+								// The counts of the table: the change of the
+								// trigger, beside the updates of the plan in
+								// its own table.
+								counted, beyond, line := "1 update", countsOnUpdate, "1 update"
+								if deletes {
+									counted, beyond, line = "1 deletion", "", "1 deletion"
+								}
+								has := "0"
+								if !deletes && tg.table == w.own && w.updates > 0 {
+									counted, has = "2 updates", "1"
+									line = "2 updates, at most 1 of them by the plan"
+								}
+								if !named {
+									want := "table " + tg.table + ": the database counted " + counted + " in the transaction of the apply, and the plan has " + has + "\n" +
+										countsBeyond + countsCauses + beyond + findTable + nameIt(filepath.Join(dir, config.FileName), tg.table)
+									if err == nil || err.Error() != want {
+										t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+									}
+									if got := db.Query(t, target)[0][0]; got != "lacked" && got != "a" {
+										t.Errorf("the row of %s after the failed apply: %s", tg.table, got)
+									}
+									return
+								}
+								if err != nil {
+									t.Fatalf("apply error = %v", err)
+								}
+								want := "\n" + w.applied + "\nUnplanned changes in " + tg.table + ", by the counts of the database: " + line + ".\n"
+								if got := printed(t, r); got != want {
+									t.Errorf("apply printed:\n%q\nwant:\n%q", got, want)
+								}
+								wantRow := "changed"
+								if deletes {
+									wantRow = "gone"
+								}
+								if got := db.Query(t, target)[0][0]; got != wantRow {
+									t.Errorf("the row of %s after the apply: %s, want %s", tg.table, got, wantRow)
+								}
+							})
 						}
-						return
 					}
-					want := "table app.log: the database counted 1 deletion in the transaction of the apply, and the plan has 0\n" +
-						"table app.stat: the database counted 1 update in the transaction of the apply, and the plan has 0\n" +
-						countsBeyond + countsCauses + countsOnUpdate + findTables +
-						", or, if it changes them on purpose, name them in allow_unplanned_changes of " + filepath.Join(dir, config.FileName) +
-						`, as allow_unplanned_changes = ["app.log", "app.stat"]`
-					if err == nil || err.Error() != want {
-						t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
-					}
-					if got := fmt.Sprint(db.Query(t, rows)); got != "[[NULL] [1 2] [0]]" {
-						t.Errorf("rows after the failed apply: %s", got)
-					}
-				})
+				}
 			}
 		})
 	}
