@@ -71,7 +71,7 @@ The bounds, for each table at the top of its tree, counted from the beginning of
 
 - The deletions must equal the rows that the apply deletes from the table by its plan, plus the rows that the effect of the foreign keys counts as deleted there (ADR-0039). The number of the plan is the number that the plan shows, not what the statement of the apply deleted. An apply that leaves its rows to delete in place has none of the plan.
 - The updates must be at least the rows that the updates of the apply wrote, plus the lower bound of the effect. They must be at most the rows to update that the plan shows for the table, plus the upper bound of the effect, plus the allowance of the actions `ON UPDATE` below.
-- The allowance: for each foreign key with an action `ON UPDATE CASCADE`, `SET NULL`, or `SET DEFAULT` whose referencing table lies in the tree, and that references a column that the plan changes or that such an action changes in turn, the rows to update that the plan shows for the table and whose change touches a column of the key. A key that is not enforced, or whose triggers are disabled, gives none. So an action that makes an update that the plan shows is within the plan, and one on a table that the plan does not update has no room.
+- The allowance: for each foreign key with an action `ON UPDATE CASCADE`, `SET NULL`, or `SET DEFAULT` whose referencing table lies in the tree, the rows of that table that the action reaches and that the plan writes. A row counts when it references, by the values that it holds before the apply, a row of the referenced table whose referenced columns the plan changes, and when the plan updates it in a column of the key, or deletes it with `--allow-delete`. A key that is not enforced, or whose triggers are disabled, gives none. So an action that updates a row that the plan updates or deletes is within the plan, and an action on any other row has no room of its own.
 - In a tree where an update can move a row to another partition, each deletion beyond the first rule must come with an insertion beyond the rows to insert that the plan shows, and counts as one update, as ADR-0039 decides for the effect.
 - A table that no write of the plan and no foreign key of its writes reaches has 0 for each number, so it must show no deletion and no update.
 - Insertions are bounded as before, and by nothing else: from the first deletion in the tables that the deletions reach (ADR-0053), by the check of the rows left in place, and by the comparison before the commit.
@@ -88,7 +88,7 @@ A table that `allow_unplanned_changes` names:
 - In every apply, the upper bounds do not hold for it, and the lower ones do: it may show more deletions and more updates than the plan, and any insertions. A tree where an update can move a row to another partition is held to the plan all the same, as ADR-0051 decides for the actions of the deletions: its counts cannot tell such a move from a row that a trigger deletes and another that it inserts.
 - Its deletions beyond the plan count against `--max-delete` in every apply, and the lines `Unplanned changes in` report its counts after the commit, also in an apply without `--allow-delete`. The line counts the updates only where they exceed the most that the bound allows, and says whose that most is: `7 updates, at most 5 of them by the plan`, `by foreign keys`, or `by the plan and its foreign keys`.
 - The check of the rows left in place and the comparison before the commit stay strict for it.
-- When its counts fall below those of the first deletion, as after a `TRUNCATE` or a refresh of a materialized view without `CONCURRENTLY`, and the deletions do not reach its tree, the apply no longer stops. The line after the commit says so, and gives what the database counted since:
+- When its counts fall below those of the first deletion, as after a `TRUNCATE` or a refresh of a materialized view without `CONCURRENTLY`, and the deletions do not reach its tree, the apply no longer stops. Its bounds hold all the same: the lower ones, and the upper ones where an update can move its rows. The line after the commit says so, and gives what the database counted since:
 
   ```text
   Unplanned changes in app.tier_stats: the transaction set its counts back, as a TRUNCATE does, and the database counted 2 insertions since.
@@ -100,7 +100,7 @@ A table that `allow_unplanned_changes` names:
 A write that finds fewer rows than the plan shows:
 
 - A statement must still write the rows that its pick took (ADR-0026, ADR-0037): a trigger that skips a row, or a policy that hides one, stops the apply as before.
-- A deletion whose pick takes fewer rows than the plan shows goes on. Another write of the transaction took the rows first. If it deleted them, the database counted them, and the bound of the deletions holds. If a `TRUNCATE` took them, the count falls short of the plan, or the check of ADR-0063 finds the lock, and the apply stops there with the error of that check.
+- A deletion whose pick takes fewer rows than the plan shows goes on. Another write of the transaction took the rows first. If it deleted them, the database counted them, and the bound of the deletions holds. If a `TRUNCATE` took them, the count falls short of the plan, or the check of ADR-0063 finds the lock, and the apply stops there with the error of that check. In a declared partition, a deletion whose pick takes fewer rows still stops the apply, as before: the counts of its tree cannot tell a row that another write deleted from one that an update moved to another partition, nor from a deletion in another partition of the tree.
 - An insert whose pick takes fewer rows goes on in a table of mode `sync` or `upsert` without values of `on_insert`: the comparison before the commit reads every declared value of the rows. The columns that the declaration does not name hold what the other write gave them.
 - In a table of mode `insert`, or with values of `on_insert`, an insert that finds fewer rows stops the apply, as before: the comparison does not see those values (ADR-0042). The check of the counts does not run before that stop, so the error names every cause that is left (ADR-0083): a trigger or a rule that writes rows of the table, with the step to change it, and an action `ON UPDATE` of a foreign key that wrote them by changing a column of the match key, with the step `change the referenced key with an UPDATE of your own before the apply, which the action follows`. It no longer advises an apply of the schema of the referenced table alone, which now stops at the counts of the referencing table.
 - An update that finds fewer rows goes on, as before (ADR-0042).
@@ -152,7 +152,7 @@ The plan:
 
 This refines ADR-0026:
 
-- "After each statement, the number of rows that it changed must equal the number that the plan shows for that table and kind." A statement must change the rows that its pick took. The pick of a deletion, and of an insert as above, may take fewer rows than the plan shows.
+- "After each statement, the number of rows that it changed must equal the number that the plan shows for that table and kind." A statement must change the rows that its pick took. The pick of a deletion or of an insert may take fewer rows than the plan shows, where the rules above let it.
 
 This refines ADR-0027:
 
@@ -163,12 +163,12 @@ This refines ADR-0039:
 
 - "An apply without deletions needs no counts." Every apply that writes needs them.
 - "Each table must have lost the rows that the plan deletes from it and the effect counted, and must have been updated between the bounds below, which are 0 and 0 for a table that the effect did not reach." The bounds count from the beginning of the transaction, and hold the updates of the plan and the allowance of the actions `ON UPDATE` too.
-- "the batch of their table would pick fewer rows, and its statement, which must delete as many rows as the plan shows (ADR-0026, ADR-0037), would fail." The order of the deletions stays. A pick that takes fewer rows no longer fails.
+- "the batch of their table would pick fewer rows, and its statement, which must delete as many rows as the plan shows (ADR-0026, ADR-0037), would fail." The order of the deletions stays. A pick that takes fewer rows no longer fails, but in a declared partition.
 
 This refines ADR-0042:
 
-- "An insert and a deletion must pick as many rows as the plan shows." A deletion may pick fewer, and so may an insert into a table of mode `sync` or `upsert` without values of `on_insert`.
-- "A deletion keeps its strict count". Its statement must delete the rows that its pick took. The pick may take fewer rows than the plan shows.
+- "An insert and a deletion must pick as many rows as the plan shows." A deletion may pick fewer, but in a declared partition, and so may an insert into a table of mode `sync` or `upsert` without values of `on_insert`.
+- "A deletion keeps its strict count". Its statement must delete the rows that its pick took. The pick may take fewer rows than the plan shows, but in a declared partition.
 - "since just before its first write. The table must have lost no row, and the rows inserted into it must be those that the insert of the apply wrote." The counts run from the beginning of the transaction, and the insertions must be the rows to insert that the plan shows.
 - "An apply without such a table needs no counts, as before." Every apply that writes needs them.
 - "Tables of mode `upsert` and `insert` may hold rows that the declaration lacks by their nature, and triggers may add or remove such rows; their counts are not read." Their counts are read. A trigger may still add such rows. A deletion or an update of one beyond the plan stops the apply, unless the settings name the table.
@@ -195,7 +195,7 @@ This refines ADR-0051:
 - "A plan with rows to delete, after the lines that sum up the effect of the deletions, says in up to three lines", and "A plan without rows to delete has none of these lines: no check that the setting lifts runs then." A plan with a row to write has them, and the first line says "The writes".
 - "The script does not check or report what the deletions change beyond the plan": the comment says "its writes".
 - "For a named table, the counts since the first deletion may go beyond what the plan counted": the counts run from the beginning of the transaction.
-- "the counts of the writes of the apply stay strict (ADR-0042), so a trigger that deletes a row that a later deletion of the apply picks still stops it": it no longer stops it.
+- "the counts of the writes of the apply stay strict (ADR-0042), so a trigger that deletes a row that a later deletion of the apply picks still stops it": it no longer stops it, but in a declared partition.
 - The error that says to take a refreshed view out of `allow_unplanned_changes` goes: the apply reports the view as set back.
 - "The error of the counts now ends, where naming the table would let the apply pass, with `or, if it changes table <table> on purpose, name the table in allow_unplanned_changes of <dir>/kortopi.toml`." One error names every table, and its last line ends with `or, if it changes them on purpose, name them in allow_unplanned_changes of <dir>/kortopi.toml, as allow_unplanned_changes = [...]`.
 - "a plan without rows to delete, or whose settings name no table, reads nothing more." A plan with a row to write, whose settings name tables, makes that read.
@@ -237,6 +237,7 @@ This differs from ADR-0080, which is `proposed`, in these sentences, and ADR-008
 - Bad, because an update of a column that a foreign key with an action `ON UPDATE` references stops the apply where the action changes rows of a table that the plan does not update, such as a table that is not declared, until the settings name that table. The apply of the schema of the referenced table alone, which ADR-0042 gave as the way for two schemas, stops too.
 - Bad, because a trigger `AFTER INSERT` or `AFTER UPDATE` that updates the row that fired it, as one that fills a column with an `UPDATE` does, makes an update beyond the plan, and stops the apply although the row ends as declared. The team names the table, which lifts every upper bound for it, or moves the work into a trigger `BEFORE`.
 - Bad, because every apply that writes needs `track_counts` on, and runs the constraints that wait for the commit before its checks, so a constraint trigger deferred to the commit fires earlier than it did.
+- Bad, because a deletion in a declared partition still stops where a trigger deleted its row first.
 - Bad, because a row that another write inserted first commits with the values that this write gave to the columns that the declaration does not name, where the insert of the apply would have given them their defaults.
 - Bad, because the line after the commit cannot tell a `TRUNCATE` in an apply without deletions, and gives only what the database counted after it.
 - Bad, because the bounds of the updates are loose where an action `ON UPDATE` reaches a declared table: a row that the plan does not show can change within them.
@@ -247,8 +248,8 @@ This differs from ADR-0080, which is `proposed`, in these sentences, and ADR-008
 Tests hold the rules, and `make check-all` runs them against PostgreSQL 15 to 18:
 
 - `TestApplyStopsOnRowsThatATriggerOfAWriteChanges` runs, for each kind of write of an apply with and without `--allow-delete`, a trigger that deletes and one that updates a row of another table, of its own table, and a row that the declaration lacks in a table of mode `upsert`, and expects the stop and the whole error. It names the same tables in the settings, and expects the commit and the lines after it.
-- `TestApplyGoesOnWhereAWriteFindsItsRowsWritten` holds both cases of issue 145 with both names of the table, the cases where the insert still stops (mode `insert`, values of `on_insert`), the cascade into a column of the match key in each mode, and the line `Fewer than planned`.
-- `TestApplyCountsTheActionsOnUpdate` holds an action between two declared tables that change together, which commits, and one that changes a row that the plan does not show, in a declared table and in one that is not declared, which stops with the key named.
+- `TestApplyGoesOnWhereAWriteFindsItsRowsWritten` holds both cases of issue 145 with both names of the table, the cases where the insert still stops (mode `insert`, values of `on_insert`), the cascade into a column of the match key in each mode, the line `Fewer than planned`, and a declared partition whose row to delete a trigger moves to another partition, which stops.
+- `TestApplyCountsTheActionsOnUpdate` holds an action between two declared tables that change together, which commits, and one that changes a row that the plan does not show, in a declared table and in one that is not declared, which stops with the key named. It holds rows that the plan points to another referenced row beside rows that the action changes, which stops, and a row that the plan deletes and the action updates first, which commits.
 - `TestApplyReportsATableOfTheSettingThatATriggerEmpties` holds the case of issue 144 and its variants, a refreshed view, and a tree that the deletions reach, which still stops.
 - `TestApplyNamesEveryTableBeyondThePlan` holds an error of three tables, one of them a declared table of mode `sync` that naming does not help.
 - `TestApplyLimitsTheDeletionsBeyondThePlan` holds the limit in an apply without `--allow-delete`, and the flags.
