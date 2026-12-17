@@ -623,7 +623,8 @@ func TestRun(t *testing.T) {
 			opts:     all,
 			want:     []string{"Describe a.child m.other z.parent", "Diff a.child", "CountRows m.other", "Diff z.parent"},
 			wantErr: "table m.other does not exist in the database yet: apply the schema change first, and then the rows\n" +
-				`table z.parent has no column "name" yet: apply the schema change first, and then the rows`,
+				`z/parent.csv: table z.parent has no column "name": apply the schema change that adds the column first, and then the rows, ` +
+				"or remove the column from the file, if the schema dropped it",
 		},
 		{
 			// The error names the settings file, from which the column comes.
@@ -631,10 +632,11 @@ func TestRun(t *testing.T) {
 			settings: config.New(map[declaration.TableName]config.Table{
 				parent: {Mode: config.ModeSync, OnInsert: []config.InsertValue{{Column: "floor", Value: "1"}}}, child: {Mode: config.ModeSync},
 			}),
-			db:      &fakeDB{diffs: full},
-			opts:    all,
-			want:    diffs,
-			wantErr: `kortopi.toml: on_insert of table z.parent names column "floor", which the table does not have yet: apply the schema change first, and then the rows`,
+			db:   &fakeDB{diffs: full},
+			opts: all,
+			want: diffs,
+			wantErr: `kortopi.toml: on_insert of table z.parent names column "floor", which the table does not have: ` +
+				"apply the schema change that adds the column first, and then the rows, or remove the column from on_insert, if the schema dropped it",
 		},
 		{
 			name:     "a column that the rows to insert lack",

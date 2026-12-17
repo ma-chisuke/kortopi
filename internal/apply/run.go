@@ -75,7 +75,7 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 	if err != nil {
 		return nil, err
 	}
-	if err := pending(p, filepath.Join(decl.Dir, config.FileName)); err != nil {
+	if err := pending(decl, p, filepath.Join(decl.Dir, config.FileName)); err != nil {
 		return nil, err
 	}
 	if opts.Planned != nil {
@@ -315,21 +315,31 @@ func write(ctx context.Context, statement func(context.Context, plan.DiffRequest
 
 // pending returns an error for each table and column that the database does
 // not have yet. An apply cannot write them: the schema change comes first
-// (ADR-0007, ADR-0016). A column of on_insert gets an error that names the
-// settings file, which names it (ADR-0035).
-func pending(p *plan.Plan, settingsFile string) error {
+// (ADR-0007, ADR-0016). A column can also be one that the schema dropped,
+// and kortopi cannot tell the two apart, so the error of a column names
+// both: the schema change that adds it, or the declaration, which the column
+// leaves (ADR-0083). A declared column gets an error that names the file that
+// declares it, and a column of on_insert one that names the settings file,
+// which names it (ADR-0035).
+func pending(decl *declaration.Declaration, p *plan.Plan, settingsFile string) error {
 	var errs []error
 	for i := range p.Tables {
 		t := &p.Tables[i]
 		if t.PendingTable {
 			errs = append(errs, fmt.Errorf("table %s does not exist in the database yet: apply the schema change first, and then the rows", t.Name))
 		}
+		file := ""
+		if k := slices.IndexFunc(decl.Tables, func(d declaration.Table) bool { return d.Name == t.Name }); k >= 0 {
+			file = decl.Tables[k].Path(decl.Dir) + ": "
+		}
 		for _, c := range t.PendingColumns {
-			errs = append(errs, fmt.Errorf("table %s has no column %q yet: apply the schema change first, and then the rows", t.Name, c))
+			errs = append(errs, fmt.Errorf("%stable %s has no column %q: apply the schema change that adds the column first, and then the rows, "+
+				"or remove the column from the file, if the schema dropped it", file, t.Name, c))
 		}
 		for _, c := range t.PendingOnInsert {
-			errs = append(errs, fmt.Errorf("%s: on_insert of table %s names column %q, which the table does not have yet: "+
-				"apply the schema change first, and then the rows", settingsFile, t.Name, c))
+			errs = append(errs, fmt.Errorf("%s: on_insert of table %s names column %q, which the table does not have: "+
+				"apply the schema change that adds the column first, and then the rows, or remove the column from on_insert, if the schema dropped it",
+				settingsFile, t.Name, c))
 		}
 	}
 	return errors.Join(errs...)

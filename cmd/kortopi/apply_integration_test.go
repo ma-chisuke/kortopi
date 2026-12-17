@@ -185,6 +185,19 @@ func TestApplyCommand(t *testing.T) {
 					"kortopi: nothing was changed\n")
 			checkRows(t, rows, rowsApplied)
 
+			// A declared column that the table lacks, which a schema change may
+			// add, or may have dropped: the error names both ways out.
+			dropped := writeFiles(t, map[string]string{
+				"kortopi.toml":      e2eFiles["kortopi.toml"],
+				"catalog/plans.csv": "code,name,price,legacy_flag\nbasic,Basic,10.00,false\n",
+			})
+			code, stdout, stderr, rows = e.run(t, "apply", "--dir", dropped)
+			checkRun(t, code, stdout, stderr, exitError, "",
+				"kortopi: "+filepath.Join(dropped, "catalog", "plans.csv")+`: table catalog.plans has no column "legacy_flag": `+
+					"apply the schema change that adds the column first, and then the rows, or remove the column from the file, if the schema dropped it\n"+
+					"kortopi: nothing was changed\n")
+			checkRows(t, rows, rowsApplied)
+
 			// A new row that would lack a NOT NULL column without a default:
 			// the mistake is found before the plan, and nothing is changed.
 			lacking := writeFiles(t, map[string]string{"facility/rooms.csv": "id,note\n101,\n102,corner\n104,new\n"})
