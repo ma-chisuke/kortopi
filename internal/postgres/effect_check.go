@@ -175,10 +175,12 @@ func (c *countsReading) read(res *pgconn.Result) {
 // them when deleted says that it deleted, and the advice of a write, which
 // can assume that a later write of the apply changes the rows, would not: a
 // foreign key, a unique key or a primary key, an exclusion constraint, and a
-// constraint trigger, which raises any error. The other statements of the
-// batch set the settings, or read the counts.
+// constraint trigger, which raises any error. A lock timeout, a statement
+// timeout, and a cancel get no advice here: they end a wait as in any other
+// statement of an apply, and explainWait says so (ADR-0044). The other
+// statements of the batch set the settings, or read the counts.
 func deferredError(failed string, pgErr *pgconn.PgError, deleted bool) error {
-	if failed != deferredWhat {
+	if failed != deferredWhat || pgErr.Code == lockNotAvailable || pgErr.Code == queryCanceled {
 		return &writeError{statement: failed, err: pgErr}
 	}
 	every := "after every write"

@@ -437,6 +437,53 @@ func TestCommitRejectedAfterAnInterruptCommand(t *testing.T) {
 	}
 }
 
+// TestDeferredConstraintsWaitCommand ends the wait of a constraint trigger
+// deferred to the commit, which an apply runs after its last write with SET
+// CONSTRAINTS ALL IMMEDIATE (ADR-0084), by statement_timeout of the session
+// and by a cancel of another session. The error is the one of a wait that
+// ends in any statement of an apply, with no advice about the constraint
+// trigger, which did not fail.
+func TestDeferredConstraintsWaitCommand(t *testing.T) {
+	const wantErr = "kortopi: run the constraints deferred to the commit: canceling statement due to {cause}: " +
+		"the statement was cancelled, by statement_timeout or by another session, often while it waited for a lock that another session holds: " +
+		"run the apply again once that session has released the lock, or allow the statement more time\nkortopi: nothing was changed\n"
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, cancel := range []bool{false, true} {
+				t.Run(fmt.Sprint("cancel ", cancel), func(t *testing.T) {
+					t.Parallel()
+					db := srv.Database(t)
+					db.Exec(t, statusSchema+atCommitTrigger)
+					e := connect(t, db).withOptions("-c lock_timeout=60s -c statement_timeout=2s")
+					cause := "statement timeout"
+					if cancel {
+						e = connect(t, db).withOptions("-c lock_timeout=60s")
+						cause = "user request"
+					}
+					dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
+					holder := lockHolder(t, db, "SELECT pg_advisory_xact_lock(4242)")
+					r, _ := e.start(t, nil, "apply", "--dir", dir)
+					if cancel {
+						pid := waitForKortopi(t, db, "wait_event = 'advisory'")
+						db.Exec(t, "SELECT pg_cancel_backend("+pid+")")
+					}
+					code := r.wait(t)
+					if err := holder.Rollback(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if want := strings.ReplaceAll(wantErr, "{cause}", cause); code != exitError || r.stderr.String() != want {
+						t.Errorf("kortopi apply = %d, stderr\n%s\nwant %d, stderr\n%s", code, r.stderr.String(), exitError, want)
+					}
+					if got := db.Query(t, "SELECT string_agg(code || '=' || label, ' ' ORDER BY code) FROM m.status"); got[0][0] != "open=Open paid=Paid" {
+						t.Errorf("rows after the failed apply: %v", got)
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestLockTimeoutCommand gives each command --lock-timeout 200ms, and the
 // session a lock_timeout of 20s of its own in PGOPTIONS. In each phase where
 // the run waits for a lock that another session holds, the wait ends after
@@ -484,11 +531,9 @@ func TestLockTimeoutCommand(t *testing.T) {
 				{
 					// A constraint trigger deferred to the commit runs after the
 					// last write, before the checks of the apply (ADR-0084), and
-					// no longer in the commit.
+					// no longer in the commit. Its wait ends as a write's does.
 					name: "the constraints deferred to the commit", lock: "SELECT pg_advisory_xact_lock(4242)", schema: atCommitTrigger, command: "apply",
 					errParts: []string{"kortopi: run the constraints deferred to the commit: canceling statement due to lock timeout: " +
-						"a constraint trigger deferred to the commit failed when the apply ran it after every write: " +
-						"check the constraint triggers of the tables that the apply writes, and what their functions read and write: " +
 						"another session holds a lock on a table or on rows that the apply needs, " +
 						"and the apply waited for it as long as --lock-timeout 200ms allows: run the apply again once that session has released the lock\nkortopi: nothing was changed\n"},
 				},

@@ -550,4 +550,11 @@ func TestDeferredError(t *testing.T) {
 	if err := deferredError(other, &pgconn.PgError{Routine: serverRoutine, Code: "23505", Message: "m"}, true); err.Error() != other+": m" {
 		t.Errorf("error of another statement = %s", err)
 	}
+	// A lock timeout, a statement timeout, and a cancel get the advice of a
+	// wait, as in every statement of an apply, which explainWait adds.
+	for _, code := range []string{lockNotAvailable, queryCanceled} {
+		if err := deferredError(deferredWhat, &pgconn.PgError{Routine: serverRoutine, Code: code, Message: "m"}, true); err.Error() != deferredWhat+": m" {
+			t.Errorf("error of SQLSTATE %s = %s, want no advice of a constraint", code, err)
+		}
+	}
 }
