@@ -656,17 +656,25 @@ func commandTags(command string) map[string][]string {
 	return out
 }
 
+// eventTriggersSQL reads the event triggers that are enabled in a session
+// whose session_replication_role is origin, evtenabled O or A, unless the
+// setting event_triggers of the session is off, where none fires. An apply
+// reads them after a failed pick too, outside its transaction, in the
+// settings of the session, so the query qualifies every operator, as a read
+// after a failure does (ADR-0055): an IN list compares with an operator =
+// that the search path finds.
+var eventTriggersSQL = `SELECT e.evtname::pg_catalog.text, e.evtevent::pg_catalog.text,
+		COALESCE(e.evttags, '{}'::pg_catalog.text[])
+	FROM pg_catalog.pg_event_trigger AS e
+	WHERE (e.evtenabled` + op("=") + `'O' OR e.evtenabled` + op("=") + `'A')
+		AND COALESCE(pg_catalog.current_setting('event_triggers', true), 'on')` + op("<>") + `'off'`
+
 // eventTriggers reads through query the event triggers that can fire for
 // tags, the command tags of the DDL commands of a run by event, sorted by
-// name: those enabled in a session whose session_replication_role is
-// origin, evtenabled O or A, whose event tags holds, without tags or with
-// one of the tags of the event. Where the setting event_triggers of the
-// session is off, no event trigger fires.
+// name: those that eventTriggersSQL reads, whose event tags holds, without
+// tags or with one of the tags of the event.
 func eventTriggers(ctx context.Context, query func(context.Context, string, ...any) (pgx.Rows, error), tags map[string][]string) ([]plan.EventTrigger, error) {
-	rows, err := query(ctx, `SELECT e.evtname::pg_catalog.text, e.evtevent::pg_catalog.text,
-			COALESCE(e.evttags, '{}'::pg_catalog.text[])
-		FROM pg_catalog.pg_event_trigger AS e
-		WHERE e.evtenabled IN ('O', 'A') AND COALESCE(pg_catalog.current_setting('event_triggers', true), 'on') <> 'off'`)
+	rows, err := query(ctx, eventTriggersSQL)
 	if err != nil {
 		return nil, fmt.Errorf("read the event triggers: %w", err)
 	}

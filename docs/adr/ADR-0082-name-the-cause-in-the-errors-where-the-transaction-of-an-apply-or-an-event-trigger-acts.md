@@ -98,7 +98,7 @@ A DDL command of kortopi that fails:
   ```
 
 - The hint says `can fire`: kortopi does not know whether an event trigger made the command fail. A failure where none can fire keeps its error as it was. So does a failure where the read of the event triggers fails.
-- A plan reads them after the rollback to the savepoint of the command, in a savepoint of its own. An apply, whose pick fails in the batch of a write, reads them after the rollback of its transaction, outside it, within the bound of the reads of a failed write (ADR-0055). There the hint comes after the constraint of the error and before its advice. An interrupt after the failure ends the read, and the error stays as it was.
+- A plan reads them after the rollback to the savepoint of the command, in a savepoint of its own. An apply, whose pick fails in the batch of a write, reads them after the rollback of its transaction, outside it, with every operator qualified, within the bound of the reads of a failed write (ADR-0055). There the hint comes after the constraint of the error and before its advice. An interrupt after the failure ends the read, and the error stays as it was.
 
 This refines ADR-0048:
 

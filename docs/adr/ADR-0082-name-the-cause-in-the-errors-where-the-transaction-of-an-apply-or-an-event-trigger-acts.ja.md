@@ -109,7 +109,7 @@ apply のトランザクションがスキーマを変えたところや、イ�
   ```
 
 - ヒントは `can fire` と言う。イベントトリガーがコマンドを失敗させたかどうかを、kortopi は知らないからである。発火しうるものがない失敗は、エラーを元のまま残す。イベントトリガーの読み取りが失敗したときも同じである。
-- 計画は、コマンドのセーブポイントまでロールバックしたあと、別のセーブポイントの中でそれらを読む。apply では、選択が書き込みのバッチの中で失敗する。apply は、自分のトランザクションをロールバックしたあと、その外で、失敗した書き込みの読み取りの上限（ADR-0055）の中でそれらを読む。そこでは、ヒントはエラーの制約のあと、助言の前に来る。失敗のあとの割り込みは読み取りを終わらせ、エラーは元のまま残る。
+- 計画は、コマンドのセーブポイントまでロールバックしたあと、別のセーブポイントの中でそれらを読む。apply では、選択が書き込みのバッチの中で失敗する。apply は、自分のトランザクションをロールバックしたあと、その外で、失敗した書き込みの読み取りの上限（ADR-0055）の中でそれらを読む。その読み取りは、すべての演算子をスキーマ付きで挙げる。そこでは、ヒントはエラーの制約のあと、助言の前に来る。失敗のあとの割り込みは読み取りを終わらせ、エラーは元のまま残る。
 
 これは ADR-0048 を細かくする。
 
@@ -217,4 +217,4 @@ apply のトランザクションがスキーマを変えたところや、イ�
 - [PostgreSQL Error Codes](https://www.postgresql.org/docs/current/errcodes-appendix.html)。`42P01` について。
 - 利用者向けの説明：[docs/reference/apply.ja.md](../reference/apply.ja.md#apply-の実行中にスキーマが変わったとき)
 
-<!-- i18n-source: ADR-0082-name-the-cause-in-the-errors-where-the-transaction-of-an-apply-or-an-event-trigger-acts.md sha256:7c2995b550c28e77542cc0d50bf02a9ca64c359296a4f7ef32f5e845cbfc61dc -->
+<!-- i18n-source: ADR-0082-name-the-cause-in-the-errors-where-the-transaction-of-an-apply-or-an-event-trigger-acts.md sha256:894707273cbffebdee92574a150b2d4710d5a976bd4bbc8807e1ed2b20fe93fb -->
