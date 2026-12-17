@@ -1171,13 +1171,15 @@ func TestRunGivesTheCheckWhatItWrote(t *testing.T) {
 // A write must write the rows that its pick took, and pick no more than the
 // plan shows. It may pick fewer, but an insert that the comparison before
 // the commit cannot hold: one into a table of mode insert, or with values of
-// on_insert (ADR-0084). No error holds a semicolon (ADR-0083).
+// on_insert, and a deletion in a declared partition (ADR-0084). No error
+// holds a semicolon (ADR-0083).
 func TestCheckCount(t *testing.T) {
 	t.Parallel()
 
 	name := tn("m.plan_features")
 	diff := plan.TableDiff{Inserts: rowsOf(2), Updates: updatesOf(2), Deletes: deletesOf(2)}
 	sync := &plan.Table{Name: name, Mode: config.ModeSync, Diff: diff}
+	partition := &plan.Table{Name: name, Mode: config.ModeSync, Diff: diff, Partition: true}
 	upsert := &plan.Table{Name: name, Mode: config.ModeUpsert, Diff: diff}
 	insert := &plan.Table{Name: name, Mode: config.ModeInsert, Diff: diff}
 	onInsert := &plan.Table{Name: name, Mode: config.ModeUpsert, Diff: diff, OnInsert: []config.InsertValue{{Column: "floor", Value: "1"}}}
@@ -1202,6 +1204,14 @@ func TestCheckCount(t *testing.T) {
 			"and the comparison before the commit cannot tell whether they hold the values that the insert would give, " +
 			"since the insert gives its rows values of on_insert, which the comparison does not read, so the apply stops: " +
 			"change the trigger or the rule that writes rows of table m.plan_features while the apply writes, or leave the table out of the declaration"},
+		{partition, KindInsert, Count{Picked: 1, Wrote: 1}, ""},
+		{partition, KindUpdate, Count{Picked: 1, Wrote: 1}, ""},
+		{partition, KindDelete, Count{Picked: 1, Wrote: 1}, "the deletion from table m.plan_features found 1 row to delete, but the plan has 2: " +
+			"another write of the apply had deleted rows that the plan deletes before the deletion, or moved them to another partition, " +
+			"through a trigger, a rule, an event trigger, or an action of a foreign key, " +
+			"and the table is a partition, whose counts cannot tell a row that another write deleted from one that an update moved to another partition, " +
+			"so the apply stops: delete those rows first, in an apply with --allow-delete whose declaration changes nothing else, " +
+			"or find what deletes or moves them, among the triggers, the rules, and the event triggers that the plan names, and change it"},
 		{sync, KindDelete, Count{Picked: 3, Wrote: 3}, "the deletion from table m.plan_features found 3 rows to delete, but the plan has 2: "},
 		{sync, KindInsert, Count{Picked: 3, Wrote: 3}, "the insert into table m.plan_features found 3 rows to insert, but the plan has 2: "},
 		{sync, KindUpdate, Count{Picked: 3, Wrote: 3}, "the update of table m.plan_features found 3 rows that differ from the declaration, but the plan has 2: "},

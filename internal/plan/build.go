@@ -88,6 +88,7 @@ func Build(ctx context.Context, decl *declaration.Declaration, settings *config.
 			continue
 		}
 		errs = append(errs, declaredTwice(decl.Dir, dt, info.PartitionOf, declared)...)
+		tables[i].Partition = len(info.PartitionOf) > 0
 		errs = append(errs, ruleErrors(settingsFile, dt.Name, info.Rules, updates, deletes)...)
 		c := &check{table: dt, file: dt.Path(decl.Dir), settingsFile: settingsFile, info: info, noPending: opts.NoPending}
 		cols, tableErrs := c.settle(s.Key)

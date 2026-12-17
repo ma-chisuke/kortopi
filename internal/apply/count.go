@@ -26,7 +26,9 @@ const (
 //     without values of on_insert, whose rows the comparison before the
 //     commit reads whole. An insert into a table of mode insert, or with
 //     values of on_insert, that picks fewer stops the apply: the comparison
-//     does not read those values.
+//     does not read those values. So does a deletion in a declared
+//     partition: the counts of its tree cannot tell a row that another write
+//     deleted from one that an update moved to another partition.
 //
 // An apply writes only the rows that its plan shows, with the values that it
 // shows, so every other count stops it.
@@ -59,6 +61,13 @@ func CheckCount(t *plan.Table, kind string, c Count) error {
 		return fmt.Errorf("%s found %s that differ from the declaration, but the plan has %d: another write of the apply changed declared rows of the table after the plan, "+
 			"through a trigger of this table or of another, or a cascade or another action of a foreign key, "+
 			"and an apply writes only the rows that its plan shows, so it stops: declare the values that those writes give, or change the trigger or the foreign key",
+			what, rows(c.Picked), planned)
+	case c.Picked < planned && kind == KindDelete && t.Partition:
+		return fmt.Errorf("%s found %s to delete, but the plan has %d: another write of the apply had deleted rows that the plan deletes before the deletion, "+
+			"or moved them to another partition, through a trigger, a rule, an event trigger, or an action of a foreign key, "+
+			"and the table is a partition, whose counts cannot tell a row that another write deleted from one that an update moved to another partition, "+
+			"so the apply stops: delete those rows first, in an apply with --allow-delete whose declaration changes nothing else, "+
+			"or find what deletes or moves them, among the triggers, the rules, and the event triggers that the plan names, and change it",
 			what, rows(c.Picked), planned)
 	case c.Picked < planned && kind == KindInsert && (t.Mode == config.ModeInsert || len(t.OnInsert) > 0):
 		return fmt.Errorf("%s found %s to insert, but the plan has %d: another write of the apply had written declared rows of the table before the insert, "+

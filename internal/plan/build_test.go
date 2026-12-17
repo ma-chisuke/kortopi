@@ -1460,7 +1460,8 @@ func TestBuildNoPendingNarrowedBySchema(t *testing.T) {
 // A partition declared together with a partitioned table above it declares
 // its rows twice, at any depth of partitioning: Build stops before any row is
 // loaded, and names both tables and both files. A partition alone, or a
-// partitioned table alone, is planned.
+// partitioned table alone, is planned, and the plan marks the partition as
+// one (ADR-0084).
 func TestBuildPartitionDeclaredWithItsParent(t *testing.T) {
 	t.Parallel()
 
@@ -1482,11 +1483,12 @@ func TestBuildPartitionDeclaredWithItsParent(t *testing.T) {
 		return table
 	}
 	tests := []struct {
-		name   string
-		tables []declaration.Table
-		want   string
+		name      string
+		tables    []declaration.Table
+		want      string
+		partition bool
 	}{
-		{name: "a partition alone", tables: []declaration.Table{csvTable(child, "id")}},
+		{name: "a partition alone", tables: []declaration.Table{csvTable(child, "id")}, partition: true},
 		{name: "a partitioned table alone", tables: []declaration.Table{csvTable(root, "id")}},
 		{
 			name:   "a partition and its parent",
@@ -1525,6 +1527,9 @@ func TestBuildPartitionDeclaredWithItsParent(t *testing.T) {
 				}
 				if len(db.requests) != len(tt.tables) {
 					t.Errorf("Build() called Diff %d times, want %d", len(db.requests), len(tt.tables))
+				}
+				if p != nil && p.Tables[0].Partition != tt.partition {
+					t.Errorf("Build() Partition = %v, want %v", p.Tables[0].Partition, tt.partition)
 				}
 				return
 			}

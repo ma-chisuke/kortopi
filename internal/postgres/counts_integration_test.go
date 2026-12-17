@@ -280,7 +280,8 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 // comes after the one of a.cat or before it, and a trigger of the insert of
 // m.plans that inserts the declared row of m.plan_features. An insert into
 // a table of mode insert still stops, since the comparison does not read
-// the values beyond its key.
+// the values beyond its key, and so does a deletion in a declared partition
+// whose row a trigger moved to another partition.
 func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -315,6 +316,52 @@ func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
 					}
 					if got := fmt.Sprint(db.Query(t, "SELECT string_agg(code, ' ') FROM a.cat UNION ALL SELECT string_agg(cat_code, ' ') FROM a."+label)); got != "[[x] [x]]" {
 						t.Errorf("rows after the apply: %s", got)
+					}
+				})
+			}
+			// A trigger of the insert into app.x moves the row that the plan
+			// deletes from the partition app.t_eu to app.t_us: the tree counts
+			// one deletion, as the plan has, and one insertion. A deletion in a
+			// declared partition keeps its strict count, and stops the apply;
+			// with the partitioned table declared, the moved row is one to
+			// delete that the comparison before the commit finds.
+			for _, declared := range []string{"t_eu", "t"} {
+				t.Run("a deletion in a partition, with table app."+declared+" declared", func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, `CREATE SCHEMA app;
+						CREATE TABLE app.t (id int, region text, v text, PRIMARY KEY (id, region)) PARTITION BY LIST (region);
+						CREATE TABLE app.t_eu PARTITION OF app.t FOR VALUES IN ('eu');
+						CREATE TABLE app.t_us PARTITION OF app.t FOR VALUES IN ('us');
+						INSERT INTO app.t VALUES (1, 'eu', 'a'), (9, 'eu', 'old');
+						CREATE TABLE app.x (id int PRIMARY KEY);
+						CREATE FUNCTION app.move_old() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN UPDATE app.t SET region = 'us' WHERE id = 9; RETURN NEW; END $$;
+						CREATE TRIGGER x_insert AFTER INSERT ON app.x FOR EACH ROW EXECUTE FUNCTION app.move_old();`)
+					dir := writeFiles(t, map[string]string{"app/x.csv": "id\n1\n", "app/" + declared + ".csv": "id,region,v\n1,eu,a\n"})
+					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+						csvTable("app", declared, "id", "region", "v"), csvTable("app", "x", "id"),
+					}}
+					settings := config.New(map[declaration.TableName]config.Table{tn("app", declared): {Mode: config.ModeSync}})
+					r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: true, MaxDelete: apply.DefaultMaxDelete})
+					want := "the deletion from table app.t_eu found 0 rows to delete, but the plan has 1: " +
+						"another write of the apply had deleted rows that the plan deletes before the deletion, or moved them to another partition, " +
+						"through a trigger, a rule, an event trigger, or an action of a foreign key, " +
+						"and the table is a partition, whose counts cannot tell a row that another write deleted from one that an update moved to another partition, " +
+						"so the apply stops: delete those rows first, in an apply with --allow-delete whose declaration changes nothing else, " +
+						"or find what deletes or moves them, among the triggers, the rules, and the event triggers that the plan names, and change it"
+					if declared == "t" {
+						// The deletion of app.t picks the moved row, which no
+						// declared row matches, so the tree counts two deletions.
+						want = "table app.t: the database counted 2 deletions in the transaction of the apply, and the plan has 1, " +
+							"and naming the table does not help, since the row is declared or left in place: " +
+							"remove from the declaration the rows that the trigger deletes, or change the trigger\n" + countsBeyond + countsCauses + findTable
+					}
+					if err == nil || err.Error() != want {
+						t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+					}
+					rows := "SELECT string_agg(tableoid::regclass || ':' || id || '/' || region || '/' || v, ' ' ORDER BY id) FROM app.t UNION ALL SELECT count(*)::text FROM app.x"
+					if got := fmt.Sprint(db.Query(t, rows)); got != "[[app.t_eu:1/eu/a app.t_eu:9/eu/old] [0]]" {
+						t.Errorf("rows after the failed apply: %s", got)
 					}
 				})
 			}

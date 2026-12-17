@@ -325,6 +325,11 @@ type Table struct {
 	// have yet. DeclaredRows then holds the number of its declared rows.
 	PendingTable bool
 	DeclaredRows int
+	// Partition is true for a declared table that is a partition of a
+	// partitioned table. A deletion there must pick as many rows as the plan
+	// shows: the counts of its tree cannot tell a row that another write
+	// deleted from one that an update moved to another partition (ADR-0084).
+	Partition bool
 	// PendingColumns holds the declared columns that the table does not have
 	// yet.
 	PendingColumns []string
