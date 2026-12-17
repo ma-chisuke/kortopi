@@ -1,0 +1,201 @@
+//go:build integration
+
+package main
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestApplyCountsTheReportedCasesCommand runs, as the binary does, the cases
+// of the issues that the check of the counts in every apply answers
+// (ADR-0084), and compares the whole output and the exit status:
+//
+//   - issue 208: a trigger of an insert deletes the rows of another table, a
+//     trigger of an update changes them, and the trigger of the insert fires
+//     in an apply that also deletes a row. Each stops, and names the table.
+//   - issue 142: the trigger of an earlier deletion empties a table with
+//     TRUNCATE, whose rows to delete the deletion of that table then does
+//     not find. The apply stops on the lock that the TRUNCATE takes.
+//   - issue 159: a trigger deletes the declared rows of a table of mode
+//     sync. The apply stops, and its error does not advise naming the table,
+//     which would not help.
+func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
+	const shop = `CREATE SCHEMA shop;
+		CREATE TABLE shop.categories (id integer PRIMARY KEY, name text NOT NULL);
+		CREATE TABLE shop.notes (id integer PRIMARY KEY, body text NOT NULL);
+		INSERT INTO shop.notes VALUES (1, 'a'), (2, 'b');`
+	const deleteNotes = `CREATE FUNCTION shop.fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DELETE FROM shop.notes; RETURN NULL; END $$;
+		CREATE TRIGGER t AFTER INSERT ON shop.categories FOR EACH ROW EXECUTE FUNCTION shop.fn();`
+	const shopRows = `SELECT (SELECT string_agg(id || ':' || name, ' ' ORDER BY id) FROM shop.categories),
+		(SELECT string_agg(id || ':' || body, ' ' ORDER BY id) FROM shop.notes)`
+	const issue142 = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id integer PRIMARY KEY);
+		CREATE TABLE app.b (id integer PRIMARY KEY);
+		INSERT INTO app.a VALUES (1), (2);
+		INSERT INTO app.b VALUES (1), (2);
+		CREATE FUNCTION app.b_change_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN TRUNCATE app.a; RETURN NULL; END $$;
+		CREATE TRIGGER b_change_a AFTER DELETE ON app.b FOR EACH STATEMENT EXECUTE FUNCTION app.b_change_a();`
+	const rows142 = `SELECT (SELECT string_agg(id::text, ' ' ORDER BY id) FROM app.a), (SELECT string_agg(id::text, ' ' ORDER BY id) FROM app.b)`
+	const issue159 = `CREATE SCHEMA ref;
+		CREATE TABLE ref.category (code text PRIMARY KEY);
+		CREATE TABLE ref.category_label (category_code text NOT NULL, lang text NOT NULL, label text NOT NULL, PRIMARY KEY (category_code, lang));
+		INSERT INTO ref.category VALUES ('tea'), ('coffee');
+		INSERT INTO ref.category_label VALUES ('tea', 'en', 'Tea'), ('tea', 'ja', 'お茶'), ('coffee', 'en', 'Coffee'), ('coffee', 'ja', 'コーヒー');
+		CREATE FUNCTION ref.drop_labels() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN DELETE FROM ref.category_label WHERE category_code = OLD.code; RETURN OLD; END $$;
+		CREATE TRIGGER category_drop_labels AFTER DELETE ON ref.category FOR EACH ROW EXECUTE FUNCTION ref.drop_labels();`
+	const rows159 = `SELECT (SELECT string_agg(code, ' ' ORDER BY code) FROM ref.category),
+		(SELECT string_agg(category_code || '/' || lang, ' ' ORDER BY category_code, lang) FROM ref.category_label)`
+	// nameNotes is the last line of the error for shop.notes, with the
+	// causes for {beyond}.
+	const nameNotes = "kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: " +
+		"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that{beyond}: " +
+		"find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it, " +
+		"or, if it changes the table on purpose, name it in allow_unplanned_changes of {settings}, as allow_unplanned_changes = [\"shop.notes\"]\n"
+	deletionsBeyond := strings.ReplaceAll(nameNotes, "{beyond}", "")
+	updatesBeyond := strings.ReplaceAll(nameNotes, "{beyond}", ", or an action ON UPDATE of a foreign key")
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			for _, tt := range []struct {
+				name, schema, rows string
+				files              map[string]string
+				args               []string
+				wantStdout         string
+				wantStderr         string
+			}{
+				{
+					name:   "issue 208, a trigger of an insert that deletes the rows of another table",
+					schema: shop + "INSERT INTO shop.categories VALUES (1, 'Books');" + deleteNotes, rows: shopRows,
+					files: map[string]string{"shop/categories.csv": "id,name\n1,Books\n2,Games\n", "kortopi.toml": ""},
+					wantStdout: lines(
+						"shop.categories (upsert, key: id)",
+						"  + id=2  name=Games",
+						"  1 to insert, 0 to update",
+						"",
+						"Plan: 1 to insert, 0 to update, 0 to delete in 1 table.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  shop.categories: t (INSERT)",
+					),
+					wantStderr: "kortopi: table shop.notes: the database counted 2 deletions in the transaction of the apply, and the plan has 0\n" +
+						deletionsBeyond + "kortopi: nothing was changed\n",
+				},
+				{
+					name: "issue 208, a trigger of an update that changes the rows of another table",
+					schema: shop + `INSERT INTO shop.categories VALUES (1, 'Old');
+						CREATE FUNCTION shop.fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE shop.notes SET body = 'changed'; RETURN NULL; END $$;
+						CREATE TRIGGER t AFTER UPDATE ON shop.categories FOR EACH ROW EXECUTE FUNCTION shop.fn();`,
+					rows:  shopRows,
+					files: map[string]string{"shop/categories.csv": "id,name\n1,Books\n", "kortopi.toml": ""},
+					wantStdout: lines(
+						"shop.categories (upsert, key: id)",
+						"  ~ id=1  name: Old -> Books",
+						"  0 to insert, 1 to update",
+						"",
+						"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  shop.categories: t (UPDATE)",
+					),
+					wantStderr: "kortopi: table shop.notes: the database counted 2 updates in the transaction of the apply, and the plan has 0\n" +
+						updatesBeyond + "kortopi: nothing was changed\n",
+				},
+				{
+					name:   "issue 208, the trigger of the insert in an apply that also deletes a row",
+					schema: shop + "INSERT INTO shop.categories VALUES (1, 'Books'), (9, 'Old');" + deleteNotes, rows: shopRows,
+					files: map[string]string{"shop/categories.csv": "id,name\n1,Books\n2,Games\n", "kortopi.toml": "[tables.\"shop.categories\"]\nmode = \"sync\"\n"},
+					args:  []string{"--allow-delete"},
+					wantStdout: lines(
+						"shop.categories (sync, key: id)",
+						"  + id=2  name=Games",
+						"  - id=9",
+						"  1 to insert, 0 to update, 1 to delete",
+						"",
+						"Plan: 1 to insert, 0 to update, 1 to delete in 1 table.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  shop.categories: t (INSERT)",
+					),
+					wantStderr: "kortopi: table shop.notes: the database counted 2 deletions in the transaction of the apply, and the plan has 0\n" +
+						deletionsBeyond + "kortopi: nothing was changed\n",
+				},
+				{
+					name: "issue 142, a TRUNCATE in the trigger of an earlier deletion", schema: issue142, rows: rows142,
+					files: map[string]string{
+						"app/a.csv": "id\n1\n", "app/b.csv": "id\n1\n",
+						"kortopi.toml": "[tables.\"app.a\"]\nmode = \"sync\"\n\n[tables.\"app.b\"]\nmode = \"sync\"\n",
+					},
+					args: []string{"--allow-delete"},
+					wantStdout: lines(
+						"app.a (sync, key: id)",
+						"  - id=2",
+						"  0 to insert, 0 to update, 1 to delete",
+						"",
+						"app.b (sync, key: id)",
+						"  - id=2",
+						"  0 to insert, 0 to update, 1 to delete",
+						"",
+						"Plan: 0 to insert, 0 to update, 2 to delete in 2 tables.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  app.b: b_change_a (DELETE)",
+					),
+					// The deletion of app.a, after that of app.b, finds its row
+					// gone, and goes on (ADR-0084), and the check of the relations
+					// that the deletions reach finds the lock of the TRUNCATE
+					// (ADR-0063).
+					wantStderr: "kortopi: table app.a, whose schema decides what the deletions do, is locked in ACCESS EXCLUSIVE mode by the transaction of the apply, " +
+						"which did not hold that lock before the first deletion: " +
+						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger took it while the apply ran, " +
+						"as TRUNCATE, LOCK TABLE in its default mode, and many changes of the definition of a table do, " +
+						"so the apply cannot tell what the transaction did to the table, and nothing was written: " +
+						"find what truncates, changes, or locks table app.a, among the triggers, the rules, and the constraint triggers of that table and of others, " +
+						"and the event triggers on DDL commands, which the temporary tables of the apply fire, and change it\n" +
+						"kortopi: nothing was changed\n",
+				},
+				{
+					name: "issue 159, declared rows of a table of mode sync that a trigger deletes", schema: issue159, rows: rows159,
+					files: map[string]string{
+						"ref/category.csv":       "code\ntea\n",
+						"ref/category_label.csv": "category_code,lang,label\ntea,en,Tea\ntea,ja,お茶\ncoffee,en,Coffee\ncoffee,ja,コーヒー\n",
+						"kortopi.toml":           "[tables.\"ref.category\"]\nmode = \"sync\"\n\n[tables.\"ref.category_label\"]\nmode = \"sync\"\n",
+					},
+					args: []string{"--allow-delete"},
+					wantStdout: lines(
+						"ref.category (sync, key: code)",
+						"  - code=coffee",
+						"  0 to insert, 0 to update, 1 to delete",
+						"",
+						"Plan: 0 to insert, 0 to update, 1 to delete in 2 tables.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  ref.category: category_drop_labels (DELETE)",
+						"1 table without changes is not shown.",
+					),
+					wantStderr: "kortopi: table ref.category_label: the database counted 2 deletions in the transaction of the apply, and the plan has 0, " +
+						"and naming the table does not help, since the row is declared: remove from the declaration the rows that the trigger deletes, or change the trigger\n" +
+						"kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: " +
+						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that: " +
+						"find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it\n" +
+						"kortopi: nothing was changed\n",
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					t.Parallel()
+					db := srv.Database(t)
+					db.Exec(t, tt.schema)
+					e := connect(t, db)
+					dir := writeFiles(t, tt.files)
+					before := fmt.Sprint(db.Query(t, tt.rows))
+					code, stdout, stderr := e.command(t, append([]string{"apply", "--dir", dir}, tt.args...)...)
+					wantStderr := strings.ReplaceAll(tt.wantStderr, "{settings}", filepath.Join(dir, "kortopi.toml"))
+					if code != exitError || stdout != tt.wantStdout || stderr != wantStderr {
+						t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, tt.wantStdout, wantStderr)
+					}
+					if got := fmt.Sprint(db.Query(t, tt.rows)); got != before {
+						t.Errorf("rows after the failed apply: %s, want %s", got, before)
+					}
+				})
+			}
+		})
+	}
+}
