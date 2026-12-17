@@ -525,17 +525,21 @@ func (c *countCheck) run(ctx context.Context, tables []apply.TableWrites) (apply
 	for _, top := range tops {
 		w := got[top]
 		name, isNamed := c.named[top]
-		if _, ok := setBack[top]; ok {
-			out.Unplanned = append(out.Unplanned, apply.Unplanned{Table: names[top], Deleted: int(w.deleted), Inserted: int(w.inserted), Updates: int(w.updated), SetBack: true})
-			continue
-		}
 		b := c.bounds[top]
 		if b == nil {
 			b = &treeBound{name: names[top]}
 		}
-		l := b.check(names[top], w, isNamed)
+		// A table of the setting whose counts a TRUNCATE set back still
+		// holds its lower bounds: the writes of the plan that a TRUNCATE
+		// took leave fewer deletions or updates than the plan has.
+		_, set := setBack[top]
+		l := b.check(names[top], w, isNamed || set)
 		if l.fails() {
 			lines = append(lines, l)
+			continue
+		}
+		if set {
+			out.Unplanned = append(out.Unplanned, apply.Unplanned{Table: names[top], Deleted: int(w.deleted), Inserted: int(w.inserted), Updates: int(w.updated), SetBack: true})
 			continue
 		}
 		if isNamed && !b.moves {
