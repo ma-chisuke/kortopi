@@ -124,6 +124,15 @@ func (m *tableMeta) column(name string) (columnMeta, bool) {
 	return m.columns[i], true
 }
 
+// readable reports whether the table has each of columns, and the role of
+// the session may read each.
+func (m *tableMeta) readable(columns []string) bool {
+	return !slices.ContainsFunc(columns, func(name string) bool {
+		c, ok := m.column(name)
+		return !ok || !c.selectable
+	})
+}
+
 // relationKinds names the kinds of relation (pg_class.relkind) that are not
 // tables, for the error about a declared name that belongs to one.
 var relationKinds = map[string]string{

@@ -16,7 +16,6 @@ import (
 	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
-	"github.com/ma-chisuke/kortopi/internal/plan"
 )
 
 // PrepareWrites returns an error, before the first write of an apply, when
@@ -286,10 +285,12 @@ type treeBound struct {
 //
 // The allowance of the actions ON UPDATE: for each foreign key with an
 // action ON UPDATE CASCADE, SET NULL, or SET DEFAULT whose referencing table
-// lies in the tree, the rows to update that the plan shows for the declared
-// tables of the tree and whose change touches a column of the key. An
-// action that makes an update that the plan shows is so within the plan,
-// and one on a table that the plan does not update has no room.
+// lies in the tree, the rows of the declared tables of the tree that the
+// action reaches and that the plan writes, as the apply read them before its
+// first write (reachedReads): the rows that the plan updates in a column of
+// the key, and, where the apply deletes, the rows that it deletes. An action
+// that updates a row that the plan updates or deletes is so within the
+// plan, and an action on any other row has no room of its own.
 func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []updateKey) map[uint32]*treeBound {
 	bounds := make(map[uint32]*treeBound)
 	bound := func(top uint32, name declaration.TableName) *treeBound {
@@ -327,17 +328,131 @@ func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []up
 		b.keys = append(b.keys, k)
 		b.moves = b.moves || k.moves
 		for _, t := range tables {
-			if t.top != k.top {
+			r, ok := k.reached[t.Plan.Name]
+			if t.top != k.top || !ok {
 				continue
 			}
-			for _, u := range t.Plan.Diff.Updates {
-				if slices.ContainsFunc(u.Changes, func(c plan.Change) bool { return slices.Contains(k.columns, c.Column) }) {
-					b.most++
-				}
+			b.most += r.updated
+			if t.Deletes {
+				b.most += r.deleted
 			}
 		}
 	}
 	return bounds
+}
+
+// reachedReads returns the reads, before the first write of an apply, of the
+// rows that the action of each key of keys reaches and that the plan writes
+// (ADR-0084), which set reached of the key: for each declared table whose
+// rows are rows of the referencing relation of the key, the stored rows that
+// the plan updates in a column of the key, and those that it deletes, that
+// reference, by the values that they hold, a stored row of a declared table
+// of the referenced relation whose referenced columns the plan changes. A
+// row references a row by the operators of the key, as the action finds it,
+// so a row with NULL in a column of the key references none. The check of
+// the counts takes the rows to delete only where the apply deletes them.
+// A row to update of a key of the table to itself counts only where it
+// references a row of another declared table: one statement writes the
+// referenced row and the referencing row, and its action, which runs after
+// the statement, finds the row holding its declared value already.
+//
+// Where the read cannot establish that a row is reached, the row does not
+// count, and the check errs on the side of stopping: a column of the key
+// that the role may not read, an operator that cannot be named, a declared
+// table above the relation of the key, whose other rows the key does not
+// hold, and a referenced row whose referenced columns only an action
+// changes.
+func (s *Session) reachedReads(keys []updateKey) []batchRead {
+	names := sortedNames(s.loaded)
+	var out []batchRead
+	for i := range keys {
+		k := &keys[i]
+		if len(k.ops) == 0 {
+			continue
+		}
+		var parts []string
+		var tables []declaration.TableName
+		for _, name := range names {
+			lt := s.loaded[name]
+			if !lt.within(k.relName) || !lt.meta.readable(k.columns) {
+				continue
+			}
+			var differs []string
+			for _, col := range lt.c.compare {
+				if lt.updates > 0 && slices.Contains(k.columns, col.name) {
+					differs = append(differs, lt.c.differs(col))
+				}
+			}
+			updated, deleted := "false", "false"
+			if reach := s.reachCondition(names, k, name); len(differs) > 0 && reach != "" {
+				updated = "EXISTS (SELECT FROM " + lt.c.declared + " AS " + declaredAlias + " WHERE " + lt.c.match() + " AND (" + strings.Join(differs, " OR ") + ")) AND (" + reach + ")"
+			}
+			if reach := s.reachCondition(names, k, declaration.TableName{}); lt.sync && lt.deletes > 0 && reach != "" {
+				deleted = lt.c.unmatched() + " AND (" + reach + ")"
+			}
+			if updated == "false" && deleted == "false" {
+				continue
+			}
+			parts = append(parts, "SELECT "+strconv.Itoa(len(tables))+", pg_catalog.count(*) FILTER (WHERE "+updated+"), pg_catalog.count(*) FILTER (WHERE "+deleted+")"+
+				" FROM "+lt.c.stored+" AS "+storedAlias+" WHERE ("+updated+") OR ("+deleted+")")
+			tables = append(tables, name)
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		out = append(out, batchRead{
+			what: fmt.Sprintf("read the rows that foreign key %q (ON UPDATE %s) reaches", k.name, k.action),
+			sql:  strings.Join(parts, " UNION ALL "),
+			scan: func(rows pgx.Rows) error {
+				k.reached = make(map[declaration.TableName]reachedRows, len(tables))
+				for rows.Next() {
+					var i int
+					var r reachedRows
+					if err := rows.Scan(&i, &r.updated, &r.deleted); err != nil {
+						return err
+					}
+					if i < 0 || i >= len(tables) {
+						return fmt.Errorf("the read returned the table number %d of %d", i, len(tables))
+					}
+					k.reached[tables[i]] = r
+				}
+				return rows.Err()
+			},
+		})
+	}
+	return out
+}
+
+// reachCondition returns the condition that the stored row s of the
+// referencing relation of k references, by the operators of the key, a
+// stored row of a declared table of the referenced relation whose
+// referenced columns the plan changes, or "" when no declared table of
+// names but skip holds such a row.
+func (s *Session) reachCondition(names []declaration.TableName, k *updateKey, skip declaration.TableName) string {
+	const referencedAlias = "p"
+	var parts []string
+	for _, name := range names {
+		lt := s.loaded[name]
+		if name == skip || !lt.within(k.refName) || lt.updates == 0 || !lt.meta.readable(k.refColumns) {
+			continue
+		}
+		var differs []string
+		for _, col := range lt.c.compare {
+			if slices.Contains(k.refColumns, col.name) {
+				differs = append(differs, differsExpr(col.eq, referencedAlias+"."+quoteIdent(col.name), declaredAlias+"."+quoteIdent(col.name)))
+			}
+		}
+		if len(differs) == 0 {
+			continue
+		}
+		refs := make([]string, len(k.columns))
+		for j, column := range k.columns {
+			refs[j] = equalExpr(k.ops[j], referencedAlias+"."+quoteIdent(k.refColumns[j]), storedAlias+"."+quoteIdent(column))
+		}
+		parts = append(parts, "EXISTS (SELECT FROM "+lt.c.stored+" AS "+referencedAlias+" JOIN "+lt.c.declared+" AS "+declaredAlias+
+			" ON "+lt.c.matchWith(referencedAlias)+" WHERE ("+strings.Join(differs, " OR ")+") AND "+strings.Join(refs, " AND ")+")")
+	}
+	return strings.Join(parts, " OR ")
 }
 
 // countCheck is one check of the counts of CheckCounts.

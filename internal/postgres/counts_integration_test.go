@@ -200,62 +200,233 @@ func TestApplyTakesTheCountsFromTheBeginningOfItsTransaction(t *testing.T) {
 	}
 }
 
+// onUpdateError is the error of the counts of an apply that stops on the
+// updates of table, whose line is line, where an action ON UPDATE of a
+// foreign key can make them (ADR-0084), with the advice to name table in
+// the settings file {settings}.
+func onUpdateError(table, line string) string {
+	return "table " + table + ": the database counted " + line + "\n" + countsBeyond + countsCauses + countsOnUpdate + findTable + nameIt("{settings}", table)
+}
+
 // The check of the counts allows an action ON UPDATE of a foreign key that
-// references a column that an update of the plan changes as many updates as
-// the plan updates rows of the referencing table whose change touches a
-// column of the key (ADR-0084). Two declared tables that change together
-// commit: the cascade updates the referencing row, and the update of the
-// plan writes it again for its other column, two updates where the plan
-// shows one. A row that the plan does not show, in a declared table and in
-// one that is not declared, stops the apply, and the line of the table
-// names the key.
+// references a column that an update of the plan changes the rows of the
+// referencing table that it reaches and that the plan writes: those that
+// reference, by the values that they hold before the apply, a row whose
+// referenced columns the plan changes, and that the plan updates in a column
+// of the key, or deletes (ADR-0084).
+//
+// Two declared tables that change together commit: the cascade updates the
+// referencing row, and the update of the plan writes it again for its other
+// column, two updates where the plan shows one. So do keys of several
+// columns, keys whose columns have other types than the referenced columns,
+// and a chain of two keys whose middle rows the plan updates. A row that the
+// plan deletes, which the action updates first, commits too. A row that the
+// plan does not show, in a declared table and in one that is not declared,
+// stops the apply, and the line of the table names the key; so do rows that
+// the plan points at another referenced row beside rows that the action
+// changes, a row with NULL in a column of the key, which references no row,
+// and a row of a key of the table to itself, which one statement writes
+// before its action runs. Without --allow-delete, the row to delete that the
+// action updates is left in place and gives no room: the apply stops where
+// the update of the plan writes the referencing row again, and commits
+// where the cascade alone wrote it, as the counts cannot tell that row from
+// the one that the plan shows.
 func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
-	const schema = `CREATE SCHEMA m; CREATE SCHEMA sales;
+	const currency = `CREATE SCHEMA m; CREATE SCHEMA sales;
 		CREATE TABLE m.currency (id int PRIMARY KEY, iso text NOT NULL UNIQUE);
-		CREATE TABLE sales.price (id int PRIMARY KEY, currency_iso text REFERENCES m.currency (iso) ON UPDATE CASCADE, amount int);
-		INSERT INTO m.currency VALUES (1, 'JPY'), (2, 'USD');
-		INSERT INTO sales.price VALUES (1, 'JPY', 100);`
-	const rows = `SELECT string_agg(iso, ' ' ORDER BY id) FROM m.currency
-		UNION ALL SELECT string_agg(id || '/' || currency_iso || '/' || amount, ' ' ORDER BY id) FROM sales.price`
+		CREATE TABLE sales.price (id int PRIMARY KEY, currency_iso text REFERENCES m.currency (iso) ON UPDATE {action}, amount int);
+		INSERT INTO m.currency VALUES (1, 'JPY'), (2, 'USD');`
+	const prices = `SELECT string_agg(iso, ' ' ORDER BY id) FROM m.currency
+		UNION ALL SELECT string_agg(id || '/' || COALESCE(currency_iso, 'NULL') || '/' || amount, ' ' ORDER BY id) FROM sales.price`
+	currencyTables := []declaration.Table{csvTable("m", "currency", "id", "iso"), csvTable("sales", "price", "id", "currency_iso", "amount")}
+	sync := map[declaration.TableName]config.Table{tn("sales", "price"): {Mode: config.ModeSync}}
+	type actionCase struct {
+		name, schema, rows string
+		files              map[string]string
+		tables             []declaration.Table
+		settings           map[declaration.TableName]config.Table
+		allowDelete        bool
+		// wantErr is the error of an apply that stops, and wantRows the rows
+		// after an apply that commits, with wantUpdated rows updated and
+		// wantUneven the writes that found fewer rows.
+		wantErr, wantRows, wantUneven string
+		wantUpdated                   int
+	}
+	cases := []actionCase{
+		{
+			name: "two declared tables that change together", schema: currency + "INSERT INTO sales.price VALUES (1, 'JPY', 100);", rows: prices,
+			files:  map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n1,JPN,200\n"},
+			tables: currencyTables, wantRows: "[[JPN USD] [1/JPN/200]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		{
+			name: "a row of a declared table that the plan does not show", rows: prices,
+			schema: currency + "INSERT INTO sales.price VALUES (1, 'JPY', 100), (2, 'JPY', 5);",
+			files:  map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n1,JPN,200\n"},
+			tables: currencyTables,
+			wantErr: onUpdateError("sales.price", `3 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 1 to 2"),
+		},
+		{
+			name: "a row of a table that is not declared", rows: prices,
+			schema: currency + `INSERT INTO sales.price VALUES (1, 'JPY', 100);
+				CREATE TABLE sales.note (id int PRIMARY KEY, currency_iso text REFERENCES m.currency (iso) ON UPDATE CASCADE);
+				INSERT INTO sales.note VALUES (1, 'JPY');`,
+			files:  map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n1,JPN,200\n"},
+			tables: currencyTables,
+			wantErr: onUpdateError("sales.note", `1 update in the transaction of the apply, which foreign key "note_currency_iso_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan has 0"),
+		},
+	}
+	for _, action := range []string{"CASCADE", "SET NULL"} {
+		// The plan points rows 1 to 3 at another currency, and the action
+		// changes rows 4 to 6, which it does not show: the rows that the plan
+		// updates reference no row that it changes.
+		cases = append(cases, actionCase{
+			name: "rows that the plan points at another referenced row, beside rows of " + action, rows: prices,
+			schema: strings.ReplaceAll(currency, "{action}", action) + `INSERT INTO m.currency VALUES (3, 'EUR');
+				INSERT INTO sales.price VALUES (1, 'EUR', 100), (2, 'EUR', 100), (3, 'EUR', 100), (4, 'JPY', 5), (5, 'JPY', 6), (6, 'JPY', 7);`,
+			files: map[string]string{
+				"m/currency.csv":  "id,iso\n1,JPN\n2,USD\n3,EUR\n",
+				"sales/price.csv": "id,currency_iso,amount\n1,USD,100\n2,USD,100\n3,USD,100\n",
+			},
+			tables: currencyTables,
+			wantErr: onUpdateError("sales.price", `6 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE `+action+`) can make, `+
+				"and the plan has 3"),
+		})
+	}
+	for _, amount := range []string{"200", "100"} {
+		// Row 2 is a row to delete that references the currency that the
+		// plan changes: the cascade updates it before the deletion.
+		schema := currency + "INSERT INTO sales.price VALUES (1, 'JPY', 100), (2, 'JPY', 5);"
+		files := map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n1,JPN," + amount + "\n"}
+		uneven, updated := "[]", 2
+		if amount == "100" {
+			uneven, updated = "[{sales.price update 0 1}]", 1
+		}
+		cases = append(cases, actionCase{
+			name: "a row that the plan deletes and the action updates first, with the amount " + amount, schema: schema, rows: prices,
+			files: files, tables: currencyTables, settings: sync, allowDelete: true,
+			wantRows: "[[JPN USD] [1/JPN/" + amount + "]]", wantUpdated: updated, wantUneven: uneven,
+		})
+		c := actionCase{
+			name: "a row to delete that the action updates, left in place, with the amount " + amount, schema: schema, rows: prices,
+			files: files, tables: currencyTables, settings: sync,
+			wantRows: "[[JPN USD] [1/JPN/100 2/JPN/5]]", wantUpdated: updated, wantUneven: uneven,
+		}
+		if amount == "200" {
+			c.wantErr = onUpdateError("sales.price", `3 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 1 to 2")
+		}
+		cases = append(cases, c)
+	}
+	cases = append(cases,
+		actionCase{
+			name: "a key of two columns",
+			schema: `CREATE SCHEMA m; CREATE SCHEMA sales;
+				CREATE TABLE m.region (id int PRIMARY KEY, country text NOT NULL, code text NOT NULL, UNIQUE (country, code));
+				CREATE TABLE sales.shop (id int PRIMARY KEY, country text, code text, name text,
+					FOREIGN KEY (country, code) REFERENCES m.region (country, code) ON UPDATE CASCADE);
+				INSERT INTO m.region VALUES (1, 'JP', 'K1'), (2, 'US', 'K1');
+				INSERT INTO sales.shop VALUES (1, 'JP', 'K1', 'a'), (2, 'US', 'K1', 'b');`,
+			rows: `SELECT string_agg(country || code, ' ' ORDER BY id) FROM m.region
+				UNION ALL SELECT string_agg(id || '/' || country || code || '/' || name, ' ' ORDER BY id) FROM sales.shop`,
+			files: map[string]string{
+				"m/region.csv":   "id,country,code\n1,JP,K2\n2,US,K1\n",
+				"sales/shop.csv": "id,country,code,name\n1,JP,K2,A\n2,US,K1,b\n",
+			},
+			tables:   []declaration.Table{csvTable("m", "region", "id", "country", "code"), csvTable("sales", "shop", "id", "country", "code", "name")},
+			wantRows: "[[JPK2 USK1] [1/JPK2/A 2/USK1/b]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// Row 2 holds NULL in a column of the key, so it references no
+			// row, and its update is no row that the action reaches.
+			name: "a row with NULL in a column of the key",
+			schema: `CREATE SCHEMA m; CREATE SCHEMA sales;
+				CREATE TABLE m.region (id int PRIMARY KEY, country text NOT NULL, code text NOT NULL, UNIQUE (country, code));
+				CREATE TABLE sales.shop (id int PRIMARY KEY, country text, code text,
+					FOREIGN KEY (country, code) REFERENCES m.region (country, code) ON UPDATE CASCADE);
+				INSERT INTO m.region VALUES (1, 'JP', 'K1');
+				INSERT INTO sales.shop VALUES (1, 'JP', 'K1'), (2, 'JP', NULL);`,
+			rows: `SELECT string_agg(country || code, ' ' ORDER BY id) FROM m.region
+				UNION ALL SELECT string_agg(id || '/' || country || COALESCE(code, 'NULL'), ' ' ORDER BY id) FROM sales.shop`,
+			files:  map[string]string{"m/region.csv": "id,country,code\n1,JP,K2\n", "sales/shop.csv": "id,country,code\n2,JP,K2\n"},
+			tables: []declaration.Table{csvTable("m", "region", "id", "country", "code"), csvTable("sales", "shop", "id", "country", "code")},
+			wantErr: onUpdateError("sales.shop", `2 updates in the transaction of the apply, which foreign key "shop_country_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan has 1"),
+		},
+		actionCase{
+			name: "keys whose columns have other types than the referenced columns",
+			schema: `CREATE SCHEMA m; CREATE SCHEMA sales;
+				CREATE TABLE m.category (id int PRIMARY KEY, no int NOT NULL UNIQUE, code text NOT NULL UNIQUE);
+				CREATE TABLE sales.item (id int PRIMARY KEY, category_no bigint REFERENCES m.category (no) ON UPDATE CASCADE,
+					category_code varchar(10) REFERENCES m.category (code) ON UPDATE CASCADE, name text);
+				INSERT INTO m.category VALUES (1, 1, 'a');
+				INSERT INTO sales.item VALUES (1, 1, 'a', 'x');`,
+			rows: `SELECT string_agg(no || '/' || code, ' ' ORDER BY id) FROM m.category
+				UNION ALL SELECT string_agg(id || '/' || category_no || '/' || category_code || '/' || name, ' ' ORDER BY id) FROM sales.item`,
+			files: map[string]string{"m/category.csv": "id,no,code\n1,10,b\n", "sales/item.csv": "id,category_no,category_code,name\n1,10,b,y\n"},
+			tables: []declaration.Table{
+				csvTable("m", "category", "id", "no", "code"), csvTable("sales", "item", "id", "category_no", "category_code", "name"),
+			},
+			wantRows: "[[10/b] [1/10/b/y]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// The middle rows of m.rate reference m.currency, and the rows of
+			// sales.quote reference them in turn: the plan updates each.
+			name: "a chain of two keys whose middle rows the plan updates",
+			schema: `CREATE SCHEMA m; CREATE SCHEMA sales;
+				CREATE TABLE m.currency (id int PRIMARY KEY, iso text NOT NULL UNIQUE);
+				CREATE TABLE m.rate (id int PRIMARY KEY, currency_iso text UNIQUE REFERENCES m.currency (iso) ON UPDATE CASCADE, rate int);
+				CREATE TABLE sales.quote (id int PRIMARY KEY, rate_iso text REFERENCES m.rate (currency_iso) ON UPDATE CASCADE, amount int);
+				INSERT INTO m.currency VALUES (1, 'JPY');
+				INSERT INTO m.rate VALUES (1, 'JPY', 1);
+				INSERT INTO sales.quote VALUES (1, 'JPY', 100);`,
+			rows: `SELECT string_agg(iso, ' ') FROM m.currency UNION ALL SELECT string_agg(currency_iso || '/' || rate, ' ') FROM m.rate
+				UNION ALL SELECT string_agg(rate_iso || '/' || amount, ' ') FROM sales.quote`,
+			files: map[string]string{
+				"m/currency.csv": "id,iso\n1,JPN\n", "m/rate.csv": "id,currency_iso,rate\n1,JPN,2\n", "sales/quote.csv": "id,rate_iso,amount\n1,JPN,200\n",
+			},
+			tables: []declaration.Table{
+				csvTable("m", "currency", "id", "iso"), csvTable("m", "rate", "id", "currency_iso", "rate"), csvTable("sales", "quote", "id", "rate_iso", "amount"),
+			},
+			wantRows: "[[JPN] [JPN/2] [JPN/200]]", wantUpdated: 3, wantUneven: "[]",
+		},
+		actionCase{
+			// One statement updates rows 1 and 2, and the cascade, which runs
+			// after it, finds row 2 holding its declared parent already: row 2
+			// gives no room for the cascade into row 3, which the plan does
+			// not show.
+			name: "a key of the table to itself",
+			schema: `CREATE SCHEMA m;
+				CREATE TABLE m.category (id int PRIMARY KEY, code text NOT NULL UNIQUE, parent_code text REFERENCES m.category (code) ON UPDATE CASCADE, label text);
+				INSERT INTO m.category VALUES (1, 'a', NULL, 'A'), (2, 'b', 'a', 'B'), (3, 'c', 'a', 'C');`,
+			rows:   `SELECT string_agg(id || '/' || code || '/' || COALESCE(parent_code, 'NULL') || '/' || label, ' ' ORDER BY id) FROM m.category`,
+			files:  map[string]string{"m/category.csv": "id,code,parent_code,label\n1,x,,A\n2,b,x,B2\n"},
+			tables: []declaration.Table{csvTable("m", "category", "id", "code", "parent_code", "label")},
+			wantErr: onUpdateError("m.category", `3 updates in the transaction of the apply, which foreign key "category_parent_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan has 2"),
+		},
+	)
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
-			for _, tt := range []struct {
-				name, setUp string
-				wantErr     string
-			}{
-				{name: "two declared tables that change together"},
-				{
-					name:  "a row of a declared table that the plan does not show",
-					setUp: "INSERT INTO sales.price VALUES (2, 'JPY', 5);",
-					wantErr: `table sales.price: the database counted 3 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, ` +
-						"and the plan allows from 1 to 2\n" + countsBeyond + countsCauses + countsOnUpdate + findTable + nameIt("{settings}", "sales.price"),
-				},
-				{
-					name: "a row of a table that is not declared",
-					setUp: `CREATE TABLE sales.note (id int PRIMARY KEY, currency_iso text REFERENCES m.currency (iso) ON UPDATE CASCADE);
-						INSERT INTO sales.note VALUES (1, 'JPY');`,
-					wantErr: `table sales.note: the database counted 1 update in the transaction of the apply, which foreign key "note_currency_iso_fkey" (ON UPDATE CASCADE) can make, ` +
-						"and the plan has 0\n" + countsBeyond + countsCauses + countsOnUpdate + findTable + nameIt("{settings}", "sales.note"),
-				},
-			} {
+			for _, tt := range cases {
 				t.Run(tt.name, func(t *testing.T) {
 					db := database(t, srv)
-					db.Exec(t, schema+tt.setUp)
-					dir := writeFiles(t, map[string]string{
-						"m/currency.csv":  "id,iso\n1,JPN\n2,USD\n",
-						"sales/price.csv": "id,currency_iso,amount\n1,JPN,200\n",
-					})
-					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
-						csvTable("m", "currency", "id", "iso"), csvTable("sales", "price", "id", "currency_iso", "amount"),
-					}}
-					before := fmt.Sprint(db.Query(t, rows))
-					r, err := applyWith(t, db, decl, nil, apply.Options{})
+					db.Exec(t, strings.ReplaceAll(tt.schema, "{action}", "CASCADE"))
+					dir := writeFiles(t, tt.files)
+					decl := &declaration.Declaration{Dir: dir, Tables: tt.tables}
+					var settings *config.Settings
+					if tt.settings != nil {
+						settings = config.New(tt.settings)
+					}
+					before := fmt.Sprint(db.Query(t, tt.rows))
+					r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: tt.allowDelete, MaxDelete: apply.DefaultMaxDelete})
 					if tt.wantErr == "" {
-						if err != nil || r.Updated != 2 || len(r.Unplanned) != 0 || len(r.Uneven) != 0 {
-							t.Fatalf("apply = %+v, %v, want 2 updated, and nothing unplanned or uneven", r, err)
+						if err != nil || r.Updated != tt.wantUpdated || len(r.Unplanned) != 0 || fmt.Sprint(r.Uneven) != tt.wantUneven {
+							t.Fatalf("apply = %+v, %v, want %d updated, nothing unplanned, and uneven %s", r, err, tt.wantUpdated, tt.wantUneven)
 						}
-						if got := fmt.Sprint(db.Query(t, rows)); got != "[[JPN USD] [1/JPN/200]]" {
-							t.Errorf("rows after the apply: %s", got)
+						if got := fmt.Sprint(db.Query(t, tt.rows)); got != tt.wantRows {
+							t.Errorf("rows after the apply: %s, want %s", got, tt.wantRows)
 						}
 						return
 					}
@@ -263,7 +434,7 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 					if err == nil || err.Error() != want {
 						t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
 					}
-					if got := fmt.Sprint(db.Query(t, rows)); got != before {
+					if got := fmt.Sprint(db.Query(t, tt.rows)); got != before {
 						t.Errorf("rows after the failed apply: %s, want %s", got, before)
 					}
 				})

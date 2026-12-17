@@ -481,6 +481,12 @@ func (s *Session) checkDeletes(ctx context.Context) error {
 	return err
 }
 
+// within reports whether the rows of the table are rows of the relation
+// name: the table is that relation, or a partition below it.
+func (lt *loadedTable) within(name declaration.TableName) bool {
+	return lt.meta.name == name || slices.Contains(lt.meta.partitionOf, name)
+}
+
 // sortedNames returns the names of the loaded tables, sorted by schema and
 // then by name.
 func sortedNames(loaded map[declaration.TableName]*loadedTable) []declaration.TableName {
