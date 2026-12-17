@@ -82,7 +82,7 @@ func TestWriteStatements(t *testing.T) {
 	if got := c.deleteSQL(picked); got != del {
 		t.Errorf("deleteSQL =\n%s\nwant\n%s", got, del)
 	}
-	if got := c.matchWith("r"); !strings.Contains(got, `d."a" OPERATOR("pg_catalog".=) r."a"`) {
+	if got := c.matchWith("q", "r"); !strings.Contains(got, `q."a" OPERATOR("pg_catalog".=) r."a"`) {
 		t.Errorf("matchWith = %s", got)
 	}
 }

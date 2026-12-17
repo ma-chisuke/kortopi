@@ -260,10 +260,19 @@ func onUpdateError(table, line string) string {
 // changes, a row with NULL in a column of the key, which references no row,
 // and a row of a key of the table to itself, which one statement writes
 // before its action runs. Without --allow-delete, the row to delete that the
-// action updates is left in place and gives no room: the apply stops where
-// the update of the plan writes the referencing row again, and commits
-// where the cascade alone wrote it, as the counts cannot tell that row from
-// the one that the plan shows.
+// action updates is left in place and gives no room, and the apply stops.
+//
+// A reached row that the action leaves as declared gives no room either:
+// its one update, the action, stands for the update of the plan, which
+// finds the row so. A trigger that writes beyond the plan as many rows as
+// the action writes stops the apply, with CASCADE, with SET NULL where the
+// declaration holds NULL in the key, and with a key of two columns. Without
+// the trigger, the apply commits, and prints the updates that found their
+// rows written. A row that the action writes and the update of the plan
+// writes again for another column, or after SET NULL for a declared value,
+// gives room. SET DEFAULT gives room where it writes the declared value
+// too, as the apply does not read the default: the counts cannot tell the
+// trigger there.
 func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 	const currency = `CREATE SCHEMA m; CREATE SCHEMA sales;
 		CREATE TABLE m.currency (id int PRIMARY KEY, iso text NOT NULL UNIQUE);
@@ -281,9 +290,10 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		allowDelete        bool
 		// wantErr is the error of an apply that stops, and wantRows the rows
 		// after an apply that commits, with wantUpdated rows updated and
-		// wantUneven the writes that found fewer rows.
-		wantErr, wantRows, wantUneven string
-		wantUpdated                   int
+		// wantUneven the writes that found fewer rows, and wantPrinted, when
+		// it is set, what the apply prints after the commit.
+		wantErr, wantRows, wantUneven, wantPrinted string
+		wantUpdated                                int
 	}
 	cases := []actionCase{
 		{
@@ -341,16 +351,20 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			files: files, tables: currencyTables, settings: sync, allowDelete: true,
 			wantRows: "[[JPN USD] [1/JPN/" + amount + "]]", wantUpdated: updated, wantUneven: uneven,
 		})
-		c := actionCase{
+		// Left in place, row 2 gives no room. With the amount 200, the
+		// cascade and the update of the plan write row 1, and the cascade
+		// writes row 2. With the amount 100, the cascade writes row 1 as
+		// declared, which gives no room either, and row 2.
+		line := `3 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, ` +
+			"and the plan allows from 1 to 2"
+		if amount == "100" {
+			line = `2 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, ` +
+				"and the plan allows from 0 to 1"
+		}
+		cases = append(cases, actionCase{
 			name: "a row to delete that the action updates, left in place, with the amount " + amount, schema: schema, rows: prices,
-			files: files, tables: currencyTables, settings: sync,
-			wantRows: "[[JPN USD] [1/JPN/100 2/JPN/5]]", wantUpdated: updated, wantUneven: uneven,
-		}
-		if amount == "200" {
-			c.wantErr = onUpdateError("sales.price", `3 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, `+
-				"and the plan allows from 1 to 2")
-		}
-		cases = append(cases, c)
+			files: files, tables: currencyTables, settings: sync, wantErr: onUpdateError("sales.price", line),
+		})
 	}
 	cases = append(cases,
 		actionCase{
@@ -440,6 +454,135 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				"and the plan has 2"),
 		},
 	)
+	// The declaration gives row 1 of app.a the code y, and rows 1 and 2 of
+	// app.b, which reference it, the code y too. The trigger b_touch updates
+	// row 99 of app.b, which the declaration does not hold, once for each
+	// update that leaves the note as it is, as each update of the action
+	// does: a write beyond the plan as large as the writes of the action.
+	const slack = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int PRIMARY KEY, a_code text DEFAULT 'z' REFERENCES app.a (code) ON UPDATE {action}, note text);
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'x', 'n'), (2, 'x', 'n'), (99, 'z', 'n');`
+	const touch = `CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN UPDATE app.b SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
+		CREATE TRIGGER b_touch AFTER UPDATE ON app.b FOR EACH ROW
+			WHEN (OLD.note IS NOT DISTINCT FROM NEW.note) EXECUTE FUNCTION app.touch();`
+	const slackRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(id || '/' || COALESCE(a_code, 'NULL') || '/' || note, ' ' ORDER BY id) FROM app.b`
+	slackTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "a_code", "note")}
+	slackFiles := func(b string) map[string]string {
+		return map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,a_code,note\n" + b}
+	}
+	const wroteAsDeclared = "\nApplied: 0 inserted, 1 updated, 0 deleted.\n" +
+		"Fewer than planned: 2 rows to update of app.b held their declared values already, after the other writes of the apply.\n"
+	cases = append(cases,
+		actionCase{
+			// The action writes rows 1 and 2 as declared, and the update of
+			// the plan finds them so: the 2 updates of the action stand for
+			// the 2 of the plan, and the 2 of the trigger are beyond it.
+			name: "rows that the action writes as declared, beside a trigger that writes as many", rows: slackRows,
+			schema: slack + touch, files: slackFiles("1,y,n\n2,y,n\n"), tables: slackTables,
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign key "b_a_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			name: "rows that the action writes as declared", rows: slackRows,
+			schema: slack, files: slackFiles("1,y,n\n2,y,n\n"), tables: slackTables,
+			wantRows: "[[1/y 2/z] [1/y/n 2/y/n 99/z/n]]", wantUpdated: 1, wantUneven: "[{app.b update 0 2}]", wantPrinted: wroteAsDeclared,
+		},
+		actionCase{
+			// The action writes rows 1 and 2, and the update of the plan
+			// writes them again for their note: 4 updates where the plan
+			// shows 2.
+			name: "rows that the action writes, and the update of the plan writes again", rows: slackRows,
+			schema: slack, files: slackFiles("1,y,m\n2,y,m\n"), tables: slackTables,
+			wantRows: "[[1/y 2/z] [1/y/m 2/y/m 99/z/n]]", wantUpdated: 3, wantUneven: "[]",
+		},
+		actionCase{
+			name: "rows that SET NULL writes as declared, beside a trigger that writes as many", rows: slackRows,
+			schema: strings.ReplaceAll(slack, "{action}", "SET NULL") + touch, files: slackFiles("1,,n\n2,,n\n"), tables: slackTables,
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign key "b_a_code_fkey" (ON UPDATE SET NULL) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			// SET NULL writes NULL, and the update of the plan writes the
+			// declared code: 4 updates where the plan shows 2.
+			name: "rows that SET NULL writes, and the update of the plan writes again", rows: slackRows,
+			schema: strings.ReplaceAll(slack, "{action}", "SET NULL"), files: slackFiles("1,y,n\n2,y,n\n"), tables: slackTables,
+			wantRows: "[[1/y 2/z] [1/y/n 2/y/n 99/z/n]]", wantUpdated: 3, wantUneven: "[]",
+		},
+		actionCase{
+			// The apply does not read the default, so the rows that SET
+			// DEFAULT writes as declared still give room: the 2 updates of
+			// the trigger stay within it, which the counts cannot tell.
+			name: "rows that SET DEFAULT writes as declared, beside a trigger that writes as many", rows: slackRows,
+			schema: strings.ReplaceAll(slack, "{action}", "SET DEFAULT") + touch, files: slackFiles("1,z,n\n2,z,n\n"), tables: slackTables,
+			wantRows: "[[1/y 2/z] [1/z/n 2/z/n 99/z/n++]]", wantUpdated: 1, wantUneven: "[{app.b update 0 2}]",
+		},
+		actionCase{
+			// The action converts the text of the referenced column to
+			// varchar.
+			name: "rows that the action writes as declared by a key of another type, beside a trigger that writes as many", rows: slackRows,
+			schema: strings.Replace(slack, "a_code text", "a_code varchar(10)", 1) + touch, files: slackFiles("1,y,n\n2,y,n\n"), tables: slackTables,
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign key "b_a_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			name: "rows that the action writes as declared by a key of bigint that references int, beside a trigger that writes as many",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.a (id int PRIMARY KEY, no int NOT NULL UNIQUE);
+				CREATE TABLE app.b (id int PRIMARY KEY, a_no bigint REFERENCES app.a (no) ON UPDATE CASCADE, note text);
+				INSERT INTO app.a VALUES (1, 1), (2, 3);
+				INSERT INTO app.b VALUES (1, 1, 'n'), (2, 1, 'n'), (99, 3, 'n');` + touch,
+			rows: `SELECT string_agg(id || '/' || no, ' ' ORDER BY id) FROM app.a
+				UNION ALL SELECT string_agg(id || '/' || a_no || '/' || note, ' ' ORDER BY id) FROM app.b`,
+			files:  map[string]string{"app/a.csv": "id,no\n1,2\n2,3\n", "app/b.csv": "id,a_no,note\n1,2,n\n2,2,n\n"},
+			tables: []declaration.Table{csvTable("app", "a", "id", "no"), csvTable("app", "b", "id", "a_no", "note")},
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign key "b_a_no_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			// The operator of the key takes 1 mon for 30 days, and the plan
+			// compares intervals by their text (ADR-0040): the cascade writes
+			// 1 mon, and the update of the plan writes 30 days after it, so
+			// the row gives room.
+			name: "a row that the action writes with an interval that the update of the plan writes again",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.a (id int PRIMARY KEY, span interval NOT NULL UNIQUE);
+				CREATE TABLE app.b (id int PRIMARY KEY, a_span interval REFERENCES app.a (span) ON UPDATE CASCADE);
+				INSERT INTO app.a VALUES (1, '2 mons');
+				INSERT INTO app.b VALUES (1, '2 mons');`,
+			rows: `SELECT string_agg(id || '/' || span, ' ' ORDER BY id) FROM app.a
+				UNION ALL SELECT string_agg(id || '/' || a_span, ' ' ORDER BY id) FROM app.b`,
+			files:    map[string]string{"app/a.csv": "id,span\n1,1 mon\n", "app/b.csv": "id,a_span\n1,30 days\n"},
+			tables:   []declaration.Table{csvTable("app", "a", "id", "span"), csvTable("app", "b", "id", "a_span")},
+			wantRows: "[[1/1 mon] [1/30 days]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// The declaration changes one of the two referenced columns.
+			name: "rows that the action writes as declared by a key of two columns, beside a trigger that writes as many",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.region (id int PRIMARY KEY, country text NOT NULL, code text NOT NULL, UNIQUE (country, code));
+				CREATE TABLE app.shop (id int PRIMARY KEY, country text, code text, note text,
+					FOREIGN KEY (country, code) REFERENCES app.region (country, code) ON UPDATE CASCADE);
+				INSERT INTO app.region VALUES (1, 'JP', 'K1'), (2, 'US', 'K1');
+				INSERT INTO app.shop VALUES (1, 'JP', 'K1', 'n'), (2, 'JP', 'K1', 'n'), (99, 'US', 'K1', 'n');
+				CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN UPDATE app.shop SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
+				CREATE TRIGGER shop_touch AFTER UPDATE OF code ON app.shop FOR EACH ROW
+					WHEN (OLD.code IS DISTINCT FROM NEW.code) EXECUTE FUNCTION app.touch();`,
+			rows: `SELECT string_agg(country || code, ' ' ORDER BY id) FROM app.region
+				UNION ALL SELECT string_agg(id || '/' || country || code || '/' || note, ' ' ORDER BY id) FROM app.shop`,
+			files: map[string]string{
+				"app/region.csv": "id,country,code\n1,JP,K2\n2,US,K1\n",
+				"app/shop.csv":   "id,country,code,note\n1,JP,K2,n\n2,JP,K2,n\n",
+			},
+			tables: []declaration.Table{csvTable("app", "region", "id", "country", "code"), csvTable("app", "shop", "id", "country", "code", "note")},
+			wantErr: onUpdateError("app.shop", `4 updates in the transaction of the apply, which foreign key "shop_country_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+	)
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			for _, tt := range cases {
@@ -460,6 +603,9 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 						}
 						if got := fmt.Sprint(db.Query(t, tt.rows)); got != tt.wantRows {
 							t.Errorf("rows after the apply: %s, want %s", got, tt.wantRows)
+						}
+						if got := printed(t, r); tt.wantPrinted != "" && got != tt.wantPrinted {
+							t.Errorf("the apply printed:\n%s\nwant:\n%s", got, tt.wantPrinted)
 						}
 						return
 					}

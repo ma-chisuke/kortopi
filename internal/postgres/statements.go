@@ -220,15 +220,15 @@ type comparison struct {
 // every key column is equal. Key columns are never NULL here: the real table
 // holds no NULL in them, and keyNullsSQL finds the declared rows that do.
 func (c *comparison) match() string {
-	return c.matchWith(storedAlias)
+	return c.matchWith(declaredAlias, storedAlias)
 }
 
-// matchWith returns the condition of match, with the stored row called
-// alias.
-func (c *comparison) matchWith(alias string) string {
+// matchWith returns the condition of match, with the declared row called
+// declared and the stored row stored.
+func (c *comparison) matchWith(declared, stored string) string {
 	parts := make([]string, len(c.key))
 	for i, k := range c.key {
-		parts[i] = equalExpr(k.eq, declaredAlias+"."+quoteIdent(k.name), alias+"."+quoteIdent(k.name))
+		parts[i] = equalExpr(k.eq, declared+"."+quoteIdent(k.name), stored+"."+quoteIdent(k.name))
 	}
 	return strings.Join(parts, " AND ")
 }

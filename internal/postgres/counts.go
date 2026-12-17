@@ -368,12 +368,21 @@ func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []up
 // referenced row and the referencing row, and its action, which runs after
 // the statement, finds the row holding its declared value already.
 //
+// A row to update counts only where the action does not leave it as its
+// declared row has it (keptCondition). A row that the action leaves so
+// shows one update, the action, which stands for the update that the plan
+// shows: the update of the plan then finds the row holding its declared
+// values, and writes nothing. A row that the action does not leave so shows
+// two, the action and the update of the plan, and the allowance holds the
+// second. A row that the apply deletes counts either way.
+//
 // Where the read cannot establish that a row is reached, the row does not
 // count, and the check errs on the side of stopping: a column of the key
 // that the role may not read, an operator that cannot be named, a declared
 // table above the relation of the key, whose other rows the key does not
 // hold, and a referenced row whose referenced columns only an action
-// changes.
+// changes. Where it cannot establish that the action leaves a reached row
+// as declared, the row counts.
 func (s *Session) reachedReads(keys []updateKey) []batchRead {
 	names := sortedNames(s.loaded)
 	var out []batchRead
@@ -396,10 +405,14 @@ func (s *Session) reachedReads(keys []updateKey) []batchRead {
 				}
 			}
 			updated, deleted := "false", "false"
-			if reach := s.reachCondition(names, k, name); len(differs) > 0 && reach != "" {
-				updated = "EXISTS (SELECT FROM " + lt.c.declared + " AS " + declaredAlias + " WHERE " + lt.c.match() + " AND (" + strings.Join(differs, " OR ") + ")) AND (" + reach + ")"
+			if reach := s.reachCondition(names, k, name, nil); len(differs) > 0 && reach != "" {
+				cond := lt.c.match() + " AND (" + strings.Join(differs, " OR ") + ")"
+				if kept := s.keptCondition(names, k, name, lt); kept != "" {
+					cond += " AND NOT (" + kept + ")"
+				}
+				updated = "EXISTS (SELECT FROM " + lt.c.declared + " AS " + declaredAlias + " WHERE " + cond + ") AND (" + reach + ")"
 			}
-			if reach := s.reachCondition(names, k, declaration.TableName{}); lt.sync && lt.deletes > 0 && reach != "" {
+			if reach := s.reachCondition(names, k, declaration.TableName{}, nil); lt.sync && lt.deletes > 0 && reach != "" {
 				deleted = lt.c.unmatched() + " AND (" + reach + ")"
 			}
 			if updated == "false" && deleted == "false" {
@@ -435,23 +448,33 @@ func (s *Session) reachedReads(keys []updateKey) []batchRead {
 	return out
 }
 
+// Aliases of a referenced row in the reads of reachedReads: p is the stored
+// row, and q its declared row.
+const (
+	referencedAlias         = "p"
+	referencedDeclaredAlias = "q"
+)
+
 // reachCondition returns the condition that the stored row s of the
 // referencing relation of k references, by the operators of the key, a
-// stored row of a declared table of the referenced relation whose
+// stored row p of a declared table of the referenced relation whose
 // referenced columns the plan changes, or "" when no declared table of
-// names but skip holds such a row.
-func (s *Session) reachCondition(names []declaration.TableName, k *updateKey, skip declaration.TableName) string {
-	const referencedAlias = "p"
+// names but skip holds such a row. With more, p and its declared row q must
+// also meet the condition that more returns for their declared table, which
+// leaves the table out where it returns "". The condition of more is read
+// only for a row p that s references and whose referenced columns the plan
+// changes, so that a cast in it converts only values that the action writes.
+func (s *Session) reachCondition(names []declaration.TableName, k *updateKey, skip declaration.TableName, more func(rt *loadedTable) string) string {
 	var parts []string
 	for _, name := range names {
-		lt := s.loaded[name]
-		if name == skip || !lt.within(k.refName) || lt.updates == 0 || !lt.meta.readable(k.refColumns) {
+		rt := s.loaded[name]
+		if name == skip || !rt.within(k.refName) || rt.updates == 0 || !rt.meta.readable(k.refColumns) {
 			continue
 		}
 		var differs []string
-		for _, col := range lt.c.compare {
+		for _, col := range rt.c.compare {
 			if slices.Contains(k.refColumns, col.name) {
-				differs = append(differs, differsExpr(col.eq, referencedAlias+"."+quoteIdent(col.name), declaredAlias+"."+quoteIdent(col.name)))
+				differs = append(differs, differsExpr(col.eq, referencedAlias+"."+quoteIdent(col.name), referencedDeclaredAlias+"."+quoteIdent(col.name)))
 			}
 		}
 		if len(differs) == 0 {
@@ -461,10 +484,101 @@ func (s *Session) reachCondition(names []declaration.TableName, k *updateKey, sk
 		for j, column := range k.columns {
 			refs[j] = equalExpr(k.ops[j], referencedAlias+"."+quoteIdent(k.refColumns[j]), storedAlias+"."+quoteIdent(column))
 		}
-		parts = append(parts, "EXISTS (SELECT FROM "+lt.c.stored+" AS "+referencedAlias+" JOIN "+lt.c.declared+" AS "+declaredAlias+
-			" ON "+lt.c.matchWith(referencedAlias)+" WHERE ("+strings.Join(differs, " OR ")+") AND "+strings.Join(refs, " AND ")+")")
+		where := "(" + strings.Join(differs, " OR ") + ") AND " + strings.Join(refs, " AND ")
+		if more != nil {
+			m := more(rt)
+			if m == "" {
+				continue
+			}
+			where += " AND CASE WHEN " + where + " THEN " + m + " END"
+		}
+		parts = append(parts, "EXISTS (SELECT FROM "+rt.c.stored+" AS "+referencedAlias+" JOIN "+rt.c.declared+" AS "+referencedDeclaredAlias+
+			" ON "+rt.c.matchWith(referencedDeclaredAlias, referencedAlias)+" WHERE "+where+")")
 	}
 	return strings.Join(parts, " OR ")
+}
+
+// keptCondition returns the condition that the action of k leaves the
+// stored row s of the declared table lt, a row that the action reaches, as
+// its declared row d has it, so that the update of the plan finds the row
+// holding its declared values and writes nothing, or "" where the read
+// cannot establish it. Each compared column beyond the key must hold its
+// declared value already. SET NULL leaves the row so where d holds NULL in
+// each compared column of the key, and CASCADE where it writes the declared
+// value into each (cascadeKept). SET DEFAULT writes the default of each
+// column of the key, which the apply does not read, so its rows count.
+// skip is the declared table that reachCondition leaves out for the rows to
+// update.
+func (s *Session) keptCondition(names []declaration.TableName, k *updateKey, skip declaration.TableName, lt *loadedTable) string {
+	var others, nulls []string
+	for _, col := range lt.c.compare {
+		if slices.Contains(k.columns, col.name) {
+			nulls = append(nulls, declaredAlias+"."+quoteIdent(col.name)+" IS NULL")
+		} else {
+			others = append(others, lt.c.differs(col))
+		}
+	}
+	var kept string
+	switch k.action {
+	case "SET NULL":
+		kept = strings.Join(nulls, " AND ")
+	case "CASCADE":
+		if c := s.reachCondition(names, k, skip, func(rt *loadedTable) string { return cascadeKept(k, lt, rt) }); c != "" {
+			kept = "(" + c + ")"
+		}
+	}
+	if kept == "" || len(others) == 0 {
+		return kept
+	}
+	return "NOT (" + strings.Join(others, " OR ") + ") AND " + kept
+}
+
+// cascadeKept returns the condition that CASCADE of k writes, into each
+// compared column of the key of the stored row s of lt, the value of its
+// declared row d, from the stored row p of rt that s references and its
+// declared row q, or "" where it cannot tell.
+//
+// The action writes the value that p holds after the update of the plan:
+// the declared value of a referenced column whose value the update changes,
+// as differsExpr decides, and the stored value otherwise. An assignment
+// converts the value to the type of the column of the key. The condition
+// casts the value to that type where the types differ, and compares it with
+// the declared value by the equality of the column of the key, with
+// differsExpr, as the update of the plan does after the action when it
+// picks the rows to write. It does not compare by the operator of the key:
+// the operator finds the referencing rows, and can take two values for
+// equal that the update tells apart, as the equality of interval does,
+// which a plan compares by the text of the values (ADR-0040).
+//
+// The cast names the type without its modifier, so it does not round or
+// cut the value as the assignment can. A declared value already fits the
+// modifier, so a value that equals it is the one that the assignment
+// stores; a value that the assignment would round to it differs from it,
+// and the row counts.
+func cascadeKept(k *updateKey, lt, rt *loadedTable) string {
+	var parts []string
+	for j, name := range k.columns {
+		i := slices.IndexFunc(lt.c.compare, func(c column) bool { return c.name == name })
+		if i < 0 {
+			continue
+		}
+		ref := k.refColumns[j]
+		fkMeta, ok := lt.meta.column(name)
+		refMeta, refOK := rt.meta.column(ref)
+		if !ok || !refOK {
+			return ""
+		}
+		value := referencedAlias + "." + quoteIdent(ref)
+		if r := slices.IndexFunc(rt.c.compare, func(c column) bool { return c.name == ref }); r >= 0 {
+			declared := referencedDeclaredAlias + "." + quoteIdent(ref)
+			value = "CASE WHEN " + differsExpr(rt.c.compare[r].eq, value, declared) + " THEN " + declared + " ELSE " + value + " END"
+		}
+		if fkMeta.typ != refMeta.typ {
+			value = "CAST(" + value + " AS " + fkMeta.typeName + ")"
+		}
+		parts = append(parts, "NOT ("+differsExpr(lt.c.compare[i].eq, value, declaredAlias+"."+quoteIdent(name))+")")
+	}
+	return strings.Join(parts, " AND ")
 }
 
 // countCheck is one check of the counts of CheckCounts.
