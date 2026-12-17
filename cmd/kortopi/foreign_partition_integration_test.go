@@ -15,8 +15,12 @@ import (
 // counts no write of the transaction in a foreign table, so the lower bounds
 // of the counts do not hold for such a tree (ADR-0084): an update and a
 // deletion there commit, as does an insertion, which has no bound of the
-// plan. A deletion beyond the plan in a local partition of the tree still
-// stops the apply.
+// plan. The upper bounds hold the rows that the plan deletes or updates in
+// the foreign partition, which the database does not count, so they are
+// loose by that number: an update beyond the plan in a local partition of
+// the tree commits beside an update of the plan in the foreign partition,
+// and a deletion beyond the plan there stops the apply, as the plan deletes
+// no row of the foreign partition.
 //
 // A partitioned table with a foreign partition can have no unique index of
 // its own tree, so the primary key here is the one of the partitioned table
@@ -94,6 +98,27 @@ func TestApplyThroughAForeignPartitionCommand(t *testing.T) {
 						"Applied: 1 inserted, 0 updated, 0 deleted.",
 					),
 					wantRows: "[[1/a 11/b 12/c 13/d]]",
+				},
+				{
+					name: "an update beyond the plan in the local partition", stored: "(1, 'a'), (2, 'x'), (11, 'b'), (12, 'c')",
+					extra: `CREATE FUNCTION app.touch_two() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE app.r_local SET v = v || '+' WHERE id = 2; RETURN NULL; END $$;
+						CREATE TRIGGER r_touch_two AFTER UPDATE ON app.r FOR EACH STATEMENT EXECUTE FUNCTION app.touch_two();`,
+					files:    map[string]string{"app/r.csv": "id,v\n1,a\n11,B\n12,c\n", "kortopi.toml": ""},
+					wantCode: exitOK,
+					wantStdout: lines(
+						"app.r (upsert, key: id)",
+						"  ~ id=11  v: b -> B",
+						"  0 to insert, 1 to update",
+						"  1 stored row is not declared, which mode upsert does not delete",
+						"",
+						"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  app.r: r_touch_two (UPDATE)",
+						"Not declared: 1 stored row in 1 table, which mode upsert does not delete.",
+						"",
+						"Applied: 0 inserted, 1 updated, 0 deleted.",
+					),
+					wantRows: "[[1/a 2/x+ 11/B 12/c]]",
 				},
 				{
 					name: "a deletion beyond the plan in the local partition", stored: "(1, 'a'), (2, 'x'), (11, 'b'), (12, 'c')",

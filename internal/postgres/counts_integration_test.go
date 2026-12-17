@@ -263,6 +263,13 @@ func onUpdateError(table, line string) string {
 // before its action runs. Without --allow-delete, the row to delete that the
 // action updates is left in place and gives no room, and the apply stops.
 //
+// Two limits of the bounds hold as ADR-0084 states them. A row of a key of
+// the table to itself whose referenced row another action changes, in a
+// statement of its own, gives no room, so an apply that does what its plan
+// shows stops. A reached row that a trigger before the update of the
+// referenced table deletes still gives room, which a write beyond the plan
+// takes, and the apply commits.
+//
 // A reached row that the action leaves as declared gives no room either:
 // its one update, the action, stands for the update of the plan, which
 // finds the row so. A trigger that writes beyond the plan as many rows as
@@ -475,6 +482,43 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			tables: []declaration.Table{csvTable("m", "category", "id", "code", "parent_code", "label")},
 			wantErr: onUpdateError("m.category", `3 updates in the transaction of the apply, which foreign key "category_parent_code_fkey" (ON UPDATE CASCADE) can make, `+
 				"and the plan has 2"),
+		},
+		actionCase{
+			// The cascade from e.p writes row 1 of e.r in a statement of its
+			// own, and the cascade of the key of e.r to itself then writes
+			// row 2, which the update of the plan writes again for its note.
+			// Row 2 references a row of its own table, so it gives no room:
+			// an apply that does what its plan shows stops.
+			name: "a key of the table to itself whose referenced row another action changes",
+			schema: `CREATE SCHEMA e;
+				CREATE TABLE e.p (id int PRIMARY KEY, x text NOT NULL UNIQUE);
+				CREATE TABLE e.r (id int PRIMARY KEY, code text UNIQUE REFERENCES e.p (x) ON UPDATE CASCADE,
+					parent_code text REFERENCES e.r (code) ON UPDATE CASCADE, note text);
+				INSERT INTO e.p VALUES (1, 'a');
+				INSERT INTO e.r VALUES (1, 'a', NULL, 'n'), (2, NULL, 'a', 'n');`,
+			rows: `SELECT string_agg(id || '/' || x, ' ' ORDER BY id) FROM e.p
+				UNION ALL SELECT string_agg(id || '/' || COALESCE(code, 'NULL') || '/' || COALESCE(parent_code, 'NULL') || '/' || note, ' ' ORDER BY id) FROM e.r`,
+			files:  map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,parent_code,note\n1,b,,n\n2,,b,m\n"},
+			tables: []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "parent_code", "note")},
+			wantErr: onUpdateError("e.r", `3 updates in the transaction of the apply, which foreign keys "r_code_fkey" (ON UPDATE CASCADE) and "r_parent_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 1 to 2"),
+		},
+		actionCase{
+			// A trigger before the update of m.currency deletes row 1, a row
+			// to delete that the action reaches, and updates row 3, which the
+			// plan does not show. The allowance counts row 1, which the action
+			// no longer finds, so it holds the update of row 3: the apply
+			// commits.
+			name: "a reached row that a trigger deletes before the action runs, beside a write beyond the plan",
+			schema: currency + `INSERT INTO sales.price VALUES (1, 'JPY', 100), (2, 'JPY', 5), (3, 'USD', 7);
+				CREATE FUNCTION m.drop_one() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN DELETE FROM sales.price WHERE id = 1; UPDATE sales.price SET amount = amount WHERE id = 3; RETURN NEW; END $$;
+				CREATE TRIGGER currency_drop_one BEFORE UPDATE ON m.currency FOR EACH ROW EXECUTE FUNCTION m.drop_one();`,
+			rows:     prices,
+			files:    map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n2,JPN,5\n3,USD,7\n"},
+			tables:   currencyTables,
+			settings: sync, allowDelete: true,
+			wantRows: "[[JPN USD] [2/JPN/5 3/USD/7]]", wantUpdated: 1, wantUneven: "[{sales.price update 0 1} {sales.price delete 0 1}]",
 		},
 		actionCase{
 			// The two collations take the same values for equal, and a
