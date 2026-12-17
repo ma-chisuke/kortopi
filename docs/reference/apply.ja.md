@@ -115,7 +115,7 @@ GRANT SELECT, UPDATE ON SEQUENCE catalog.plans_id_seq TO deployer;
 1. 計画と同じように、ファイルと設定を読み、接続する。ファイルの誤りは、接続する前に報告する。接続の手順が 5 秒の間答えを得ないと、そのことを1行で伝え、apply は続く（[kortopi plan](plan.ja.md#データベースの待ちとpostgresql-から来なかったエラー)）。
 2. トランザクションに kortopi のロックを取る。そのため、1つのデータベースの2つの apply は順に動く。別の apply がロックを持っていれば、`kortopi: waiting for another apply on database "app" to finish` を標準エラー出力に出して待ち、やり直す。
 3. 分離レベル `REPEATABLE READ` の1つのトランザクションで、`kortopi plan` のコードを使って計画を求める。すべてのテーブルを検査し、宣言の行を一時テーブルに読み込み、比べる。
-4. データベースにまだないテーブルや列はエラーである。先にスキーマの変更を適用する。挿入する行のあるテーブルで、`NOT NULL` で既定値がなく、宣言も `on_insert` も挙げない列もエラーである。その行は、その列の値を得られないからである。削除が消す宣言した行と、削除が宣言した列を設定する宣言した行も、`--allow-delete` がなくてもエラーである（[削除とぶつかる宣言した行](#削除とぶつかる宣言した行)）。
+4. データベースにまだないテーブルや列はエラーである。先にスキーマの変更を適用するか、スキーマが `DROP` した列を宣言から除く。挿入する行のあるテーブルで、`NOT NULL` で既定値がなく、宣言も `on_insert` も挙げない列もエラーである。その行は、その列の値を得られないからである。削除が消す宣言した行と、削除が宣言した列を設定する宣言した行も、`--allow-delete` がなくてもエラーである（[削除とぶつかる宣言した行](#削除とぶつかる宣言した行)）。
 5. 計画を標準出力に出す。
 6. 削除の安全策と、外部キーの循環を検査する。計画に削除する行があるときは、セッションの `track_counts` が on であることも検査する。`--allow-delete` があれば削除の確認のためであり、なければ、削除する行を残すテーブルに書き込みがすることを数えるためである。ただし、そうしたテーブルがすべてパーティションテーブルなら検査しない。
 7. 参照されるテーブルから参照するテーブルへの順に、各テーブルの足りない行を挿入し、それから違う行を更新する。
@@ -958,10 +958,19 @@ kortopi: table billing.discounts does not exist in the database yet: apply the s
 kortopi: nothing was changed
 ```
 
+テーブルにない宣言した列には、そのファイルを挙げるエラーを出す。
+スキーマの変更が加える列と、スキーマが `DROP` した列を、kortopi は見分けられない。そのため、エラーは2つの解決の道を挙げる。
+
+```text
+kortopi: data/catalog/plans.csv: table catalog.plans has no column "legacy_flag": apply the schema change that adds the column first, and then the rows, or remove the column from the file, if the schema dropped it
+kortopi: nothing was changed
+```
+
+計画は、そうした列を `column legacy_flag: known after the schema is applied` と示し、比べない。
 `on_insert` が挙げ、テーブルにない列には、設定ファイルを挙げるエラーを出す。
 
 ```text
-kortopi: data/kortopi.toml: on_insert of table facility.rooms names column "floor", which the table does not have yet: apply the schema change first, and then the rows
+kortopi: data/kortopi.toml: on_insert of table facility.rooms names column "floor", which the table does not have: apply the schema change that adds the column first, and then the rows, or remove the column from on_insert, if the schema dropped it
 kortopi: nothing was changed
 ```
 
@@ -1007,6 +1016,14 @@ kortopi: nothing was changed
 宣言は、自分の宣言した行がまだ必要とする行を削除している。そのため、どの apply もデータベースを宣言どおりにできない。
 それらの行も宣言から外すか、残る行を指すようにする。
 計画も同じ誤りを報告し、`--allow-delete` のない apply も報告する。
+計画は、削除とぶつかる宣言した行から先へもカスケードをたどる。そのため、1つのエラーが、1つの外部キーを通じて削除とぶつかる宣言した行を、どの段のものも挙げる。削除する行の下にある行も、互いの下にある行も挙げる。挙げるのは5行までで、ほかの行は数える。
+削除とぶつかる宣言した行を参照する行は、そのことを言う。
+
+```text
+kortopi: data/m/node.csv: declared rows of table m.node reference rows that the deletions remove, through foreign key "node_parent_id_fkey" (parent_id) to table m.node, so ON DELETE CASCADE would delete them too, and the declaration contradicts itself: id=3 references id=2 and id=4 references id=3 (a declared row that ON DELETE CASCADE deletes): remove these rows from the declaration too, or point them at rows that stay
+kortopi: nothing was changed
+```
+
 `SET NULL` と `SET DEFAULT` では、削除が設定する宣言した列をエラーが挙げる。`so ON DELETE SET NULL would set its declared column "t_code" to NULL` のようになる。
 モード `insert` のテーブルは、保存された行をキーだけで比べる。そのため、そこで保存された行が削除とぶつかるのは、削除がそのキーの列を設定するときだけである。ほかの列の変更は、ほかの変更と同じく数えて示す。挿入する行は、どのモードでも削除とぶつかる。
 
@@ -1130,6 +1147,25 @@ kortopi: delete from table app.sdp: duplicate key value violates unique constrai
 ```text
 kortopi: delete from table app.snp: null value in column "p" of relation "snc" violates not-null constraint (detail: Failing row contains (1, null).): the deletion wrote NULL into column "p" of table app.snc, which does not allow it, through an action of a foreign key that references a row to delete, ON DELETE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
 ```
+
+文が書くテーブルの列の NULL は、計画が検査しないものから来る。計画は、`NOT NULL` の列に宣言した NULL で止まる。既定値がなく、宣言も `on_insert` も挙げない `NOT NULL` の列でも止まる。
+そのため、助言は残る原因を挙げる。
+行が列に値を与える挿入では、原因は挿入のトリガーである。値は宣言したものか `on_insert` のものである。
+
+```text
+kortopi: insert into table app.rooms: null value in column "label" of relation "rooms" violates not-null constraint (detail: Failing row contains (1, null).): the insert wrote NULL into column "label" of table app.rooms, which does not allow it, through a trigger of the insert, since each row to insert gives the column a value: find the trigger among those that the plan names, and change it
+```
+
+どこも列を挙げない挿入では、原因は列かそのドメインの既定値か、挿入のトリガーである。
+更新では、原因は更新のトリガーか、テーブル自身への外部キーの `ON UPDATE SET NULL` か `SET DEFAULT` である。後者は、更新する行を参照する行で起きる。
+失敗のあと、apply は列を設定するテーブル自身への外部キーを読み、それぞれを挙げる。
+
+```text
+kortopi: update table app.categories: null value in column "parent_code" of relation "categories" violates not-null constraint (detail: Failing row contains (2, novels, null).): the update wrote NULL into column "parent_code" of table app.categories, which does not allow it, through ON UPDATE SET NULL of foreign key "categories_parent_code_fkey" of the table to itself, in a row that references a row to update, or through a trigger of the update: change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference; if it stops again, find the trigger among those that the plan names, and change it
+```
+
+その読み取りがそうしたキーを見つけないときは、更新のトリガーだけが原因である。読み取りが失敗したときは、助言はそうしたキーを、kortopi が除けなかった原因として挙げる。
+どのトリガーが NULL を書いたかを、kortopi は読めない。計画が挙げるトリガーの中から探す（[kortopi plan](plan.ja.md#実行が発火させうるトリガー)）。
 
 別のテーブルの行が参照する行の値を更新すると、`ON UPDATE CASCADE` のない外部キーはそれを拒む。そのエラーはそのテーブルを挙げ、パーティションテーブルでも同じである。
 
@@ -1661,4 +1697,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:975556fd3b5b0d20e7b95958256e04f147bc01204db98cbc46d6f641ad9230d9 -->
+<!-- i18n-source: apply.md sha256:f7630c1da5e0097143ef507d3c4935bf7f46b07a754510d6df266908a0a748fc -->

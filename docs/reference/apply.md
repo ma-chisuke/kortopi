@@ -114,7 +114,7 @@ So does an apply without `--allow-delete` that leaves rows to delete in place in
 1. It reads the files and the settings, and connects, as a plan does. A mistake in a file is reported before it connects. A step of the connection that has had no answer for 5 seconds says so in a line, and the apply goes on ([kortopi plan](plan.md#a-wait-for-the-database-and-an-error-that-did-not-come-from-postgresql)).
 2. It takes the lock of kortopi for its transaction, so that two applies on one database run one after the other. If another apply holds it, the apply prints `kortopi: waiting for another apply on database "app" to finish` on standard error, waits, and starts again.
 3. In one transaction at the isolation level `REPEATABLE READ`, it computes the plan with the code of `kortopi plan`: it checks every table, loads the declared rows into temporary tables, and compares them.
-4. A table or a column that the database does not have yet is an error: apply the schema change first. So is a `NOT NULL` column without a default that neither the declaration nor `on_insert` names, in a table with rows to insert: those rows would get no value for it. So is a declared row that the deletions would delete, or whose declared column they would set, also without `--allow-delete` ([Declared rows in the way](#declared-rows-in-the-way)).
+4. A table or a column that the database does not have yet is an error: apply the schema change first, or remove from the declaration a column that the schema dropped. So is a `NOT NULL` column without a default that neither the declaration nor `on_insert` names, in a table with rows to insert: those rows would get no value for it. So is a declared row that the deletions would delete, or whose declared column they would set, also without `--allow-delete` ([Declared rows in the way](#declared-rows-in-the-way)).
 5. It prints the plan on standard output.
 6. It checks the guards on deletions and the cycles of the foreign keys, and, when the plan has rows to delete, that the session has `track_counts` on: with `--allow-delete` for the check of the deletions, and without it for the counts of what the writes do to the tables whose rows to delete it leaves in place, unless all of them are partitioned.
 7. From referenced tables to referencing ones, it inserts the missing rows of each table and then updates the rows that differ.
@@ -908,10 +908,19 @@ kortopi: table billing.discounts does not exist in the database yet: apply the s
 kortopi: nothing was changed
 ```
 
+A declared column that the table lacks gets an error that names its file.
+kortopi cannot tell a column that a schema change will add from one that the schema dropped, so the error names both ways out:
+
+```text
+kortopi: data/catalog/plans.csv: table catalog.plans has no column "legacy_flag": apply the schema change that adds the column first, and then the rows, or remove the column from the file, if the schema dropped it
+kortopi: nothing was changed
+```
+
+A plan shows such a column as `column legacy_flag: known after the schema is applied`, and does not compare it.
 A column that `on_insert` names and the table lacks gets an error that names the settings file:
 
 ```text
-kortopi: data/kortopi.toml: on_insert of table facility.rooms names column "floor", which the table does not have yet: apply the schema change first, and then the rows
+kortopi: data/kortopi.toml: on_insert of table facility.rooms names column "floor", which the table does not have: apply the schema change that adds the column first, and then the rows, or remove the column from on_insert, if the schema dropped it
 kortopi: nothing was changed
 ```
 
@@ -957,6 +966,14 @@ kortopi: nothing was changed
 The declaration deletes a row that rows of its own still need, so no apply could bring the database to it.
 Remove those rows from the declaration too, or point them at a row that stays.
 A plan reports the same mistake, and so does an apply without `--allow-delete`.
+The plan follows the cascade beyond a declared row in the way too, so one error names the declared rows in the way through a foreign key, below a row to delete and below each other, at every level: up to five rows, and the count of the others.
+A row that references a declared row in the way says so:
+
+```text
+kortopi: data/m/node.csv: declared rows of table m.node reference rows that the deletions remove, through foreign key "node_parent_id_fkey" (parent_id) to table m.node, so ON DELETE CASCADE would delete them too, and the declaration contradicts itself: id=3 references id=2 and id=4 references id=3 (a declared row that ON DELETE CASCADE deletes): remove these rows from the declaration too, or point them at rows that stay
+kortopi: nothing was changed
+```
+
 For `SET NULL` and `SET DEFAULT`, the error names the declared columns that the deletion would set, as in `so ON DELETE SET NULL would set its declared column "t_code" to NULL`.
 A table of mode `insert` compares a stored row by its key alone, so there a stored row is in the way only when the deletion would set a column of its key; a change of another column is counted and shown as any other change. A row to insert is in the way in every mode.
 
@@ -1080,6 +1097,25 @@ NULL that a statement writes into a column of another table, or that a deletion 
 ```text
 kortopi: delete from table app.snp: null value in column "p" of relation "snc" violates not-null constraint (detail: Failing row contains (1, null).): the deletion wrote NULL into column "p" of table app.snc, which does not allow it, through an action of a foreign key that references a row to delete, ON DELETE SET NULL, or SET DEFAULT with a default that is NULL or missing, or through a trigger: change or remove the rows that reference the rows to delete first, or keep the rows to delete in the declaration
 ```
+
+NULL in a column of the table that the statement writes comes from what a plan does not check: a plan stops on a declared NULL in a `NOT NULL` column, and on a `NOT NULL` column without a default that neither the declaration nor `on_insert` names.
+So the advice names the causes that are left.
+In an insert whose rows give the column a value, declared or from `on_insert`, the cause is a trigger of the insert:
+
+```text
+kortopi: insert into table app.rooms: null value in column "label" of relation "rooms" violates not-null constraint (detail: Failing row contains (1, null).): the insert wrote NULL into column "label" of table app.rooms, which does not allow it, through a trigger of the insert, since each row to insert gives the column a value: find the trigger among those that the plan names, and change it
+```
+
+In an insert that names the column nowhere, the cause is the default of the column or of its domain, or a trigger of the insert.
+In an update, it is a trigger of the update, or `ON UPDATE SET NULL` or `SET DEFAULT` of a foreign key of the table to itself, in a row that references a row to update.
+After the failure, the apply reads the foreign keys of the table to itself that set the column, and names each:
+
+```text
+kortopi: update table app.categories: null value in column "parent_code" of relation "categories" violates not-null constraint (detail: Failing row contains (2, novels, null).): the update wrote NULL into column "parent_code" of table app.categories, which does not allow it, through ON UPDATE SET NULL of foreign key "categories_parent_code_fkey" of the table to itself, in a row that references a row to update, or through a trigger of the update: change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference; if it stops again, find the trigger among those that the plan names, and change it
+```
+
+When that read finds no such key, the cause is a trigger of the update alone, and when the read fails, the advice names such a key as a cause that kortopi could not rule out.
+kortopi cannot read which trigger wrote the NULL: look for it among the triggers that the plan names ([kortopi plan](plan.md#the-triggers-that-a-run-can-fire)).
 
 An update of the values of a row that rows of another table reference, which a foreign key without `ON UPDATE CASCADE` refuses, names that table, also when it is partitioned:
 

@@ -32,7 +32,7 @@ kortopi: flag --max-delete needs --allow-delete, without which an apply deletes 
 
 - メッセージは、パスワードを含みうる値を繰り返さない。フラグの値・引数・接続文字列・ドライバーが読めない libpq の環境変数の値である。代わりに、そのフラグや環境変数の名前を示す（ADR-0024）。
 - フラグの名前は、ヘルプと同じく2つのダッシュで書く。`--schema` である。
-- PostgreSQL のエラーは、そのメッセージ・詳細・ヒントを `(detail: ...)` と `(hint: ...)` の形で保ち、kortopi は自分の部分をそのあとに足す。apply の文のように kortopi が原因を知っているときは、その部分を `: <what to do>` とする。原因を確かには言えない PostgreSQL のエラーに足すときは、`(hint: ...)` とする。見出しの行より多くのフィールドを持つ CSV ファイルの行や、まだない型へのキャストがその例である。
+- PostgreSQL のエラーは、そのメッセージ・詳細・ヒントを `(detail: ...)` と `(hint: ...)` の形で保ち、kortopi は自分の部分をそのあとに足す。PostgreSQL のヒントを kortopi が自分のヒントに代えるのは、別の `DateStyle` のように、kortopi が拒む手順をそのヒントが挙げるときだけである（ADR-0083）。apply の文のように kortopi が原因を知っているときは、その部分を `: <what to do>` とする。原因を確かには言えない PostgreSQL のエラーに足すときは、`(hint: ...)` とする。見出しの行より多くのフィールドを持つ CSV ファイルの行や、まだない型へのキャストがその例である。
 - テストが固定しているメッセージを変えるときは、そのテストと、それを引用する `docs/reference/` の説明も一緒に変える。
 
-<!-- i18n-source: messages.md sha256:ffcd144d7d29ddc8b980ae1ce0a78e2e7330a748be76368e0444efa35b8907bb -->
+<!-- i18n-source: messages.md sha256:809bb15ea3ffe59ad8a025b17f7a4035b0bef966ccc85bed9d692222c9999351 -->
