@@ -241,7 +241,7 @@ func TestApplyAfterAnotherSessionEnforcesAKey(t *testing.T) {
 				{
 					name: "a key deferred to the commit", clauses: "DEFERRABLE INITIALLY DEFERRED NOT ENFORCED",
 					files: map[string]string{"app/teams.csv": "id,name,lead_id\n1,Core,99\n", "app/members.csv": "id,name,team_id\n10,Ada,1\n"},
-					want: enforcedLater + `commit: insert or update on table "teams" violates foreign key constraint "teams_lead_id_fkey" ` +
+					want: enforcedLater + `run the constraints deferred to the commit: insert or update on table "teams" violates foreign key constraint "teams_lead_id_fkey" ` +
 						`(detail: Key (lead_id)=(99) is not present in table "members".) (constraint: teams_lead_id_fkey)`,
 				},
 			} {

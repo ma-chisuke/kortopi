@@ -84,6 +84,32 @@ type tableTrigger struct {
 	columns []string
 }
 
+// updateKey is a foreign key ON UPDATE CASCADE, SET NULL, or SET DEFAULT
+// that an update of the plan can run, or that such an action can run in
+// turn, by the columns that it changes: the bounds of the counts of an
+// apply allow the updates that it makes in the rows that the plan updates
+// (ADR-0084).
+type updateKey struct {
+	oid  uint32
+	name string
+	// action is CASCADE, SET NULL, or SET DEFAULT.
+	action string
+	// rel is the referencing relation, top the partitioned table at the top
+	// of its tree, or rel itself, and topName the name of top.
+	rel, top uint32
+	topName  declaration.TableName
+	// columns holds the columns of the key in rel, in their order, which
+	// the action sets.
+	columns []string
+	// moves is true when the action can move a row of rel to another
+	// partition: a partitioned table of the tree of rel has a key with one
+	// of columns, or with an expression.
+	moves bool
+}
+
+// updateActions names the actions of pg_constraint.confupdtype that write.
+var updateActions = map[string]string{"c": "CASCADE", "n": "SET NULL", "d": "SET DEFAULT"}
+
 // tableRule is a rule of a relation that fires in a session of origin.
 type tableRule struct {
 	name string
@@ -118,7 +144,10 @@ type firedName struct {
 //     statement triggers: the plan does not count the rows of such an
 //     action, nor follow a key behind it (ADR-0027). Where such a key
 //     exists, whatever its action, the names stop, as they stop at a step
-//     of the walk whose effect is not known, and Stopped says so;
+//     of the walk whose effect is not known, and Stopped says so. The
+//     session keeps those keys, and the keys with such an action behind
+//     them, for the bounds of the counts of an apply (ADR-0084), with the
+//     declared tables whose updates can move a row to another partition;
 //   - the event triggers that kortopi's commands raise: a DDL command on a
 //     temporary table, and the login of a connection.
 //
@@ -167,7 +196,7 @@ func (s *Session) Triggers(ctx context.Context, writes []plan.TableWrites) (_ pl
 		}
 		firings = append(firings, f)
 	}
-	actions, err := s.onUpdateActions(ctx, written, writes)
+	actions, keys, err := s.onUpdateActions(ctx, written, writes)
 	if err != nil {
 		return plan.Triggers{}, err
 	}
@@ -177,6 +206,12 @@ func (s *Session) Triggers(ctx context.Context, writes []plan.TableWrites) (_ pl
 		return plan.Triggers{}, err
 	}
 	out.Stopped = out.Stopped || behind
+	var further []updateKey
+	if behind {
+		if further, err = s.followUpdateKeys(ctx, keys); err != nil {
+			return plan.Triggers{}, err
+		}
+	}
 
 	roots := make([]uint32, 0, len(firings))
 	for _, f := range firings {
@@ -188,6 +223,13 @@ func (s *Session) Triggers(ctx context.Context, writes []plan.TableWrites) (_ pl
 	if err != nil {
 		return plan.Triggers{}, err
 	}
+	for i, w := range writes {
+		s.loaded[w.Name].movesOnUpdate = w.Updates && movesRows(rels, trees[written[i]], w.Changed)
+	}
+	for i := range keys {
+		keys[i].moves = movesRows(rels, trees[keys[i].rel], keys[i].columns)
+	}
+	s.updateKeys = slices.Concat(keys, further)
 	triggers, err := s.readTableTriggers(ctx, slices.Sorted(maps.Keys(rels)))
 	if err != nil {
 		return plan.Triggers{}, err
@@ -370,11 +412,11 @@ func triggerTables(rels map[uint32]*treeRelation, trees map[uint32][]uint32, wri
 // onUpdateActions returns an update of the referencing relation of each
 // foreign key ON UPDATE CASCADE, SET NULL, or SET DEFAULT that references a
 // column whose value an update of writes changes, for the tables of
-// written, their OIDs. PostgreSQL runs the action of the key when the value
-// of a referenced column changes, and an action sets the columns of the
-// key. A key whose triggers of the update do not fire in a session of
-// origin runs no action.
-func (s *Session) onUpdateActions(ctx context.Context, written []uint32, writes []plan.TableWrites) ([]firing, error) {
+// written, their OIDs, and the keys themselves. PostgreSQL runs the action
+// of the key when the value of a referenced column changes, and an action
+// sets the columns of the key. A key whose triggers of the update do not
+// fire in a session of origin runs no action.
+func (s *Session) onUpdateActions(ctx context.Context, written []uint32, writes []plan.TableWrites) ([]firing, []updateKey, error) {
 	var oids []uint32
 	var columns []string
 	for i, w := range writes {
@@ -383,8 +425,23 @@ func (s *Session) onUpdateActions(ctx context.Context, written []uint32, writes 
 		}
 	}
 	if len(oids) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
+	keys, err := s.readUpdateKeys(ctx, oids, columns)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read the foreign keys that reference the columns that the updates change: %w", err)
+	}
+	out := make([]firing, len(keys))
+	for i, k := range keys {
+		out[i] = firing{kind: writeUpdate, rows: true, rules: true, rel: k.rel, set: k.columns, sqlSet: k.columns, moves: k.columns}
+	}
+	return out, keys, nil
+}
+
+// readUpdateKeys reads the foreign keys ON UPDATE CASCADE, SET NULL, or SET
+// DEFAULT that reference a column whose value changes, whose triggers of the
+// update fire in a session of origin, by keysOfChangedColumns.
+func (s *Session) readUpdateKeys(ctx context.Context, oids []uint32, columns []string) ([]updateKey, error) {
 	rows, err := s.keysOfChangedColumns(ctx, oids, columns, ` AND co.confupdtype IN ('c', 'n', 'd')
 			AND EXISTS (WITH RECURSIVE made(oid) AS (
 					SELECT co.oid
@@ -396,21 +453,70 @@ func (s *Session) onUpdateActions(ctx context.Context, written []uint32, writes 
 				WHERE tg.tgenabled IN ('O', 'A')
 					AND fn.proname IN ('RI_FKey_cascade_upd', 'RI_FKey_setnull_upd', 'RI_FKey_setdefault_upd'))`)
 	if err != nil {
-		return nil, fmt.Errorf("read the foreign keys that reference the columns that the updates change: %w", err)
+		return nil, err
 	}
 	defer rows.Close()
-	var out []firing
+	var out []updateKey
 	for rows.Next() {
-		var oid uint32
-		f := firing{kind: writeUpdate, rows: true, rules: true}
-		if err := rows.Scan(&oid, &f.rel, &f.set); err != nil {
-			return nil, fmt.Errorf("read the foreign keys that reference the columns that the updates change: %w", err)
+		var k updateKey
+		var action string
+		if err := rows.Scan(&k.oid, &k.rel, &k.columns, &k.name, &action, &k.top, &k.topName.Schema, &k.topName.Name); err != nil {
+			return nil, err
 		}
-		f.sqlSet, f.moves = f.set, f.set
-		out = append(out, f)
+		k.action = updateActions[action]
+		out = append(out, k)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read the foreign keys that reference the columns that the updates change: %w", err)
+	return out, rows.Err()
+}
+
+// followUpdateKeys returns the foreign keys ON UPDATE CASCADE, SET NULL, or
+// SET DEFAULT that reference a column that the action of a key of keys
+// sets, and those behind them in turn, each once, with whether its action
+// can move a row to another partition. The plan names no trigger behind
+// them (keysBehind), but the bounds of the counts of an apply allow the
+// updates that they make in the rows that the plan updates (ADR-0084).
+func (s *Session) followUpdateKeys(ctx context.Context, keys []updateKey) ([]updateKey, error) {
+	seen := make(map[uint32]bool, len(keys))
+	for _, k := range keys {
+		seen[k.oid] = true
+	}
+	var out []updateKey
+	for last := keys; len(last) > 0; {
+		var oids []uint32
+		var columns []string
+		for _, k := range last {
+			for _, c := range k.columns {
+				oids, columns = append(oids, k.rel), append(columns, c)
+			}
+		}
+		next, err := s.readUpdateKeys(ctx, oids, columns)
+		if err != nil {
+			return nil, fmt.Errorf("read the foreign keys that reference the columns that the actions ON UPDATE change: %w", err)
+		}
+		last = nil
+		for _, k := range next {
+			if !seen[k.oid] {
+				seen[k.oid] = true
+				last = append(last, k)
+			}
+		}
+		out = append(out, last...)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	roots := make([]uint32, 0, len(out))
+	for _, k := range out {
+		if !slices.Contains(roots, k.rel) {
+			roots = append(roots, k.rel)
+		}
+	}
+	rels, trees, err := s.readTrees(ctx, roots)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].moves = movesRows(rels, trees[out[i].rel], out[i].columns)
 	}
 	return out, nil
 }
@@ -446,7 +552,9 @@ func (s *Session) keysBehind(ctx context.Context, actions []firing) (bool, error
 
 // keysOfChangedColumns reads, by OID, each foreign key that PostgreSQL
 // enforces and that references a column whose value changes, with its
-// referencing relation and the columns of the key in their order. oids and
+// referencing relation and the columns of the key in their order, its name,
+// its action ON UPDATE, and the partitioned table at the top of the tree of
+// the referencing relation, or the relation itself, with its name. oids and
 // columns pair a relation with a name of its column that changes. A key
 // references a column of the relation, of a partition of it, or of a
 // partitioned table above it, or a generated column that reads one; a key
@@ -478,9 +586,12 @@ func (s *Session) keysOfChangedColumns(ctx context.Context, oids []uint32, colum
 		)
 		SELECT DISTINCT co.oid, co.conrelid,
 			ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(co.conkey) WITH ORDINALITY AS k(attnum, i)
-				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = co.conrelid AND a.attnum = k.attnum ORDER BY k.i)
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = co.conrelid AND a.attnum = k.attnum ORDER BY k.i),
+			co.conname::pg_catalog.text, co.confupdtype::pg_catalog.text, t.oid, tn.nspname::pg_catalog.text, t.relname::pg_catalog.text
 		FROM referenced AS f
 		JOIN pg_catalog.pg_constraint AS co ON co.confrelid = f.relid
+		JOIN pg_catalog.pg_class AS t ON t.oid = COALESCE(pg_catalog.pg_partition_root(co.conrelid::pg_catalog.regclass)::pg_catalog.oid, co.conrelid)
+		JOIN pg_catalog.pg_namespace AS tn ON tn.oid = t.relnamespace
 		WHERE co.contype = 'f' AND co.conparentid = 0`+enforced+`
 			AND EXISTS (SELECT FROM pg_catalog.unnest(co.confkey) AS k(attnum)
 				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = co.confrelid AND a.attnum = k.attnum

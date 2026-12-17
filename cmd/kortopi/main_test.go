@@ -193,7 +193,10 @@ func TestFlagOutput(t *testing.T) {
 		},
 		{
 			name: "limit without deletions", args: []string{"apply", "--max-delete", "5"}, wantCode: exitError,
-			wantStderr: "kortopi: flag --max-delete needs --allow-delete, without which an apply deletes no row: add --allow-delete, or remove --max-delete\n\n" + applyUsage,
+			wantStderr: "kortopi: flag --max-delete needs --allow-delete, or a table that allow_unplanned_changes of kortopi.toml names, " +
+				"without either of which the limit has no effect: an apply without --allow-delete deletes no row of its plan, " +
+				"and counts against the limit only the deletions beyond the plan in the tables of the setting: " +
+				"add --allow-delete, or remove --max-delete\n\n" + applyUsage,
 		},
 		{name: "help of version", args: []string{"version", "--help"}, wantCode: exitOK, wantStdout: versionHelp},
 		{name: "help command of version", args: []string{"help", "version"}, wantCode: exitOK, wantStdout: versionHelp},

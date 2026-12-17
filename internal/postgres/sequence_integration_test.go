@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -512,29 +513,54 @@ func TestSequencesStayAfterAnInterruptBeforeTheMove(t *testing.T) {
 	}
 }
 
-// A constraint deferred to the commit runs before the first move, so that
-// one that fails stops the apply before any sequence moves, with the advice
-// that the commit gives for it (ADR-0045).
-func TestDeferredConstraintsRunBeforeTheMoves(t *testing.T) {
+// The constraints and the constraint triggers deferred to the commit run
+// after the last write of every apply that writes, before its checks
+// (ADR-0084): a foreign key deferred to the commit that fails stops the
+// apply there, before any sequence moves, with the advice of a constraint
+// that fails after every write, and what a constraint trigger deferred to
+// the commit writes enters the counts of the apply, also without deletions.
+func TestDeferredConstraintsRunBeforeTheChecks(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
 			db := database(t, srv)
 			db.Exec(t, `CREATE SCHEMA app;
 				CREATE TABLE app.p (id int PRIMARY KEY);
-				CREATE TABLE app.t (id serial PRIMARY KEY, p int REFERENCES app.p DEFERRABLE INITIALLY DEFERRED);`)
+				CREATE TABLE app.t (id serial PRIMARY KEY, p int REFERENCES app.p DEFERRABLE INITIALLY DEFERRED);
+				CREATE TABLE app.log (id int PRIMARY KEY, n int NOT NULL);
+				INSERT INTO app.log VALUES (1, 0);
+				CREATE FUNCTION app.count_t() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN UPDATE app.log SET n = n + 1 WHERE id = 1; RETURN NULL; END $$;`)
 			dir := writeFiles(t, map[string]string{"app/t.csv": "id,p\n5,9\n"})
 			decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{csvTable("app", "t", "id", "p")}}
 			r, err := applyThrough(t, db.Config, decl, nil, false)
 			var moved *apply.SequencesMovedError
-			want := `check the deferred constraints before the moves of the sequences: insert or update on table "t" violates foreign key constraint "t_p_fkey"`
-			if r != nil || err == nil || errors.As(err, &moved) || !strings.Contains(err.Error(), want) ||
-				!strings.HasSuffix(err.Error(), "a deferred foreign key failed before the moves of the sequences, as it would at the commit: "+
-					"a row refers to a row that does not exist, or a deleted row is still referenced") {
-				t.Fatalf("apply = %v, %v, want the error of the deferred foreign key, and no sequence moved", r, err)
+			want := `run the constraints deferred to the commit: insert or update on table "t" violates foreign key constraint "t_p_fkey" ` +
+				`(detail: Key (p)=(9) is not present in table "p".) (constraint: t_p_fkey): ` +
+				"a foreign key deferred to the commit failed when the apply checked it after every write: " +
+				"a row refers to a row that does not exist, or a row that the apply deleted is still referenced: " +
+				"declare the referenced row, or keep in the declaration a row that other rows reference"
+			if r != nil || err == nil || errors.As(err, &moved) || err.Error() != want {
+				t.Fatalf("apply = %v, %v, want the error of the deferred foreign key, and no sequence moved:\n%s", r, err, want)
 			}
 			got := db.Query(t, `SELECT count(*)::text FROM app.t UNION ALL SELECT last_value || ' ' || is_called FROM app.t_id_seq`)
 			if fmt.Sprint(got) != "[[0] [1 false]]" {
 				t.Errorf("rows and sequence after the failed apply: %v, want no row and the sequence where it was", got)
+			}
+
+			// A constraint trigger deferred to the commit of the insert,
+			// which updates a table that the plan does not write.
+			db.Exec(t, `INSERT INTO app.p VALUES (9);
+				CREATE CONSTRAINT TRIGGER count_t AFTER INSERT ON app.t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.count_t();`)
+			r, err = applyThrough(t, db.Config, decl, nil, false)
+			want = "table app.log: the database counted 1 update in the transaction of the apply, and the plan has 0\n" +
+				countsBeyond + countsCauses + countsOnUpdate + findTable + nameIt(filepath.Join(dir, "kortopi.toml"), "app.log")
+			if r != nil || err == nil || errors.As(err, &moved) || err.Error() != want {
+				t.Fatalf("apply = %v, %v, want the error of the counts, and no sequence moved:\n%s", r, err, want)
+			}
+			got = db.Query(t, `SELECT count(*)::text FROM app.t UNION ALL SELECT last_value || ' ' || is_called FROM app.t_id_seq
+				UNION ALL SELECT n::text FROM app.log`)
+			if fmt.Sprint(got) != "[[0] [1 false] [0]]" {
+				t.Errorf("rows and sequence after the failed apply: %v, want no row, the sequence where it was, and the log as it was", got)
 			}
 		})
 	}

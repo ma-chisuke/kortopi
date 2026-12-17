@@ -166,13 +166,14 @@ func Build(ctx context.Context, decl *declaration.Declaration, settings *config.
 }
 
 // unplanned asks the database about the tables that the settings name in
-// allow_unplanned_changes, for a plan with rows to delete (ADR-0051). A plan
-// without them asks nothing: no check of an apply that the setting lifts runs
-// then. A name that differs from a table of the database only in its Unicode
-// normalization form is a mistake, whose error names settingsFile.
+// allow_unplanned_changes, for a plan with a row to insert, to update, or to
+// delete (ADR-0051, ADR-0084). A plan without one asks nothing: an apply of
+// it writes nothing, and checks nothing that the setting lifts. A name that
+// differs from a table of the database only in its Unicode normalization
+// form is a mistake, whose error names settingsFile.
 func unplanned(ctx context.Context, db Database, settings *config.Settings, settingsFile string, tables []Table) ([]UnplannedTable, error) {
 	names := settings.UnplannedChanges()
-	if len(names) == 0 || len(Deleting(tables)) == 0 {
+	if len(names) == 0 || len(Writing(tables)) == 0 {
 		return nil, nil
 	}
 	u, err := db.Unplanned(ctx, names)

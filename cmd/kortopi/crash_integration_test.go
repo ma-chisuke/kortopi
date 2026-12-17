@@ -110,7 +110,11 @@ func TestCrashCommand(t *testing.T) {
 				// lock is what another session holds, and state the state of
 				// the session of kortopi in which the test ends the run, in
 				// mode input.
-				lock, state          string
+				lock, state string
+				// standby makes the commit wait for a synchronous standby
+				// that does not exist, on a server of its own, until the test
+				// cancels the wait.
+				standby              bool
 				wantStdout, wantTail string
 				// committed is true when the commit is made.
 				committed bool
@@ -127,20 +131,27 @@ func TestCrashCommand(t *testing.T) {
 				},
 				{name: "an apply, after its commit", command: "apply", how: "panic Commit", wantStdout: planned, wantTail: unknown, committed: true},
 				{
-					name: "an apply, while its commit waits", command: "apply", how: "input Commit", schema: atCommitTrigger,
-					lock: "SELECT pg_advisory_xact_lock(4242)", state: "wait_event = 'advisory'",
-					wantStdout: planned + lines(
-						"The changes can fire these triggers, and the plan does not show what they do:",
-						"  m.status: at_commit (UPDATE)",
-					),
-					wantTail: unknown, committed: true,
+					// A constraint trigger deferred to the commit runs before
+					// the checks of the apply (ADR-0084), so the commit waits
+					// for a synchronous standby instead.
+					name: "an apply, while its commit waits", command: "apply", how: "input Commit", standby: true, state: "wait_event = 'SyncRep'",
+					wantStdout: planned, wantTail: unknown, committed: true,
 				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					t.Parallel()
 					db := srv.Database(t)
+					if tt.standby {
+						// The setting is one of the whole server.
+						db = srv.Start(t, "-c", "synchronous_standby_names=nobody").Database(t)
+					}
 					db.Exec(t, statusSchema+tt.schema)
 					e := connect(t, db)
+					if tt.standby {
+						// The session of the apply asks for the wait, which the
+						// servers of the tests leave off.
+						e = e.withOptions("-c synchronous_commit=on")
+					}
 					dir := writeFiles(t, map[string]string{"m/status.csv": interruptFiles["m/status.csv"]})
 					var holder pgx.Tx
 					if tt.lock != "" {
@@ -198,7 +209,9 @@ func TestCrashCommand(t *testing.T) {
 						if rows := db.Query(t, "SELECT state FROM pg_stat_activity WHERE pid = "+pid); len(rows) != 1 || rows[0][0] != "active" {
 							t.Errorf("after kortopi exited, its session %s is %v, want it active", pid, rows)
 						}
-						if err := holder.Rollback(t.Context()); err != nil {
+						if tt.standby {
+							db.Exec(t, "SELECT pg_cancel_backend("+pid+")")
+						} else if err := holder.Rollback(t.Context()); err != nil {
 							t.Fatal(err)
 						}
 					}

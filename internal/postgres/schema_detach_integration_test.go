@@ -956,7 +956,7 @@ func TestDeferredTriggersOfAnApplyThatDeletes(t *testing.T) {
 // apply deletes, that updates a table that the deletions do not reach runs
 // before the counts, and the error of the counts names the table that it
 // changed, with advice that holds whichever table the trigger belongs to
-// (ADR-0039, ADR-0048).
+// (ADR-0039, ADR-0048, ADR-0084).
 func TestDeferredTriggerThatChangesAnotherTable(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -983,11 +983,8 @@ func TestDeferredTriggerThatChangesAnotherTable(t *testing.T) {
 			}
 			before := db.Query(t, schemaCheckRows)
 			_, err = applyThrough(t, db.Config, decl, settings, true)
-			want := "after its first deletion, the database counted 1 update in table public.summary for the transaction, which the plan did not count: " +
-				"a trigger or a rule of a table that the deletions reach, or a constraint trigger deferred to the commit, which the apply runs before this check, " +
-				"did other than the plan shows, so nothing was written: check the triggers and the rules of the tables that the deletions reach, " +
-				"and the constraint triggers of the tables that the apply writes, for one that changes table public.summary, " +
-				"or, if it changes table public.summary on purpose, name the table in allow_unplanned_changes of " + filepath.Join(dir, "kortopi.toml")
+			want := "table public.summary: the database counted 1 update in the transaction of the apply, and the plan has 0\n" +
+				countsBeyond + countsCauses + countsOnUpdate + findTable + nameIt(filepath.Join(dir, "kortopi.toml"), "public.summary")
 			if err == nil || err.Error() != want {
 				t.Errorf("apply = %v\nwant %s", err, want)
 			}

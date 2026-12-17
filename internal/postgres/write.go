@@ -144,6 +144,11 @@ type batchStatement struct {
 // reads next. All of it goes to the server in one round trip, and every
 // setting is local to the transaction.
 //
+// The statements of after run last, in the pinned settings, each with its
+// read, which gets its result when the whole batch ran: the check of the
+// counts reads them right after the constraints that wait for the commit
+// (ADR-0084).
+//
 // On an error, failed says what the statement that failed did, and
 // isWrite is true when it is write itself. An error that is no error
 // message of PostgreSQL tells not which statement it ended: an error message
@@ -152,9 +157,9 @@ type batchStatement struct {
 // before the one that ran until the batch ends, so they may not have come.
 // Its failed is what write did, for the whole batch, and isWrite is false
 // (ADR-0070, ADR-0071).
-func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write batchStatement) (pick, wrote pgconn.CommandTag, failed string, isWrite bool, _ error) {
+func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write batchStatement, after ...batchStatement) (pick, wrote pgconn.CommandTag, failed string, isWrite bool, _ error) {
 	b := &pgconn.Batch{}
-	whats := make([]string, 0, len(prepare)+3)
+	whats := make([]string, 0, len(prepare)+3+len(after))
 	picked := len(prepare)
 	for i, p := range prepare {
 		b.ExecParams(p.sql, p.params, nil, nil, nil)
@@ -168,6 +173,10 @@ func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write
 	queueSettings(b, pinnedForWrites())
 	whats = append(whats, "set the settings of the session to "+write.what, write.what,
 		"pin the settings of the session again after the statement to "+write.what)
+	for _, a := range after {
+		b.ExecParams(a.sql, a.params, nil, nil, nil)
+		whats = append(whats, a.what)
+	}
 	results, err := s.tx.Conn().PgConn().ExecBatch(ctx, b).ReadAll()
 	for i, r := range results {
 		if i < len(prepare) && prepare[i].read != nil && r.Err == nil {
@@ -176,6 +185,11 @@ func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write
 	}
 	written := len(prepare) + 1
 	if err == nil {
+		for i, a := range after {
+			if a.read != nil {
+				a.read(results[len(whats)-len(after)+i])
+			}
+		}
 		var pick pgconn.CommandTag
 		if picked < len(prepare) {
 			pick = results[picked].CommandTag

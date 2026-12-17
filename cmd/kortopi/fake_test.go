@@ -34,10 +34,9 @@ type fakeSession struct {
 	written map[string]int
 	// left holds what DiffAgain returns for the tables that it names.
 	left map[declaration.TableName]plan.TableDiff
-	// counted, when it is not nil, holds what CountLeftOut returns, and
-	// leftOut the tables that PrepareLeftOut named.
+	// counted, when it is not nil, holds what CheckCounts returns in
+	// apply.Counted.LeftOut.
 	counted map[declaration.TableName]apply.Written
-	leftOut []declaration.TableName
 	// fail makes a write or Commit return an error, by call, such as
 	// "Insert app.plans" or "Commit".
 	fail map[string]error
@@ -59,7 +58,7 @@ type fakeSession struct {
 	// shows.
 	sequences map[declaration.TableName][]plan.Sequence
 	moved     map[declaration.TableName][]plan.Sequence
-	// beyond holds what CheckEffect returns for the tables of
+	// beyond holds what CheckCounts returns for the tables of
 	// allow_unplanned_changes that it gets.
 	beyond []apply.Unplanned
 	// triggers is what Triggers returns.
@@ -171,8 +170,13 @@ func (s *fakeSession) ForeignKeys(context.Context, []declaration.TableName) ([]a
 	return s.keys, s.record("ForeignKeys")
 }
 
-func (s *fakeSession) PrepareDeletes(context.Context) error {
-	return s.record("PrepareDeletes")
+// PrepareWrites records "PrepareWrites", or "PrepareWrites deletes" for an
+// apply that deletes rows.
+func (s *fakeSession) PrepareWrites(_ context.Context, deletes bool) error {
+	if deletes {
+		return s.record("PrepareWrites deletes")
+	}
+	return s.record("PrepareWrites")
 }
 
 func (s *fakeSession) Defer(_ context.Context, keys []apply.ForeignKey) error {
@@ -204,16 +208,27 @@ func (s *fakeSession) Delete(_ context.Context, req plan.DiffRequest) (apply.Cou
 	return s.write("Delete "+req.Table.Name.String(), len(s.diffs[req.Table.Name].Deletes))
 }
 
-// CheckEffect records the call, and returns what beyond holds for the tables
-// of allow_unplanned_changes that it gets.
-func (s *fakeSession) CheckEffect(_ context.Context, unplanned []declaration.TableName) ([]apply.Unplanned, error) {
-	if err := s.record("CheckEffect"); err != nil {
-		return nil, err
+// CheckCounts records the call, and returns what beyond holds for the tables
+// of allow_unplanned_changes that it gets, and what counted holds, or what a
+// database counts that did what the plan shows: for each table whose rows to
+// delete the apply leaves in place, the rows to insert of its plan.
+func (s *fakeSession) CheckCounts(_ context.Context, tables []apply.TableWrites, unplanned []declaration.TableName) (apply.Counted, error) {
+	if err := s.record("CheckCounts"); err != nil {
+		return apply.Counted{}, err
 	}
-	var out []apply.Unplanned
+	var out apply.Counted
 	for _, u := range s.beyond {
 		if slices.Contains(unplanned, u.Table) {
-			out = append(out, u)
+			out.Unplanned = append(out.Unplanned, u)
+		}
+	}
+	out.LeftOut = s.counted
+	if out.LeftOut == nil {
+		out.LeftOut = make(map[declaration.TableName]apply.Written)
+		for _, t := range tables {
+			if !t.Deletes && len(t.Plan.Diff.Deletes) > 0 {
+				out.LeftOut[t.Plan.Name] = apply.Written{Inserted: len(t.Plan.Diff.Inserts)}
+			}
 		}
 	}
 	return out, nil
@@ -251,32 +266,6 @@ func (s *fakeSession) DiffAgain(_ context.Context, req plan.DiffRequest) (plan.T
 		d.Deletes = s.diffs[name].Deletes
 	}
 	return d, nil
-}
-
-func (s *fakeSession) PrepareLeftOut(_ context.Context, names []declaration.TableName) error {
-	s.leftOut = names
-	return s.record("PrepareLeftOut")
-}
-
-// CountLeftOut returns what counted holds, or what a database counts that
-// did what the plan shows: for each table that PrepareLeftOut named, the rows
-// that its insert wrote.
-func (s *fakeSession) CountLeftOut(context.Context) (map[declaration.TableName]apply.Written, error) {
-	if err := s.record("CountLeftOut"); err != nil {
-		return nil, err
-	}
-	if s.counted != nil {
-		return s.counted, nil
-	}
-	counts := make(map[declaration.TableName]apply.Written, len(s.leftOut))
-	for _, name := range s.leftOut {
-		n := len(s.diffs[name].Inserts)
-		if w, ok := s.written["Insert "+name.String()]; ok {
-			n = w
-		}
-		counts[name] = apply.Written{Inserted: n}
-	}
-	return counts, nil
 }
 
 func (s *fakeSession) PrepareCommit(context.Context) error {

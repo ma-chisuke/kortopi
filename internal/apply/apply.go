@@ -24,19 +24,16 @@ import (
 // and DiffAgain compares them again. Everything happens in one transaction,
 // which only Commit makes lasting.
 //
-// An apply that deletes calls the methods in this order: Diff for every
-// table; Effects, through plan.Build; PrepareDeletes, before any write;
-// Insert and Update; Effects again, after the inserts and updates, whose
-// result the apply compares with the first; Delete for every table with rows
-// to delete; CheckEffect; DiffAgain for every table; MoveSequences; and
-// Commit. An apply without deletions leaves out PrepareDeletes, the second
-// Effects, Delete, and CheckEffect. When its plan has rows to delete, which
-// it leaves in place, it calls PrepareLeftOut before any write, and
-// CountLeftOut after DiffAgain. It calls MoveSequences for each table whose
-// plan shows a sequence to move, or one that it could not read or that
-// stays with a goal, last before Commit (ADR-0045). An apply
-// that writes nothing calls none of the methods after Diff, Sequences, and
-// Effects (ADR-0042).
+// An apply that writes calls the methods in this order: Diff for every
+// table; Effects, through plan.Build, when the plan has rows to delete;
+// PrepareWrites, before any write; Insert and Update; and, when it deletes,
+// Effects again, after the inserts and updates, whose result the apply
+// compares with the first, and Delete for every table with rows to delete;
+// then CheckCounts; DiffAgain for every table; MoveSequences; and Commit
+// (ADR-0084). It calls MoveSequences for each table whose plan shows a
+// sequence to move, or one that it could not read or that stays with a
+// goal, last before Commit (ADR-0045). An apply that writes nothing calls
+// none of the methods after Diff, Sequences, and Effects (ADR-0042).
 type Database interface {
 	plan.Database
 
@@ -50,11 +47,13 @@ type Database interface {
 	// deferrable, to the commit.
 	Defer(ctx context.Context, keys []ForeignKey) error
 
-	// PrepareDeletes checks, before the first write of an apply that
-	// deletes, what CheckEffect needs from the session to check the
-	// deletions, so that an apply that could not check them stops before it
-	// writes.
-	PrepareDeletes(ctx context.Context) error
+	// PrepareWrites checks, before the first write of an apply, what
+	// CheckCounts needs from the session: that the database keeps the counts
+	// of the rows that the transaction deletes, updates, and inserts, so
+	// that an apply that could not check them stops before it writes. With
+	// deletes, for an apply that deletes rows, it also reads what
+	// CheckCounts needs to check what the deletions did (ADR-0039).
+	PrepareWrites(ctx context.Context, deletes bool) error
 
 	// Insert picks the declared rows that the table lacks when it runs, with
 	// the conditions of the plan, adds them, and returns both numbers, which
@@ -71,24 +70,34 @@ type Database interface {
 	// deletions after the inserts and updates, before the first Delete.
 	Delete(ctx context.Context, req plan.DiffRequest) (Count, error)
 
-	// CheckEffect checks, after the deletions and before the commit, that
-	// they did what the last call of Effects counted: every row that it
-	// counted as deleted or changed through a foreign key is gone or changed,
-	// and no table lost or changed other rows, as a foreign key or a
-	// partition that another transaction added during the apply, a trigger,
-	// or a rule of a table that the deletions reach could make them do. An
-	// error stops the apply, which then rolls back. Nothing that changes rows
-	// runs between it and Commit but what the commit would run: DiffAgain
-	// and CountLeftOut read, and MoveSequences runs the deferred
-	// constraints, which the commit would run, and moves sequences.
+	// CheckCounts checks, after the last write of the apply and before the
+	// comparison before the commit, the counts that the database keeps of
+	// the rows that the transaction deleted, updated, and inserted in each
+	// table, from the beginning of the transaction (ADR-0084). It first runs
+	// the constraints and the constraint triggers that wait for the commit,
+	// so that what they do is counted, and none is left for the commit. In
+	// an apply that deleted, it then checks that the deletions did what the
+	// last call of Effects counted: every row that it counted as deleted or
+	// changed through a foreign key is gone or changed, and the schema that
+	// decides what they do is as it was (ADR-0039, ADR-0048, ADR-0063).
+	//
+	// The counts of each table must be those of the plan, and of what the
+	// foreign keys of its writes do: tables holds every table of the plan,
+	// with what the apply wrote there. A table that no write reaches must
+	// show no deletion and no update. An error names every table whose
+	// counts differ, and stops the apply, which then rolls back. Nothing
+	// that changes rows runs between it and Commit but what the commit would
+	// run: DiffAgain reads, and MoveSequences moves sequences.
 	//
 	// The tables of unplanned are those that the settings name in
 	// allow_unplanned_changes and that the plan found as tables of their own
 	// (plan.Plan.UnplannedNames). Their rows may be deleted, updated, and
-	// inserted beyond what the plan counted, never fewer than it counted,
-	// and CheckEffect returns what the deletions did to each of them beyond
-	// the plan, for each table where they did something (ADR-0051).
-	CheckEffect(ctx context.Context, unplanned []declaration.TableName) ([]Unplanned, error)
+	// inserted beyond the plan, never fewer than it counted, and CheckCounts
+	// returns what the transaction did to each of them beyond the plan, for
+	// each table where it did something (ADR-0051). It also returns what the
+	// transaction did to each table whose rows to delete the apply leaves in
+	// place, for the check of those rows (ADR-0042).
+	CheckCounts(ctx context.Context, tables []TableWrites, unplanned []declaration.TableName) (Counted, error)
 
 	// DiffAgain compares the declared rows that Diff loaded for the table of
 	// req with the rows of the table again, after the writes of the apply
@@ -99,22 +108,6 @@ type Database interface {
 	// The request is the one that Diff got for the table.
 	DiffAgain(ctx context.Context, req plan.DiffRequest) (plan.TableDiff, error)
 
-	// PrepareLeftOut checks, before the first write of an apply without
-	// Options.AllowDelete, what CountLeftOut needs from the session to count
-	// what the writes do to the named tables, whose rows to delete the apply
-	// leaves in place, and starts to count, so that an apply that could not
-	// count stops before it writes (ADR-0042).
-	PrepareLeftOut(ctx context.Context, names []declaration.TableName) error
-
-	// CountLeftOut returns, after the writes of the apply, the rows that its
-	// transaction deleted from and inserted into each table that
-	// PrepareLeftOut named, since then, as the database counts them. It
-	// leaves out a table whose counts would not tell a row that moves within
-	// the table, from one of its partitions to another, from a row deleted
-	// and another inserted: the apply checks such a table by the number of
-	// its rows that the declaration lacks alone.
-	CountLeftOut(ctx context.Context) (map[declaration.TableName]Written, error)
-
 	// MoveSequences gets every sequence of the plan of a table, and moves
 	// those that the plan shows an apply to move, or could not read
 	// (plan.Sequence.Tries), each until its next value lies beyond the
@@ -122,10 +115,9 @@ type Database interface {
 	// and never back (ADR-0045). The apply calls it after the comparison
 	// before the commit, and before PrepareCommit, because a move is not
 	// rolled back with the transaction, for each table that has a sequence to move
-	// or one that stays with a goal. Before its first move, it runs the
-	// constraints that wait for the commit, as the commit would, so that
-	// one that fails stops the apply before any sequence moves, with the
-	// error that the commit would give. It returns every sequence it got, in
+	// or one that stays with a goal. The constraints that wait for the
+	// commit have run before, in CheckCounts, so a move runs none of them
+	// (ADR-0084). It returns every sequence it got, in
 	// their order, each with where it stood before the move (Next), where
 	// it was to go (Goal), and where it stands after it, as the database
 	// read it again (After); or with why it stays, or moved only part way
@@ -260,10 +252,11 @@ type Options struct {
 	// apply delete or change, over all tables, with the rows that foreign
 	// keys delete or change with them at every depth (ADR-0039). An apply
 	// that would delete or change more stops before it changes anything.
-	// The rows that the deletions delete beyond the plan in the tables of
-	// allow_unplanned_changes count too: the apply counts them after the
-	// deletions, and stops before its commit when they pass the limit
-	// (ADR-0051).
+	// The deletions beyond the plan that the database counts in the tables
+	// of allow_unplanned_changes count too, in every apply, with or without
+	// AllowDelete: the apply counts them after its writes, and stops before
+	// its commit when they pass the limit (ADR-0051, ADR-0084). The rows of
+	// the plan count only with AllowDelete.
 	MaxDelete int
 	// Planned, when it is not nil, gets the plan as soon as it is computed
 	// and every declared table and column exists: before the guards and the
@@ -294,16 +287,18 @@ type Result struct {
 	// SkippedDeletes counts the rows to delete that the apply left in place
 	// because Options.AllowDelete was false.
 	SkippedDeletes int
-	// Uneven holds the updates whose picks found fewer rows that still
-	// differ than the plan shows, in the order of the writes. The check
-	// before the commit found the declared tables as declared all the same:
-	// the other writes of the apply had brought the rows to their declared
-	// values already (ADR-0042). Any other count that differs from the plan
-	// stops the apply (CheckCount).
+	// Uneven holds the writes whose picks found fewer rows than the plan
+	// shows, in the order of the writes: inserts whose rows were there
+	// already, deletions whose rows were gone already, and updates whose
+	// rows held their declared values already. The check of the counts and
+	// the check before the commit found the result as the plan shows all
+	// the same: the other writes of the apply had done that work already
+	// (ADR-0042, ADR-0084). Any other count that differs from the plan stops
+	// the apply (CheckCount).
 	Uneven []Uneven
-	// Unplanned holds what the deletions did beyond the plan to the tables
-	// of allow_unplanned_changes, sorted by schema and then by name, for each
-	// table where they did something (ADR-0051).
+	// Unplanned holds what the transaction did beyond the plan to the
+	// tables of allow_unplanned_changes, sorted by schema and then by name,
+	// for each table where it did something (ADR-0051, ADR-0084).
 	Unplanned []Unplanned
 	// Sequences holds each sequence that the plan shows, in the order of
 	// the plan, and what the apply did with it: moved it, or left it where
@@ -349,11 +344,13 @@ func (e *SequencesMovedError) Unwrap() error {
 	return e.Err
 }
 
-// Uneven is an update of an apply whose pick found fewer rows that still
-// differ than the plan shows, and that wrote the rows that it picked.
+// Uneven is a write of an apply whose pick found fewer rows than the plan
+// shows, and that wrote the rows that it picked.
 type Uneven struct {
 	Table declaration.TableName
-	// Wrote is the number of rows that the update picked and wrote, and
+	// Kind is the kind of the write: KindInsert, KindUpdate, or KindDelete.
+	Kind string
+	// Wrote is the number of rows that the write picked and wrote, and
 	// Planned the number that the plan shows.
 	Wrote   int
 	Planned int
@@ -368,11 +365,11 @@ type Count struct {
 	Wrote  int
 }
 
-// Unplanned is what the deletions of an apply did to a table of
+// Unplanned is what the transaction of an apply did to a table of
 // allow_unplanned_changes beyond what its plan counted, by the counts that
-// the database keeps of the rows of the transaction since its first
-// deletion, which hold what the constraints deferred to the commit did too
-// (ADR-0051). The partitions of a partitioned table count with it. They are
+// the database keeps of the rows of the transaction since its beginning,
+// which hold what the constraints deferred to the commit did too (ADR-0051,
+// ADR-0084). The partitions of a partitioned table count with it. They are
 // counts of the database, not rows that the table lost or gained: they hold
 // what a block of a trigger rolled back, and a row that moves to another
 // partition counts as a deletion and an insertion.
@@ -380,22 +377,65 @@ type Unplanned struct {
 	Table declaration.TableName
 	// Deleted counts the deletions in the table beyond those of the rows that
 	// the plan deletes from it and that the effect of the deletions counted,
-	// and Inserted the insertions into it.
+	// and Inserted the insertions into it beyond the rows that the plan
+	// inserts into it.
 	Deleted  int
 	Inserted int
 	// Updates is the number of updates of rows of the table, which can
-	// update one row more than once, and MostUpdates the most that the
-	// actions SET NULL and SET DEFAULT of the deletions can make, as the plan
-	// counted them. Only the updates beyond MostUpdates are beyond the plan
-	// for certain; within it, the counts cannot tell them apart.
-	Updates     int
-	MostUpdates int
+	// update one row more than once, and MostUpdates the most that the plan
+	// allows: the rows to update that it shows for the table, of which
+	// PlannedUpdates holds the number, and the updates that its foreign keys
+	// can make, the actions SET NULL and SET DEFAULT of the deletions and the
+	// actions ON UPDATE of its updates. Only the updates beyond MostUpdates
+	// are beyond the plan for certain; within it, the counts cannot tell them
+	// apart.
+	Updates        int
+	MostUpdates    int
+	PlannedUpdates int
+	// SetBack is true when the counts of the table fell during the
+	// transaction, as a TRUNCATE or a refresh of a materialized view without
+	// CONCURRENTLY sets them back, and the deletions of the apply do not
+	// reach the table: what the transaction did before then no longer shows
+	// in the counts, and Deleted, Inserted, and Updates hold what the
+	// database counted since, as counts and not beyond the plan (ADR-0084).
+	SetBack bool
 }
 
 // Written counts the rows that the transaction of an apply deleted from a
 // table and inserted into it, by every statement, trigger, rule, and action
-// of a foreign key, as CountLeftOut returns them.
+// of a foreign key, as CheckCounts returns them in Counted.LeftOut.
 type Written struct {
 	Deleted  int
 	Inserted int
+}
+
+// TableWrites is a table of the plan of an apply, with what the apply did
+// to it, which CheckCounts bounds the counts of the database by (ADR-0084).
+type TableWrites struct {
+	// Plan is the plan of the table: its rows to insert, to update, with the
+	// columns that each update changes, and to delete.
+	Plan *plan.Table
+	// Deletes is true when the apply deletes the rows to delete of the plan,
+	// with Options.AllowDelete. Without it, the apply leaves them in place,
+	// and the plan deletes none of them.
+	Deletes bool
+	// Updated is the number of rows that the update of the apply wrote.
+	Updated int
+}
+
+// Counted is what CheckCounts found in the counts of the database, which it
+// read once, from the beginning of the transaction (ADR-0084).
+type Counted struct {
+	// Unplanned holds what the transaction did beyond the plan to each
+	// table of allow_unplanned_changes where it did something, sorted by
+	// schema and then by name (ADR-0051).
+	Unplanned []Unplanned
+	// LeftOut holds, for each table whose rows to delete the apply leaves in
+	// place and which is no partitioned table, the rows that the transaction
+	// deleted from it and inserted into it, by the counts of the table
+	// itself (ADR-0042). A partitioned table is left out: its counts would
+	// not tell a row that moves from one of its partitions to another from a
+	// row deleted and another inserted, so the apply checks it by the number
+	// of its rows that the declaration lacks alone.
+	LeftOut map[declaration.TableName]Written
 }

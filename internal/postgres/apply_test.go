@@ -165,10 +165,8 @@ func TestWriteError(t *testing.T) {
 			`the update changes the values of a row that rows of table s.t still reference through foreign key "t_parent_fkey"`,
 		},
 		{"RESTRICT at the commit", &pgconn.PgError{Routine: serverRoutine, Code: "23001"}, "commit", ""},
-		{"RESTRICT before the moves", &pgconn.PgError{Routine: serverRoutine, Code: "23001"}, checkDeferredVerb, ""},
 		{"RESTRICT in an insert", &pgconn.PgError{Routine: serverRoutine, Code: "23001"}, "insert into", ""},
 		{"deferred at the commit", &pgconn.PgError{Routine: serverRoutine, Code: "23503"}, "commit", "a deferred foreign key failed at the commit"},
-		{"deferred before the moves", &pgconn.PgError{Routine: serverRoutine, Code: "23503"}, checkDeferredVerb, "a deferred foreign key failed before the moves of the sequences, as it would at the commit"},
 		{"check", &pgconn.PgError{Routine: serverRoutine, Code: "23514"}, "commit", "a row that the apply writes breaks a CHECK constraint of the table: change the value that breaks it"},
 		{"not null", &pgconn.PgError{Routine: serverRoutine, Code: "23502", ColumnName: "c"}, "insert into", `column "c" gets no value`},
 		{"privilege", &pgconn.PgError{Routine: serverRoutine, Code: "42501"}, "insert into", "grant it to the role"},
@@ -190,7 +188,7 @@ func TestWriteError(t *testing.T) {
 				"change the declared value, or the row of the database that holds it",
 		},
 		{
-			code: "23P01", verb: checkDeferredVerb,
+			code: "23P01", verb: "commit",
 			want: "two rows conflict under an exclusion constraint that is deferred to the commit, after the writes of the apply: " +
 				"change the declared values, or the row of the database that conflicts with them",
 		},

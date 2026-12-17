@@ -10,7 +10,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ma-chisuke/kortopi/internal/apply"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/plan"
 	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
 
@@ -33,11 +35,30 @@ func eachServer(t *testing.T) []*pgtest.Server {
 	return pgtest.Servers()
 }
 
-// checkEffect runs CheckEffect without tables of allow_unplanned_changes, as
-// an apply of settings without the key does, and returns its error.
+// checkEffect runs CheckCounts as an apply with --allow-delete of the
+// tables that the session loaded does, without tables of
+// allow_unplanned_changes, as an apply of settings without the key does, and
+// returns its error. Every write of a table counts as one that wrote the rows
+// that the plan shows.
 func (s *Session) checkEffect(ctx context.Context) error {
-	_, err := s.CheckEffect(ctx, nil)
+	_, err := s.CheckCounts(ctx, s.loadedWrites(true), nil)
 	return err
+}
+
+// loadedWrites returns the tables that the session loaded, as the plan shows
+// them to CheckCounts: their numbers of rows to insert, to update, and to
+// delete, with deletes, which says whether the apply deletes, and the
+// updates written as the plan shows.
+func (s *Session) loadedWrites(deletes bool) []apply.TableWrites {
+	var out []apply.TableWrites
+	for _, name := range sortedNames(s.loaded) {
+		lt := s.loaded[name]
+		t := &plan.Table{Name: name, Diff: plan.TableDiff{
+			Inserts: make([]plan.Row, lt.inserts), Updates: make([]plan.Update, lt.updates), Deletes: make([]plan.Row, lt.deletes),
+		}}
+		out = append(out, apply.TableWrites{Plan: t, Deletes: deletes, Updated: lt.updates})
+	}
+	return out
 }
 
 // testDB is a database that one test owns.

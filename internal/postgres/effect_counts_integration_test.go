@@ -12,19 +12,15 @@ import (
 	"github.com/ma-chisuke/kortopi/internal/plan"
 )
 
-// The check after the deletions compares the counts of the rows that the
-// transaction deleted and updated, which PostgreSQL keeps only with
-// track_counts on (ADR-0039). With it off, in the options of the session or
-// in the settings of the role, every deletion would look like one that did
-// less than the plan counted, and the check would blame a foreign key or a
-// trigger; an apply that deletes stops before its first write instead.
-//
-// An apply without --allow-delete counts the rows that its writes delete
-// from and insert into a table whose rows to delete it leaves in place
-// (ADR-0042), so it stops before its first write too. An apply without such
-// a table needs no counts, and neither does one whose only such table is
-// partitioned, which the check holds to the number of its rows that the
-// declaration lacks alone.
+// Every apply that writes rows checks the counts of the rows that its
+// transaction deleted, updated, and inserted against its plan, which
+// PostgreSQL keeps only with track_counts on (ADR-0084). With it off, in the
+// options of the session or in the settings of the role, the database counts
+// nothing, and every check would pass or blame what did not happen, so an
+// apply that writes stops before its first write: with deletions, with
+// deletions left out, without rows to delete, and with deletions left out of
+// a partitioned table alike. An apply that writes nothing passes with any
+// setting.
 func TestApplyNeedsTrackCounts(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -47,14 +43,9 @@ func TestApplyNeedsTrackCounts(t *testing.T) {
 				ALTER ROLE `+quoteIdent(role.User)+` SET track_counts = off;`)
 			session := db.Config.Copy()
 			session.RuntimeParams["track_counts"] = "off"
-			deleting := `an apply that deletes rows needs track_counts = on, but the session has "off": ` +
-				"the apply checks before its commit what its deletions did by the counts of the rows that its transaction deleted and updated, " +
-				"which PostgreSQL keeps only with track_counts on: apply in a session that leaves track_counts on, as it is by default"
-			leavingOut := `an apply without --allow-delete that leaves rows to delete of table m.plan in place needs track_counts = on, but the session has "off": ` +
-				"the apply checks before its commit that its writes deleted no row of such a table and inserted into it only the rows of its insert, " +
-				"by the counts of the rows that its transaction deleted and inserted, which PostgreSQL keeps only with track_counts on: " +
-				"apply in a session that leaves track_counts on, as it is by default, " +
-				"or give such a table mode upsert, which leaves the rows that the declaration lacks to other writes"
+			writing := `an apply that writes rows needs track_counts = on, but the session has "off": ` +
+				"the apply checks before its commit that the database counted no deletion and no update beyond its plan, " +
+				"and PostgreSQL keeps those counts only with track_counts on: apply in a session that leaves track_counts on, as it is by default"
 			before := dump(t, db, "m.plan", "t.orders", "m.part")
 			for _, tt := range []struct {
 				name string
@@ -70,10 +61,10 @@ func TestApplyNeedsTrackCounts(t *testing.T) {
 						allowDelete bool
 						wantErr     string
 					}{
-						{"with deletions", "plan", config.ModeSync, true, deleting},
-						{"with deletions left out", "plan", config.ModeSync, false, leavingOut},
-						{"without rows to delete", "plan", config.ModeUpsert, false, ""},
-						{"with deletions left out of a partitioned table", "part", config.ModeSync, false, ""},
+						{"with deletions", "plan", config.ModeSync, true, writing},
+						{"with deletions left out", "plan", config.ModeSync, false, writing},
+						{"without rows to delete", "plan", config.ModeUpsert, false, writing},
+						{"with deletions left out of a partitioned table", "part", config.ModeSync, false, writing},
 					} {
 						s := db.applySession(t, cfg, writeFiles(t, files))
 						req := request(t, s, csvTable("m", c.table, "id", "code"), []string{"code"}, c.mode)
@@ -94,6 +85,17 @@ func TestApplyNeedsTrackCounts(t *testing.T) {
 							t.Errorf("apply %s = %+v, %v, want 1 inserted", c.name, got, err)
 						}
 						db.Exec(t, "DELETE FROM m."+c.table+" WHERE code = 'team'")
+					}
+					// An apply that writes nothing needs no counts.
+					files = map[string]string{"m/plan.csv": "id,code\n1,basic\n2,legacy\n"}
+					s := db.applySession(t, cfg, writeFiles(t, files))
+					req := request(t, s, csvTable("m", "plan", "id", "code"), []string{"code"}, config.ModeSync)
+					got, err := applyAll(t.Context(), s, []plan.DiffRequest{req}, true)
+					if closeErr := s.Close(t.Context()); closeErr != nil {
+						t.Fatal(closeErr)
+					}
+					if err != nil || got != (applyResult{}) {
+						t.Errorf("apply of nothing = %+v, %v, want nothing written", got, err)
 					}
 				})
 			}

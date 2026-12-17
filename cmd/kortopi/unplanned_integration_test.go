@@ -75,11 +75,13 @@ func TestApplyUnplannedChangesCommand(t *testing.T) {
 			without := writeFiles(t, with(declared, map[string]string{"kortopi.toml": sync}))
 			code, stdout, stderr := runTest(t, append([]string{"apply", "--dir", without, "--allow-delete"}, e.conn...), e.dialects(t))
 			checkRun(t, code, stdout, stderr, exitError, planText+names,
-				"kortopi: after its first deletion, the database counted 2 deletions in table shop.category_labels for the transaction, and the plan counted 0: "+
-					"a trigger or a rule of a table that the deletions reach, or a constraint trigger deferred to the commit, which the apply runs before this check, "+
-					"did other than the plan shows, so nothing was written: check the triggers and the rules of the tables that the deletions reach, "+
-					"and the constraint triggers of the tables that the apply writes, for one that changes table shop.category_labels, "+
-					"or, if it changes table shop.category_labels on purpose, name the table in allow_unplanned_changes of "+filepath.Join(without, "kortopi.toml")+"\n"+
+				"kortopi: table shop.category_labels: the database counted 2 deletions in the transaction of the apply, and the plan has 0\n"+
+					"kortopi: table shop.totals: the database counted 1 update in the transaction of the apply, and the plan has 0\n"+
+					"kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: "+
+					"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that, or an action ON UPDATE of a foreign key: "+
+					"find what changes these tables, among the triggers, the rules, and the event triggers that the plan names, and change it, "+
+					"or, if it changes them on purpose, name them in allow_unplanned_changes of "+filepath.Join(without, "kortopi.toml")+
+					`, as allow_unplanned_changes = ["shop.category_labels", "shop.totals"]`+"\n"+
 					"kortopi: nothing was changed\n")
 			if got := rows(); !slices.Equal(got, before) {
 				t.Errorf("rows after the apply without the setting: %v, want %v", got, before)
@@ -89,7 +91,7 @@ func TestApplyUnplannedChangesCommand(t *testing.T) {
 				"kortopi.toml": "allow_unplanned_changes = [\"shop.category_labels\", \"shop.totals\", \"shop.archive\"]\n\n" + sync,
 			}))
 			planWith := planText + lines(
-				"The deletion may also delete, update, or insert rows of shop.category_labels and shop.totals beyond what the plan shows, "+
+				"The writes may also delete, update, or insert rows of shop.category_labels and shop.totals beyond what the plan shows, "+
 					"which allow_unplanned_changes in kortopi.toml allows.",
 				"The database has no table shop.archive, which allow_unplanned_changes in kortopi.toml names.",
 			) + names
@@ -98,10 +100,10 @@ func TestApplyUnplannedChangesCommand(t *testing.T) {
 			code, stdout, stderr = runTest(t, append([]string{"plan", "--dir", dir, "--format", "sql"}, e.conn...), e.dialects(t))
 			checkRun(t, code, stdout, stderr, exitOK, stdout)
 			if want := "-- It is the difference at the moment of the plan: 0 to insert, 0 to update, 1 to delete in 1 table.\n" +
-				"-- The deletion may also delete, update, or insert rows of shop.category_labels and shop.totals beyond what the plan shows, " +
+				"-- The writes may also delete, update, or insert rows of shop.category_labels and shop.totals beyond what the plan shows, " +
 				"which allow_unplanned_changes in kortopi.toml allows.\n" +
 				"-- The database has no table shop.archive, which allow_unplanned_changes in kortopi.toml names.\n" +
-				"-- The script does not check or report what the deletions change beyond the plan; an apply reports it, and counts its deletions against --max-delete.\n" +
+				"-- The script does not check or report what its writes change beyond the plan; an apply reports it, and counts its deletions against --max-delete.\n" +
 				"-- The changes can fire these triggers, and the plan does not show what they do:\n" +
 				"--   shop.categories: forget_category (DELETE)\n" +
 				"-- The names are those of a session whose session_replication_role is origin.\n" +

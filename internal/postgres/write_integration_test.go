@@ -662,16 +662,24 @@ func TestApplyWhenRowLevelSecurityComesToApply(t *testing.T) {
 					// The pick names itself, keeps the message of PostgreSQL,
 					// and gets the advice of a missing privilege. Or, when the
 					// session has not seen the change of the role at the pick,
-					// the write misses the row that the policy hides, and its
-					// count stops the apply (ADR-0042). The comparison before
-					// the commit, which reads the table with row_security off as
-					// the pick does, then fails on the policy.
+					// the write misses the row that the policy hides, a write
+					// that finds fewer rows than the plan, which goes on to
+					// the checks before the commit (ADR-0084). The comparison
+					// before the commit, which reads the table with
+					// row_security off as the pick does, then fails on the
+					// policy.
 					c, err := write(ctx, req)
 					picked := err != nil && strings.HasPrefix(err.Error(), pick+"query would be affected by row-level security policy") &&
 						strings.HasSuffix(err.Error(), ": the role lacks a privilege that the statement needs: grant it to the role")
 					if !picked {
-						if countErr := apply.CheckCount(req.Table.Name, kind, 1, c); err != nil || countErr == nil {
-							t.Errorf("%s after the role lost BYPASSRLS = %+v, %v, want the error of the pick, or a count that stops the apply", kind, c, err)
+						planned := &plan.Table{Name: req.Table.Name, Mode: config.ModeSync}
+						if kind == apply.KindUpdate {
+							planned.Diff.Updates = make([]plan.Update, 1)
+						} else {
+							planned.Diff.Deletes = make([]plan.Row, 1)
+						}
+						if countErr := apply.CheckCount(planned, kind, c); err != nil || countErr != nil || c.Picked != 0 {
+							t.Errorf("%s after the role lost BYPASSRLS = %+v, %v, %v, want the error of the pick, or a write that found no row", kind, c, err, countErr)
 						}
 						_, againErr := s.DiffAgain(ctx, req)
 						if againErr == nil || !strings.HasPrefix(againErr.Error(), "the check before the commit, which compares table app.items again, failed, so the apply stops, and nothing was changed: ") ||

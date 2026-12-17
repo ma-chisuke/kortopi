@@ -129,22 +129,37 @@ func TestRenderSummary(t *testing.T) {
 		// cascade ON UPDATE does (ADR-0042).
 		{name: "fewer_than_planned", result: &Result{
 			Plan: &plan.Plan{Tables: []plan.Table{renamed, regionsTable}}, Updated: 1, Deleted: 3, Committed: true,
-			Uneven: []Uneven{{Table: tn("catalog.plans"), Wrote: 1, Planned: 2}},
+			Uneven: []Uneven{{Table: tn("catalog.plans"), Kind: KindUpdate, Wrote: 1, Planned: 2}},
+		}},
+		// Another write of the apply had inserted a row to insert, and
+		// deleted a row to delete, first, which the check of the counts and
+		// the comparison before the commit hold (ADR-0084). One line gives
+		// every such write, in the order of the writes.
+		{name: "fewer_than_planned_of_every_kind", result: &Result{
+			Plan: &plan.Plan{Tables: []plan.Table{plansTable, regionsTable}}, Inserted: 0, Updated: 0, Deleted: 2, Committed: true,
+			Uneven: []Uneven{
+				{Table: tn("catalog.plans"), Kind: KindInsert, Wrote: 0, Planned: 1},
+				{Table: tn("catalog.plans"), Kind: KindUpdate, Wrote: 0, Planned: 1},
+				{Table: tn("catalog.plans"), Kind: KindDelete, Wrote: 0, Planned: 1},
+				{Table: tn("geo.regions"), Kind: KindDelete, Wrote: 0, Planned: 2},
+			},
 		}},
 		// A commit whose statements wrote no row, next to deletions that it
 		// left out, still says that it applied.
 		{name: "committed_without_rows", result: &Result{
 			Plan: &plan.Plan{Tables: []plan.Table{renamed}}, Committed: true, SkippedDeletes: 1,
-			Uneven: []Uneven{{Table: tn("catalog.plans"), Wrote: 0, Planned: 2}},
+			Uneven: []Uneven{{Table: tn("catalog.plans"), Kind: KindUpdate, Wrote: 0, Planned: 2}},
 		}},
 		// Each sequence of the plan gets a line after the commit: where the
 		// apply moved it, as the database read it after the move, or why it
 		// left it, without the advice, which the notes give (ADR-0045).
 		{name: "sequences", result: sequencesResult},
-		// Each table of allow_unplanned_changes that the deletions changed
+		// Each table of allow_unplanned_changes that the transaction changed
 		// beyond the plan gets a line, after the line of the foreign keys.
-		// The updates count as updates, and beyond the most that SET NULL and
-		// SET DEFAULT can make alone (ADR-0051).
+		// The updates count as updates, and beyond the most that the plan
+		// and its foreign keys can make (ADR-0051, ADR-0084). A table whose
+		// counts the transaction set back, where the deletions do not reach
+		// it, gets what the database counted since.
 		{name: "unplanned", result: &Result{
 			Plan: &plan.Plan{
 				Tables: []plan.Table{plansTable},
@@ -156,6 +171,7 @@ func TestRenderSummary(t *testing.T) {
 			Unplanned: []Unplanned{
 				{Table: tn("billing.invoices"), Deleted: 1, Inserted: 2, Updates: 7, MostUpdates: 5},
 				{Table: tn("shop.category_labels"), Deleted: 2},
+				{Table: tn("shop.quiet"), Inserted: 2, SetBack: true},
 				{Table: tn("shop.totals"), Updates: 1},
 			},
 		}},
@@ -214,6 +230,39 @@ func TestRenderSummary(t *testing.T) {
 				t.Errorf("output =\n%s\nwant (testdata/%s)\n%s", got, golden, want)
 			}
 		})
+	}
+}
+
+// The line of a table of allow_unplanned_changes claims no more than the
+// counts show: the updates beyond the most that the plan allows, by its own
+// updates, its foreign keys, or both, and, for a table whose counts the
+// transaction set back, what the database counted since (ADR-0084).
+func TestUnplannedLine(t *testing.T) {
+	t.Parallel()
+
+	totals := tn("shop.totals")
+	for _, tt := range []struct {
+		u    Unplanned
+		want string
+	}{
+		{Unplanned{Table: totals, Updates: 3}, "Unplanned changes in shop.totals, by the counts of the database: 3 updates."},
+		{Unplanned{Table: totals, Updates: 3, MostUpdates: 2}, "Unplanned changes in shop.totals, by the counts of the database: 3 updates, at most 2 of them by foreign keys."},
+		{Unplanned{Table: totals, Updates: 3, MostUpdates: 2, PlannedUpdates: 2},
+			"Unplanned changes in shop.totals, by the counts of the database: 3 updates, at most 2 of them by the plan."},
+		{Unplanned{Table: totals, Updates: 4, MostUpdates: 3, PlannedUpdates: 1},
+			"Unplanned changes in shop.totals, by the counts of the database: 4 updates, at most 3 of them by the plan and its foreign keys."},
+		{Unplanned{Table: totals, Deleted: 1, Updates: 2, MostUpdates: 2, PlannedUpdates: 2},
+			"Unplanned changes in shop.totals, by the counts of the database: 1 deletion."},
+		{Unplanned{Table: totals, Inserted: 2, SetBack: true},
+			"Unplanned changes in shop.totals: the transaction set its counts back, as a TRUNCATE does, and the database counted 2 insertions since."},
+		{Unplanned{Table: totals, Deleted: 1, Inserted: 1, Updates: 1, SetBack: true},
+			"Unplanned changes in shop.totals: the transaction set its counts back, as a TRUNCATE does, and the database counted 1 deletion, 1 insertion, and 1 update since."},
+		{Unplanned{Table: totals, SetBack: true},
+			"Unplanned changes in shop.totals: the transaction set its counts back, as a TRUNCATE does, and the database counted no deletion, update, or insertion since."},
+	} {
+		if got := unplannedLine(tt.u); got != tt.want {
+			t.Errorf("unplannedLine(%+v) =\n%s\nwant\n%s", tt.u, got, tt.want)
+		}
 	}
 }
 

@@ -369,7 +369,7 @@ func (s *Session) readExclusiveLocks(ctx context.Context) (exclusiveLocks, error
 // the transaction, which did not hold that lock then (reachableChange).
 //
 // It reads again the schema that decides what the deletions do, which
-// PrepareDeletes read before the first write, and adds what the transaction
+// PrepareWrites read before the first write, and adds what the transaction
 // changed of it (transactionFindings).
 func (s *Session) checkReachable(ctx context.Context) error {
 	var objects []reachableFinding

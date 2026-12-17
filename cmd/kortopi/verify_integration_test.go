@@ -242,11 +242,14 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  a.x: touch (INSERT)",
 						"1 table without changes is not shown.",
 					),
+					// The counts find the update, which the plan does not show,
+					// before the comparison would find the value (ADR-0084).
 					wantErr: lines(
-						"kortopi: {dir}/b/y.csv: after the writes of the apply, table b.y still differs from the declaration in 1 row to update: ~ id=1  v: touched -> old: "+
-							"declare each value as the table stores it after the writes, or leave its column out of {dir}/b/y.csv, "+
-							`and give the column a value in on_insert of [tables."b.y"] in {dir}/kortopi.toml if new rows need one`,
-						resultCauses,
+						"kortopi: table b.y: the database counted 1 update in the transaction of the apply, and the plan has 0",
+						"kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: "+
+							"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that, or an action ON UPDATE of a foreign key: "+
+							"find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it, "+
+							`or, if it changes the table on purpose, name it in allow_unplanned_changes of {dir}/kortopi.toml, as allow_unplanned_changes = ["b.y"]`,
 						"kortopi: nothing was changed",
 					),
 				},
@@ -356,20 +359,22 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"The changes can fire these triggers, and the plan does not show what they do:",
 						"  app.t: swap (UPDATE)",
 					),
+					// The counts of the transaction find the deletion beyond the
+					// plan, in a declared table of mode sync, which naming does
+					// not help (ADR-0084).
 					wantErr: lines(
-						"kortopi: {dir}/app/t.csv: after the writes of the apply, table app.t holds as many rows that the declaration lacks as the plan shows, "+
-							"but the writes deleted 1 row of the table and inserted 1 row into it, by the counts of the database, of which the insert of the apply wrote 0: "+
-							"an apply without --allow-delete deletes no row of a table of mode sync and inserts into it only the rows of its insert, "+
-							"so a trigger or a rule of a write deleted or inserted rows of the table, and the apply stops before its commit: "+
-							"change the trigger or the rule that deletes or inserts rows of table app.t while the apply writes, "+
-							`or give the table mode upsert in [tables."app.t"] of {dir}/kortopi.toml, which leaves the rows that the declaration lacks to other writes`,
+						"kortopi: table app.t: the database counted 1 deletion in the transaction of the apply, and the plan has 0, "+
+							"and naming the table does not help, since the row is declared or left in place: "+
+							"remove from the declaration the rows that the trigger deletes, or change the trigger",
+						"kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: "+
+							"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that: "+
+							"find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it",
 						"kortopi: nothing was changed",
 					),
 				},
 				{
-					// The apply counts what its writes do to a table whose rows
-					// to delete it leaves in place, which PostgreSQL does only
-					// with track_counts on.
+					// Every apply that writes counts what its writes do, which
+					// PostgreSQL does only with track_counts on (ADR-0084).
 					name:    "mode sync without --allow-delete, in a session with track_counts off",
 					options: "-c track_counts=off",
 					schema: `CREATE SCHEMA app; CREATE TABLE app.t (id int PRIMARY KEY, v text);
@@ -384,18 +389,11 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"",
 						"Plan: 0 to insert, 1 to update, 1 to delete in 1 table.",
 					),
-					wantErr: lines(
-						`kortopi: an apply without --allow-delete that leaves rows to delete of table app.t in place needs track_counts = on, but the session has "off": `+
-							"the apply checks before its commit that its writes deleted no row of such a table and inserted into it only the rows of its insert, "+
-							"by the counts of the rows that its transaction deleted and inserted, which PostgreSQL keeps only with track_counts on: "+
-							"apply in a session that leaves track_counts on, as it is by default, "+
-							"or give such a table mode upsert, which leaves the rows that the declaration lacks to other writes",
-						"kortopi: nothing was changed",
-					),
+					wantErr: trackCountsOff,
 				},
 				{
-					// A table of mode upsert has no rows to delete: an apply
-					// needs no counts.
+					// A table of mode upsert has no rows to delete, and its
+					// apply checks the counts all the same (ADR-0084).
 					name:    "mode upsert in a session with track_counts off",
 					options: "-c track_counts=off",
 					schema: `CREATE SCHEMA app; CREATE TABLE app.t (id int PRIMARY KEY, v text);
@@ -410,16 +408,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"",
 						"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
 						"Not declared: 1 stored row in 1 table, which mode upsert does not delete.",
-						"",
-						"Applied: 0 inserted, 1 updated, 0 deleted.",
 					),
-					wantRows: []string{"1=b 9=old"},
-					// The row 9, which the declaration lacks, stays and counts.
-					planAfter: lines(
-						"No changes. There is nothing to apply.",
-						"app.t: 1 stored row is not declared, which mode upsert does not delete",
-						"Not declared: 1 stored row in 1 table, which mode upsert does not delete.",
-					),
+					wantErr: trackCountsOff,
 				},
 				{
 					// The check after the deletions counts the insertion into a
@@ -441,9 +431,9 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 					),
 					wantErr: lines(
 						"kortopi: after its first deletion, the database counted 1 insertion in table app.t for the transaction, and the plan counted 0: "+
-							"a trigger, a rule, or a constraint trigger deferred to the commit inserted rows into the table, which the deletions reach, "+
+							"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger inserted rows into the table, which the deletions reach, "+
 							"or attempted to in a block that it rolled back, which the count holds too, so nothing was written: "+
-							"find the trigger, the rule, or the constraint trigger that inserts rows into table app.t, on that table or on another, and change it"+
+							"find what inserts rows into table app.t, among the triggers, the rules, and the event triggers that the plan names, and change it"+
 							", or, if no row that it inserts into table app.t stays, as when a block rolls the insertion back, name the table in allow_unplanned_changes of {dir}/kortopi.toml: "+
 							"a row that stays in a declared table or partition of mode sync is one that the declaration lacks, which the comparison before the commit stops on, named or not",
 						"kortopi: nothing was changed",
@@ -465,7 +455,7 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 						"  0 to insert, 0 to update, 1 to delete",
 						"",
 						"Plan: 0 to insert, 0 to update, 1 to delete in 1 table.",
-						"The deletion may also delete, update, or insert rows of app.t beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.",
+						"The writes may also delete, update, or insert rows of app.t beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.",
 						"The changes can fire these triggers, and the plan does not show what they do:",
 						"  app.t: tombstone (DELETE)",
 					),
@@ -598,30 +588,37 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 	}
 }
 
-// keyCascadeError is the error of an apply whose insert into table found
-// its one row to insert there already, as a cascade into a column of the
-// match key writes it.
-func keyCascadeError(table string) string {
-	return "kortopi: the insert into table " + table + " found 0 rows to insert, but the plan has 1: " +
-		"another write of the apply had written declared rows of the table before the insert, " +
-		"and an apply writes only the rows that its plan shows, the way that it shows them, so it stops: " +
-		"if the cascade of a foreign key into a column of the match key wrote them, change the referenced key first, and then apply: " +
-		"with an apply of the schema of the referenced table alone, through --schema, when the referencing table is in another schema, " +
-		"or else with an UPDATE of your own on the referenced row, which the cascade follows; " +
-		"if a trigger or a rule wrote them, change it so that it does not write rows of table " + table + ", or leave the table out of the declaration\n" +
+// trackCountsOff is the error output of an apply that writes rows in a
+// session with track_counts off (ADR-0084).
+const trackCountsOff = `kortopi: an apply that writes rows needs track_counts = on, but the session has "off": ` +
+	"the apply checks before its commit that the database counted no deletion and no update beyond its plan, " +
+	"and PostgreSQL keeps those counts only with track_counts on: apply in a session that leaves track_counts on, as it is by default\n" +
+	"kortopi: nothing was changed\n"
+
+// keyCascadeCounts is the error output of an apply whose update of
+// m.currency cascades into the match key of table, which the plan does not
+// update, so the counts find the update (ADR-0084), with the settings file
+// settings.
+func keyCascadeCounts(table, settings string) string {
+	return "kortopi: table " + table + `: the database counted 1 update in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 0` + "\n" +
+		"kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: " +
+		"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that, or an action ON UPDATE of a foreign key: " +
+		"find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it, " +
+		"or, if it changes the table on purpose, name it in allow_unplanned_changes of " + settings + `, as allow_unplanned_changes = ["` + table + `"]` + "\n" +
 		"kortopi: nothing was changed\n"
 }
 
 // TestApplyCascadeIntoTheMatchKey runs apply as the binary does, against each
 // version, on the tables of issue 26 with the cascaded column in the match
 // key of the price table. The plan shows an insert and a deletion for what
-// the cascade does as one change of the key, so the apply stops on the
-// insert, which finds its row there already, and changes nothing (ADR-0042).
-// The advice of the error works: with the tables in two schemas, an apply of
-// the referenced schema alone, and then of all, brings the tables to the
-// declaration; with both in one schema, where a declaration that changes the
-// referenced key alone stops too, an UPDATE of the referenced row by hand
-// does, after which an apply finds nothing to change.
+// the cascade does as one change of the key. The counts find the update of
+// the cascade, which the plan does not show, so the apply stops and changes
+// nothing (ADR-0084), with the tables in two schemas or in one, and so does
+// an apply of the schema of the referenced table alone. The advice of
+// the error works: with the price table named in allow_unplanned_changes, the
+// insert finds its row written by the cascade, and goes on, the comparison
+// before the commit finds the tables as declared, and the apply commits and
+// says both; a later apply finds nothing to change.
 func TestApplyCascadeIntoTheMatchKey(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -637,11 +634,11 @@ func TestApplyCascadeIntoTheMatchKey(t *testing.T) {
 						INSERT INTO m.currency VALUES (1, 'JPY', 'Yen'), (2, 'USD', 'Dollar');
 						INSERT INTO {p}.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p1', 100);`, "{p}", price))
 					e := connect(t, db)
-					dir := writeFiles(t, map[string]string{
+					files := map[string]string{
 						"m/currency.csv":     "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
 						price + "/price.csv": "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
-					})
-					conn := slices.Concat([]string{"--dir", dir}, e.conn)
+					}
+					dir := writeFiles(t, files)
 					rows := func() []string {
 						var got []string
 						for _, r := range db.Query(t, `SELECT 'currency ' || string_agg(iso, ' ' ORDER BY id) FROM m.currency
@@ -650,9 +647,7 @@ func TestApplyCascadeIntoTheMatchKey(t *testing.T) {
 						}
 						return got
 					}
-
-					code, stdout, stderr := runTest(t, slices.Concat([]string{"apply"}, conn), e.dialects(t))
-					checkRun(t, code, stdout, stderr, exitError, lines(
+					planned := lines(
 						"m.currency (upsert, key: id)",
 						"  ~ id=1  iso: JPY -> JPN",
 						"  0 to insert, 1 to update",
@@ -664,49 +659,40 @@ func TestApplyCascadeIntoTheMatchKey(t *testing.T) {
 						"  1 stored row is not declared, which mode upsert does not delete",
 						"",
 						"Plan: 1 to insert, 1 to update, 0 to delete in 2 tables.",
-						"Not declared: 1 stored row in 1 table, which mode upsert does not delete.",
-					), keyCascadeError(price+".price"))
+					)
+					notDeclared := "Not declared: 1 stored row in 1 table, which mode upsert does not delete.\n"
+
+					code, stdout, stderr := runTest(t, slices.Concat([]string{"apply", "--dir", dir}, e.conn), e.dialects(t))
+					checkRun(t, code, stdout, stderr, exitError, planned+notDeclared, keyCascadeCounts(price+".price", filepath.Join(dir, "kortopi.toml")))
+					if want := keyCascadeCounts(price+".price", filepath.Join(dir, "kortopi.toml")); stderr != want {
+						t.Errorf("stderr:\n%s\nwant:\n%s", stderr, want)
+					}
 					if got := rows(); !slices.Equal(got, []string{"currency JPY USD", "price JPY/p1 USD/p2"}) {
 						t.Errorf("rows after the failed apply: %v", got)
 					}
-
-					if price == "m" {
-						// One schema: a declaration that changes the referenced
-						// key alone stops too, since the cascade changes the key
-						// of a referencing row that it holds with the old key.
-						first := writeFiles(t, map[string]string{
-							"m/currency.csv": "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
-							"m/price.csv":    "currency_iso,product,amount\nJPY,p1,100\nUSD,p2,1.50\n",
-						})
-						code, stdout, stderr = runTest(t, slices.Concat([]string{"apply", "--dir", first}, conn[2:]), e.dialects(t))
-						checkRun(t, code, stdout, stderr, exitError, lines(
-							"m.currency (upsert, key: id)",
-							"  ~ id=1  iso: JPY -> JPN",
-							"  0 to insert, 1 to update",
-							"",
-							"Plan: 0 to insert, 1 to update, 0 to delete in 2 tables.",
-							"1 table without changes is not shown.",
-						), filepath.Join(first, "m", "price.csv")+": after the writes of the apply, table m.price still differs from the declaration in 1 row to insert: "+
-							"+ currency_iso=JPY  product=p1  amount=100.00: ", "\nkortopi: nothing was changed\n")
-						if got := rows(); !slices.Equal(got, []string{"currency JPY USD", "price JPY/p1 USD/p2"}) {
-							t.Errorf("rows after the failed apply of the referenced key alone: %v", got)
+					if price == "sales" {
+						// An apply of the schema of the referenced table alone
+						// updates sales.price through the cascade, outside its
+						// run, which its plan does not show either.
+						code, _, stderr = runTest(t, slices.Concat([]string{"apply", "--dir", dir, "--schema", "m"}, e.conn), e.dialects(t))
+						if want := keyCascadeCounts("sales.price", filepath.Join(dir, "kortopi.toml")); code != exitError || stderr != want {
+							t.Errorf("apply --schema m = %d, stderr:\n%s\nwant %d, stderr:\n%s", code, stderr, exitError, want)
 						}
-						// The change of the referenced key by hand, which the
-						// cascade follows.
-						db.Exec(t, "UPDATE m.currency SET iso = 'JPN' WHERE id = 1")
-					} else {
-						code, stdout, stderr = runTest(t, slices.Concat([]string{"apply", "--schema", "m"}, conn), e.dialects(t))
-						checkRun(t, code, stdout, stderr, exitOK, lines(
-							"m.currency (upsert, key: id)",
-							"  ~ id=1  iso: JPY -> JPN",
-							"  0 to insert, 1 to update",
-							"",
-							"Plan: 0 to insert, 1 to update, 0 to delete in 1 table.",
-							"",
-							"Applied: 0 inserted, 1 updated, 0 deleted.",
-						))
 					}
-					code, stdout, stderr = runTest(t, slices.Concat([]string{"apply"}, conn), e.dialects(t))
+
+					// The table named, as the error advises.
+					files["kortopi.toml"] = `allow_unplanned_changes = ["` + price + `.price"]` + "\n"
+					named := writeFiles(t, files)
+					code, stdout, stderr = runTest(t, slices.Concat([]string{"apply", "--dir", named}, e.conn), e.dialects(t))
+					checkRun(t, code, stdout, stderr, exitOK, planned+lines(
+						"The writes may also delete, update, or insert rows of "+price+".price beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.",
+					)+notDeclared+lines(
+						"",
+						"Applied: 0 inserted, 1 updated, 0 deleted.",
+						"Unplanned changes in "+price+".price, by the counts of the database: 1 update.",
+						"Fewer than planned: 1 row to insert into "+price+".price was there already, after the other writes of the apply.",
+					))
+					code, stdout, stderr = runTest(t, slices.Concat([]string{"apply", "--dir", named}, e.conn), e.dialects(t))
 					checkRun(t, code, stdout, stderr, exitOK, "No changes. The database matches the declaration.\n")
 					if got := rows(); !slices.Equal(got, []string{"currency JPN USD", "price JPN/p1 USD/p2"}) {
 						t.Errorf("rows after the change of the key: %v", got)

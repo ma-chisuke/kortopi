@@ -8,8 +8,8 @@ import (
 )
 
 // UnplannedNames returns the tables of allow_unplanned_changes whose rows
-// the check after the deletions of an apply lets change beyond the plan
-// (ADR-0051): those that the database has and that are no partitions. The
+// the check of the counts of an apply lets change beyond the plan (ADR-0051,
+// ADR-0084): those that the database has and that are no partitions. The
 // check counts the rows of a partitioned table with those of its partitions,
 // so a partition is covered through the partitioned table at the top of its
 // tree, and not on its own.
@@ -26,15 +26,14 @@ func (p *Plan) UnplannedNames() []declaration.TableName {
 	return names
 }
 
-// UnplannedLines returns the lines of a plan with rows to delete about the
-// tables of allow_unplanned_changes (ADR-0051), each a sentence, at most
-// three:
+// UnplannedLines returns the lines of a plan with a row to write about the
+// tables of allow_unplanned_changes (ADR-0051, ADR-0084), each a sentence,
+// at most three:
 //
-//   - the tables whose rows the deletions may delete, update, or insert
-//     beyond what the plan shows, as in "The deletion may also delete,
-//     update, or insert rows of shop.category_labels and shop.totals beyond
-//     what the plan shows, which allow_unplanned_changes in kortopi.toml
-//     allows.";
+//   - the tables whose rows the writes may delete, update, or insert beyond
+//     what the plan shows, as in "The writes may also delete, update, or
+//     insert rows of shop.category_labels and shop.totals beyond what the
+//     plan shows, which allow_unplanned_changes in kortopi.toml allows.";
 //   - the names that the database has no table of, which the setting names
 //     and which is no mistake, since a schema change may add them;
 //   - the partitions whose partitioned table at the top of their tree the
@@ -43,7 +42,7 @@ func (p *Plan) UnplannedNames() []declaration.TableName {
 // Each line names at most maxNamed tables, and counts the others, as the
 // line of the tables of mode insert does (ADR-0031). A plan prints the lines
 // after the lines that sum up the effect of the deletions, and the plan as
-// SQL writes them as comments in its header. A plan without rows to delete
+// SQL writes them as comments in its header. A plan without a row to write
 // has no line: its Unplanned is empty.
 func (p *Plan) UnplannedLines() []string {
 	if p == nil || len(p.Unplanned) == 0 {
@@ -70,15 +69,7 @@ func (p *Plan) UnplannedLines() []string {
 
 	var lines []string
 	if len(tables) > 0 {
-		deletes := 0
-		for i := range p.Tables {
-			deletes += len(p.Tables[i].Diff.Deletes)
-		}
-		deletion := "The deletion"
-		if deletes > 1 {
-			deletion = "The deletions"
-		}
-		lines = append(lines, deletion+" may also delete, update, or insert rows of "+named(tables, true)+
+		lines = append(lines, "The writes may also delete, update, or insert rows of "+named(tables, true)+
 			" beyond what the plan shows, which "+setting+" allows.")
 	}
 	if len(missing) > 0 {

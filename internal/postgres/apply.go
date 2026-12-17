@@ -40,11 +40,16 @@ type loadedTable struct {
 	sync       bool
 	undeclared bool
 	// tree holds the table and its partitions at every depth, ancestors the
-	// partitioned tables above it, and top the partitioned table at the top,
-	// or the table itself, as Effects read them.
+	// partitioned tables above it, as Effects read them, and top the
+	// partitioned table at the top, or the table itself, as Effects or
+	// PrepareWrites read it.
 	tree      []uint32
 	ancestors []uint32
 	top       uint32
+	// movesOnUpdate is true when an update of the plan can move a row of
+	// the table to another partition, as Triggers read it: the update
+	// changes a column of a partition key of its tree (ADR-0084).
+	movesOnUpdate bool
 	// settingsFile is the settings file of the data directory, which the
 	// advice of an error names.
 	settingsFile string
@@ -446,11 +451,13 @@ func (s *Session) Delete(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 // table that has rows to delete, or when Effects did not compute the effect
 // of the deletions. It looks at every such table, so that the error comes
 // before the first row is deleted. It then reads the counters of the rows
-// that the transaction deleted and updated so far, which CheckEffect
-// compares with the counters after the deletions, the relations that the
+// that the transaction deleted, updated, and inserted so far, which
+// CheckCounts compares with the counters at its check, for the insertions
+// and the counts that fall after the first deletion (ADR-0053), the
+// relations that the
 // deletions can reach and the declared tables, with their names, and the
 // locks in ACCESS EXCLUSIVE mode that the transaction holds, which
-// CheckEffect reads again (ADR-0063).
+// CheckCounts reads again (ADR-0063).
 func (s *Session) checkDeletes(ctx context.Context) error {
 	names := sortedNames(s.loaded)
 	for _, name := range names {
@@ -1420,10 +1427,6 @@ const stillReferencedRow = "the row is still referenced by other rows: change or
 // check runs found.
 const deferredForeignKey = "a row refers to a row that does not exist, or a deleted row is still referenced"
 
-// checkDeferredVerb is the verb of adviceFor for the check of the deferred
-// constraints before the first move of a sequence (checkDeferred).
-const checkDeferredVerb = "check the deferred constraints"
-
 // adviceFor says what to do about the error of PostgreSQL in the statement
 // verb on table, for the common cases.
 func adviceFor(err *pgconn.PgError, verb string, table declaration.TableName) string {
@@ -1435,11 +1438,8 @@ func adviceFor(err *pgconn.PgError, verb string, table declaration.TableName) st
 	case foreignKeyViolation:
 		// The table of the error is the referencing table: for a row to
 		// delete, or for an update of a referenced value, it is another table.
-		switch verb {
-		case "commit":
+		if verb == "commit" {
 			return "a deferred foreign key failed at the commit: " + deferredForeignKey
-		case checkDeferredVerb:
-			return "a deferred foreign key failed before the moves of the sequences, as it would at the commit: " + deferredForeignKey
 		}
 		switch {
 		case verb == "delete from":
@@ -1453,9 +1453,8 @@ func adviceFor(err *pgconn.PgError, verb string, table declaration.TableName) st
 		// reference, which the statement deletes or whose referenced values
 		// it changes, and the table of the error is the referencing table,
 		// also when it is the table itself. It never waits for the commit:
-		// at the commit, or before the moves of the sequences, a constraint
-		// trigger deferred to the commit made the change, and the advice of
-		// a deferred key would not hold.
+		// at the commit, a constraint trigger deferred to the commit made the
+		// change, and the advice of a deferred key would not hold.
 		switch verb {
 		case "delete from":
 			return stillReferencedRow
