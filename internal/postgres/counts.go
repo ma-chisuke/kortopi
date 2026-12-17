@@ -220,6 +220,7 @@ type countedTable struct {
 	topName declaration.TableName
 	sync    bool
 	moves   bool
+	foreign bool
 }
 
 // countedTables returns the tables of the plan that the session loaded,
@@ -236,7 +237,9 @@ func (s *Session) countedTables(tables []apply.TableWrites) []countedTable {
 		if n := len(lt.meta.partitionOf); n > 0 {
 			topName = lt.meta.partitionOf[n-1]
 		}
-		out = append(out, countedTable{TableWrites: t, top: lt.top, topName: topName, sync: lt.sync && lt.top == lt.meta.oid, moves: lt.movesOnUpdate})
+		out = append(out, countedTable{
+			TableWrites: t, top: lt.top, topName: topName, sync: lt.sync && lt.top == lt.meta.oid, moves: lt.movesOnUpdate, foreign: lt.foreignPartition,
+		})
 	}
 	return out
 }
@@ -284,6 +287,12 @@ type treeBound struct {
 	// leftInPlace is true when the apply leaves rows to delete of a declared
 	// table of the tree in place, as without --allow-delete.
 	leftInPlace bool
+	// foreign is true when the tree of a declared table of the tree holds a
+	// foreign table as a partition, at any depth. The database counts no
+	// write of the transaction in a foreign table, so the tree can show fewer
+	// deletions and updates than the apply wrote there, and its lower bounds
+	// do not hold.
+	foreign bool
 }
 
 // countBounds returns the bounds of the counts of every tree that the plan
@@ -323,6 +332,7 @@ func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []up
 		b.inserts += int64(len(d.Inserts))
 		b.moves = b.moves || t.moves && len(d.Updates) > 0
 		b.sync = b.sync || t.sync
+		b.foreign = b.foreign || t.foreign
 	}
 	for top, e := range effect {
 		b := bound(top, e.name)
@@ -763,7 +773,8 @@ func (l boundLine) short() bool {
 
 // check holds got, the counts of the tree name, to b. A table of the
 // setting may show more deletions and updates than the plan, unless an
-// update can move its rows to another partition.
+// update can move its rows to another partition. A tree that holds a
+// foreign table as a partition may show fewer.
 func (b *treeBound) check(name declaration.TableName, got written, named bool) boundLine {
 	l := boundLine{name: name, b: b, got: got, deletions: got.deleted, updates: got.updated, named: named}
 	if moved := got.deleted - b.deletions; b.moves && moved > 0 {
@@ -772,9 +783,9 @@ func (b *treeBound) check(name declaration.TableName, got written, named bool) b
 		l.updates += paired
 	}
 	lifted := named && !b.moves
-	l.fewerDeletions = l.deletions < b.deletions
+	l.fewerDeletions = l.deletions < b.deletions && !b.foreign
 	l.moreDeletions = l.deletions > b.deletions && !lifted
-	l.fewerUpdates = l.updates < b.least
+	l.fewerUpdates = l.updates < b.least && !b.foreign
 	l.moreUpdates = l.updates > b.most && !lifted
 	return l
 }
