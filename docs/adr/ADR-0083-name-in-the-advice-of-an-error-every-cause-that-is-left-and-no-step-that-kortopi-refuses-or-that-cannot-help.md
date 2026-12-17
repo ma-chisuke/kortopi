@@ -137,6 +137,17 @@ Declared rows in the way:
 - A declared row in the way stops a plan and an apply before any write (ADR-0039), so the rows that the walk reaches beyond it count in no total that a run prints or checks.
 - The walk sends more statements only for a foreign key through which a stored declared row is in the way of a cascade: one statement that keeps those rows, and the statements of the levels beyond them. A walk that finds no such row sends what it sent before.
 
+Advice of two steps in order:
+
+- Where advice gives a step, and a second step for the case that the first does not help, the second follows the first after `; if it stops again,`, inside the last part of the message, as the advice of NULL in the table of an update above does:
+
+  ```text
+  change or remove the rows that reference the rows to update first, or declare those rows with the values that they reference; if it stops again, find the trigger among those that the plan names, and change it
+  ```
+
+- The errors of ADR-0063 and ADR-0082 that cannot tell another session from the transaction have this form too: `run the apply again, and make schema changes before an apply, not while it runs; if it stops again, find what ...`.
+- A semicolon stands nowhere else in a message: colons separate the parts, and "or" or "and" joins the steps of one part, as the [guide](../guides/messages.md) says. The guide holds this rule, with an example.
+
 This refines ADR-0025:
 
 - In the consequences: "Good, because an error of PostgreSQL reaches the user with its detail, its hint, and a line of the file computed from its position." An error of a date in another date order reaches the user with the hint of kortopi in place of the hint of PostgreSQL, as above.
@@ -156,16 +167,19 @@ This refines ADR-0039:
 - Good, because a date in another date order gets a step that kortopi accepts.
 - Good, because one plan names every declared row in the way of a cascade, at every level, in one error for each foreign key and declared table.
 - Good, because an apply that commits sends nothing more: the read of the foreign keys of the table to itself follows a failed update, and the walk sends more statements only where a declared row is in the way, which stops the run.
+- Good, because advice of two steps in order reads alike in every error, and the second step begins where the semicolon stands.
 - Bad, because the advice names the triggers of the plan as a group: kortopi cannot read which trigger wrote the NULL.
 - Bad, because the advice of an identity column that nothing names still names its default among the causes, which never gives NULL: the catalogs that a run reads fold an identity column in with a default.
 - Bad, because NULL that a constraint trigger deferred to the commit writes keeps the advice to declare the column or give it a default, at the commit and in the check of the deferred constraints before the moves of the sequences, a known limit.
 - Bad, because a row to insert that references a row to insert in the way is not named in the same run: the deletions find no row to insert in a table. When the first is removed, the second gets the error of its foreign key.
 - Bad, because the line of the plan for a column that the table lacks still says only that it is known after the schema is applied.
+- Bad, because some messages from before this record hold a semicolon in another place, as the advice of a deletion whose foreign key may be `ON DELETE SET DEFAULT` joins its two causes with `; or`, and keep it until they change.
 - Bad, because the output changes: the advice of NULL in a column of the table itself, the error of a column that the table lacks, the hint of a date in another date order, and the error of declared rows in the way read differently, and the last can hold more rows.
 
 ### Confirmation
 
 - Unit tests in `internal/postgres`: `TestOwnNullAdvice` holds every branch of the causes of NULL in a column of the table itself, the read that failed included. `TestDateOrderHint` holds the hint of a CSV file, of a SQL file, and of a value of `on_insert`, with an English and a Japanese hint of PostgreSQL, and the error as it is without a hint, from another routine, and with another code.
+- The unit tests `TestOwnNullAdvice`, `TestReachableChange`, and `TestTransactionFindings` in `internal/postgres` hold the advice of two steps in order, in the whole text of each error.
 - Unit tests in `internal/apply` and `internal/plan`: `TestRun` holds the errors of a column that the table lacks, and `TestBuildConflicts` the words of a row that references a declared row in the way.
 - Integration tests against PostgreSQL 15 to 18 in `make check-all`, which compare the whole text of each error:
   - `TestApplyNamesTheCausesOfNullInItsOwnTable` in `internal/postgres` holds the three cases of issue 92, a trigger of an insert, a trigger of an update, and `ON UPDATE SET NULL` of a foreign key of the table to itself, and the same key on a partitioned table, and a default that gives NULL, and checks that nothing was changed.
