@@ -89,5 +89,6 @@
 | [ADR-0081](ADR-0081-name-in-a-plan-the-triggers-the-rules-and-the-event-triggers-that-the-run-can-fire.ja.md) | 実行が発火させうるトリガー・ルール・イベントトリガーの名前を、計画の中で挙げる | accepted | 2026-12-16 |
 | [ADR-0082](ADR-0082-name-the-cause-in-the-errors-where-the-transaction-of-an-apply-or-an-event-trigger-acts.ja.md) | apply のトランザクションやイベントトリガーが動いたところで、エラーに原因を挙げる | accepted | 2026-12-17 |
 | [ADR-0083](ADR-0083-name-in-the-advice-of-an-error-every-cause-that-is-left-and-no-step-that-kortopi-refuses-or-that-cannot-help.ja.md) | エラーの助言には、残るすべての原因を挙げ、kortopi が拒む手順や解決にならない手順は挙げない | accepted | 2026-12-17 |
+| [ADR-0084](ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.ja.md) | 書き込みをするどの apply でも削除と更新の数を検査し、書き込みがその行をすでに書かれたものとして見つけたときは先へ進む | accepted | 2026-12-17 |
 
-<!-- i18n-source: README.md sha256:9467649aeea9b878f92a9002c3c9c39e77533a691444bdb75a6c209408e7bef7 -->
+<!-- i18n-source: README.md sha256:263cbc89f8133227b9afea3ba97a6084ef0e65465f23981a32de457061e7c3d4 -->
