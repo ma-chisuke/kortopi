@@ -162,13 +162,17 @@ func refusesValue(err *pgconn.PgError) bool {
 var alsoOfTheSession = []string{"54", "XX"}
 
 // refusal returns what PostgreSQL says about a value that it refuses: the
-// message, with the detail and the hint.
+// message, with the detail and the hint, or the hint of kortopi in place of
+// a hint to change DateStyle (dateOrderHinted).
 func refusal(err *pgconn.PgError) string {
 	msg := err.Message
 	if err.Detail != "" {
 		msg += " (detail: " + err.Detail + ")"
 	}
-	if err.Hint != "" {
+	switch {
+	case dateOrderHinted(err):
+		msg += " (hint: " + dateOrderHint + ")"
+	case err.Hint != "":
 		msg += " (hint: " + err.Hint + ")"
 	}
 	return msg

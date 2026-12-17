@@ -32,8 +32,11 @@ type LoadError struct {
 	// context is the context of the error, when it could not be turned into
 	// a line and a column.
 	context string
-	// hint is a hint of kortopi's own.
-	hint string
+	// hint is a hint of kortopi's own. replacesHint is true when it takes
+	// the place of the hint of PostgreSQL, which gives a step that kortopi
+	// refuses (dateOrderHinted).
+	hint         string
+	replacesHint bool
 	// copyCounted is true when Line is the line that COPY counted, which
 	// kortopi could not turn into the line of the file (fileLine), and the
 	// error says so.
@@ -96,7 +99,7 @@ func (e *LoadError) Error() string {
 	if e.Err.Detail != "" {
 		b.WriteString(" (detail: " + e.Err.Detail + ")")
 	}
-	if e.Err.Hint != "" {
+	if e.Err.Hint != "" && !e.replacesHint {
 		b.WriteString(" (hint: " + e.Err.Hint + ")")
 	}
 	if e.context != "" {
@@ -143,6 +146,9 @@ func (s *Session) csvError(table declaration.Table, err error) error {
 	}
 	e.context = strings.Join(context, "; ")
 	e.hint = cmp.Or(fieldCountHint(pgErr, len(table.Columns)), valueHint(pgErr, csvEmptyString))
+	if dateOrderHinted(pgErr) {
+		e.hint, e.replacesHint = dateOrderHint, true
+	}
 	if ofTheSession(pgErr) {
 		e.Line, e.Column, e.table = 0, "", table.Name
 	}
@@ -251,11 +257,36 @@ func sqlError(file string, ins declaration.Insert, temp string, err error) error
 		e.hint = missingTypeHint
 	case ofTheSession(pgErr):
 		e.Line, e.table = 0, ins.Table
+	case dateOrderHinted(pgErr):
+		e.hint, e.replacesHint = dateOrderHint, true
 	default:
 		e.hint = valueHint(pgErr, sqlEmptyString)
 	}
 	return e
 }
+
+// datetimeFieldOverflow is the SQLSTATE of PostgreSQL for a field of a date
+// or a time that is out of range.
+const datetimeFieldOverflow = "22008"
+
+// dateOrderHinted reports whether err is the error of a date whose month or
+// day is out of range in the date order of the session, which PostgreSQL
+// gives with the hint to change DateStyle, as in `Perhaps you need a
+// different "DateStyle" setting.` kortopi reads dates in the date order MDY,
+// and refuses a file that sets another (ADR-0066), so that hint cannot help
+// (dateOrderHint takes its place). It knows the error by what PostgreSQL 15
+// to 18 send in every language: the SQLSTATE datetime_field_overflow, the
+// function that raises it, DateTimeParseError, whose name the server sends
+// with every error, and a hint, which that function gives to this case
+// alone. Its other errors of the SQLSTATE, as for February 30, have no hint.
+func dateOrderHinted(err *pgconn.PgError) bool {
+	return err.Code == datetimeFieldOverflow && err.Routine == "DateTimeParseError" && err.Hint != ""
+}
+
+// dateOrderHint takes the place of the hint of PostgreSQL to change
+// DateStyle (dateOrderHinted).
+const dateOrderHint = "kortopi reads dates in the date order MDY, as 11/19/2026 for November 19, and a file cannot set another order: " +
+	"write dates as YYYY-MM-DD"
 
 // undefinedObject is the SQLSTATE of PostgreSQL for an object that does not
 // exist, such as the type of a cast.

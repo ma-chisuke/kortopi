@@ -331,6 +331,42 @@ func TestSQLError(t *testing.T) {
 	}
 }
 
+// The hint of PostgreSQL to change DateStyle gives way to the hint of
+// kortopi, in a CSV file, a SQL file, and a value of on_insert. kortopi
+// knows it by the SQLSTATE, the function that raises it, and a hint, in any
+// language; another function, or the same error without a hint, keeps what
+// PostgreSQL said.
+func TestDateOrderHint(t *testing.T) {
+	const message = `date/time field value out of range: "14/07/2026"`
+	tests := []struct {
+		name string
+		err  *pgconn.PgError
+		hint string
+	}{
+		{"in English", &pgconn.PgError{Code: "22008", Routine: "DateTimeParseError", Message: message, Hint: `Perhaps you need a different "DateStyle" setting.`},
+			" (hint: " + dateOrderHint + ")"},
+		{"in Japanese", &pgconn.PgError{Code: "22008", Routine: "DateTimeParseError", Message: `日付/時刻のフィールドの値が範囲外です: "14/07/2026"`,
+			Hint: `他の"DateStyle"設定が必要かもしれません。`}, " (hint: " + dateOrderHint + ")"},
+		{"without a hint", &pgconn.PgError{Code: "22008", Routine: "DateTimeParseError", Message: message}, ""},
+		{"from another function", &pgconn.PgError{Code: "22008", Routine: serverRoutine, Message: message, Hint: "Change it."}, " (hint: Change it.)"},
+		{"of another SQLSTATE", &pgconn.PgError{Code: "22007", Routine: "DateTimeParseError", Message: message, Hint: "Change it."}, " (hint: Change it.)"},
+	}
+	s := &Session{dir: "data"}
+	table := declaration.Table{Name: declaration.TableName{Schema: "s", Name: "t"}, Format: declaration.CSV, File: "s/t.csv", Columns: []string{"id", "day"}}
+	ins := declaration.Insert{SQL: "INSERT INTO s.t (day) VALUES ('14/07/2026')", Line: 1, TableStart: 12, TableEnd: 15}
+	for _, tt := range tests {
+		if got, want := s.csvError(table, tt.err).Error(), filepath.Join("data", "s", "t.csv")+": "+tt.err.Message+tt.hint; got != want {
+			t.Errorf("%s: csvError = %s, want %s", tt.name, got, want)
+		}
+		if got, want := sqlError("data.sql", ins, "pg_temp.x", tt.err).Error(), "data.sql:1: "+tt.err.Message+tt.hint; got != want {
+			t.Errorf("%s: sqlError = %s, want %s", tt.name, got, want)
+		}
+		if got, want := refusal(tt.err), tt.err.Message+tt.hint; got != want {
+			t.Errorf("%s: refusal = %s, want %s", tt.name, got, want)
+		}
+	}
+}
+
 func TestEndMarkerGuard(t *testing.T) {
 	tests := []struct {
 		name string
