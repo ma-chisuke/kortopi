@@ -182,10 +182,11 @@ func TestApplyNamesTheEventTriggersOfAFailedPick(t *testing.T) {
 					if err == nil || err.Error() != tt.wantErr || errors.As(err, &first) != tt.interrupted {
 						t.Errorf("apply: %v\nwant %s", err, tt.wantErr)
 					}
-					// The close of an interrupted session may not see its end
-					// confirmed in time, as the tests of an interrupt allow.
-					if err := s.Close(context.Background()); err != nil && !tt.interrupted {
-						t.Fatal(err)
+					// No statement runs at the interrupt, and the transaction
+					// is still open on the connection: Close rolls it back,
+					// and the server confirms the end of the session.
+					if err := s.Close(context.Background()); err != nil {
+						t.Fatalf("Close = %v, want the end of the session confirmed", err)
 					}
 					if got := dump(t, db, "app.plans"); !slices.Equal(got, before) {
 						t.Errorf("rows after the failed apply: %v, want %v", got, before)

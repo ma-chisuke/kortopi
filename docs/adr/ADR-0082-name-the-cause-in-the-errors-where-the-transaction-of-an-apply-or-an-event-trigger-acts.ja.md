@@ -186,7 +186,7 @@ apply のトランザクションがスキーマを変えたところや、イ�
     - `TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletionsReach`
     - `TestApplyEffectOfInsertionsWhereTheDeletionsReach`
   - `TestApplyNamesTheEventTriggersAmongTheCausesOfALock` は、削除のイベントトリガーが取るロックを確かめる。
-  - `TestDDLErrorsNameTheEventTriggersThatCanFire` は、DDL コマンドの種類ごとに、計画のヒントを確かめる。発火しえないイベントトリガーがあっても、それらは挙げない。発火しうるものがないときと、読み取りが失敗したときは、エラーが元のままであることも確かめる。`TestApplyNamesTheEventTriggersOfAFailedPick` は、apply の失敗した選択のヒントと、割り込みのあとでエラーが元のままであることを確かめる。
+  - `TestDDLErrorsNameTheEventTriggersThatCanFire` は、DDL コマンドの種類ごとに、計画のヒントを確かめる。発火しえないイベントトリガーがあっても、それらは挙げない。発火しうるものがないときと、読み取りが失敗したときは、エラーが元のままであることも確かめる。`TestApplyNamesTheEventTriggersOfAFailedPick` は、apply の失敗した選択のヒントを確かめる。割り込みのあとでは、エラーが元のままであることと、セッションを閉じる処理がその終了を確かめられることも確かめる。
 - `cmd/kortopi` の `TestApplyRelationsThatTheDeletionsDropOrRenameCommand` は、コマンドの出力を確かめる。
 - ほかのセッションの変更についての ADR-0048 と ADR-0063 のテストは、今までどおり通る。
 
@@ -217,4 +217,4 @@ apply のトランザクションがスキーマを変えたところや、イ�
 - [PostgreSQL Error Codes](https://www.postgresql.org/docs/current/errcodes-appendix.html)。`42P01` について。
 - 利用者向けの説明：[docs/reference/apply.ja.md](../reference/apply.ja.md#apply-の実行中にスキーマが変わったとき)
 
-<!-- i18n-source: ADR-0082-name-the-cause-in-the-errors-where-the-transaction-of-an-apply-or-an-event-trigger-acts.md sha256:d83106236e9ff4c1171da4664fdadbcf3967c79c7a31fb9c07ca4296fec9bdb7 -->
+<!-- i18n-source: ADR-0082-name-the-cause-in-the-errors-where-the-transaction-of-an-apply-or-an-event-trigger-acts.md sha256:7c2995b550c28e77542cc0d50bf02a9ca64c359296a4f7ef32f5e845cbfc61dc -->

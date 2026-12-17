@@ -782,9 +782,14 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 // the event triggers that can have fired for the command, which it reads
 // outside the transaction, once that has ended, within the deadline of ctx
 // (ADR-0082). A read that fails leaves failure as it was.
+//
+// At a done context, as after an interrupt, it reads nothing and leaves the
+// rollback to Close (ADR-0043), as failureFacts does: the driver would break
+// the connection at a rollback under a done context, and Close could then
+// not tell that the server ended the session.
 func (s *Session) nameCommandTriggers(ctx context.Context, prepare []batchStatement, failed string, failure error) {
 	var we *writeError
-	if !errors.As(failure, &we) {
+	if ctx.Err() != nil || !errors.As(failure, &we) {
 		return
 	}
 	for _, p := range prepare {
