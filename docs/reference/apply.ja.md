@@ -162,7 +162,8 @@ apply がコミットするのは、残ったものが出力の報告するも�
 数には、on の `track_counts` が要る（[`track_counts`](#track_counts)）。
 パーティションテーブルは、宣言にない行の数だけで確かめる。PostgreSQL は、パーティションの間を移る行を削除と挿入として数え、その数では、それを行の削除と別の行の追加から区別できない。しかも、そうした移動では行はテーブルに残る。
 宣言したパーティションは自分の数を持ち、そこから外へ移る行は削除として数える。
-モード `upsert` と `insert` のテーブルは数えない。宣言にない行を持ってよく、書き込みはそうした行を足すことも除くこともできるからである。
+残す行の検査は、モード `upsert` と `insert` のテーブルを除く。そうしたテーブルは宣言にない行を持ってよく、書き込みはそうした行を足してよいからである。
+それでも、そうした行の計画を超える削除や更新は、数の範囲で、書き込むどの apply も止める。止めないのは、`allow_unplanned_changes` がそのテーブルを挙げるときだけである（[トランザクションの数](#トランザクションの数)）。
 
 モード `insert` のテーブルは、計画と同じくキーだけで比べる。そのため、宣言したキーがすべてそろっていなければならず、ほかの値は確かめない。
 
@@ -172,7 +173,7 @@ apply がコミットするのは、残ったものが出力の報告するも�
 カスケードは計画の示さない行の更新をするので、数の検査が apply を止め、その外部キーを挙げる（[計画を超える削除と更新](#計画を超える削除と更新)）。
 参照されるテーブルのスキーマだけを `--schema` で適用しても同じである。カスケードが、その実行の外のテーブルを更新するからである。
 モード `upsert` なら、参照するテーブルを `allow_unplanned_changes` に挙げれば、その更新は通る。挿入は自分の行をカスケードが書いたのを見つけて続き、コミット前の比較はテーブルを宣言のとおりに見つける。
-モード `sync` では古いキーの行がなくなっており、計画の削除か、残す行の検査がそれを通さない。
+モード `sync` では古いキーの行がなくなっている。`--allow-delete` があれば、カスケードは計画が削除する行を更新し、それは範囲が許す。そのあと削除は削除する行を見つけず、削除の数が計画に届かないので、行がその外部キーを挙げる。`--allow-delete` がなければ、残す行の検査がその変更を通さない。
 あるいは、参照されるキーを先に自分の文で変える。参照される行の `UPDATE` であり、カスケードがそれに従う。そのあとで適用すれば、apply は行を宣言のとおりに見つける。
 
 宣言した値を書き換えるトリガーを持つテーブル、たとえばどのラベルも小文字にして書くテーブルでは、そうした値を書く apply がどれも失敗する。トリガーを通したあとに保存される値を宣言するか、列をファイルから外す。新しい行にその列の値が要るなら、`kortopi.toml` の `on_insert` で値を与える（[宣言のファイル](declaration.ja.md#kortopitoml)）。`on_insert` は新しい行だけに列を設定し、比べることはない。
@@ -200,8 +201,9 @@ kortopi: nothing was changed
 | 挿入 | 計画が示すより多くの行を選んだとき | apply のほかの書き込みが、計画のあとで宣言した行を消した |
 | 更新 | 計画が示すより多くの行を選んだとき | apply のほかの書き込みが、計画のあとで宣言した行を宣言した値から外した。それを書き戻せば、どの計画も示さなかった行を書くことになる |
 | 削除 | 計画が示すより多くの行を選んだとき | apply のほかの書き込みが、計画のあとで宣言にない行を足した |
+| 削除 | 宣言したパーティションで、計画が示すより少ない行を選んだとき | apply のほかの書き込みがその行を先に削除したか、ほかのパーティションへ動かした。木の数はその2つを見分けられない |
 
-計画が示すより少ない行を選んだほかの書き込みは続く。削除と更新と、`on_insert` の値を持たないモード `sync` か `upsert` のテーブルへの挿入である。
+計画が示すより少ない行を選んだほかの書き込みは続く。宣言したパーティションでないテーブルの削除と更新と、`on_insert` の値を持たないモード `sync` か `upsert` のテーブルへの挿入である。
 ほかの行は、すでになかったか、宣言した値をすでに持っていたか、宣言したキーですでにあった。
 計画の示さない削除や更新は数の検査が見つけ（[トランザクションの数](#トランザクションの数)）、行の宣言した値はコミット前の比較がすべて比べる。
 宣言が挙げない列は、ほかの書き込みが与えた値を持つ。
@@ -221,9 +223,11 @@ apply は最後の書き込みのあとで、コミットを待つ制約と制�
 
 - 削除の回数は、apply が計画によってそのテーブルから削除する行と、削除の外部キーがそこで削除する行を足した数と等しくなければならない。外部キーが削除する行は、計画が数えたとおりの数である。計画の数は、文が削除した数ではなく、計画が示す数である。`--allow-delete` のない apply は、計画によって削除する行を持たない。
 - 更新の回数は、apply の更新が書いた行と、削除の `SET NULL` と `SET DEFAULT` が変える行を足した数以上でなければならない。また、計画がそのテーブルに示す更新する行と、削除の動作がしうる更新と、`ON UPDATE` の動作の分を足した数以下でなければならない。
-- `ON UPDATE` の動作の分は、外部キーごとに数える。対象は `ON UPDATE CASCADE`・`SET NULL`・`SET DEFAULT` の外部キーで、参照するテーブルが木にあるものである。そのうち、計画が変える列か、そうした動作がさらに変える列を参照するものを数える。
-  その分は、計画がそのテーブルに示す更新する行のうち、変更がキーの列に触れるものの数である。そのため、計画の示す更新をする動作は計画の内にあり、計画が更新しないテーブルでの動作には余地がない。トリガーが無効なキーと、検査されないキーは何も与えない。
-- 更新が行をほかのパーティションへ動かしうる木では、最初の範囲を超える削除ごとに、apply の挿入を超える挿入が1つ伴わなければならず、それを更新1回と数える。PostgreSQL は、そうした移動を削除と挿入として数えるからである。
+- `ON UPDATE` の動作の分は、外部キーごとに数える。対象は `ON UPDATE CASCADE`・`SET NULL`・`SET DEFAULT` の外部キーで、参照するテーブルが木にあるものである。
+  その分は、そのテーブルの行のうち、動作の着く行で、計画の書くものの数である。行を数えるのは、次の2つがともに成り立つときである。apply の前に持つ値で、参照される列を計画が変える行を参照すること。計画がその行をキーの列で更新するか、`--allow-delete` で削除すること。
+  apply は、こうした行を最初の書き込みの前に読む。ロールがキーの列を読めないときのように、そう確かめられない行は数えない。トリガーが無効なキーと、検査されないキーは何も与えない。
+  そのため、計画が更新か削除をする行を更新する動作は計画の内にあり、ほかの行での動作には自分の余地がない。
+- 更新が行をほかのパーティションへ動かしうる木では、最初の範囲を超える削除ごとに、計画が示す挿入する行を超える挿入が1つ伴わなければならず、それを更新1回と数える。PostgreSQL は、そうした移動を削除と挿入として数えるからである。
 - 計画のどの書き込みも、その書き込みのどの外部キーも着かないテーブルには、削除も更新もあってはならない。
 
 挿入はほかで確かめる。削除が着くテーブルでは最初の削除から確かめ（[削除が着くテーブルにトリガーが挿入する行](#削除が着くテーブルにトリガーが挿入する行)）、`--allow-delete` のない apply が削除する行を残すテーブルでも確かめる（[コミット前の比較](#コミット前の比較)）。コミット前の比較も確かめる。
@@ -552,7 +556,8 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
 - そこでデータベースが数えた計画を超える削除は、どの apply でも `--max-delete` で数える。`--allow-delete` 付きの apply では、計画の数えた行と一緒に数える。計画はそれを知りえないので、apply は最後の書き込みのあとで上限をもう一度確かめ、超えればコミットの前に止まる（[上限を超える削除](#上限を超える削除)）。
   その数は消えた行を超えうるので、この確認は止める側に倒れる。更新は数えない。データベースが数えるのは更新の回数であり、更新が変える行ではない。1つの行が何回も更新されることもある。この設定のテーブルがあれば、`--allow-delete` のない `--max-delete` も正しい。
 - コミットのあと、計画を超えたものが数として表れるテーブルごとに、1行がその数を伝える。`--allow-delete` のない apply でも同じである。計画を超える削除、挿入、更新である。
-  計画や削除の `SET NULL` か `SET DEFAULT` も行を更新するテーブルがある。そこでは、計画の許す回数より更新が多いときだけ更新を数え、その最多を添える。たとえば `Unplanned changes in t.events, by the counts of the database: 7 updates, at most 5 of them by foreign keys.` となる。
+  計画や削除の `SET NULL` か `SET DEFAULT`、`ON UPDATE` の動作も行を更新するテーブルがある。そこでは、範囲の許す回数より更新が多いときだけ更新を数え、その最多と、それが誰の分かを添える。
+  計画だけがそこで行を更新するなら `at most 5 of them by the plan`、外部キーだけなら `by foreign keys`、両方なら `by the plan and its foreign keys` である。たとえば `Unplanned changes in t.events, by the counts of the database: 7 updates, at most 5 of them by foreign keys.` となる。
   計画を超えたもののないテーブルには、行がない。
 - 更新が行をほかのパーティションへ動かしうる木のテーブルは、それでも計画に合わせる。計画の更新・`ON UPDATE` の動作・削除の `SET NULL` か `SET DEFAULT` がパーティションキーの列を設定するときがそれにあたる。
   PostgreSQL はそうした移動を削除と挿入として数え、それはトリガーが削除した行と挿入した別の行と、数からは見分けられないからである。エラーはそれを伝える。
@@ -563,6 +568,7 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
   Unplanned changes in app.tier_stats: the transaction set its counts back, as a TRUNCATE does, and the database counted 2 insertions since.
   ```
 
+  それでも、その範囲は保つ。下の範囲と、更新が行を動かしうるときの上の範囲である。そのため、挙げたテーブルを計画が更新し、その更新を `TRUNCATE` が奪うと、apply は計画を下回る数で止まる。
   削除が着く木では、挙げていても apply は止まる。その範囲には数が要るからである（[削除が着くテーブルにトリガーが挿入する行](#削除が着くテーブルにトリガーが挿入する行)）。
   削除のない apply には比べる最初の削除の数がないので、そこでの `TRUNCATE` は、そのあとにデータベースが数えたものにだけ表れる。`TRUNCATE` は `ACCESS EXCLUSIVE` モードのロックを取り、削除が着きうるほかのリレーションではそれが apply を止めるが、挙げたテーブルやビューと挙げたテーブルのパーティションでは止めない。
   そのため、`DROP COLUMN` や `ALTER COLUMN ... TYPE` のような、挙げたテーブルの定義の変更も、どの数にも表れずに通り、apply はそれについて何も伝えない（[分かっている制限](#分かっている制限)）。
@@ -607,9 +613,9 @@ Unplanned changes in shop.totals, by the counts of the database: 1 update.
   `TRUNCATE` のようにトランザクションが数を戻したテーブルでは、行がそう伝え、それからデータベースが数えたものを添える。
 
   ```text
+  Unplanned changes in app.tier_stats: the transaction set its counts back, as a TRUNCATE does, and the database counted 2 insertions since.
   Unplanned changes in shop.category_labels, by the counts of the database: 2 deletions.
   Unplanned changes in shop.totals, by the counts of the database: 1 update.
-  Unplanned changes in app.tier_stats: the transaction set its counts back, as a TRUNCATE does, and the database counted 2 insertions since.
   ```
 
 - 計画の各シーケンスについて1行が続く。apply がシーケンスを、進めるときにあった位置から、進めたあとに読んだ位置へ進めたことを示す。進めなかったときは、その理由を示す。助言は含めず、それは標準エラー出力の注記が伝える（[シーケンス](#シーケンス)）。
@@ -951,7 +957,9 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 
 - 照合キーの値の変更は、削除と挿入になる（ADR-0012）。行は新しい ID を得て、外部キーなしで古い ID を持つ行は何も指さないまま残り、モード `upsert` では古い行が新しい行と並んで残る（[kortopi export](export.ja.md#生成される-id-の代わりの自然キー)）。そして、挿入は削除より先に動く。古い行が持つ別の一意キーの値を新しい行も持つと、挿入はそのキーで失敗する。古い行を前の apply で削除する。古い行を宣言から外して `--allow-delete` 付きで適用し、それから新しい行を宣言すればよい。または、行をその別のキーで照合する。
 - ほかのテーブルが参照する宣言した列を更新すると、それらの外部キーの `ON UPDATE` の動作が働く。計画が外部キーのすることを示すのは、削除についてだけである。削除の `SET NULL` や `SET DEFAULT` が働かせる `ON UPDATE` の動作もたどらず、`--allow-delete` 付きの apply はそこで止まる。
-  数の検査は、計画の更新が働かせる `ON UPDATE` の動作に、参照するテーブルで計画が更新する行のうちキーの列に触れるものの数だけ更新を許す。計画が更新しないテーブルでは許さない（[トランザクションの数](#トランザクションの数)）。
+  数の検査は、計画の更新が働かせる `ON UPDATE` の動作に、次の行だけを許す（[トランザクションの数](#トランザクションの数)）。動作の着く行のうち、計画がキーの列で更新するか削除する行である。
+  そのため、参照される列を更新すると、計画が更新しないテーブルの行や、計画が示さない行を動作が変えるところで apply は止まり、エラーはその外部キーを挙げる。`allow_unplanned_changes` がそのテーブルを挙げるまで、そうなる。
+  もう1つの道は、apply の前に、参照されるキーを自分の `UPDATE` で変えることである。動作はそれに従い、apply は参照する行を宣言のとおりに見つける。
 - 数は、範囲の内の更新を見分けられず、apply はそのまま続く。計画の示さない行を `ON UPDATE` の動作が変え、計画の示す別の行には書き込みが要らなかったときは、範囲の内に収まる。そのため、`ON UPDATE` の動作が宣言したテーブルに着くところでは、更新の範囲はゆるい。
 - 宣言しないテーブルや、宣言が挙げない列に更新が書く値も、数は見分けられない。apply はそのまま続く。
 - トリガーのブロックがロールバックした削除や更新も、データベースは数える。`EXCEPTION` のあるブロックがその例である。そのため、そうしたブロックは、行の変わらない apply を止めることがある。
@@ -1423,7 +1431,7 @@ kortopi: nothing was changed
 ### 計画と違う行を見つける挿入
 
 ```text
-kortopi: the insert into table m.plan_features found 0 rows to insert, but the plan has 1: another write of the apply had written declared rows of the table before the insert, and the comparison before the commit cannot tell whether they hold the values that the insert would give, since the insert gives its rows values of on_insert, which the comparison does not read, so the apply stops: change the trigger or the rule that writes rows of table m.plan_features while the apply writes, or leave the table out of the declaration
+kortopi: the insert into table m.plan_features found 0 rows to insert, but the plan has 1: another write of the apply had written declared rows of the table before the insert, and the comparison before the commit cannot tell whether they hold the values that the insert would give, since the insert gives its rows values of on_insert, which the comparison does not read, so the apply stops: change the trigger or the rule that writes rows of table m.plan_features while the apply writes, or, where an action ON UPDATE of a foreign key wrote them by changing a column of the match key, change the referenced key with an UPDATE of your own before the apply, which the action follows, or leave the table out of the declaration
 kortopi: nothing was changed
 ```
 
@@ -1432,6 +1440,7 @@ kortopi: nothing was changed
 `on_insert` の値を持たないモード `sync` か `upsert` のテーブルなら、挿入は続く。コミット前の比較が行の宣言した値をすべて比べ、コミットのあとの行が、その行がすでにあったことを伝える（[書き込みの行数](#書き込みの行数)）。
 `on_insert` の値があるときや、キーのほかの保存された値も比較が読まないモード `insert` では、ほかの書き込みが与えたものをコミット前の比較が見分けられないので、apply は止まる。
 トリガーかルールを変えるか、テーブルを宣言から外す。
+照合キーの列への外部キー `ON UPDATE CASCADE` のカスケードも同じことをする。計画は新しいキーの行を挿入する行として示し、カスケードがそれを先に書く。apply の前に参照されるキーを自分の `UPDATE` で変えれば、カスケードはそれに従い、計画は行を宣言のとおりに見つける。
 計画が示すより多くの行を見つけた挿入は、計画のあとでほかの書き込みが消した宣言した行を見つけたのである。
 
 ```text
@@ -1452,6 +1461,13 @@ apply が先に書いた別の宣言したテーブルのトリガーが、`b.y`
 ### 計画と違う行を見つける削除
 
 計画が示すより少ない行を見つけた削除は続く。更新のトリガーのような apply のほかの書き込みがその行を先に取り、それがしたことは数の検査が確かめる（[トランザクションの数](#トランザクションの数)）。
+宣言したパーティションでは止まる。木の数は、ほかの書き込みが削除した行と、更新がほかのパーティションへ動かした行を見分けられないからである。
+
+```text
+kortopi: the deletion from table app.t_eu found 0 rows to delete, but the plan has 1: another write of the apply had deleted rows that the plan deletes before the deletion, or moved them to another partition, through a trigger, a rule, an event trigger, or an action of a foreign key, and the table is a partition, whose counts cannot tell a row that another write deleted from one that an update moved to another partition, so the apply stops: delete those rows first, in an apply with --allow-delete whose declaration changes nothing else, or find what deletes or moves them, among the triggers, the rules, and the event triggers that the plan names, and change it
+kortopi: nothing was changed
+```
+
 計画が示すより多くの行を見つけた削除は、計画のあとでほかの書き込みが足した、宣言にない行を見つけたのである。
 
 ```text
@@ -1472,7 +1488,7 @@ kortopi: nothing was changed
 1つのエラーが、数が範囲を外れたテーブルをすべて挙げる。スキーマと名前の順でテーブルごとに1行を出し、最後の行が原因と手順を伝える。
 テーブルを変えたトリガー・ルール・イベントトリガーは、別のテーブルのものでもありうるので、手順は計画が挙げるものを指す（[kortopi plan](plan.ja.md#実行が発火させうるトリガー)）。
 数は行ではない。トリガーのブロックがロールバックしたものを含み、ほかのパーティションへ動く行を削除1回と挿入1回として数える。
-`or an action ON UPDATE of a foreign key` という語は、データベースが計画を超える更新を数えたときに付く。
+`or an action ON UPDATE of a foreign key` という語は、データベースが計画を超える更新を数えたときと、計画が削除する行に動作が着く外部キーを行が挙げるときに付く。
 
 行は計画の数を、範囲が読むとおりに伝える。削除では `and the plan has 2` となる。外部キーの動作がするかもしれない更新では `and the plan allows from 2 to 4` となる。
 `ON UPDATE` の動作を持つ外部キーがその更新をしうるときは、行がそのキーを挙げる。
@@ -1481,18 +1497,39 @@ kortopi: nothing was changed
 kortopi: table sales.price: the database counted 1 update in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 0
 ```
 
-範囲を下回る数には専用の語がある。そのとき最後の行は、データベースが計画より少ないか違う削除や更新を数えたと伝える。設定のテーブルでは、設定が許すのは多いほうであって少ないほうではないと、行が添える。
+行が外部キーを挙げるときは、最後の行が `and change it` のあとにそのための手順を添える。
 
 ```text
-kortopi: table shop.items: the database counted 0 deletions in the transaction of the apply, fewer than the plan has, as when a TRUNCATE takes rows that the plan deletes, which the database does not count, and the plan has 1, and allow_unplanned_changes of data/kortopi.toml names the table, which allows more deletions and updates than the plan has, not fewer
+..., or, where an action ON UPDATE of a foreign key that a line names made the updates, change the referenced key with an UPDATE of your own before the apply, which the action follows
+```
+
+範囲を下回る数には、残る原因を挙げる専用の語がある。そのとき最後の行は、データベースが計画より少ないか違う削除や更新を数えたと伝える。設定のテーブルでは、設定が許すのは多いほうであって少ないほうではないと、行が添える。
+
+```text
+kortopi: table shop.items: the database counted 0 deletions in the transaction of the apply, fewer than the plan has, as when an update changes the key of a row that the plan deletes, or a TRUNCATE takes it, which the database does not count, and the plan has 1, and allow_unplanned_changes of data/kortopi.toml names the table, which allows more deletions and updates than the plan has, not fewer
 kortopi: the database counted fewer deletions or updates than the plan has, so the apply stops before its commit: a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that: find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it
 ```
 
-最後の行の設定の例は、挙げれば通るテーブルだけを挙げる（[計画を超えて変わってよいテーブル](#計画を超えて変わってよいテーブル)）。
-計画を超える削除のあるモード `sync` の宣言したテーブルは、そこに入らない。そうした削除は宣言した行か apply が残す行を取るので、コミット前の比較か残す行の検査が、どのみち apply を止めるからである。その行がそれを伝える。
+削除と更新がともに計画を下回る行は、両方の原因を1つの句で挙げる。
 
 ```text
-kortopi: table app.t: the database counted 1 deletion in the transaction of the apply, and the plan has 0, and naming the table does not help, since the row is declared or left in place: remove from the declaration the rows that the trigger deletes, or change the trigger
+..., fewer than the plan has, as when an update changes the key of a row that the plan deletes, or a TRUNCATE takes rows that the plan deletes or updates, which the database does not count, ...
+```
+
+`ON UPDATE` の動作を持つ外部キーが計画の削除する行に着くと、その更新はそうした行のキーを変えうるので、削除はその行を逃す。そのとき行はキーを挙げる。`and foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make such an update` のようにである。最後の行は、原因にその動作を挙げ、キーのための手順を添える。
+
+最後の行の設定の例は、挙げれば通るテーブルだけを挙げる（[計画を超えて変わってよいテーブル](#計画を超えて変わってよいテーブル)）。
+計画を超える削除のあるモード `sync` の宣言したテーブルは、そこに入らない。そうした削除は宣言した行か apply が残す行を取るので、コミット前の比較か残す行の検査が、どのみち apply を止めるからである。その行がそれを伝え、何が役に立つかも伝える。
+
+```text
+kortopi: table app.t: the database counted 1 deletion in the transaction of the apply, and the plan has 0, and naming the table does not help, since the row is declared or left in place: remove from the declaration the rows that the trigger deletes, or, where it deletes rows that the apply leaves in place, apply with --allow-delete, or change the trigger
+```
+
+`or left in place` という語と `--allow-delete` の手順は、`--allow-delete` がないときのように、apply がそのテーブルの削除する行を残すときに付く。このフラグがあれば、計画の削除はそうした行がなくなっているのを見つけて続く。
+それ以外では行は宣言したものなので、行は次のように終わる。
+
+```text
+..., since the row is declared: remove from the declaration the rows that the trigger deletes, or change the trigger
 ```
 
 更新が行をパーティションの間で動かしうるテーブルは、挙げたかどうかを問わず計画に合わせる。その行は `updates or moves to another partition` を数え、挙げても役に立たない理由を伝える。名前にドットを含むテーブルには、`and allow_unplanned_changes cannot name the table, since its name holds a dot` という語が付く。
@@ -1734,14 +1771,14 @@ apply は削除の前に挿入と更新をする。そのため、apply 自身�
 その場合、削除が着くテーブルとそのツリー全体で、数の中の削除・更新・挿入が最初の削除のときより少なければ、apply は止まる。
 
 ```text
-kortopi: after its first deletion, the database counted fewer deletions, updates, or insertions in table app.orders for the transaction than before it, which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: find what empties table app.orders, among the triggers, the rules, and the event triggers that the plan names, and change it
+kortopi: after its first deletion, the database counted fewer deletions, updates, or insertions in table app.orders for the transaction than before it, which a TRUNCATE of the table in the transaction does, run by a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger, so the apply cannot check what its deletions did there, and nothing was written: find what empties table app.orders, among the triggers, the rules, and the event triggers that the plan names, and change it
 kortopi: nothing was changed
 ```
 
 `allow_unplanned_changes` が挙げるテーブルも、その範囲に数が要るのでここで apply を止め、エラーが抜け出す手段を伝える。
 
 ```text
-kortopi: after its first deletion, the database counted fewer deletions, updates, or insertions in table app.orders for the transaction than before it, which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: allow_unplanned_changes of data/kortopi.toml names the table, which lets it change beyond the plan but leaves the counts that the check needs, so have the trigger delete the rows, which the database counts, rather than truncate the table, or write and delete in two applies, first without --allow-delete
+kortopi: after its first deletion, the database counted fewer deletions, updates, or insertions in table app.orders for the transaction than before it, which a TRUNCATE of the table in the transaction does, run by a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger, so the apply cannot check what its deletions did there, and nothing was written: allow_unplanned_changes of data/kortopi.toml names the table, which lets it change beyond the plan but leaves the counts that the check needs, so have the trigger delete the rows, which the database counts, rather than truncate the table, or write and delete in two applies, first without --allow-delete
 kortopi: nothing was changed
 ```
 
@@ -1779,4 +1816,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。[ADR-0084](../adr/ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.ja.md) もそのあとの決定である。
 
-<!-- i18n-source: apply.md sha256:f0db0bb4c74c4968655a48eec18178d296a9e2b3053a8f7a9780537130c98fab -->
+<!-- i18n-source: apply.md sha256:ed9c8b28d3e1d8b82a82585b30c5704466b612e58caa5b50e4e002252c58d87f -->
