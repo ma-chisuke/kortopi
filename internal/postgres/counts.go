@@ -370,8 +370,9 @@ func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []up
 // the plan updates in a column of the key, and those that it deletes, that
 // reference, by the values that they hold, a stored row of a declared table
 // of the referenced relation whose referenced columns the plan changes. A
-// row references a row by the operators of the key, as the action finds it,
-// so a row with NULL in a column of the key references none. The check of
+// row references a row by the operators of the key, and by the collation by
+// which the action finds the rows (actionCollation), as the action finds
+// it, so a row with NULL in a column of the key references none. The check of
 // the counts takes the rows to delete only where the apply deletes them.
 // A row to update of a key of the table to itself counts only where it
 // references a row of another declared table: one statement writes the
@@ -490,9 +491,11 @@ func (s *Session) reachCondition(names []declaration.TableName, k *updateKey, sk
 		if len(differs) == 0 {
 			continue
 		}
+		// The comparison takes the collation by which the action finds the
+		// referencing rows.
 		refs := make([]string, len(k.columns))
 		for j, column := range k.columns {
-			refs[j] = equalExpr(k.ops[j], referencedAlias+"."+quoteIdent(k.refColumns[j]), storedAlias+"."+quoteIdent(column))
+			refs[j] = equalExpr(k.ops[j], referencedAlias+"."+quoteIdent(k.refColumns[j]), collated(storedAlias+"."+quoteIdent(column), k.reachCollations[j]))
 		}
 		where := "(" + strings.Join(differs, " OR ") + ") AND " + strings.Join(refs, " AND ")
 		if more != nil {
@@ -551,14 +554,16 @@ func (s *Session) keptCondition(names []declaration.TableName, k *updateKey, ski
 // The action writes the value that p holds after the update of the plan:
 // the declared value of a referenced column whose value the update changes,
 // as differsExpr decides, and the stored value otherwise. An assignment
-// converts the value to the type of the column of the key. The condition
-// casts the value to that type where the types differ, and compares it with
-// the declared value by the equality of the column of the key, with
-// differsExpr, as the update of the plan does after the action when it
-// picks the rows to write. It does not compare by the operator of the key:
-// the operator finds the referencing rows, and can take two values for
-// equal that the update tells apart, as the equality of interval does,
-// which a plan compares by the text of the values (ADR-0040).
+// converts the value to the type of the column of the key, which stores it
+// with its own collation. The condition casts the value to that type where
+// the types differ, gives it the collation of the column of the key where
+// the collations differ, and compares it with the declared value by the
+// equality of the column of the key, with differsExpr, as the update of the
+// plan does after the action when it picks the rows to write. It does not
+// compare by the operator of the key: the operator finds the referencing
+// rows, and can take two values for equal that the update tells apart, as
+// the equality of interval does, which a plan compares by the text of the
+// values (ADR-0040).
 //
 // The cast names the type without its modifier, so it does not round or
 // cut the value as the assignment can. A declared value already fits the
@@ -586,6 +591,9 @@ func cascadeKept(k *updateKey, lt, rt *loadedTable) string {
 		if fkMeta.typ != refMeta.typ {
 			value = "CAST(" + value + " AS " + fkMeta.typeName + ")"
 		}
+		// The column of the key stores the value with its own collation, by
+		// which the update of the plan compares it.
+		value = collated(value, k.collations[j])
 		parts = append(parts, "NOT ("+differsExpr(lt.c.compare[i].eq, value, declaredAlias+"."+quoteIdent(name))+")")
 	}
 	return strings.Join(parts, " AND ")

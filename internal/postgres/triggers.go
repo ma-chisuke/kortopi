@@ -113,6 +113,13 @@ type updateKey struct {
 	refName    declaration.TableName
 	refColumns []string
 	ops        []equality
+	// collations holds, in the order of columns, the collation of each
+	// column of the key, qualified and quoted, where it differs from the one
+	// of its referenced column, and "" where they are the same, and
+	// reachCollations the collation by which the action finds the
+	// referencing rows likewise (actionCollation). An update compares the
+	// values of a column of the key with its own collation.
+	collations, reachCollations []string
 	// moves is true when the action can move a row of rel to another
 	// partition: a partitioned table of the tree of rel has a key with one
 	// of columns, or with an expression.
@@ -492,12 +499,20 @@ func (s *Session) readUpdateKeys(ctx context.Context, oids []uint32, columns []s
 	for rows.Next() {
 		var k updateKey
 		var action string
-		var opSchemas, opNames []string
+		var opSchemas, opNames, refCollSchemas, refCollNames, collSchemas, collNames []string
+		var refDeterministic []bool
 		if err := rows.Scan(&k.oid, &k.rel, &k.columns, &k.name, &action, &k.top, &k.topName.Schema, &k.topName.Name,
-			&k.relName.Schema, &k.relName.Name, &k.refName.Schema, &k.refName.Name, &k.refColumns, &opSchemas, &opNames); err != nil {
+			&k.relName.Schema, &k.relName.Name, &k.refName.Schema, &k.refName.Name, &k.refColumns, &opSchemas, &opNames,
+			&refCollSchemas, &refCollNames, &refDeterministic, &collSchemas, &collNames); err != nil {
 			return nil, err
 		}
 		k.action = updateActions[action]
+		refCollations := qualifiedCollations(refCollSchemas, refCollNames, len(k.columns))
+		k.collations = qualifiedCollations(collSchemas, collNames, len(k.columns))
+		k.reachCollations = make([]string, len(k.columns))
+		for j := range k.reachCollations {
+			k.reachCollations[j] = actionCollation(k.action, refCollations[j], j >= len(refDeterministic) || refDeterministic[j], k.collations[j])
+		}
 		if len(opNames) == len(k.columns) && len(k.refColumns) == len(k.columns) && !slices.ContainsFunc(opNames, func(op string) bool { return !validOperator(op) }) {
 			for i, op := range opNames {
 				k.ops = append(k.ops, equality{kind: compareOperator, schema: opSchemas[i], op: op})
@@ -506,6 +521,43 @@ func (s *Session) readUpdateKeys(ctx context.Context, oids []uint32, columns []s
 		out = append(out, k)
 	}
 	return out, rows.Err()
+}
+
+// qualifiedCollations returns the collations of schemas and names, qualified
+// and quoted, n of them, with "" for a collation that has no name.
+func qualifiedCollations(schemas, names []string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		if i < len(schemas) && i < len(names) && names[i] != "" {
+			out[i] = quoteIdent(schemas[i]) + "." + quoteIdent(names[i])
+		}
+	}
+	return out
+}
+
+// actionCollation returns the collation by which the action ON UPDATE
+// action of a foreign key finds the referencing rows of a column of the key
+// whose collation col differs from the collation ref of its referenced
+// column, or "" where the two are the same, as PostgreSQL 15 to 17 do:
+// CASCADE by the collation of the column of the key, and SET NULL and SET
+// DEFAULT by the collation of the referenced column where that collation is
+// nondeterministic, and by the one of the column of the key otherwise.
+// PostgreSQL 18 refuses a key whose columns have different collations where
+// one is nondeterministic, and two deterministic collations take the same
+// values for equal, so the choice is the same there.
+func actionCollation(action, ref string, refDeterministic bool, col string) string {
+	if action != "CASCADE" && !refDeterministic {
+		return ref
+	}
+	return col
+}
+
+// collated returns expr with the collation c, or expr itself where c is "".
+func collated(expr, c string) string {
+	if c == "" {
+		return expr
+	}
+	return "(" + expr + " COLLATE " + c + ")"
 }
 
 // followUpdateKeys returns the foreign keys ON UPDATE CASCADE, SET NULL, or
@@ -595,8 +647,9 @@ func (s *Session) keysBehind(ctx context.Context, actions []firing) (bool, error
 // its action ON UPDATE, and the partitioned table at the top of the tree of
 // the referencing relation, or the relation itself, with its name; then the
 // names of the referencing and of the referenced relation, the referenced
-// columns, and the schemas and the names of the operators PK = FK of the
-// key, each in the order of the columns of the key. oids and
+// columns, the schemas and the names of the operators PK = FK of the key,
+// and the collations of the key (keyCollationsSQL), each in the order of
+// the columns of the key. oids and
 // columns pair a relation with a name of its column that changes. A key
 // references a column of the relation, of a partition of it, or of a
 // partitioned table above it, or a generated column that reads one; a key
@@ -636,7 +689,8 @@ func (s *Session) keysOfChangedColumns(ctx context.Context, oids []uint32, colum
 			ARRAY(SELECT n.nspname::pg_catalog.text FROM pg_catalog.unnest(co.conpfeqop) WITH ORDINALITY AS e(op, i)
 				JOIN pg_catalog.pg_operator AS o ON o.oid = e.op JOIN pg_catalog.pg_namespace AS n ON n.oid = o.oprnamespace ORDER BY e.i),
 			ARRAY(SELECT o.oprname::pg_catalog.text FROM pg_catalog.unnest(co.conpfeqop) WITH ORDINALITY AS e(op, i)
-				JOIN pg_catalog.pg_operator AS o ON o.oid = e.op ORDER BY e.i)
+				JOIN pg_catalog.pg_operator AS o ON o.oid = e.op ORDER BY e.i),
+			`+keyCollationsSQL()+`
 		FROM referenced AS f
 		JOIN pg_catalog.pg_constraint AS co ON co.confrelid = f.relid
 		JOIN pg_catalog.pg_class AS t ON t.oid = COALESCE(pg_catalog.pg_partition_root(co.conrelid::pg_catalog.regclass)::pg_catalog.oid, co.conrelid)
@@ -650,6 +704,31 @@ func (s *Session) keysOfChangedColumns(ctx context.Context, oids []uint32, colum
 				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = co.confrelid AND a.attnum = k.attnum
 				WHERE `+changesWith("a", "ARRAY(SELECT c.name FROM changed AS c WHERE c.relid = f.top)")+`)`+where+`
 		ORDER BY co.oid`, oids, columns)
+}
+
+// keyCollationsSQL returns the arrays that hold, for each column of the
+// foreign key co in its order, where the column and its referenced column
+// have different collations: the schema and the name of the collation of
+// the referenced column, whether that collation is deterministic, and the
+// schema and the name of the collation of the column; and "", "", true, "",
+// and "" where they have the same.
+func keyCollationsSQL() string {
+	fields := []string{
+		"COALESCE(rns.nspname::pg_catalog.text, '')", "COALESCE(rcl.collname::pg_catalog.text, '')", "COALESCE(rcl.collisdeterministic, true)",
+		"COALESCE(kns.nspname::pg_catalog.text, '')", "COALESCE(kcl.collname::pg_catalog.text, '')",
+	}
+	arrays := make([]string, len(fields))
+	for i, field := range fields {
+		arrays[i] = `ARRAY(SELECT ` + field + `
+				FROM ROWS FROM (pg_catalog.unnest(co.conkey), pg_catalog.unnest(co.confkey)) WITH ORDINALITY AS k(fk, pk, i)
+				JOIN pg_catalog.pg_attribute AS fa ON fa.attrelid = co.conrelid AND fa.attnum = k.fk
+				JOIN pg_catalog.pg_attribute AS pa ON pa.attrelid = co.confrelid AND pa.attnum = k.pk
+				LEFT JOIN pg_catalog.pg_collation AS rcl ON rcl.oid = pa.attcollation AND pa.attcollation <> fa.attcollation
+				LEFT JOIN pg_catalog.pg_namespace AS rns ON rns.oid = rcl.collnamespace
+				LEFT JOIN pg_catalog.pg_collation AS kcl ON kcl.oid = fa.attcollation AND pa.attcollation <> fa.attcollation
+				LEFT JOIN pg_catalog.pg_namespace AS kns ON kns.oid = kcl.collnamespace ORDER BY k.i)`
+	}
+	return strings.Join(arrays, ",\n\t\t\t")
 }
 
 // changesWith returns the condition that the column attr, an alias of

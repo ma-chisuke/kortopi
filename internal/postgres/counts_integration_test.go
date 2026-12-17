@@ -273,6 +273,13 @@ func onUpdateError(table, line string) string {
 // gives room. SET DEFAULT gives room where it writes the declared value
 // too, as the apply does not read the default: the counts cannot tell the
 // trigger there.
+//
+// A key whose columns have different collations commits. Where one of them
+// is nondeterministic, which PostgreSQL 18 refuses, the read finds the rows
+// that the action reaches by the collation by which the action finds them:
+// that of the column of the key for CASCADE, and that of the referenced
+// column for SET NULL. A row that the cascade writes as declared in the
+// collation of the column of the key gives no room.
 func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 	const currency = `CREATE SCHEMA m; CREATE SCHEMA sales;
 		CREATE TABLE m.currency (id int PRIMARY KEY, iso text NOT NULL UNIQUE);
@@ -288,6 +295,9 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		tables             []declaration.Table
 		settings           map[declaration.TableName]config.Table
 		allowDelete        bool
+		// refusedSince is the first major version of PostgreSQL that refuses
+		// the schema, or 0.
+		refusedSince int
 		// wantErr is the error of an apply that stops, and wantRows the rows
 		// after an apply that commits, with wantUpdated rows updated and
 		// wantUneven the writes that found fewer rows, and wantPrinted, when
@@ -366,6 +376,17 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			files: files, tables: currencyTables, settings: sync, wantErr: onUpdateError("sales.price", line),
 		})
 	}
+	// The collation k.ci takes A for a. The trigger cat_touch updates row 99
+	// of k.label, which the declaration does not hold, once, a write beyond
+	// the plan.
+	const nondeterministic = `CREATE SCHEMA k;
+		CREATE COLLATION k.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);`
+	const touchLabel = `CREATE FUNCTION k.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN UPDATE k.label SET label = label WHERE id = 99; RETURN NULL; END $$;
+		CREATE TRIGGER cat_touch AFTER UPDATE ON k.cat FOR EACH ROW EXECUTE FUNCTION k.touch();`
+	const labels = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM k.cat
+		UNION ALL SELECT string_agg(id || '/' || COALESCE(cat_code, 'NULL') || '/' || label, ' ' ORDER BY id) FROM k.label`
+	labelTables := []declaration.Table{csvTable("k", "cat", "id", "code"), csvTable("k", "label", "id", "cat_code", "label")}
 	cases = append(cases,
 		actionCase{
 			name: "a key of two columns",
@@ -452,6 +473,74 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			tables: []declaration.Table{csvTable("m", "category", "id", "code", "parent_code", "label")},
 			wantErr: onUpdateError("m.category", `3 updates in the transaction of the apply, which foreign key "category_parent_code_fkey" (ON UPDATE CASCADE) can make, `+
 				"and the plan has 2"),
+		},
+		actionCase{
+			// The two collations take the same values for equal, and a
+			// comparison of a value of one column with a value of the other
+			// needs one of them.
+			name: "a key whose columns have different collations",
+			schema: `CREATE SCHEMA k;
+				CREATE TABLE k.cat (id int PRIMARY KEY, code text COLLATE "C" UNIQUE);
+				CREATE TABLE k.label (id int PRIMARY KEY, cat_code text COLLATE "POSIX" REFERENCES k.cat (code) ON UPDATE CASCADE, label text);
+				INSERT INTO k.cat VALUES (1, 'a');
+				INSERT INTO k.label VALUES (1, 'a', 'x');`,
+			rows:     labels,
+			files:    map[string]string{"k/cat.csv": "id,code\n1,b\n", "k/label.csv": "id,cat_code,label\n1,b,x\n"},
+			tables:   labelTables,
+			wantRows: "[[1/b] [1/b/x]]", wantUpdated: 1, wantUneven: "[{k.label update 0 1}]",
+		},
+		actionCase{
+			// PostgreSQL 15 to 17 take a key whose columns have different
+			// collations where one is nondeterministic, and 18 refuses it.
+			// CASCADE finds the referencing rows by the collation of the
+			// column of the key, which tells A from a: it does not write row
+			// 1, which the update of the plan writes, so the row gives no
+			// room, and the trigger, which writes row 99 beyond the plan,
+			// stops the apply.
+			name: "a key whose referenced column has a nondeterministic collation, beside a trigger",
+			schema: nondeterministic + `CREATE TABLE k.cat (id int PRIMARY KEY, code text COLLATE k.ci UNIQUE);
+				CREATE TABLE k.label (id int PRIMARY KEY, cat_code text COLLATE "C" REFERENCES k.cat (code) ON UPDATE CASCADE, label text);
+				INSERT INTO k.cat VALUES (1, 'a');
+				INSERT INTO k.label VALUES (1, 'A', 'x'), (2, 'a', 'x'), (99, NULL, 'z');` + touchLabel,
+			rows:         labels,
+			files:        map[string]string{"k/cat.csv": "id,code\n1,b\n", "k/label.csv": "id,cat_code,label\n1,b,y\n2,b,x\n"},
+			tables:       labelTables,
+			refusedSince: 18,
+			wantErr: onUpdateError("k.label", `3 updates in the transaction of the apply, which foreign key "label_cat_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 1 to 2"),
+		},
+		actionCase{
+			// SET NULL finds the referencing rows by the collation of the
+			// referenced column where that collation is nondeterministic, so
+			// it writes row 1, which holds A, and the update of the plan
+			// writes the row again for its label: the row gives room.
+			name: "a key whose referenced column has a nondeterministic collation, with SET NULL",
+			schema: nondeterministic + `CREATE TABLE k.cat (id int PRIMARY KEY, code text COLLATE k.ci UNIQUE);
+				CREATE TABLE k.label (id int PRIMARY KEY, cat_code text COLLATE "C" REFERENCES k.cat (code) ON UPDATE SET NULL, label text);
+				INSERT INTO k.cat VALUES (1, 'a');
+				INSERT INTO k.label VALUES (1, 'A', 'x'), (2, 'a', 'x');`,
+			rows:         labels,
+			files:        map[string]string{"k/cat.csv": "id,code\n1,b\n", "k/label.csv": "id,cat_code,label\n1,,y\n2,,x\n"},
+			tables:       labelTables,
+			refusedSince: 18,
+			wantRows:     "[[1/b] [1/NULL/y 2/NULL/x]]", wantUpdated: 2, wantUneven: "[{k.label update 1 2}]",
+		},
+		actionCase{
+			// The cascade writes b into row 1 of k.label, which the collation
+			// of k.label.cat_code takes for the declared B: the update of the
+			// plan finds the row as declared, so it gives no room, and the
+			// trigger stops the apply.
+			name: "a key whose column has a nondeterministic collation, beside a trigger",
+			schema: nondeterministic + `CREATE TABLE k.cat (id int PRIMARY KEY, code text COLLATE "C" UNIQUE);
+				CREATE TABLE k.label (id int PRIMARY KEY, cat_code text COLLATE k.ci REFERENCES k.cat (code) ON UPDATE CASCADE, label text);
+				INSERT INTO k.cat VALUES (1, 'a');
+				INSERT INTO k.label VALUES (1, 'a', 'x'), (99, NULL, 'z');` + touchLabel,
+			rows:         labels,
+			files:        map[string]string{"k/cat.csv": "id,code\n1,b\n", "k/label.csv": "id,cat_code,label\n1,B,x\n"},
+			tables:       labelTables,
+			refusedSince: 18,
+			wantErr: onUpdateError("k.label", `2 updates in the transaction of the apply, which foreign key "label_cat_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
 		},
 	)
 	// The declaration gives row 1 of app.a the code y, and rows 1 and 2 of
@@ -587,6 +676,9 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		t.Run(srv.Name, func(t *testing.T) {
 			for _, tt := range cases {
 				t.Run(tt.name, func(t *testing.T) {
+					if tt.refusedSince != 0 && srv.Major >= tt.refusedSince {
+						t.Skipf("PostgreSQL %d refuses the schema", srv.Major)
+					}
 					db := database(t, srv)
 					db.Exec(t, strings.ReplaceAll(tt.schema, "{action}", "CASCADE"))
 					dir := writeFiles(t, tt.files)
