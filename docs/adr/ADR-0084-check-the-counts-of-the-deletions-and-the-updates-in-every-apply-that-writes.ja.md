@@ -48,7 +48,7 @@ ADR-0080 は、apply が保証することを提案した。どのテーブル�
 
 読み取り：
 
-- どの apply も、トランザクションの始めに、`pg_stat_xact_user_tables` の数を1回読む。読むのは、ADR-0026 のロックのあとで、一時テーブルを作る最初の文の前である。その文は、イベントトリガーを発火させうる最初の文である。できるところでは、すでに行っている往復の中で読む。計画は、それらを読まない。
+- どの apply も、トランザクションの始めに、`pg_stat_xact_user_tables` の数を1回読む。読むのは、ADR-0026 のロックのあとで、一時テーブルを作る最初の文の前である。その文は、イベントトリガーを発火させうる最初の文である。数と一緒に `track_counts` の設定も読み、すでに行っている往復の中で読む。計画は、それらを読まない。
 - 行を書くことになる apply は、検査のときにもう1回読み、2回目から1回目を引く。下のどの範囲も、この1つの読み取りを使う。そのまま残した行の検査（ADR-0042）、`--max-delete` の数、`Unplanned changes in` の行も同じである。
 - 削除する apply は、最初の削除のときの読み取りも残す。使うのは、ADR-0053 の挿入、数が下がる場合、ADR-0063 の読み取りである。ほかのどの範囲も、そこからは数えない。
 - 読み取りは、セッションの一時テーブルを除き、数を各ツリーの一番上のパーティションテーブルでまとめる。今までどおりである（ADR-0039）。
@@ -85,7 +85,7 @@ apply の最後の書き込みのあとの順序：
 
 `allow_unplanned_changes` が挙げるテーブル：
 
-- どの apply でも、このテーブルには上限が成り立たず、下限は成り立つ。計画より多い削除と更新を示してよく、挿入はいくつでもよい。
+- どの apply でも、このテーブルには上限が成り立たず、下限は成り立つ。計画より多い削除と更新を示してよく、挿入はいくつでもよい。ただし、更新が行を別のパーティションに移しうるツリーは、変わらず計画どおりに保つ。ADR-0051 が削除の動作について決めたとおりである。その数からは、そうした移動と、トリガーがある行を削除して別の行を挿入したこととを見分けられない。
 - 計画を超えるこのテーブルの削除は、どの apply でも `--max-delete` に数える。`Unplanned changes in` の行は、コミットのあとにこのテーブルの数を伝え、`--allow-delete` のない apply でも伝える。
 - そのまま残した行の検査とコミット前の比較は、このテーブルについても厳しいままである。
 - このテーブルの数が最初の削除のときより下がり、削除がそのツリーに着かないときは、apply はもう止まらない。下がるのは、`TRUNCATE` や、`CONCURRENTLY` のないマテリアライズドビューのリフレッシュのあとなどである。コミットのあとの行がそれを伝え、そのあとにデータベースが数えたものを示す。
@@ -110,7 +110,7 @@ apply の最後の書き込みのあとの順序：
 - モード `insert` のテーブルや、`on_insert` の値があるテーブルでは、少ない行を見つけた挿入は、今までどおり apply を止める。比較がそれらの値を見ないからである（ADR-0042）。そのエラーは、トリガーかルールへの助言を残し、外部キーのカスケードはもう挙げない。数の検査が、今はそれを見つけるからである。
 - 少ない行を見つけた更新は、今までどおり先へ進む（ADR-0042）。
 - そのまま残した行の検査は、挿入の数を、計画が示す挿入する行と比べる。挿入が書いたものとは比べない。
-- コミットのあと、1行が、少ない行を見つけたすべての書き込みを伝える。
+- コミットのあと、1行が、少ない行を見つけたすべての書き込みを伝える。この行は、`Unplanned changes in` の行のあとに出る。
 
   ```text
   Fewer than planned: 1 row to insert into m.plan_features was there already, 1 row to delete from a.aa_label was gone already, and 1 row to update of shop.prices held its declared values already, after the other writes of the apply.
@@ -132,14 +132,14 @@ apply の最後の書き込みのあとの順序：
 - テーブルの行は、範囲の書き方のとおりに数を伝える。削除には `and the plan has 2`、更新には `and the plan allows from 2 to 4` である。
 - `ON UPDATE` の動作を持つ外部キーが、計画の変える列を参照するとき、その参照元のテーブルの行はキーを挙げる。`, which foreign key "labels_category_fkey" (ON UPDATE CASCADE) can make`。
 - 数が範囲を下回るテーブルは、自分の言葉を得る。`fewer than the plan has, as when a TRUNCATE takes rows that the plan deletes, which the database does not count`。挙げたテーブルでは、行は、設定が許すのは多いほうで、少ないほうではないと加える（ADR-0051）。
-- 最後の行の例が挙げるのは、挙げれば通るテーブルだけである。計画を超える削除のあるモード `sync` の宣言したテーブルは、その中にない。そこでの削除は、宣言した行か、apply が残す行を取る。そのため、比較かそのまま残した行の検査が、同じく apply を止める。そのテーブルの行は、そう述べる。
+- 最後の行の例が挙げるのは、挙げれば通るテーブルだけである。計画を超える削除のあるモード `sync` の宣言したテーブルは、その中にない。そこでの削除は、宣言した行か、apply が残す行を取る。そのため、比較かそのまま残した行の検査が、同じく apply を止める。そのテーブルの行は、そう述べる。モード `sync` の宣言したパーティションを持つツリーも、そのパーティション自身の数が計画を超える削除を示すときは同じである。
 
   ```text
   naming the table does not help, since the row is declared or left in place: remove from the declaration the rows that the trigger deletes, or change the trigger
   ```
 
 - ADR-0053 の挿入と、削除が着くツリーで下がる数には、それぞれ自分のエラーが残る。
-- 数のどのエラーも、原因を ADR-0082 の言い回し `a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger` で挙げる。外部キーの `ON UPDATE` の動作が原因でありうるところでは、それをそのあとに挙げる。コミットまで遅らせた制約トリガーは、上の順序が言うとおり、検査の前に動いている。
+- 数のどのエラーも、原因を ADR-0082 の言い回し `a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger` で挙げる。あるテーブルの更新が上限を超えるところでは、外部キーの `ON UPDATE` の動作をそのあとに挙げる。そうした更新は、トリガーが参照先の行を変えたキーの動作でありうる。apply はそれを除外できない。コミットまで遅らせた制約トリガーは、上の順序が言うとおり、検査の前に動いている。
 - 数のどのエラーも、ADR-0083 の形の外にセミコロンを持たない。少ない行を見つけた挿入のエラーは、カスケードの助言とトリガーの助言をセミコロンでつないでいた。このエラーは、カスケードの助言をもう出さないので、セミコロンを持たない。
 
 `--max-delete` の上限：
@@ -149,7 +149,7 @@ apply の最後の書き込みのあとの順序：
 - 計画が何も削除しない apply では、上限のエラーは計画の行を除く。
 
   ```text
-  kortopi: the deletions of the apply come to 150, more than the limit of 100: 150 deletions beyond the plan in tables that allow_unplanned_changes names, by the counts of the database (150 in app.tier_stats), so the apply stops before its commit: check the triggers and the rules that delete rows of these tables, and if the deletions are right, raise the limit with --max-delete 150
+  kortopi: the deletions of the apply come to 150, more than the limit of 100: 150 deletions beyond the plan in tables that allow_unplanned_changes names, by the counts of the database (150 in app.tier_stats), so the apply stops before its commit: a count of the database can exceed the rows that are gone, since it holds what a block of a trigger rolled back and both halves of a move between partitions: check the triggers and the rules that delete rows of these tables, and if the deletions are right, raise the limit with --max-delete 150
   ```
 
 計画：
@@ -227,7 +227,7 @@ apply の最後の書き込みのあとの順序：
 - 良い点：削除が着かないテーブルでは、設定にテーブルを挙げたことで、挙げなければコミットする apply が止まることはない。
 - 良い点：失敗した1回の apply が、計画を超えて変わったすべてのテーブルと、それを通す設定を挙げる。
 - 良い点：モード `upsert` のテーブルの照合キーの列への外部キーのカスケードは、挿入の数だけが止めていたが、今は更新として見つかる。
-- 良い点：削除する apply は、今までより往復を増やさず、削除のない apply は2回増やす。
+- 良い点：この検査のために増える往復は、削除のない apply で今までより1回であり、削除する apply では増えない。
 - 悪い点：ADR-0080 が言うとおり、互換性を壊す変更である。今コミットする apply は、挿入か更新のトリガーが計画を超えて行を削除するか更新すると、設定がそのテーブルを挙げるまで止まる。
 - 悪い点：`AFTER INSERT` や `AFTER UPDATE` のトリガーが、それを発火させた行を更新すると、たとえば列を `UPDATE` で埋めるトリガーがそうだが、計画を超える更新になる。行が宣言のとおりに終わるのに、apply は止まる。チームは、テーブルを挙げて、そのテーブルのすべての上限を外すか、作業を `BEFORE` のトリガーに移す。
 - 悪い点：行を書くどの apply も `track_counts` が on であることを要し、検査の前に、コミットを待つ制約を動かす。そのため、コミットまで遅らせた制約トリガーは、今までより早く発火する。
@@ -275,8 +275,8 @@ apply の最後の書き込みのあとの順序：
 ## 補足
 
 - ADR-0080 は、この検査が成り立たせる保証を提案し、ADR-0081 は、エラーの最後の行が指すトリガーの名前を提案する。
-- ADR-0082 は、削除が着くテーブルのスキーマの読み取りを、最初の書き込みの前に `track_counts` を読む往復に入れた。トランザクションの始めの数の読み取りは、それより前にあり、別の読み取りである。
+- ADR-0082 は、削除が着くテーブルのスキーマの読み取りを、最初の書き込みの前に `track_counts` を読んでいた往復に入れた。今は、この設定をトランザクションの始めに数と一緒に読む。最初の書き込みの前の往復は、apply がそのスキーマか、宣言したパーティションのツリーの一番上のテーブルを必要とするところでだけ行う。
 - ADR-0039 と ADR-0053 は、削除の波及の範囲を決める。ADR-0042 は、コミット前の比較と、そのまま残した行の検査を決める。
 - [The cumulative statistics views of PostgreSQL](https://www.postgresql.org/docs/current/monitoring-stats.html)：`pg_stat_xact_user_tables` について
 
-<!-- i18n-source: ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.md sha256:1a5a6566b24dea7f4245941599b4c3b937388cfd21fbf5cb166f2b4b0c8e8094 -->
+<!-- i18n-source: ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.md sha256:79d4c62b79e32e1bdeb858e6fa8fd6a190e1b97137404b9809bacba237fd785c -->
