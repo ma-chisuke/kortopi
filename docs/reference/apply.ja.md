@@ -228,6 +228,7 @@ apply は最後の書き込みのあとで、コミットを待つ制約と制�
   計画の更新する行は、動作が宣言のとおりに残さないときだけ数える。宣言のとおりに残った行では、計画の更新は行をそのとおりに見つけて何も書かず、動作の1回の更新がその代わりになる。
   `CASCADE` では、次の2つがともに成り立つとき、行は宣言のとおりに残る。宣言の持つキーの各列に、動作が宣言の値を書くこと。宣言の持つほかの列に、宣言と違う値がないこと。
   `SET NULL` では、宣言の持つキーの各列が NULL であり、ほかの列も違わないとき、行は宣言のとおりに残る。`SET DEFAULT` が書く既定値を apply は読まないので、その行は数える。
+  同じテーブルを参照する外部キーでは、計画の更新する行を、参照される行がほかの宣言したテーブルにあるときだけ数える。ほかの宣言したパーティションにあるときがその例である。宣言した1つのテーブルの両方の行は、apply の1つの文が書く。動作は文のあとに動くので、参照する行がすでに変わっているのを見つける。
   apply は、こうした行を最初の書き込みの前に読む。ロールがキーの列を読めないときのように、動作が着くかを見分けられない行は数えない。宣言のとおりに残るかを見分けられない行は数える。トリガーが無効なキーと、検査されないキーは何も与えない。
   そのため、計画が削除する行や、動作のあとで計画が更新し直す行を更新する動作は計画の内にあり、ほかの行での動作には自分の余地がない。
 - 更新が行をほかのパーティションへ動かしうる木では、最初の範囲を超える削除ごとに、計画が示す挿入する行を超える挿入が1つ伴わなければならず、それを更新1回と数える。PostgreSQL は、そうした移動を削除と挿入として数えるからである。
@@ -235,7 +236,7 @@ apply は最後の書き込みのあとで、コミットを待つ制約と制�
 
 挿入はほかで確かめる。削除が着くテーブルでは最初の削除から確かめ（[削除が着くテーブルにトリガーが挿入する行](#削除が着くテーブルにトリガーが挿入する行)）、`--allow-delete` のない apply が削除する行を残すテーブルでも確かめる（[コミット前の比較](#コミット前の比較)）。コミット前の比較も確かめる。
 `allow_unplanned_changes` が挙げるテーブルでは上の側の範囲が効かず、計画を超える削除は `--max-delete` に数える（[計画を超えて変わってよいテーブル](#計画を超えて変わってよいテーブル)）。
-宣言したテーブルが外部テーブルをパーティションとしてどこかの深さに持つ木では、下の側の範囲が効かない。データベースは外部テーブルへの書き込みを数えないからである（[分かっている制限](#分かっている制限)）。
+宣言したテーブルが外部テーブルをパーティションとしてどこかの深さに持つ木では、下の側の範囲が効かない。データベースは外部テーブルへの書き込みを数えないからである。上の側の範囲は、計画がそこで削除や更新をする行を含むので、その数だけゆるい（[分かっている制限](#分かっている制限)）。
 
 数が範囲を外れたテーブルは、コミットの前に apply を止め、1つのエラーがそうしたテーブルをすべて挙げる（[計画を超える削除と更新](#計画を超える削除と更新)）。
 そのため、計画の示さない行を削除や更新する挿入や更新のトリガーは、削除のトリガーと同じく apply を止める。`--allow-delete` の有無は問わない。
@@ -963,13 +964,15 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
 - ほかのテーブルが参照する宣言した列を更新すると、それらの外部キーの `ON UPDATE` の動作が働く。計画が外部キーのすることを示すのは、削除についてだけである。削除の `SET NULL` や `SET DEFAULT` が働かせる `ON UPDATE` の動作もたどらず、`--allow-delete` 付きの apply はそこで止まる。
   数の検査は、計画の更新が働かせる `ON UPDATE` の動作に、次の行だけを許す（[トランザクションの数](#トランザクションの数)）。動作の着く行のうち、計画の削除する行と、更新する行である。後者は、動作の残す値が宣言と違うものだけである。
   そのため、参照される列を更新すると、計画が更新しないテーブルの行や、計画が示さない行を動作が変えるところで apply は止まり、エラーはその外部キーを挙げる。`allow_unplanned_changes` がそのテーブルを挙げるまで、そうなる。
+  同じテーブルを参照する外部キーでは、ほかの動作が参照される行をそれ自身の文で変えることがある。そのとき、その外部キーの動作が書く行を、`ON UPDATE` の動作の分は数えない。そのため、計画どおりに書いた apply も、設定がそのテーブルを挙げるまで止まる。
   もう1つの道は、apply の前に、参照されるキーを自分の `UPDATE` で変えることである。動作はそれに従い、apply は参照する行を宣言のとおりに見つける。
 - 数は、範囲の内の更新を見分けられず、apply はそのまま続く。`ON UPDATE` の動作の分は、動作が宣言のとおりに残すかを見分けられない行も数える。そうした行は、2度目の書き込みを要しないこともある。
   その例の1つは、`SET DEFAULT` で宣言した値になる行である。apply は既定値を読まない。2つのキーの動作の着く行もそうである。どちらのキーも、もう一方のキーの列が宣言と違うのを見るからである。新しい参照される値をキーの列が宣言した値に丸める行もそうである。スケールを持つ `numeric` の列はそうする。
-  そのとき、計画の示さない行を `ON UPDATE` の動作が変えても、範囲の内に収まる。そのため、`ON UPDATE` の動作が宣言したテーブルに着くところでは、更新の範囲はゆるい。
+  `ON UPDATE` の動作の分は、動作の着く行のうち、動作より先にトランザクションのほかの書き込みが変えるか取り除くものも数える。動作はその行を書かない。参照されるテーブルの `BEFORE UPDATE` のトリガーは、そうしうる。遅らせられる外部キーの循環の中で、参照されるテーブルの更新より先に来る apply の更新も、そうしうる。
+  そのとき、計画の示さない行を `ON UPDATE` の動作やトリガーが変えても、範囲の内に収まる。そのため、`ON UPDATE` の動作が宣言したテーブルに着くところでは、更新の範囲はゆるい。
 - 宣言しないテーブルや、宣言が挙げない列に更新が書く値も、数は見分けられない。apply はそのまま続く。
 - `postgres_fdw` のテーブルのような外部テーブルへのトランザクションの書き込みを、データベースは数えない。宣言したテーブルが外部テーブルをパーティションとしてどこかの深さに持つ木では、数の下の側の範囲が効かず、apply はその木について何も足して出力しない。
-  データベースがそこで数えられないものは見えない。外部パーティションでの計画を超える削除や更新と、計画が削除や更新をする行を奪う木の中の `TRUNCATE` やキーの変更がそうである。木のローカルなパーティションでの計画を超える削除や更新は、それでも apply を止める。
+  データベースがそこで数えられないものは見えない。外部パーティションでの計画を超える削除や更新と、計画が削除や更新をする行を奪う木の中の `TRUNCATE` やキーの変更がそうである。木のローカルなパーティションでの計画を超える削除や更新は、外部パーティションで計画の削除や更新をする行の数を超えたときだけ、apply を止める。範囲はその数を含み、データベースはそれを数えないからである。
 - トリガーのブロックがロールバックした削除や更新も、データベースは数える。`EXCEPTION` のあるブロックがその例である。そのため、そうしたブロックは、行の変わらない apply を止めることがある。
 - `TRUNCATE` が消すものは数えず、ほかの検査が止めなければ apply は続く。
   削除のない apply では、`TRUNCATE` が空にした `allow_unplanned_changes` のテーブルについて、コミットのあとの行はそのあとにデータベースが数えたものだけを伝える。設定が挙げないテーブルでは、`TRUNCATE` は見えない。
@@ -1824,4 +1827,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。[ADR-0084](../adr/ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.ja.md) もそのあとの決定である。
 
-<!-- i18n-source: apply.md sha256:eae2eea056dc092bb804e9bcfdbe2c921e50fe4be1a26bae2787c0e2ead65dfd -->
+<!-- i18n-source: apply.md sha256:d9bea2e5901ae2b3d6b564246c6ea2195e23cade6b44e18d5220674e4a62802d -->
