@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -563,15 +564,20 @@ func (c *reachableCheck) readLocks(res *pgconn.Result) {
 // of the name of the table, as also where its schema has another name, and
 // the check read the relation first, the error of reachableChange, which says
 // what the transaction or another session did to it, with baseline, the
-// locks before the first deletion. A lock alone explains no such error, and
-// the pick keeps its own.
+// locks before the first deletion, among the findings after which the name
+// finds no relation: a drop, a rename, a move to another schema, or a rename
+// of the schema (reachableFinding.lost). Another finding, as a lock alone, or
+// a partition detached or attached, leaves the name of the table to the
+// relation, so it explains no such error, which can come from another
+// relation, such as one that an event trigger reads: the pick keeps its own.
 func (c *reachableCheck) explain(baseline exclusiveLocks) func(*pgconn.PgError) error {
 	return func(err *pgconn.PgError) error {
 		if !c.read || !c.held || err.Code != undefinedTable {
 			return nil
 		}
-		f, ok := firstReachableFinding([]reachableRelation{c.relation}, map[uint32]reachableNow{c.relation.oid: c.now}, nil, baseline, c.locks, nil)
-		if !ok || f.rank == rankLocked {
+		found := reachableFindings([]reachableRelation{c.relation}, map[uint32]reachableNow{c.relation.oid: c.now}, nil, baseline, c.locks, nil)
+		f, ok := firstFinding(slices.DeleteFunc(found, func(f reachableFinding) bool { return !f.lost }))
+		if !ok {
 			return nil
 		}
 		return f.err
@@ -631,11 +637,15 @@ const (
 	rankOther
 )
 
-// reachableFinding is what reachableChange found of one relation.
+// reachableFinding is what reachableChange found of one relation. lost is
+// true where the name of the relation before the first deletion finds no
+// relation since: the relation was dropped, renamed, or moved to another
+// schema, or its schema was renamed.
 type reachableFinding struct {
 	rank int
 	name declaration.TableName
 	err  error
+	lost bool
 }
 
 // reachableChange returns the error of the first that it finds of the
@@ -671,17 +681,16 @@ type reachableFinding struct {
 func reachableChange(before []reachableRelation, now map[uint32]reachableNow, added []addedPartition, baseline, locks exclusiveLocks,
 	objects []reachableFinding,
 ) error {
-	if f, ok := firstReachableFinding(before, now, added, baseline, locks, objects); ok {
+	if f, ok := firstFinding(reachableFindings(before, now, added, baseline, locks, objects)); ok {
 		return f.err
 	}
 	return nil
 }
 
-// firstReachableFinding returns the first finding of reachableChange, and
-// whether it found one.
-func firstReachableFinding(before []reachableRelation, now map[uint32]reachableNow, added []addedPartition, baseline, locks exclusiveLocks,
+// reachableFindings returns every finding of reachableChange, unordered.
+func reachableFindings(before []reachableRelation, now map[uint32]reachableNow, added []addedPartition, baseline, locks exclusiveLocks,
 	objects []reachableFinding,
-) (reachableFinding, bool) {
+) []reachableFinding {
 	byOID := make(map[uint32]reachableRelation, len(before))
 	for _, r := range before {
 		byOID[r.oid] = r
@@ -694,12 +703,17 @@ func firstReachableFinding(before []reachableRelation, now map[uint32]reachableN
 	add := func(rank int, name declaration.TableName, err error) {
 		found = append(found, reachableFinding{rank: rank, name: name, err: err})
 	}
+	// lose adds a finding after which the name of the relation finds no
+	// relation.
+	lose := func(rank int, name declaration.TableName, err error) {
+		found = append(found, reachableFinding{rank: rank, name: name, err: err, lost: true})
+	}
 	for _, r := range before {
 		n := now[r.oid]
 		if gone(r) {
 			// A partition of a relation that is gone went with it.
 			if p, ok := byOID[r.parent]; !ok || !gone(p) {
-				add(rankGone, r.name, r.goneError())
+				lose(rankGone, r.name, r.goneError())
 			}
 			continue
 		}
@@ -711,21 +725,21 @@ func firstReachableFinding(before []reachableRelation, now map[uint32]reachableN
 		if moved || renamed {
 			switch {
 			case !n.kept:
-				add(rankChanged, r.name, r.renamedError(n.name, moved, renamed))
+				lose(rankChanged, r.name, r.renamedError(n.name, moved, renamed))
 			case locks.relations[r.oid]:
-				add(rankUnclear, r.name, r.unclearError(n.name, moved, renamed))
+				lose(rankUnclear, r.name, r.unclearError(n.name, moved, renamed))
 			default:
-				add(rankOther, r.name, r.otherRenamedError(n.name, moved, renamed))
+				lose(rankOther, r.name, r.otherRenamedError(n.name, moved, renamed))
 			}
 		}
 		if !moved && n.name.Schema != r.name.Schema {
 			switch {
 			case !n.namespaceKept:
-				add(rankChanged, r.name, r.schemaRenamedError(n.name.Schema))
+				lose(rankChanged, r.name, r.schemaRenamedError(n.name.Schema))
 			case locks.schemas[r.namespace]:
-				add(rankUnclear, r.name, r.unclearSchemaError(n.name.Schema))
+				lose(rankUnclear, r.name, r.unclearSchemaError(n.name.Schema))
 			default:
-				add(rankOther, r.name, otherSessionError(fmt.Sprintf("it renamed schema %s to %s", r.name.Schema, n.name.Schema)))
+				lose(rankOther, r.name, otherSessionError(fmt.Sprintf("it renamed schema %s to %s", r.name.Schema, n.name.Schema)))
 			}
 		}
 		if !n.parentKept || n.parent != 0 && n.parent != r.parent {
@@ -739,7 +753,12 @@ func firstReachableFinding(before []reachableRelation, now map[uint32]reachableN
 		p := byOID[a.parent]
 		add(rankAdded, a.name, addedError(a.name, p.name))
 	}
-	found = append(found, objects...)
+	return append(found, objects...)
+}
+
+// firstFinding returns the first of found by rank, then by name, and of two
+// alike the one that comes first in found, and whether found holds one.
+func firstFinding(found []reachableFinding) (reachableFinding, bool) {
 	if len(found) == 0 {
 		return reachableFinding{}, false
 	}

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
 
@@ -286,6 +288,104 @@ func TestReachableChange(t *testing.T) {
 				t.Errorf("reachableChange() = %v, want nil", err)
 			case tt.want != "" && (err == nil || err.Error() != tt.want):
 				t.Errorf("reachableChange() = %v\nwant %s", err, tt.want)
+			}
+		})
+	}
+}
+
+// A pick of the rows to delete of a declared table that finds no relation
+// takes the error of the check of its relation only where the reads before
+// the pick find that the name of the table finds no relation since: the
+// relation dropped, renamed, or moved, or its schema renamed, by the
+// transaction or by another session. A lock alone, or a partition detached
+// or attached, leaves the name to the relation, so the pick keeps the error
+// of PostgreSQL, which can come from another relation (ADR-0082).
+func TestReachableExplain(t *testing.T) {
+	t.Parallel()
+	const app, parted = 100, 9
+	name := func(schema, table string) declaration.TableName {
+		return declaration.TableName{Schema: schema, Name: table}
+	}
+	a := reachableRelation{oid: 10, name: name("app", "a"), namespace: app, parent: parted, parentName: name("app", "parted"), declared: true}
+	seen := func(f func(*reachableNow)) reachableNow {
+		n := reachableNow{present: true, kept: true, exists: true, name: a.name, namespace: app, namespaceKept: true,
+			parentKept: true, parent: a.parent, parentName: a.parentName}
+		f(&n)
+		return n
+	}
+	unchanged := func(*reachableNow) {}
+	locks := func(relations ...uint32) exclusiveLocks {
+		l := exclusiveLocks{relations: make(map[uint32]bool), schemas: make(map[uint32]bool)}
+		for _, oid := range relations {
+			l.relations[oid] = true
+		}
+		return l
+	}
+	missing := &pgconn.PgError{Code: undefinedTable, Message: `relation "app.a" does not exist`}
+	const (
+		declared = "whose rows the apply compares with the declaration after the deletions"
+		otherEnd = " after the apply began, which the plan does not show: the apply stops before its commit, and nothing was changed: " +
+			"run the apply again, and make schema changes before an apply, not while it runs"
+	)
+	for _, tt := range []struct {
+		name string
+		now  reachableNow
+		// unread is true where the reads did not come back.
+		unread bool
+		locks  exclusiveLocks
+		err    *pgconn.PgError
+		want   string
+	}{
+		{
+			name: "renamed", now: seen(func(n *reachableNow) { n.name, n.kept = name("app", "a_old"), false }), locks: locks(10), err: missing,
+			want: "table app.a, " + declared + ", is named app.a_old in the transaction of the apply: " + causes +
+				"renamed it while the apply ran, so nothing was written: find what renames table app.a" + amongTail,
+		},
+		{
+			name: "dropped", now: seen(func(n *reachableNow) { *n = reachableNow{} }), locks: locks(10), err: missing,
+			want: "table app.a, " + declared + ", is gone from the transaction of the apply: " + causes +
+				"dropped it while the apply ran, so the apply cannot tell what the transaction did there, and nothing was written: find what drops table app.a" + amongTail,
+		},
+		{
+			name: "its schema renamed", now: seen(func(n *reachableNow) { n.name.Schema, n.namespaceKept = "app2", false }),
+			locks: exclusiveLocks{relations: map[uint32]bool{}, schemas: map[uint32]bool{app: true}}, err: missing,
+			want: "table app.a, " + declared + ", is named app2.a in the transaction of the apply: " + causes +
+				"renamed schema app to app2 while the apply ran, so nothing was written: find what renames schema app" + amongTail,
+		},
+		{
+			// The partition detached comes first among the findings, but
+			// leaves the name to the relation.
+			name: "detached, and renamed by another session",
+			now: seen(func(n *reachableNow) {
+				n.parentKept, n.parent, n.parentName, n.name = false, 0, declaration.TableName{}, name("app", "a_x")
+			}),
+			locks: locks(), err: missing,
+			want: "another session changed the schema while the apply ran: it renamed table app.a to app.a_x" + otherEnd,
+		},
+		{name: "a lock alone", now: seen(unchanged), locks: locks(10), err: missing},
+		{
+			name: "detached", now: seen(func(n *reachableNow) { n.parentKept, n.parent, n.parentName = false, 0, declaration.TableName{} }),
+			locks: locks(parted, 10), err: missing,
+		},
+		{
+			name: "attached to another table", now: seen(func(n *reachableNow) { n.parentKept, n.parent, n.parentName = false, 20, name("app", "other") }),
+			locks: locks(parted, 10, 20), err: missing,
+		},
+		{name: "nothing", now: seen(unchanged), locks: locks(), err: missing},
+		{
+			name: "renamed, and another error", now: seen(func(n *reachableNow) { n.name, n.kept = name("app", "a_old"), false }), locks: locks(10),
+			err: &pgconn.PgError{Code: "42501", Message: "permission denied for table ddl_log"},
+		},
+		{name: "renamed, and the reads did not come", now: seen(func(n *reachableNow) { n.name, n.kept = name("app", "a_old"), false }), unread: true, locks: locks(10), err: missing},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &reachableCheck{relation: a, now: tt.now, locks: tt.locks, read: !tt.unread, held: !tt.unread}
+			err := c.explain(locks())(tt.err)
+			switch {
+			case tt.want == "" && err != nil:
+				t.Errorf("explain() = %v, want nil: the pick keeps its own error", err)
+			case tt.want != "" && (err == nil || err.Error() != tt.want):
+				t.Errorf("explain() = %v\nwant %s", err, tt.want)
 			}
 		})
 	}

@@ -1524,7 +1524,7 @@ kortopi: table app.a, whose schema decides what the deletions do, is named app.a
 kortopi: nothing was changed
 ```
 
-その読み取りがテーブルをその名前で見つけ、そこに `ACCESS EXCLUSIVE` モードのロックだけがあるときは、リレーションを見つけない選択は PostgreSQL のエラーを残す。存在しないテーブルを読むイベントトリガーが出す `relation "public.gone" does not exist` がその例であり、ロックはそれを説明しない。何も変わらない。
+その読み取りがテーブルをその名前で見つけるときは、リレーションを見つけない選択は PostgreSQL のエラーを残す。そこに `ACCESS EXCLUSIVE` モードのロックだけがあるときや、パーティションがデタッチかアタッチされたときも同じである。存在しないテーブルを読むイベントトリガーが出す `relation "public.gone" does not exist` がその例である。名前はまだそのテーブルを指すので、ロックもパーティションの変化もそれを説明しない。何も変わらない。
 削除の記録のような、これら以外のリレーションは、トリガーが `DROP` してもよく、名前の変更・移動・空にすることをしてもよい（[分かっている制限](#分かっている制限)）。
 
 `DETACH PARTITION ... CONCURRENTLY` がデタッチを始めたパーティションも、apply を止める。外部キーの検査はそのパーティションをすぐに外すので、その行が失敗させるはずの削除が成功してしまうからである。
@@ -1697,4 +1697,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。
 
-<!-- i18n-source: apply.md sha256:f7630c1da5e0097143ef507d3c4935bf7f46b07a754510d6df266908a0a748fc -->
+<!-- i18n-source: apply.md sha256:9fb7a00485d996ec49957f231f2724482d74735464b23eb07882f66a07fdcf72 -->

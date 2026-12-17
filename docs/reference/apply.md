@@ -1470,7 +1470,7 @@ kortopi: table app.a, whose schema decides what the deletions do, is named app.a
 kortopi: nothing was changed
 ```
 
-Where that read finds the table with its name, and only a lock in `ACCESS EXCLUSIVE` mode on it, a pick that finds no relation keeps the error of PostgreSQL, such as `relation "public.gone" does not exist` from an event trigger that reads a table that does not exist: the lock does not explain it. Nothing is changed.
+Where that read finds the table with its name, as with only a lock in `ACCESS EXCLUSIVE` mode on it, or with a partition detached or attached, a pick that finds no relation keeps the error of PostgreSQL, such as `relation "public.gone" does not exist` from an event trigger that reads a table that does not exist: the name still finds the table, so neither the lock nor the change of the partitions explains it. Nothing is changed.
 A relation outside these, such as a log of the deletions, may be dropped, renamed, moved, or emptied ([Known limits](#known-limits)).
 
 A partition that `DETACH PARTITION ... CONCURRENTLY` began to detach stops the apply as well, since the checks of foreign keys leave it out at once, and a deletion that its rows should make fail succeeds:
