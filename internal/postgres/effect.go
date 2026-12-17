@@ -27,12 +27,17 @@ const (
 )
 
 // The kinds of the rows of the table of the effect: rows that a cascade
-// deletes, rows that SET NULL or SET DEFAULT changes, and rows that make a
-// deletion fail.
+// deletes, rows that SET NULL or SET DEFAULT changes, rows that make a
+// deletion fail, and declared rows that a cascade would delete, which are in
+// the way (conflict). The walk goes on from a row of kind w as from one of
+// kind d, so that one plan names the declared rows in the way behind it too
+// (ADR-0083). A row in the way stops the run, so no count of the effect
+// holds the rows of kind w, and no apply that writes has them.
 const (
 	kindDeleted  = "d"
 	kindChanged  = "c"
 	kindBlocking = "b"
+	kindInTheWay = "w"
 )
 
 // Effects computes the whole effect of the deletions of a plan (ADR-0039),
@@ -476,8 +481,17 @@ func (w *walk) cascade(ctx context.Context, i int, root *loadedTable, effect *pl
 				return nil, err
 			}
 			for _, c := range r.covers {
-				if err := w.conflict(ctx, r, c, root, i, lv, nil, true); err != nil {
+				stored, err := w.conflict(ctx, r, c, root, i, lv, nil, true)
+				if err != nil {
 					return nil, err
+				}
+				if stored {
+					// The walk goes on from the stored rows in the way.
+					m, err := w.insert(ctx, r, root, i, lv, kindInTheWay, c.in()+" AND "+c.matched())
+					if err != nil {
+						return nil, err
+					}
+					reached = reached || m > 0
 				}
 			}
 			n, err := w.insert(ctx, r, root, i, lv, kindDeleted, "NOT "+r.anyMatched())
@@ -548,7 +562,7 @@ func (w *walk) others(ctx context.Context, i int, root *loadedTable, lv int, l l
 				stored := c.lt.updating || slices.ContainsFunc(declared, func(col string) bool {
 					return slices.ContainsFunc(c.lt.c.key, func(k column) bool { return k.name == col })
 				})
-				if err := w.conflict(ctx, r, c, root, i, lv, declared, stored); err != nil {
+				if _, err := w.conflict(ctx, r, c, root, i, lv, declared, stored); err != nil {
 					return err
 				}
 				if stored {
@@ -690,7 +704,8 @@ func (lt *loadedTable) declares(name string) bool {
 
 // parents returns the FROM and WHERE of the rows that e references at level
 // lv of the walk from root number i, called s: the rows to delete of root at
-// level 0, and the rows of the kind d that level lv reached beyond it.
+// level 0, and the rows of the kinds d and w that level lv reached beyond
+// it.
 func (w *walk) parents(e edge, root *loadedTable, i, lv int) string {
 	if lv == 0 {
 		sql := "FROM " + e.to + " AS " + storedAlias + " WHERE " + root.c.unmatched()
@@ -706,8 +721,7 @@ func (w *walk) parents(e edge, root *loadedTable, i, lv int) string {
 		walkEffectAlias + ".rel OPERATOR(pg_catalog.=) " + storedAlias + ".tableoid AND " +
 		walkEffectAlias + ".tid OPERATOR(pg_catalog.=) " + storedAlias + ".ctid WHERE " +
 		walkEffectAlias + ".root OPERATOR(pg_catalog.=) " + strconv.Itoa(i) + " AND " +
-		walkEffectAlias + ".level OPERATOR(pg_catalog.=) " + strconv.Itoa(lv) + " AND " +
-		walkEffectAlias + ".kind OPERATOR(pg_catalog.=) '" + kindDeleted + "'"
+		walkEffectAlias + ".level OPERATOR(pg_catalog.=) " + strconv.Itoa(lv) + " AND " + goneKinds(walkEffectAlias)
 }
 
 // keyMatch returns the condition that the referencing values refs, one for
@@ -742,16 +756,23 @@ func (w *walk) referencing(r refs, root *loadedTable, i, lv int) string {
 	return "EXISTS (SELECT " + w.parents(r.e, root, i, lv) + " AND " + keyMatch(r.e, r.after()) + ")"
 }
 
+// goneKinds returns the condition that the row alias of the table of the
+// effect is one that a cascade deletes: of kind d, or a declared row in the
+// way, of kind w.
+func goneKinds(alias string) string {
+	return "(" + alias + ".kind OPERATOR(pg_catalog.=) '" + kindDeleted + "' OR " + alias + ".kind OPERATOR(pg_catalog.=) '" + kindInTheWay + "')"
+}
+
 // insert keeps the referencing rows of r that reference the rows of level lv
 // and for which which holds as rows of kind, once each, and returns how many
 // it kept that no earlier step kept. It leaves out the rows that the plan
-// deletes itself, and the rows that a cascade deletes, for a kind other than
-// d.
+// deletes itself, and, for the kinds c and b, the rows that a cascade
+// deletes.
 func (w *walk) insert(ctx context.Context, r refs, root *loadedTable, i, lv int, kind, which string) (int, error) {
 	conds := []string{"NOT " + r.planDeletes(), which}
-	if kind != kindDeleted {
+	if kind != kindDeleted && kind != kindInTheWay {
 		conds = append(conds, "NOT EXISTS (SELECT FROM "+w.table+" AS x WHERE x.rel OPERATOR(pg_catalog.=) "+walkRowAlias+
-			".tableoid AND x.tid OPERATOR(pg_catalog.=) "+walkRowAlias+".ctid AND x.kind OPERATOR(pg_catalog.=) '"+kindDeleted+"')")
+			".tableoid AND x.tid OPERATOR(pg_catalog.=) "+walkRowAlias+".ctid AND "+goneKinds("x")+")")
 	}
 	conds = append(conds, w.referencing(r, root, i, lv))
 	sql := "INSERT INTO " + w.table + " (rel, via, tid, root, level, kind) SELECT " + walkRowAlias + ".tableoid, " +
@@ -828,8 +849,11 @@ func (w *walk) countInserts(ctx context.Context, r refs, c cover, root *loadedTa
 // such row, and for SET NULL or SET DEFAULT, every such row whose declared
 // columns set names. The stored rows count as they will be after the
 // updates of an apply, and only when stored is true; the rows to insert
-// count with their declared values.
-func (w *walk) conflict(ctx context.Context, r refs, c cover, root *loadedTable, i, lv int, set []string, stored bool) error {
+// count with their declared values. It reports whether it found stored
+// rows. The rows of one foreign key and declared table make one conflict,
+// whatever the levels and the tables of the walk that they come from
+// (addConflict).
+func (w *walk) conflict(ctx context.Context, r refs, c cover, root *loadedTable, i, lv int, set []string, stored bool) (bool, error) {
 	e := r.e
 	goes := e.referenced
 	if lv == 0 {
@@ -838,39 +862,66 @@ func (w *walk) conflict(ctx context.Context, r refs, c cover, root *loadedTable,
 			goes[j] = k.name
 		}
 	}
-	identity := texts(storedAlias, columnsOf(goes))
+	// A row that goes beyond level 0 is a declared row in the way when its
+	// kind is w.
+	identity := texts(storedAlias, columnsOf(goes)) + ", false"
+	if lv > 0 {
+		identity = texts(storedAlias, columnsOf(goes)) + ", " + walkEffectAlias + ".kind OPERATOR(pg_catalog.=) '" + kindInTheWay + "'"
+	}
 	limit := " ORDER BY " + c.lt.c.orderBy(c.alias) + " LIMIT " + strconv.Itoa(maxFlaggedRows)
 
 	conflict := plan.Conflict{
 		Table: c.lt.meta.name, Columns: e.columns, Constraint: e.name, References: e.toTable, OnDelete: e.onDelete, Set: set,
 	}
 	if stored {
-		sql := "SELECT " + texts(c.alias, c.lt.c.key) + ", " + identityColumns(len(goes)) + ", pg_catalog.count(*) OVER () FROM " + r.from() +
+		sql := "SELECT " + texts(c.alias, c.lt.c.key) + ", " + identityColumns(len(goes)) + ", g.declared, pg_catalog.count(*) OVER () FROM " + r.from() +
 			" CROSS JOIN LATERAL (SELECT " + identity + " " + w.parents(e, root, i, lv) + " AND " + keyMatch(e, r.after()) + " LIMIT 1) AS g (" +
-			identityColumns(len(goes)) + ") WHERE " + c.matched() + limit
+			identityColumns(len(goes)) + ", declared) WHERE " + c.matched() + limit
 		if err := w.conflictRows(ctx, sql, c.lt, goes, lv > 0, false, &conflict); err != nil {
-			return err
+			return false, err
 		}
 	}
+	found := conflict.Total > 0
 	if c.own(e) && declaresAll(e, c.lt) {
 		values := make([]string, len(e.columns))
 		for j, col := range e.columns {
 			values[j] = walkDeclaredAlias + "." + quoteIdent(col)
 		}
-		inserts := "SELECT " + texts(walkDeclaredAlias, c.lt.c.key) + ", " + identityColumns(len(goes)) + ", pg_catalog.count(*) OVER () FROM " +
+		inserts := "SELECT " + texts(walkDeclaredAlias, c.lt.c.key) + ", " + identityColumns(len(goes)) + ", g.declared, pg_catalog.count(*) OVER () FROM " +
 			c.lt.c.declared + " AS " + walkDeclaredAlias +
 			" CROSS JOIN LATERAL (SELECT " + identity + " " + w.parents(e, root, i, lv) + " AND " + keyMatch(e, values) + " LIMIT 1) AS g (" +
-			identityColumns(len(goes)) + ") WHERE NOT EXISTS (SELECT FROM " + c.lt.c.stored + " AS " + walkRowAlias + " WHERE " +
+			identityColumns(len(goes)) + ", declared) WHERE NOT EXISTS (SELECT FROM " + c.lt.c.stored + " AS " + walkRowAlias + " WHERE " +
 			declaredMatch(c.lt.c, walkDeclaredAlias, walkRowAlias) + ")" + " ORDER BY " + c.lt.c.orderBy(walkDeclaredAlias) +
 			" LIMIT " + strconv.Itoa(maxFlaggedRows)
 		if err := w.conflictRows(ctx, inserts, c.lt, goes, lv > 0, true, &conflict); err != nil {
-			return err
+			return false, err
 		}
 	}
-	if conflict.Total > 0 {
-		w.conflicts = append(w.conflicts, conflict)
+	w.addConflict(conflict)
+	return found, nil
+}
+
+// addConflict adds c to the conflicts of the walk, or its rows to a conflict
+// of the same foreign key and declared table that an earlier level, or the
+// walk from an earlier table, found, so that one error names the declared
+// rows in the way of the key: each referencing row references one row
+// through the key, and the walk keeps that row once, at one level, so no
+// row is counted twice. The rows that it lists stay the first
+// maxFlaggedRows.
+func (w *walk) addConflict(c plan.Conflict) {
+	if c.Total == 0 {
+		return
 	}
-	return nil
+	for k := range w.conflicts {
+		o := &w.conflicts[k]
+		if o.Table == c.Table && o.Constraint == c.Constraint && o.References == c.References && o.OnDelete == c.OnDelete &&
+			slices.Equal(o.Columns, c.Columns) && slices.Equal(o.Set, c.Set) {
+			o.Total += c.Total
+			o.Rows = append(o.Rows, c.Rows[:min(len(c.Rows), maxFlaggedRows-len(o.Rows))]...)
+			return
+		}
+	}
+	w.conflicts = append(w.conflicts, c)
 }
 
 // columnsOf returns columns of the names, for texts.
@@ -903,14 +954,15 @@ func (w *walk) conflictRows(ctx context.Context, sql string, lt *loadedTable, go
 	keys := make([]pgtype.Text, len(lt.c.key))
 	ids := make([]pgtype.Text, len(goes))
 	var total int64
-	dest := make([]any, 0, len(keys)+len(ids)+1)
+	var declared bool
+	dest := make([]any, 0, len(keys)+len(ids)+2)
 	for j := range keys {
 		dest = append(dest, &keys[j])
 	}
 	for j := range ids {
 		dest = append(dest, &ids[j])
 	}
-	dest = append(dest, &total)
+	dest = append(dest, &declared, &total)
 	first := true
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
@@ -921,7 +973,8 @@ func (w *walk) conflictRows(ctx context.Context, sql string, lt *loadedTable, go
 			first = false
 		}
 		if len(c.Rows) < maxFlaggedRows {
-			c.Rows = append(c.Rows, plan.ConflictRow{Key: toValues(keys), Insert: insert, GoesColumns: goes, Goes: toValues(ids), Cascaded: cascaded})
+			c.Rows = append(c.Rows, plan.ConflictRow{Key: toValues(keys), Insert: insert, GoesColumns: goes, Goes: toValues(ids), Cascaded: cascaded,
+				InTheWay: declared})
 		}
 	}
 	return rows.Err()
@@ -930,8 +983,8 @@ func (w *walk) conflictRows(ctx context.Context, sql string, lt *loadedTable, go
 // targets returns the relations of the rows that level lv of the walk from
 // root number i deleted.
 func (w *walk) targets(ctx context.Context, i, lv int) ([]uint32, error) {
-	rows, err := w.tx.Query(ctx, "SELECT DISTINCT rel FROM "+w.table+" WHERE root OPERATOR(pg_catalog.=) $1 AND level OPERATOR(pg_catalog.=) $2 "+
-		"AND kind OPERATOR(pg_catalog.=) '"+kindDeleted+"' ORDER BY rel", i, lv)
+	rows, err := w.tx.Query(ctx, "SELECT DISTINCT rel FROM "+w.table+" AS x WHERE x.root OPERATOR(pg_catalog.=) $1 AND x.level OPERATOR(pg_catalog.=) $2 "+
+		"AND "+goneKinds("x")+" ORDER BY rel", i, lv)
 	if err != nil {
 		return nil, fmt.Errorf("read the rows that the deletions reach: %w", err)
 	}

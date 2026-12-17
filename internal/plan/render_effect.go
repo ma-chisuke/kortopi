@@ -468,7 +468,10 @@ func conflictRow(columns []string, r ConflictRow) string {
 		goes[i] = FormatName(c) + "=" + formatValue(r.Goes[i])
 	}
 	s := key + " references " + strings.Join(goes, "  ")
-	if r.Cascaded {
+	switch {
+	case r.InTheWay:
+		s += " (a declared row that ON DELETE CASCADE deletes)"
+	case r.Cascaded:
 		s += " (a row that ON DELETE CASCADE deletes)"
 	}
 	return s

@@ -213,4 +213,8 @@ type ConflictRow struct {
 	GoesColumns []string
 	Goes        []Value
 	Cascaded    bool
+	// InTheWay is true when the row that goes is a declared row in the way
+	// too, which a cascade would delete: the walk goes on from such a row, so
+	// that one plan names the declared rows behind it (ADR-0083).
+	InTheWay bool
 }
