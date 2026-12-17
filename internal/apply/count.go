@@ -72,18 +72,22 @@ func CheckCount(t *plan.Table, kind string, c Count) error {
 	case c.Picked < planned && kind == KindInsert && (t.Mode == config.ModeInsert || len(t.OnInsert) > 0):
 		return fmt.Errorf("%s found %s to insert, but the plan has %d: another write of the apply had written declared rows of the table before the insert, "+
 			"and the comparison before the commit cannot tell whether they hold the values that the insert would give, since %s, so the apply stops: "+
-			"change the trigger or the rule that writes rows of table %s while the apply writes, or leave the table out of the declaration",
+			"change the trigger or the rule that writes rows of table %s while the apply writes, "+
+			"or, where an action ON UPDATE of a foreign key wrote them by changing a column of the match key, "+
+			"change the referenced key with an UPDATE of your own before the apply, which the action follows, "+
+			"or leave the table out of the declaration",
 			what, rows(c.Picked), planned, insertsWhat(t), table)
 	}
 	return nil
 }
 
 // insertsWhat says why the comparison before the commit cannot tell what
-// the insert into t would have written: the mode of the table, or its values
-// of on_insert, which the comparison does not read (ADR-0035, ADR-0042).
+// the insert into t would have written: the mode of the table, whose rows
+// the comparison reads by their key alone, or its values of on_insert, which
+// the comparison does not read (ADR-0035, ADR-0042).
 func insertsWhat(t *plan.Table) string {
 	if t.Mode == config.ModeInsert {
-		return "the table has mode insert, whose stored rows the comparison does not read"
+		return "the table has mode insert, whose values beyond the key the comparison does not read"
 	}
 	return "the insert gives its rows values of on_insert, which the comparison does not read"
 }

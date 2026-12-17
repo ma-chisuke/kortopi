@@ -365,7 +365,8 @@ func TestApplyChecksTheResultCommand(t *testing.T) {
 					wantErr: lines(
 						"kortopi: table app.t: the database counted 1 deletion in the transaction of the apply, and the plan has 0, "+
 							"and naming the table does not help, since the row is declared or left in place: "+
-							"remove from the declaration the rows that the trigger deletes, or change the trigger",
+							"remove from the declaration the rows that the trigger deletes, "+
+							"or, where it deletes rows that the apply leaves in place, apply with --allow-delete, or change the trigger",
 						"kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: "+
 							"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that: "+
 							"find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it",
@@ -604,6 +605,8 @@ func keyCascadeCounts(table, settings string) string {
 		"kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: " +
 		"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that, or an action ON UPDATE of a foreign key: " +
 		"find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it, " +
+		"or, where an action ON UPDATE of a foreign key that a line names made the updates, " +
+		"change the referenced key with an UPDATE of your own before the apply, which the action follows, " +
 		"or, if it changes the table on purpose, name it in allow_unplanned_changes of " + settings + `, as allow_unplanned_changes = ["` + table + `"]` + "\n" +
 		"kortopi: nothing was changed\n"
 }

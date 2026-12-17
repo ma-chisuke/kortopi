@@ -239,14 +239,14 @@ func TestApplyUnplannedChanges(t *testing.T) {
 					setUp:     keepItem,
 					unplanned: []string{"shop.items"},
 					wantErr: "table shop.items: the database counted 0 deletions in the transaction of the apply, " +
-						"fewer than the plan has, as when a TRUNCATE takes rows that the plan deletes, which the database does not count, and the plan has 1" + named + "\n" +
+						"fewer than the plan has, as when an update changes the key of a row that the plan deletes, or a TRUNCATE takes it, which the database does not count, and the plan has 1" + named + "\n" +
 						countsFewer + countsCauses + findTable,
 				},
 				{
 					name:  "a counted row that a trigger keeps with an update, without the setting",
 					setUp: keepItem,
 					wantErr: "table shop.items: the database counted 0 deletions in the transaction of the apply, " +
-						"fewer than the plan has, as when a TRUNCATE takes rows that the plan deletes, which the database does not count, " +
+						"fewer than the plan has, as when an update changes the key of a row that the plan deletes, or a TRUNCATE takes it, which the database does not count, " +
 						"and 1 update, and the plan has 1 deletion and 0 updates\n" +
 						countsOther + countsCauses + countsOnUpdate + findTable,
 				},

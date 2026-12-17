@@ -266,6 +266,11 @@ type treeBound struct {
 	// keys holds the foreign keys with an action ON UPDATE whose
 	// referencing relation lies in the tree, which the error names.
 	keys []updateKey
+	// deleteKeys holds those of keys whose action reaches rows that the
+	// apply deletes: its update can change the key of such a row, which the
+	// deletion then misses, and the error names them where the deletions
+	// fall below the plan.
+	deleteKeys []updateKey
 	// reached is true when the deletions of the apply reach the tree, which
 	// the checks of ADR-0053 hold.
 	reached bool
@@ -276,6 +281,9 @@ type treeBound struct {
 	// in the comparison before the commit, or in the check of the rows left
 	// in place, whatever the settings name.
 	sync bool
+	// leftInPlace is true when the apply leaves rows to delete of a declared
+	// table of the tree in place, as without --allow-delete.
+	leftInPlace bool
 }
 
 // countBounds returns the bounds of the counts of every tree that the plan
@@ -308,6 +316,7 @@ func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []up
 			b.deletions += int64(len(d.Deletes))
 			b.reached = true
 		}
+		b.leftInPlace = b.leftInPlace || !t.Deletes && len(d.Deletes) > 0
 		b.least += int64(t.Updated)
 		b.most += int64(len(d.Updates))
 		b.planned += int64(len(d.Updates))
@@ -333,8 +342,11 @@ func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []up
 				continue
 			}
 			b.most += r.updated
-			if t.Deletes {
+			if t.Deletes && r.deleted > 0 {
 				b.most += r.deleted
+				if !slices.ContainsFunc(b.deleteKeys, func(d updateKey) bool { return d.name == k.name && d.relName == k.relName }) {
+					b.deleteKeys = append(b.deleteKeys, k)
+				}
 			}
 		}
 	}
@@ -612,6 +624,20 @@ func (l boundLine) fails() bool {
 	return l.fewerDeletions || l.moreDeletions || l.fewerUpdates || l.moreUpdates
 }
 
+// namesKeys reports whether the line names the foreign keys with an action
+// ON UPDATE of the tree, which can make its updates.
+func (l boundLine) namesKeys() bool {
+	return (l.fewerUpdates || l.moreUpdates) && len(l.b.keys) > 0
+}
+
+// namesDeleteKeys reports whether the line names the foreign keys with an
+// action ON UPDATE that reaches rows that the apply deletes, whose update
+// can change the key of such a row, so that the deletion misses it: the
+// deletions are below the plan.
+func (l boundLine) namesDeleteKeys() bool {
+	return l.fewerDeletions && len(l.b.deleteKeys) > 0
+}
+
 // short reports whether the counts are below a bound.
 func (l boundLine) short() bool {
 	return l.fewerDeletions || l.fewerUpdates
@@ -697,10 +723,25 @@ func (l boundLine) text(settingsFile string) string {
 		}
 		return "has "
 	}
-	// fewer is the phrase of counts below the bound, for the kinds of write
-	// that the plan deletes or updates.
-	fewer := func(what string) string {
-		return ", fewer than the plan has, as when a TRUNCATE takes rows that the plan " + what + ", which the database does not count"
+	// fewer is the phrase of counts below the bound, with the causes that
+	// are left for each kind: an update that changes the key of a row to
+	// delete, which the deletion then misses, and a TRUNCATE, whose rows the
+	// database does not count.
+	fewer := func(deletions, updates bool) string {
+		var phrase string
+		switch {
+		case deletions && updates:
+			phrase = ", fewer than the plan has, as when an update changes the key of a row that the plan deletes, " +
+				"or a TRUNCATE takes rows that the plan deletes or updates, which the database does not count"
+		case deletions:
+			phrase = ", fewer than the plan has, as when an update changes the key of a row that the plan deletes, or a TRUNCATE takes it, which the database does not count"
+		default:
+			return ", fewer than the plan has, as when a TRUNCATE takes rows that the plan updates, which the database does not count"
+		}
+		if l.namesDeleteKeys() {
+			phrase += ", and " + keysPhrase(l.b.deleteKeys) + " can make such an update"
+		}
+		return phrase
 	}
 	line := "table " + l.name.String() + ": the database counted "
 	var plan string
@@ -721,11 +762,11 @@ func (l boundLine) text(settingsFile string) string {
 		if mixed {
 			line += parts[0] + " in the transaction of the apply"
 			if l.fewerDeletions {
-				line += fewer("deletes")
+				line += fewer(true, false)
 			}
 			line += ", and " + parts[1]
 			if l.fewerUpdates {
-				line += fewer("updates")
+				line += fewer(false, true)
 			}
 		} else {
 			line += parts[0] + " and " + parts[1] + " in the transaction of the apply"
@@ -737,18 +778,11 @@ func (l boundLine) text(settingsFile string) string {
 			plan += "allows " + has[1] + " updates"
 		}
 	}
-	if updates && len(l.b.keys) > 0 {
+	if l.namesKeys() {
 		line += ", which " + keysPhrase(l.b.keys) + " can make"
 	}
 	if l.short() && !mixed {
-		what := "deletes"
-		switch {
-		case l.fewerDeletions && l.fewerUpdates:
-			what = "deletes or updates"
-		case l.fewerUpdates:
-			what = "updates"
-		}
-		line += fewer(what)
+		line += fewer(l.fewerDeletions, l.fewerUpdates)
 	}
 	line += ", and " + plan
 	switch {
@@ -759,7 +793,12 @@ func (l boundLine) text(settingsFile string) string {
 			"which its counts cannot tell from a row that a trigger deletes and another that it inserts, so the apply holds it to the plan", config.UnplannedKey, settingsFile)
 	case l.short():
 	case l.b.sync && l.moreDeletions:
-		line += ", and naming the table does not help, since the row is declared or left in place: remove from the declaration the rows that the trigger deletes, or change the trigger"
+		if l.b.leftInPlace {
+			line += ", and naming the table does not help, since the row is declared or left in place: remove from the declaration the rows that the trigger deletes, " +
+				"or, where it deletes rows that the apply leaves in place, apply with --allow-delete, or change the trigger"
+		} else {
+			line += ", and naming the table does not help, since the row is declared: remove from the declaration the rows that the trigger deletes, or change the trigger"
+		}
 	case l.b.moves:
 		line += fmt.Sprintf(", and naming the table in %s does not help, since an update can move its rows to another partition, "+
 			"which its counts cannot tell from a row that a trigger deletes and another that it inserts", config.UnplannedKey)
@@ -790,7 +829,7 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 	settingsFile := filepath.Join(c.s.dir, config.FileName)
 	out := make([]string, 0, len(lines)+1)
 	var through []string
-	var beyond, short, byKeys bool
+	var beyond, short, byKeys, keyed bool
 	for _, l := range lines {
 		out = append(out, l.text(settingsFile))
 		if l.letThrough() {
@@ -798,7 +837,8 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 		}
 		beyond = beyond || l.moreDeletions || l.moreUpdates
 		short = short || l.short()
-		byKeys = byKeys || l.moreUpdates
+		byKeys = byKeys || l.moreUpdates || l.namesDeleteKeys()
+		keyed = keyed || l.namesKeys() || l.namesDeleteKeys()
 	}
 	what := "the database deleted or updated rows beyond the plan"
 	switch {
@@ -817,6 +857,13 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 	}
 	last := what + ", so the apply stops before its commit: " + causes + ": find what changes " + these +
 		", among the triggers, the rules, and the event triggers that the plan names, and change it"
+	if keyed {
+		// The step that works where the action changes a column of the match
+		// key of a declared row, which no declaration can show as the one
+		// change that it is (ADR-0042).
+		last += ", or, where an action ON UPDATE of a foreign key that a line names made the updates, " +
+			"change the referenced key with an UPDATE of your own before the apply, which the action follows"
+	}
 	if len(through) > 0 {
 		changes := them
 		if len(lines) == 1 {
@@ -901,7 +948,8 @@ func (c *countCheck) countsGoOn(ctx context.Context, setBack map[uint32]declarat
 				config.UnplannedKey, filepath.Join(s.dir, config.FileName))
 		}
 		return nil, fmt.Errorf("after its first deletion, the database counted fewer deletions, updates, or insertions in table %s for the transaction than before it, "+
-			"which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: %s", b.name, advice)
+			"which a TRUNCATE of the table in the transaction does, run by %s, so the apply cannot check what its deletions did there, and nothing was written: %s",
+			b.name, countCauses, advice)
 	}
 	return before, nil
 }

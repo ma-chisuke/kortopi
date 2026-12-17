@@ -582,7 +582,7 @@ func TestNamedTriggersCoverThoseThatFire(t *testing.T) {
 				`table c.marks: the database counted 1 update or move to another partition in the transaction of the apply, which foreign key "marks_plan_name_fkey" (ON UPDATE CASCADE) can make, ` +
 				"and the plan has 0, and naming the table in allow_unplanned_changes does not help, since an update can move its rows to another partition, " +
 				"which its counts cannot tell from a row that a trigger deletes and another that it inserts\n" +
-				countsBeyond + countsCauses + countsOnUpdate + findTables +
+				countsBeyond + countsCauses + countsOnUpdate + findTables + countsKeyStep +
 				", or, if it changes them on purpose, name the one that naming lets through in allow_unplanned_changes of " + filepath.Join(dir, "kortopi.toml") +
 				`, as allow_unplanned_changes = ["c.codes"]`
 			if r != nil || err == nil || err.Error() != want {
@@ -910,7 +910,7 @@ func TestTriggersOfActionsOnUpdate(t *testing.T) {
 				`table u.spread: the database counted 1 update or move to another partition in the transaction of the apply, which foreign key "spread_plan_code_fkey" (ON UPDATE SET NULL) can make, ` +
 				"and the plan has 0, and naming the table in allow_unplanned_changes does not help, since an update can move its rows to another partition, " +
 				"which its counts cannot tell from a row that a trigger deletes and another that it inserts\n" +
-				countsBeyond + countsCauses + countsOnUpdate + findTables +
+				countsBeyond + countsCauses + countsOnUpdate + findTables + countsKeyStep +
 				", or, if it changes them on purpose, name those that naming lets through in allow_unplanned_changes of " + filepath.Join(dir, "kortopi.toml") +
 				`, as allow_unplanned_changes = ["u.defaults", "u.nulls", "u.plans"]`
 			if r != nil || err == nil || err.Error() != wantErr {

@@ -765,8 +765,8 @@ func TestRun(t *testing.T) {
 			want: append(diffs, "PrepareWrites", "ForeignKeys a.child z.parent", "Insert z.parent"),
 			wantErr: "the insert into table z.parent found 1 row to insert, but the plan has 2: another write of the apply had written declared rows of the table before the insert, " +
 				"and the comparison before the commit cannot tell whether they hold the values that the insert would give, " +
-				"since the table has mode insert, whose stored rows the comparison does not read, so the apply stops: " +
-				"change the trigger or the rule that writes rows of table z.parent while the apply writes, or leave the table out of the declaration",
+				"since the table has mode insert, whose values beyond the key the comparison does not read, so the apply stops: " +
+				"change the trigger or the rule that writes rows of table z.parent while the apply writes, " + keyStep + "or leave the table out of the declaration",
 		},
 		{
 			// Nor does it read the values of on_insert.
@@ -781,7 +781,7 @@ func TestRun(t *testing.T) {
 			wantErr: "the insert into table z.parent found 1 row to insert, but the plan has 2: another write of the apply had written declared rows of the table before the insert, " +
 				"and the comparison before the commit cannot tell whether they hold the values that the insert would give, " +
 				"since the insert gives its rows values of on_insert, which the comparison does not read, so the apply stops: " +
-				"change the trigger or the rule that writes rows of table z.parent while the apply writes, or leave the table out of the declaration",
+				"change the trigger or the rule that writes rows of table z.parent while the apply writes, " + keyStep + "or leave the table out of the declaration",
 		},
 		{
 			name:     "an insert that finds more rows to insert than the plan shows",
@@ -1168,6 +1168,12 @@ func TestRunGivesTheCheckWhatItWrote(t *testing.T) {
 	}
 }
 
+// keyStep is the step of the error of an insert that finds fewer rows to
+// insert, for an action ON UPDATE that changed a column of the match key
+// (ADR-0084).
+const keyStep = "or, where an action ON UPDATE of a foreign key wrote them by changing a column of the match key, " +
+	"change the referenced key with an UPDATE of your own before the apply, which the action follows, "
+
 // A write must write the rows that its pick took, and pick no more than the
 // plan shows. It may pick fewer, but an insert that the comparison before
 // the commit cannot hold: one into a table of mode insert, or with values of
@@ -1197,13 +1203,13 @@ func TestCheckCount(t *testing.T) {
 		{insert, KindInsert, Count{Picked: 1, Wrote: 1}, "the insert into table m.plan_features found 1 row to insert, but the plan has 2: " +
 			"another write of the apply had written declared rows of the table before the insert, " +
 			"and the comparison before the commit cannot tell whether they hold the values that the insert would give, " +
-			"since the table has mode insert, whose stored rows the comparison does not read, so the apply stops: " +
-			"change the trigger or the rule that writes rows of table m.plan_features while the apply writes, or leave the table out of the declaration"},
+			"since the table has mode insert, whose values beyond the key the comparison does not read, so the apply stops: " +
+			"change the trigger or the rule that writes rows of table m.plan_features while the apply writes, " + keyStep + "or leave the table out of the declaration"},
 		{onInsert, KindInsert, Count{Picked: 0, Wrote: 0}, "the insert into table m.plan_features found 0 rows to insert, but the plan has 2: " +
 			"another write of the apply had written declared rows of the table before the insert, " +
 			"and the comparison before the commit cannot tell whether they hold the values that the insert would give, " +
 			"since the insert gives its rows values of on_insert, which the comparison does not read, so the apply stops: " +
-			"change the trigger or the rule that writes rows of table m.plan_features while the apply writes, or leave the table out of the declaration"},
+			"change the trigger or the rule that writes rows of table m.plan_features while the apply writes, " + keyStep + "or leave the table out of the declaration"},
 		{partition, KindInsert, Count{Picked: 1, Wrote: 1}, ""},
 		{partition, KindUpdate, Count{Picked: 1, Wrote: 1}, ""},
 		{partition, KindDelete, Count{Picked: 1, Wrote: 1}, "the deletion from table m.plan_features found 1 row to delete, but the plan has 2: " +

@@ -554,8 +554,11 @@ func TestRunApply(t *testing.T) {
 			wantStderr: "kortopi: the insert into table app.plans found 0 rows to insert, but the plan has 1: " +
 				"another write of the apply had written declared rows of the table before the insert, " +
 				"and the comparison before the commit cannot tell whether they hold the values that the insert would give, " +
-				"since the table has mode insert, whose stored rows the comparison does not read, so the apply stops: " +
-				"change the trigger or the rule that writes rows of table app.plans while the apply writes, or leave the table out of the declaration\n" + nothingChanged,
+				"since the table has mode insert, whose values beyond the key the comparison does not read, so the apply stops: " +
+				"change the trigger or the rule that writes rows of table app.plans while the apply writes, " +
+				"or, where an action ON UPDATE of a foreign key wrote them by changing a column of the match key, " +
+				"change the referenced key with an UPDATE of your own before the apply, which the action follows, " +
+				"or leave the table out of the declaration\n" + nothingChanged,
 			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans"),
 		},
 		{

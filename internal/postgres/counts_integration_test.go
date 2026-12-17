@@ -30,6 +30,10 @@ const (
 	countsOnUpdate = ", or an action ON UPDATE of a foreign key"
 	findTable      = ": find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it"
 	findTables     = ": find what changes these tables, among the triggers, the rules, and the event triggers that the plan names, and change it"
+	// countsKeyStep is the step of the last line where a line names a
+	// foreign key with an action ON UPDATE.
+	countsKeyStep = ", or, where an action ON UPDATE of a foreign key that a line names made the updates, " +
+		"change the referenced key with an UPDATE of your own before the apply, which the action follows"
 )
 
 // nameIt is the advice of the last line of an error of the counts to name
@@ -205,7 +209,7 @@ func TestApplyTakesTheCountsFromTheBeginningOfItsTransaction(t *testing.T) {
 // foreign key can make them (ADR-0084), with the advice to name table in
 // the settings file {settings}.
 func onUpdateError(table, line string) string {
-	return "table " + table + ": the database counted " + line + "\n" + countsBeyond + countsCauses + countsOnUpdate + findTable + nameIt("{settings}", table)
+	return "table " + table + ": the database counted " + line + "\n" + countsBeyond + countsCauses + countsOnUpdate + findTable + countsKeyStep + nameIt("{settings}", table)
 }
 
 // The check of the counts allows an action ON UPDATE of a foreign key that
@@ -524,7 +528,7 @@ func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
 						// The deletion of app.t picks the moved row, which no
 						// declared row matches, so the tree counts two deletions.
 						want = "table app.t: the database counted 2 deletions in the transaction of the apply, and the plan has 1, " +
-							"and naming the table does not help, since the row is declared or left in place: " +
+							"and naming the table does not help, since the row is declared: " +
 							"remove from the declaration the rows that the trigger deletes, or change the trigger\n" + countsBeyond + countsCauses + findTable
 					}
 					if err == nil || err.Error() != want {
@@ -533,6 +537,72 @@ func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
 					rows := "SELECT string_agg(tableoid::regclass || ':' || id || '/' || region || '/' || v, ' ' ORDER BY id) FROM app.t UNION ALL SELECT count(*)::text FROM app.x"
 					if got := fmt.Sprint(db.Query(t, rows)); got != "[[app.t_eu:1/eu/a app.t_eu:9/eu/old] [0]]" {
 						t.Errorf("rows after the failed apply: %s", got)
+					}
+				})
+			}
+			// The cascade of the update of m.currency into a column of the
+			// match key of sales.price (issue 26), which the plan shows as a
+			// row to insert and a row to delete: in mode sync or upsert, the
+			// insert finds the row there and goes on, and the counts find the
+			// cascade as the update that it is, which the plan does not show.
+			// In mode insert, and with values of on_insert, the insert stops.
+			priceTables := []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")}
+			for _, tt := range []struct {
+				name     string
+				table    config.Table
+				price    declaration.Table
+				priceCSV string
+				delete   bool
+				wantErr  string
+			}{
+				{
+					name: "mode upsert", table: config.Table{Mode: config.ModeUpsert}, price: priceTables[1], priceCSV: "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
+					wantErr: keyCascadeCounts(`1 update in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 0`) +
+						nameIt("{settings}", "sales.price"),
+				},
+				{
+					// The cascade updates the row to delete, which the action
+					// reaches, so its update is within the bound, and the
+					// deletion misses the row, whose key it changed: the line
+					// names the key, and the last line its step.
+					name: "mode sync, with --allow-delete", table: config.Table{Mode: config.ModeSync}, price: priceTables[1], delete: true,
+					priceCSV: "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
+					wantErr: "table sales.price: the database counted 0 deletions in the transaction of the apply, " +
+						"fewer than the plan has, as when an update changes the key of a row that the plan deletes, or a TRUNCATE takes it, which the database does not count, " +
+						`and foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make such an update, and the plan has 1` + "\n" +
+						countsFewer + countsCauses + countsOnUpdate + findTable + countsKeyStep,
+				},
+				{
+					name: "mode sync, without --allow-delete", table: config.Table{Mode: config.ModeSync}, price: priceTables[1],
+					priceCSV: "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
+					wantErr: keyCascadeCounts(`1 update in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 0`) +
+						nameIt("{settings}", "sales.price"),
+				},
+				{
+					name: "mode insert", table: config.Table{Mode: config.ModeInsert}, price: priceTables[1], priceCSV: "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
+					wantErr: writtenBefore("sales.price", "the table has mode insert, whose values beyond the key the comparison does not read"),
+				},
+				{
+					name:  "values of on_insert",
+					table: config.Table{Mode: config.ModeUpsert, OnInsert: []config.InsertValue{{Column: "amount", Value: "0"}}},
+					price: csvTable("sales", "price", "currency_iso", "product"), priceCSV: "currency_iso,product\nJPN,p1\nUSD,p2\n",
+					wantErr: writtenBefore("sales.price", "the insert gives its rows values of on_insert, which the comparison does not read"),
+				},
+			} {
+				t.Run("a cascade into a column of the match key, in "+tt.name, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, keyCascade+`INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p1', 100);`)
+					dir := writeFiles(t, map[string]string{"m/currency.csv": "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n", "sales/price.csv": tt.priceCSV})
+					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{priceTables[0], tt.price}}
+					settings := config.New(map[declaration.TableName]config.Table{tn("sales", "price"): tt.table})
+					before := fmt.Sprint(db.Query(t, keyCascadeRows))
+					r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: tt.delete, MaxDelete: apply.DefaultMaxDelete})
+					want := strings.ReplaceAll(tt.wantErr, "{settings}", filepath.Join(dir, config.FileName))
+					if err == nil || err.Error() != want {
+						t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+					}
+					if got := fmt.Sprint(db.Query(t, keyCascadeRows)); got != before {
+						t.Errorf("rows after the failed apply: %s, want %s", got, before)
 					}
 				})
 			}
@@ -555,7 +625,7 @@ func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
 					r, err := applyWith(t, db, decl, settings, apply.Options{})
 					rows := fmt.Sprint(db.Query(t, "SELECT string_agg(code, ' ') FROM m.plans UNION ALL SELECT string_agg(plan_code || '/' || feature, ' ') FROM m.plan_features"))
 					if mode == config.ModeInsert {
-						want := writtenBefore("m.plan_features", "the table has mode insert, whose stored rows the comparison does not read")
+						want := writtenBefore("m.plan_features", "the table has mode insert, whose values beyond the key the comparison does not read")
 						if err == nil || err.Error() != want {
 							t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
 						}

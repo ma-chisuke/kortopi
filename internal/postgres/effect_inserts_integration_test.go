@@ -92,7 +92,8 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 			// the setting names, whose counts went back.
 			wentBack := func(table string) string {
 				return "after its first deletion, the database counted fewer deletions, updates, or insertions in table " + table + " for the transaction than before it, " +
-					"which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: " +
+					"which a TRUNCATE of the table in the transaction does, run by a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger, " +
+					"so the apply cannot check what its deletions did there, and nothing was written: " +
 					"allow_unplanned_changes of {settings} names the table, which lets it change beyond the plan but leaves the counts that the check needs, " +
 					"so have the trigger delete the rows, which the database counts, rather than truncate the table, or write and delete in two applies, first without --allow-delete"
 			}

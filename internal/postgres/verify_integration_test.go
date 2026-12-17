@@ -44,14 +44,17 @@ func writtenBefore(table, since string) string {
 	return "the insert into table " + table + " found 0 rows to insert, but the plan has 1: " +
 		"another write of the apply had written declared rows of the table before the insert, " +
 		"and the comparison before the commit cannot tell whether they hold the values that the insert would give, since " + since + ", so the apply stops: " +
-		"change the trigger or the rule that writes rows of table " + table + " while the apply writes, or leave the table out of the declaration"
+		"change the trigger or the rule that writes rows of table " + table + " while the apply writes, " +
+		"or, where an action ON UPDATE of a foreign key wrote them by changing a column of the match key, " +
+		"change the referenced key with an UPDATE of your own before the apply, which the action follows, " +
+		"or leave the table out of the declaration"
 }
 
 // keyCascadeCounts is the error of the counts of an apply whose update of
 // m.currency cascades into the match key of sales.price, which the plan does
 // not update (ADR-0084), with the line of the table.
 func keyCascadeCounts(line string) string {
-	return "table sales.price: the database counted " + line + "\n" + countsBeyond + countsCauses + countsOnUpdate + findTable
+	return "table sales.price: the database counted " + line + "\n" + countsBeyond + countsCauses + countsOnUpdate + findTable + countsKeyStep
 }
 
 // keyCascade holds the tables of issue 26 with the cascaded column in the
@@ -94,13 +97,14 @@ func leftOutError(file, table, deleted, inserted string, planned int) string {
 		`or give the table mode upsert in [tables."` + table + `"] of {dir}/kortopi.toml, which leaves the rows that the declaration lacks to other writes`
 }
 
-// syncDeletion is the error of the counts of an apply in which a trigger
-// deleted a row of app.t, a declared table of mode sync, or of a declared
-// partition of mode sync of its tree, which the plan does not delete
-// (ADR-0084).
+// syncDeletion is the error of the counts of an apply without
+// --allow-delete in which a trigger deleted a row of app.t, a declared table
+// of mode sync, or of a declared partition of mode sync of its tree, which
+// the plan does not delete (ADR-0084).
 const syncDeletion = "table app.t: the database counted 1 deletion in the transaction of the apply, and the plan has 0, " +
 	"and naming the table does not help, since the row is declared or left in place: " +
-	"remove from the declaration the rows that the trigger deletes, or change the trigger\n" + countsBeyond + countsCauses + findTable
+	"remove from the declaration the rows that the trigger deletes, or, where it deletes rows that the apply leaves in place, apply with --allow-delete, " +
+	"or change the trigger\n" + countsBeyond + countsCauses + findTable
 
 // keyCascadeMove is the line of the error of the counts of an apply whose
 // update of m.currency cascades into the partition key of sales.price.
@@ -296,52 +300,6 @@ func TestApplyChecksTheResult(t *testing.T) {
 					wantResult: "0 inserted, 1 updated, 0 deleted, [update of c.b: 0 of 1, update of c.c: 0 of 1]",
 				},
 				{
-					// The plan shows an insert and a deletion for what the
-					// cascade does as one change of the key: the insert finds
-					// the row there already, and the counts show the cascade
-					// as the update that it is, which the plan does not show
-					// (ADR-0084).
-					name:   "a cascade into a column of the match key",
-					schema: keyCascade + `INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p1', 100);`,
-					files: map[string]string{
-						"m/currency.csv":  "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
-						"sales/price.csv": "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
-					},
-					tables: []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
-					rows:   keyCascadeRows,
-					wantErr: keyCascadeCounts(`1 update in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 0`) +
-						nameIt("{dir}/kortopi.toml", "sales.price"),
-				},
-				{
-					name:   "a cascade into a column of the match key, in mode sync with --allow-delete",
-					schema: keyCascade + `INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p1', 100);`,
-					files: map[string]string{
-						"m/currency.csv":  "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
-						"sales/price.csv": "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
-					},
-					tables: []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
-					modes:  map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price"}: config.ModeSync},
-					delete: true,
-					rows:   keyCascadeRows,
-					wantErr: "table sales.price: the database counted 0 deletions in the transaction of the apply, " +
-						"fewer than the plan has, as when a TRUNCATE takes rows that the plan deletes, which the database does not count, " +
-						`and 1 update, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 1 deletion and 0 updates` + "\n" +
-						countsOther + countsCauses + countsOnUpdate + findTable,
-				},
-				{
-					name:   "a cascade into a column of the match key, in mode sync without --allow-delete",
-					schema: keyCascade + `INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p1', 100);`,
-					files: map[string]string{
-						"m/currency.csv":  "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
-						"sales/price.csv": "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
-					},
-					tables: []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
-					modes:  map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price"}: config.ModeSync},
-					rows:   keyCascadeRows,
-					wantErr: keyCascadeCounts(`1 update in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 0`) +
-						nameIt("{dir}/kortopi.toml", "sales.price"),
-				},
-				{
 					// The stored row that the declaration lacks gets another
 					// key from the cascade: an update that the plan does not
 					// show, which stops the apply (ADR-0084).
@@ -375,18 +333,21 @@ func TestApplyChecksTheResult(t *testing.T) {
 					wantResult: "0 inserted, 1 updated, 0 deleted, []",
 				},
 				{
+					// The cascade updates the row that the plan deletes, which
+					// its action reaches, and the deletion then deletes it by its
+					// new key: the update is within the allowance (ADR-0084).
 					name:   "a deletion whose key a cascade changes, with --allow-delete",
 					schema: keyCascade + `INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p9', 5);`,
 					files: map[string]string{
 						"m/currency.csv":  "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
 						"sales/price.csv": "currency_iso,product,amount\nUSD,p2,1.50\n",
 					},
-					tables: []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
-					modes:  map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price"}: config.ModeSync},
-					delete: true,
-					rows:   keyCascadeRows,
-					wantErr: keyCascadeCounts(`1 update in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 0`) +
-						nameIt("{dir}/kortopi.toml", "sales.price"),
+					tables:     []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
+					modes:      map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price"}: config.ModeSync},
+					delete:     true,
+					rows:       keyCascadeRows,
+					wantRows:   []string{"currency JPN USD", "price USD/p2"},
+					wantResult: "0 inserted, 1 updated, 1 deleted, []",
 				},
 				{
 					// A row of mode insert is compared by its key: the row that
@@ -403,7 +364,7 @@ func TestApplyChecksTheResult(t *testing.T) {
 					tables:  []declaration.Table{csvTable("a", "x", "id"), csvTable("b", "y", "id", "v")},
 					modes:   map[declaration.TableName]config.Mode{{Schema: "b", Name: "y"}: config.ModeInsert},
 					rows:    "SELECT coalesce(string_agg(id || '=' || v, ' '), 'none') FROM b.y",
-					wantErr: writtenBefore("b.y", "the table has mode insert, whose stored rows the comparison does not read"),
+					wantErr: writtenBefore("b.y", "the table has mode insert, whose values beyond the key the comparison does not read"),
 				},
 				{
 					// The value of on_insert is not compared: the row that the
