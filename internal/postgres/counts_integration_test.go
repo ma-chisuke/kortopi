@@ -135,6 +135,11 @@ func startCounts(s *Session, name declaration.TableName) string {
 // A login event trigger, of PostgreSQL 17 and later, which updates and
 // deletes rows in a transaction of its own at every connection, before the
 // session of the apply runs a statement, does not stop the apply either.
+//
+// An event trigger on DDL commands that deletes and updates a row when the
+// apply creates its first temporary table writes in the transaction of the
+// apply: the counts of the beginning, which the apply reads before that
+// statement, hold it, and the apply stops on the table.
 func TestApplyTakesTheCountsFromTheBeginningOfItsTransaction(t *testing.T) {
 	const schema = `CREATE SCHEMA c;
 		CREATE TABLE c.t (id int PRIMARY KEY, v text);
@@ -198,6 +203,30 @@ func TestApplyTakesTheCountsFromTheBeginningOfItsTransaction(t *testing.T) {
 				}
 				if got := db.Query(t, "SELECT string_agg(id || '=' || v, ' ') FROM c.t"); got[0][0] != "1=b" {
 					t.Errorf("rows after the apply: %v", got)
+				}
+			})
+			// The function writes once, whatever the number of the temporary
+			// tables of the apply.
+			t.Run("an event trigger on DDL commands", func(t *testing.T) {
+				db := database(t, srv)
+				db.Exec(t, schema+`
+					CREATE FUNCTION c.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						UPDATE c.other SET n = 1 WHERE id = 1 AND n = 0;
+						DELETE FROM c.other WHERE id = 2;
+					END $$;
+					CREATE EVENT TRIGGER on_ddl ON ddl_command_start WHEN TAG IN ('CREATE TABLE', 'CREATE TABLE AS') EXECUTE FUNCTION c.on_ddl();
+					INSERT INTO c.t VALUES (1, 'a');`)
+				dir := writeFiles(t, map[string]string{"c/t.csv": "id,v\n1,b\n"})
+				decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{csvTable("c", "t", "id", "v")}}
+				r, err := applyWith(t, db, decl, nil, apply.Options{})
+				want := "table c.other: the database counted 1 deletion and 1 update in the transaction of the apply, and the plan has 0 deletions and 0 updates\n" +
+					countsBeyond + countsCauses + countsOnUpdate + findTable + nameIt(filepath.Join(dir, config.FileName), "c.other")
+				if err == nil || err.Error() != want {
+					t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+				}
+				if got := db.Query(t, "SELECT string_agg(id || '=' || v, ' ') FROM c.t UNION ALL SELECT string_agg(id || '=' || n, ' ' ORDER BY id) FROM c.other"); fmt.Sprint(got) != "[[1=a] [1=0 2=0]]" {
+					t.Errorf("rows after the failed apply: %v", got)
 				}
 			})
 		})
