@@ -304,10 +304,11 @@ type treeBound struct {
 // action ON UPDATE CASCADE, SET NULL, or SET DEFAULT whose referencing table
 // lies in the tree, the rows of the declared tables of the tree that the
 // action reaches and that the plan writes, as the apply read them before its
-// first write (reachedReads): the rows that the plan updates in a column of
-// the key, and, where the apply deletes, the rows that it deletes. An action
-// that updates a row that the plan updates or deletes is so within the
-// plan, and an action on any other row has no room of its own.
+// first write (reachedReads): the rows that the plan updates and that the
+// action does not leave as declared, and, where the apply deletes, the rows
+// that it deletes. An action that updates a row that the plan deletes, or
+// that the plan updates again after it, is so within the plan, and an
+// action on any other row has no room of its own.
 func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []updateKey) map[uint32]*treeBound {
 	bounds := make(map[uint32]*treeBound)
 	bound := func(top uint32, name declaration.TableName) *treeBound {
@@ -367,7 +368,7 @@ func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []up
 // rows that the action of each key of keys reaches and that the plan writes
 // (ADR-0084), which set reached of the key: for each declared table whose
 // rows are rows of the referencing relation of the key, the stored rows that
-// the plan updates in a column of the key, and those that it deletes, that
+// the plan updates, in whatever column, and those that it deletes, that
 // reference, by the values that they hold, a stored row of a declared table
 // of the referenced relation whose referenced columns the plan changes. A
 // row references a row by the operators of the key, and by the collation by
@@ -410,8 +411,8 @@ func (s *Session) reachedReads(keys []updateKey) []batchRead {
 				continue
 			}
 			var differs []string
-			for _, col := range lt.c.compare {
-				if lt.updates > 0 && slices.Contains(k.columns, col.name) {
+			if lt.updates > 0 {
+				for _, col := range lt.c.compare {
 					differs = append(differs, lt.c.differs(col))
 				}
 			}

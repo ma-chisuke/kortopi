@@ -132,8 +132,8 @@ type updateKey struct {
 
 // reachedRows counts the rows of a declared table that an action ON UPDATE
 // of a foreign key reaches, by the values that they hold before the first
-// write of the apply, and that the plan updates in a column of the key, or
-// deletes.
+// write of the apply, and that the plan updates, where the action does not
+// leave them as declared, or deletes.
 type reachedRows struct {
 	updated, deleted int64
 }

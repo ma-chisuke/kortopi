@@ -245,8 +245,9 @@ func onUpdateError(table, line string) string {
 // references a column that an update of the plan changes the rows of the
 // referencing table that it reaches and that the plan writes: those that
 // reference, by the values that they hold before the apply, a row whose
-// referenced columns the plan changes, and that the plan updates in a column
-// of the key, or deletes (ADR-0084).
+// referenced columns the plan changes, and that the plan updates, in
+// whatever column, where the action does not leave them as declared, or
+// deletes (ADR-0084).
 //
 // Two declared tables that change together commit: the cascade updates the
 // referencing row, and the update of the plan writes it again for its other
@@ -270,7 +271,8 @@ func onUpdateError(table, line string) string {
 // the trigger, the apply commits, and prints the updates that found their
 // rows written. A row that the action writes and the update of the plan
 // writes again for another column, or after SET NULL for a declared value,
-// gives room. SET DEFAULT gives room where it writes the declared value
+// gives room, and so does one whose column of the key the declaration does
+// not hold. SET DEFAULT gives room where it writes the declared value
 // too, as the apply does not read the default: the counts cannot tell the
 // trigger there.
 //
@@ -526,6 +528,22 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			wantRows:     "[[1/b] [1/NULL/y 2/NULL/x]]", wantUpdated: 2, wantUneven: "[{k.label update 1 2}]",
 		},
 		actionCase{
+			// CASCADE finds row 1, which holds A and references row 2 of
+			// k.cat, by the collation of the column of the key, which takes A
+			// for a, and writes b into it. The plan updates the row for its
+			// label, and the update writes A back with it: the row gives room.
+			name: "a key whose column has a nondeterministic collation",
+			schema: nondeterministic + `CREATE TABLE k.cat (id int PRIMARY KEY, code text COLLATE "C" UNIQUE);
+				CREATE TABLE k.label (id int PRIMARY KEY, cat_code text COLLATE k.ci REFERENCES k.cat (code) ON UPDATE CASCADE, label text);
+				INSERT INTO k.cat VALUES (1, 'a'), (2, 'A');
+				INSERT INTO k.label VALUES (1, 'A', 'x'), (2, 'a', 'x');`,
+			rows:         labels,
+			files:        map[string]string{"k/cat.csv": "id,code\n1,b\n2,A\n", "k/label.csv": "id,cat_code,label\n1,A,y\n2,b,x\n"},
+			tables:       labelTables,
+			refusedSince: 18,
+			wantRows:     "[[1/b 2/A] [1/A/y 2/b/x]]", wantUpdated: 2, wantUneven: "[{k.label update 1 2}]",
+		},
+		actionCase{
 			// The cascade writes b into row 1 of k.label, which the collation
 			// of k.label.cat_code takes for the declared B: the update of the
 			// plan finds the row as declared, so it gives no room, and the
@@ -541,6 +559,22 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			refusedSince: 18,
 			wantErr: onUpdateError("k.label", `2 updates in the transaction of the apply, which foreign key "label_cat_code_fkey" (ON UPDATE CASCADE) can make, `+
 				"and the plan allows from 0 to 1"),
+		},
+		actionCase{
+			// The declaration of f.label leaves out the column of the key: the
+			// cascade writes row 1, and the update of the plan writes it again
+			// for its label.
+			name: "a reached row whose column of the key the declaration does not hold",
+			schema: `CREATE SCHEMA f;
+				CREATE TABLE f.cat (id int PRIMARY KEY, code text UNIQUE);
+				CREATE TABLE f.label (id int PRIMARY KEY, cat_code text REFERENCES f.cat (code) ON UPDATE CASCADE, label text);
+				INSERT INTO f.cat VALUES (1, 'a');
+				INSERT INTO f.label VALUES (1, 'a', 'x');`,
+			rows: `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM f.cat
+				UNION ALL SELECT string_agg(id || '/' || cat_code || '/' || label, ' ' ORDER BY id) FROM f.label`,
+			files:    map[string]string{"f/cat.csv": "id,code\n1,b\n", "f/label.csv": "id,label\n1,y\n"},
+			tables:   []declaration.Table{csvTable("f", "cat", "id", "code"), csvTable("f", "label", "id", "label")},
+			wantRows: "[[1/b] [1/b/y]]", wantUpdated: 2, wantUneven: "[]",
 		},
 	)
 	// The declaration gives row 1 of app.a the code y, and rows 1 and 2 of
