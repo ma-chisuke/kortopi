@@ -26,17 +26,17 @@ How does an error tell a change of the transaction of the apply from one of anot
 
 ## Considered Options
 
-- Read the schema of the tables that the deletions reach in the transaction before the first deletion too, and compare the versions of its rows with those of the read after the deletions
+- Read the schema of the tables that the deletions reach in the transaction before the first write too, and compare the versions of its rows with those of the read after the deletions
 - Tell a change of the transaction from one of another session by the locks of the transaction alone
 - Keep the errors, and list the cases as known limits
 
 ## Decision Outcome
 
-Chosen option: "Read the schema of the tables that the deletions reach in the transaction before the first deletion too, and compare the versions of its rows with those of the read after the deletions", because both reads see the snapshot and what the transaction wrote, so a row that differs between them is one that the transaction wrote, and the first read rides in a batch that the apply sends anyway.
+Chosen option: "Read the schema of the tables that the deletions reach in the transaction before the first write too, and compare the versions of its rows with those of the read after the deletions", because both reads see the snapshot and what the transaction wrote, so a row that differs between them is one that the transaction wrote, and the first read rides in a batch that the apply sends anyway.
 
 A change that the transaction made:
 
-- Before its first deletion, the apply runs the query of ADR-0048 in its transaction, over the tables that the deletions reach. It goes in the batch that reads the counts before the first deletion (ADR-0053), so it costs no round trip. The query now also gives the OID of each object, and holds the state of a trigger or a rule, whether it is enabled, apart from its definition.
+- Before its first write, the apply runs the query of ADR-0048 in its transaction, over the tables that the deletions reach. It goes in the batch that reads the setting `track_counts` before the first write (ADR-0039), so it costs no round trip. The inserts and the updates of the apply come after it (ADR-0026), so a change that a trigger of an insert or of an update makes to the schema of those tables is named as a change of the transaction too. The query now also gives the OID of each object, and holds the state of a trigger or a rule, whether it is enabled, apart from its definition.
 - After the deletions, the check of ADR-0063 runs the query again, over the same tables. The comparison of ADR-0048 compares this second read with the newest catalogs, and does not run the query a third time.
 - The two reads compare the objects by their OIDs, and a partition by its table and its partitioned table. An object that only the second read holds is one that the transaction created or added. One that only the first read holds is one that the transaction dropped. One whose row differs is one that the transaction changed or renamed. A table of the walk that the second read no longer names is one that the transaction dropped.
 - Another session cannot add or take away a version of a row that the snapshot shows. Where another session changed the row of an object after the snapshot, and the transaction then changed it again, the transaction sees two versions of the row, as in ADR-0063. Where either read sees more than one version of an object, the transaction and another session both changed it.
@@ -103,7 +103,7 @@ A DDL command of kortopi that fails:
 This refines ADR-0048:
 
 - "It stops before its commit with an error that names the first change, what another session did to which object of which table, and counts the others". This holds where the transaction of the apply did not change the schema of the tables that the deletions reach. A change that it made stops the apply before the comparison, with the error of a change of the transaction, or with the error of an object that both changed.
-- "The apply runs the same query in its own transaction, and `SET CONSTRAINTS ALL IMMEDIATE` before it, which costs a round trip and the deferred checks that the commit would have run anyway." The apply runs the query twice in its transaction: before the first deletion, in the batch of the counts, without a round trip of its own; and after the deletions, in the check of ADR-0063, whose result the comparison takes.
+- "The apply runs the same query in its own transaction, and `SET CONSTRAINTS ALL IMMEDIATE` before it, which costs a round trip and the deferred checks that the commit would have run anyway." The apply runs the query twice in its transaction: before its first write, in the batch that reads `track_counts`, without a round trip of its own; and after the deletions, in the check of ADR-0063, whose result the comparison takes.
 
 This refines ADR-0053:
 
@@ -126,8 +126,8 @@ This refines ADR-0063:
 - Good, because a change that another session made stays named as such, and where the apply cannot tell the two apart, the error names both and says what to do first.
 - Good, because a declared table that an earlier deletion renamed, moved, or dropped gets the error of the check, with the name after and the trigger to look for, in place of the bare error of PostgreSQL.
 - Good, because the errors of the check name an event trigger among the causes, and a failed DDL command of kortopi names the event triggers that can fire for it.
-- Good, because an apply that commits sends no more round trips: the read before the first deletion rides in the batch of the counts, the read after the deletions replaces the one of the comparison in the transaction, and the reads of each later deletion ride in its batch.
-- Bad, because an apply that deletes runs the query of ADR-0048 once more, before its first deletion, and each later deletion runs two more statements of the catalogs. ADR-0048 measured the query in the transaction of the apply at 2.1 to 2.5 milliseconds in its tests, before this record added two columns to it. Each later statement looks up one relation, its schema, and its locks.
+- Good, because an apply that commits sends no more round trips: the read before the first write rides in the batch that reads `track_counts`, the read after the deletions replaces the one of the comparison in the transaction, and the reads of each later deletion ride in its batch.
+- Bad, because an apply that deletes runs the query of ADR-0048 once more, before its first write, and each later deletion runs two more statements of the catalogs. ADR-0048 measured the query in the transaction of the apply at 2.1 to 2.5 milliseconds in its tests, before this record added two columns to it. Each later statement looks up one relation, its schema, and its locks.
 - Bad, because the error of a change of the transaction names the change and not the trigger that made it: kortopi cannot read which trigger ran a statement.
 - Bad, because the hint of a failed DDL command names every event trigger that can fire for the command, also where the command failed before any of them fired, such as on a column that does not exist.
 - Bad, because the errors of the counts of ADR-0053 still name a trigger, a rule, or a constraint trigger, and no event trigger, a known limit.
@@ -142,7 +142,7 @@ This refines ADR-0063:
   - `TestReachableExplain` holds the findings that explain a pick that finds no relation, those of the four changes, and those that do not: a lock alone, and a partition detached or attached.
   - `TestCommandTags` and `TestDDLError` hold the events of each DDL command and the hint.
 - Integration tests against PostgreSQL 15 to 18 in `make check-all`, in `internal/postgres`, which compare the whole text of each error, and check that nothing was changed:
-  - `TestApplyNamesTheSchemaChangesOfItsTransaction` holds the cases of the report: a trigger that drops itself, a trigger of a referencing table that a trigger drops, a referencing table that a trigger renames and creates again, and a partition that a trigger detaches or drops. It also holds a trigger created, a foreign key added, a trigger disabled and enabled always, a rule created, a trigger renamed, and a trigger created on a partitioned table, which PostgreSQL clones on its partitions.
+  - `TestApplyNamesTheSchemaChangesOfItsTransaction` holds the cases of the report: a trigger that drops itself, a trigger of a referencing table that a trigger drops, a referencing table that a trigger renames and creates again, and a partition that a trigger detaches or drops. It also holds a trigger created, a foreign key added, a trigger disabled and enabled always, a rule created, a trigger renamed, and a trigger created on a partitioned table, which PostgreSQL clones on its partitions, and a trigger that a trigger of an insert drops, before the first deletion.
   - `TestApplyTellsTheSchemaChangesOfItsTransactionFromThoseOfAnotherSession` holds an object that both changed, a change of the transaction while another session changes another object, and a change of another session alone, which keeps the error of ADR-0048.
   - `TestApplyNamesWhatAnEarlierDeletionDidToADeclaredTable` holds a declared table that a trigger of an earlier deletion renames, moves to another schema, or drops, or whose schema it renames, and a pick that keeps its error where the reads find a lock alone.
   - `TestApplyStopsOnRelationsThatTheDeletionsDropOrRename`, `TestApplyTellsItsTransactionFromAnotherSessionOnTheRelationsThatTheDeletionsReach`, and `TestApplyEffectOfInsertionsWhereTheDeletionsReach` hold the errors of ADR-0063 and ADR-0053 in the new phrases, and `TestApplyNamesTheEventTriggersAmongTheCausesOfALock` the lock that an event trigger of a deletion takes.
@@ -152,12 +152,12 @@ This refines ADR-0063:
 
 ## Pros and Cons of the Options
 
-### Read the schema of the tables that the deletions reach in the transaction before the first deletion too, and compare the versions of its rows with those of the read after the deletions
+### Read the schema of the tables that the deletions reach in the transaction before the first write too, and compare the versions of its rows with those of the read after the deletions
 
 - Good, because a row that differs between two reads of one snapshot is one that the transaction wrote, which holds for every object that the comparison of ADR-0048 compares, whatever lock its change takes.
 - Good, because the versions of a row show where another session changed it too.
 - Good, because the reads ride in batches that the apply sends anyway.
-- Bad, because the apply reads the schema once more before its first deletion.
+- Bad, because the apply reads the schema once more before its first write.
 
 ### Tell a change of the transaction from one of another session by the locks of the transaction alone
 

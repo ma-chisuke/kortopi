@@ -41,7 +41,9 @@ func madeSchema(statement string) string {
 // that take a weaker lock than ACCESS EXCLUSIVE: a trigger created, a
 // foreign key added, a trigger disabled, or enabled always, and a rule
 // created, a trigger renamed, and a trigger created on a partitioned table,
-// which PostgreSQL clones on its partitions.
+// which PostgreSQL clones on its partitions. The apply reads the schema
+// before its first write, so a change that a trigger of an insert makes,
+// before the first deletion, is one of its transaction too.
 func TestApplyNamesTheSchemaChangesOfItsTransaction(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -71,6 +73,9 @@ func TestApplyNamesTheSchemaChangesOfItsTransaction(t *testing.T) {
 			}
 			for _, tt := range []struct {
 				name, schema string
+				// plans is the declared file of the plans, which holds basic
+				// alone where it is empty.
+				plans string
 				// tables are the tables to dump before the apply and after it.
 				tables  []string
 				wantErr string
@@ -143,6 +148,15 @@ func TestApplyNamesTheSchemaChangesOfItsTransaction(t *testing.T) {
 						`renames trigger "orders_audit" of table app.orders`, ""),
 				},
 				{
+					// The insert of premium comes before the deletion of legacy.
+					name: "a trigger of a referencing table, which a trigger of an insert drops",
+					schema: madeSchema("") + `
+						CREATE FUNCTION app.on_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DROP TRIGGER orders_audit ON app.orders; RETURN NULL; END $$;
+						CREATE TRIGGER plans_insert AFTER INSERT ON app.plans FOR EACH STATEMENT EXECUTE FUNCTION app.on_insert();`,
+					plans:   "code\nbasic\npremium\n",
+					wantErr: made(`dropped trigger "orders_audit" of table app.orders`, `drops trigger "orders_audit" of table app.orders`, ""),
+				},
+				{
 					name:   "a trigger of a partitioned referencing table, which a trigger creates",
 					schema: regions("CREATE TRIGGER orders_noop AFTER UPDATE ON app.orders FOR EACH ROW EXECUTE FUNCTION app.noop();"),
 					tables: []string{"app.plans", "app.orders_eu", "app.orders_us"},
@@ -153,7 +167,11 @@ func TestApplyNamesTheSchemaChangesOfItsTransaction(t *testing.T) {
 				t.Run(tt.name, func(t *testing.T) {
 					db := database(t, srv)
 					db.Exec(t, tt.schema)
-					dir := writeFiles(t, map[string]string{"app/plans.csv": "code\nbasic\n"})
+					plans := tt.plans
+					if plans == "" {
+						plans = "code\nbasic\n"
+					}
+					dir := writeFiles(t, map[string]string{"app/plans.csv": plans})
 					decl, err := declaration.Load(dir, Parser{})
 					if err != nil {
 						t.Fatal(err)
