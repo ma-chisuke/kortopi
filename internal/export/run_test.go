@@ -108,6 +108,21 @@ func database() *fakeDB {
 	pairs.Columns[1].NotNull = false
 	setAside := table("slug", "note")
 	setAside.PrimaryKey, setAside.SetAsideKeys = nil, []plan.SetAsideKey{{Columns: []string{"slug"}, Reason: "its index uses another collation than column \"slug\""}}
+	// Tables whose primary key cannot match rows, alone, with a unique key,
+	// and with a unique key that may be NULL (ADR-0085).
+	invalidPrimaryKey := []plan.SetAsideKey{{Columns: []string{"id"}, Reason: "its index is not valid", Structural: true, Primary: true, Step: "make its index valid"}}
+	invalidPK := table("id", "note")
+	invalidPK.PrimaryKey, invalidPK.SetAsideKeys = nil, invalidPrimaryKey
+	invalidPKLabels := table("id", "label")
+	invalidPKLabels.PrimaryKey, invalidPKLabels.UniqueKeys, invalidPKLabels.SetAsideKeys = nil, [][]string{{"label"}}, invalidPrimaryKey
+	invalidPKPairs := table("id", "label")
+	invalidPKPairs.PrimaryKey, invalidPKPairs.UniqueKeys, invalidPKPairs.SetAsideKeys = nil, [][]string{{"label"}}, invalidPrimaryKey
+	invalidPKPairs.Columns[1].NotNull = false
+	// A table that can have no key, with a primary key that cannot match
+	// rows, as one that holds a foreign table as a partition (ADR-0085).
+	keyless := table("id", "note")
+	keyless.PrimaryKey, keyless.SetAsideKeys = nil, invalidPrimaryKey
+	keyless.Keyless = &plan.Keyless{Reason: "it holds a foreign table", Step: "declare its partitions"}
 	partition := table("id", "day")
 	partition.PartitionOf = []declaration.TableName{tn("part.events")}
 	subPartition := table("id", "day")
@@ -115,17 +130,21 @@ func database() *fakeDB {
 	parted := table("id", "day")
 	parted.Partitions = []declaration.TableName{tn("part.events_2026"), tn("part.events_2026_06")}
 	return &fakeDB{infos: map[declaration.TableName]plan.TableInfo{
-		tn("facility.room_types"): table("code", "name", "gen", "capacity"),
-		tn("facility.rooms"):      table("id", "room_type", "note"),
-		tn("billing.plans"):       table("id", "code", "name"),
-		tn("misc.tags"):           noKey,
-		tn("misc.labels"):         uniqueKey,
-		tn("misc.slugs"):          setAside,
-		tn("misc.pairs"):          pairs,
-		tn("misc.only_generated"): {Exists: true, Columns: []plan.ColumnInfo{{Name: "gen", Generated: true}}},
-		tn("part.events"):         parted,
-		tn("part.events_2026"):    partition,
-		tn("part.events_2026_06"): subPartition,
+		tn("facility.room_types"):    table("code", "name", "gen", "capacity"),
+		tn("facility.rooms"):         table("id", "room_type", "note"),
+		tn("billing.plans"):          table("id", "code", "name"),
+		tn("misc.tags"):              noKey,
+		tn("misc.labels"):            uniqueKey,
+		tn("misc.slugs"):             setAside,
+		tn("misc.pairs"):             pairs,
+		tn("misc.invalid_pk"):        invalidPK,
+		tn("misc.invalid_pk_labels"): invalidPKLabels,
+		tn("misc.invalid_pk_pairs"):  invalidPKPairs,
+		tn("misc.keyless"):           keyless,
+		tn("misc.only_generated"):    {Exists: true, Columns: []plan.ColumnInfo{{Name: "gen", Generated: true}}},
+		tn("part.events"):            parted,
+		tn("part.events_2026"):       partition,
+		tn("part.events_2026_06"):    subPartition,
 		// A name that does not exist, in another case than a table that does.
 		tn("Billing.plans"): {NearNames: []declaration.TableName{tn("billing.plans")}},
 		// The table ガス with the column ガ, in NFC, and a name of ガス in NFD
@@ -282,6 +301,55 @@ func TestRun(t *testing.T) {
 			wantNotes: `note: table misc.pairs has no primary key, so its rows are sorted by all their columns, and a plan of it fails: ` +
 				`its unique key ("a", "b") cannot match rows while column "b" may be NULL: ` +
 				`make the column NOT NULL in the schema, and name the key with key in [tables."misc.pairs"] of DIR/kortopi.toml, or give the table a primary key` + "\n",
+		},
+		{
+			// The note says that the table has a primary key, and why a plan
+			// does not use it, and the rows are sorted as for a table
+			// without a key (ADR-0085).
+			name: "a table whose primary key cannot match rows",
+			opts: Options{Tables: []declaration.TableName{tn("misc.invalid_pk")}, Format: csv},
+			wantFiles: map[string]string{
+				"misc/invalid_pk.csv": line("misc.invalid_pk", csv, "id,note", "id,note"),
+			},
+			wantOut: "wrote DIR/misc/invalid_pk.csv (2 rows)\nExported 1 table with 2 rows.\n",
+			wantNotes: `note: table misc.invalid_pk has no key that can match rows, so its rows are sorted by all their columns, and a plan of it fails: ` +
+				`the primary key ("id") cannot, because its index is not valid: ` +
+				`make its index valid, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class` + "\n",
+		},
+		{
+			name: "a table whose primary key cannot match rows, with a unique key",
+			opts: Options{Tables: []declaration.TableName{tn("misc.invalid_pk_labels")}, Format: csv},
+			wantFiles: map[string]string{
+				"misc/invalid_pk_labels.csv": line("misc.invalid_pk_labels", csv, "id,label", "id,label"),
+			},
+			wantOut: "wrote DIR/misc/invalid_pk_labels.csv (2 rows)\nExported 1 table with 2 rows.\n",
+			wantNotes: `note: table misc.invalid_pk_labels has no primary key that can match rows, so its rows are sorted by all their columns, and a plan of it needs a key: ` +
+				`the primary key ("id") cannot, because its index is not valid: ` +
+				`name its unique key ("label") with key in [tables."misc.invalid_pk_labels"] of DIR/kortopi.toml, or make its index valid` + "\n",
+		},
+		{
+			name: "a table whose primary key cannot match rows, with a unique key that may be NULL",
+			opts: Options{Tables: []declaration.TableName{tn("misc.invalid_pk_pairs")}, Format: csv},
+			wantFiles: map[string]string{
+				"misc/invalid_pk_pairs.csv": line("misc.invalid_pk_pairs", csv, "id,label", "id,label"),
+			},
+			wantOut: "wrote DIR/misc/invalid_pk_pairs.csv (2 rows)\nExported 1 table with 2 rows.\n",
+			wantNotes: `note: table misc.invalid_pk_pairs has no primary key that can match rows, so its rows are sorted by all their columns, and a plan of it fails: ` +
+				`the primary key ("id") cannot, because its index is not valid, and its unique key ("label") cannot match rows while column "label" may be NULL: ` +
+				`make the column NOT NULL in the schema, and name the key with key in [tables."misc.invalid_pk_pairs"] of DIR/kortopi.toml, or make its index valid` + "\n",
+		},
+		{
+			// The note gives the reason and the step of the table alone, and
+			// names none of its keys.
+			name: "a table that can have no key",
+			opts: Options{Tables: []declaration.TableName{tn("misc.keyless")}, Format: csv},
+			wantFiles: map[string]string{
+				"misc/keyless.csv": line("misc.keyless", csv, "id,note", "id,note"),
+			},
+			wantOut: "wrote DIR/misc/keyless.csv (2 rows)\nExported 1 table with 2 rows.\n",
+			wantNotes: `note: table misc.keyless has no key that can match rows, and can have none, so its rows are sorted by all their columns, and a plan of it fails: ` +
+				`it holds a foreign table: declare its partitions` + "\n",
 		},
 		{
 			name:  "a declared table, replaced in the format and with the columns of its file",

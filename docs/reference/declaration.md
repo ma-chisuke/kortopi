@@ -375,12 +375,14 @@ A table that the file does not name uses mode `upsert` and matches rows by its p
   A mode that writes more kinds of statements can bring out the mistake of a rule on the table: a rule `ON UPDATE` stops the plan of a table in mode `upsert` or `sync`, and a rule `ON DELETE` one in mode `sync` ([A table with a rule](#a-table-with-a-rule)).
 
 - `key` names the columns that match a declared row with a stored row. Without it, the match key is the primary key. The columns of `key`
-  - are exactly the columns of the primary key or of one unique key of the table: a `UNIQUE` constraint, or a unique index that is neither partial nor deferrable and holds no expression;
+  - are exactly the columns of the primary key or of one unique key of the table: a `UNIQUE` constraint, or a unique index that is valid, neither partial nor deferrable, and holds no expression;
   - are all `NOT NULL`;
   - are all named by the file of the table;
   - have types with an equality and a B-tree ordering, so that the plan can match and sort the rows by them.
 
   A unique index, the one of the primary key included, counts as a key only when it uses, for every key column, the collation of the column and the default operator class of its type. An index on `code COLLATE "C"` for a column with another collation, or on `slug text_pattern_ops`, is not a key, because it could tell apart two values that the plan takes for one, or the other way round.
+
+  The primary key counts only when its index is valid too. `ALTER TABLE ONLY` adds to a partitioned table with partitions a primary key whose index is not valid, and the table can then hold two rows with one value of the key ([A key that cannot match rows](#a-key-that-cannot-match-rows)). A table that holds a foreign table as a partition, at any depth, can have no key at all.
 
   Their order decides the order in which the plan prints the key and sorts the rows.
   A changed value of the key is a deletion and an insertion, not an update: [kortopi export](export.md#a-natural-key-in-place-of-a-generated-id) says what follows for an ID that the database generates.
@@ -672,6 +674,47 @@ kortopi: data/kortopi.toml: key ("code") of table facility.rooms is neither the 
 ```
 
 Without a primary key or another key that can match rows, the advice lists all that a unique key needs: columns that are `NOT NULL`, and a `UNIQUE` constraint that is not `DEFERRABLE`, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class.
+
+A primary key whose index is not valid is no key either, because the table can hold two rows with one value of the key, which a plan would take for one row. `ALTER TABLE ONLY` adds such a key to a partitioned table with partitions, and gives no partition an index. A plan and an apply stop before any write, and the error names the primary key and what makes it match rows:
+
+```text
+kortopi: table app.r has no key that can match rows: the primary key ("id") cannot, because its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions is: give each partition a primary key of the same columns, and attach the index of each to the index of the primary key with ALTER INDEX ATTACH PARTITION, or drop the primary key and add it again without ONLY, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, and name it with key in [tables."app.r"] of data/kortopi.toml
+```
+
+The index of the primary key becomes valid when each partition has an index of the same columns attached to it, and `ALTER INDEX ... ATTACH PARTITION` attaches the last one, or one that is attached already. The index of a partition must belong to a primary key or a `UNIQUE` constraint: a unique index alone cannot be attached to it. A partition that `CREATE TABLE ... PARTITION OF` or `ALTER TABLE ... ATTACH PARTITION` adds gets its index attached, which does not make the index of the primary key valid. Dropping the primary key and adding it again without `ONLY` makes it valid too. While the table holds two rows with one value of the key, both steps fail, so make the rows unique first.
+
+A detach that leaves the table without partitions leaves the index as it is, and a partition created after it gets its index attached, which makes nothing valid either. For such a table, the error gives the step of adding the key again:
+
+```text
+kortopi: table app.r has no key that can match rows: the primary key ("id") cannot, because its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions stays after they are all detached: drop the primary key and add it again without ONLY, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, and name it with key in [tables."app.r"] of data/kortopi.toml
+```
+
+A table with such a primary key and a unique key that can match rows is matched by the unique key once `key` names it. Without `key`, the error names the unique key. `key` that names the columns of the primary key is an error, here for the table of the first error, which has no other key:
+
+```text
+kortopi: table app.r has no primary key that can match rows: the primary key ("id") cannot, because its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions is: name its unique key ("code", "id") with key in [tables."app.r"] of data/kortopi.toml, or give each partition a primary key of the same columns, and attach the index of each to the index of the primary key with ALTER INDEX ATTACH PARTITION, or drop the primary key and add it again without ONLY
+kortopi: data/kortopi.toml: key ("id") of table app.r is the primary key, which cannot match rows, because its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions is, and the table has no other key: give each partition a primary key of the same columns, and attach the index of each to the index of the primary key with ALTER INDEX ATTACH PARTITION, or drop the primary key and add it again without ONLY, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, and name it with key in [tables."app.r"] of data/kortopi.toml
+```
+
+A partition whose own primary key is valid is matched by it, also when the primary key of its partitioned table is not valid.
+
+A table that holds a foreign table as a partition, at any depth, can have no key, and cannot be declared as a whole.
+PostgreSQL makes no index on a foreign table, and so makes a unique index on a partitioned table that holds one only with `ONLY`, and such an index never becomes valid: no step on the table helps.
+Nor does PostgreSQL take a foreign table as a partition of a table with a valid primary key or unique index.
+A plan and an apply of such a table stop before any write, whatever keys it has, also with `key`, and so do they for a partitioned partition that holds the foreign table.
+The error names no key of the table, says why it can have none, and gives what works: declare in place of the table its partitions that neither are nor hold a foreign table, each with a key of its own, as a partitioned partition that holds only local partitions can have, and the rows of the foreign tables where they are stored.
+A foreign table can read a database that kortopi cannot connect to, or something that is no database, so the advice gives that way only for rows stored in a database that kortopi can connect to.
+
+```text
+kortopi: table app.r has no key that can match rows, and can have none: the table holds a foreign table in its tree of partitions, and a foreign table can have no index, so no primary key or unique key of the table can have a valid index: declare in place of the table the partitions of its tree that neither are nor hold a foreign table, each with a key of its own, and the rows of the foreign tables of the tree where they are stored, if that is a database that kortopi can connect to
+```
+
+Where every partition is a foreign table or holds one, as for the partition `app.r_mid` that holds a foreign table alone, the error gives the second way alone. With `key`, the error is about the key, with the same reason and advice:
+
+```text
+kortopi: table app.r_mid has no key that can match rows, and can have none: the table holds a foreign table in its tree of partitions, and a foreign table can have no index, so no primary key or unique key of the table can have a valid index: declare the rows of the foreign tables of the tree where they are stored, if that is a database that kortopi can connect to
+kortopi: data/kortopi.toml: key ("id") of table app.r cannot match rows, since the table has no key that can match rows, and can have none: the table holds a foreign table in its tree of partitions, and a foreign table can have no index, so no primary key or unique key of the table can have a valid index: declare in place of the table the partitions of its tree that neither are nor hold a foreign table, each with a key of its own, and the rows of the foreign tables of the tree where they are stored, if that is a database that kortopi can connect to
+```
 
 ### A table with a rule
 

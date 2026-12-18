@@ -50,10 +50,6 @@ type loadedTable struct {
 	// the table to another partition, as Triggers read it: the update
 	// changes a column of a partition key of its tree (ADR-0084).
 	movesOnUpdate bool
-	// foreignPartition is true when the tree of the table holds a foreign
-	// table as a partition, at any depth, as Triggers read it: the database
-	// counts no write of the transaction there (ADR-0084).
-	foreignPartition bool
 	// settingsFile is the settings file of the data directory, which the
 	// advice of an error names.
 	settingsFile string

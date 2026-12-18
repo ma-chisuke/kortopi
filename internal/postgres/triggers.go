@@ -58,8 +58,6 @@ type firing struct {
 type treeRelation struct {
 	name        declaration.TableName
 	partitioned bool
-	// foreign is true for a foreign table.
-	foreign bool
 	// keyExpression is true for a partitioned table whose key holds an
 	// expression, and key holds the columns of its key.
 	keyExpression bool
@@ -263,7 +261,6 @@ func (s *Session) Triggers(ctx context.Context, writes []plan.TableWrites) (_ pl
 	for i, w := range writes {
 		lt := s.loaded[w.Name]
 		lt.movesOnUpdate = w.Updates && movesRows(rels, trees[written[i]], w.Changed)
-		lt.foreignPartition = slices.ContainsFunc(trees[written[i]], func(rel uint32) bool { return rels[rel].foreign })
 	}
 	for i := range keys {
 		keys[i].moves = movesRows(rels, trees[keys[i].rel], keys[i].columns)
@@ -774,7 +771,7 @@ func (s *Session) readTrees(ctx context.Context, roots []uint32, reads ...batchR
 				JOIN pg_catalog.pg_class AS p ON p.oid = t.relid AND p.relkind = 'p'
 				JOIN pg_catalog.pg_inherits AS h ON h.inhparent = t.relid
 		)
-		SELECT t.root, t.relid, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, c.relkind = 'p', c.relkind = 'f',
+		SELECT t.root, t.relid, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, c.relkind = 'p',
 			COALESCE(pt.partexprs IS NOT NULL, false),
 			ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(pt.partattrs::pg_catalog.int2[]) AS k(attnum)
 				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = pt.partrelid AND a.attnum = k.attnum)
@@ -800,7 +797,7 @@ func (s *Session) readTrees(ctx context.Context, roots []uint32, reads ...batchR
 	for rows.Next() {
 		var root, rel uint32
 		r := &treeRelation{}
-		if err := rows.Scan(&root, &rel, &r.name.Schema, &r.name.Name, &r.partitioned, &r.foreign, &r.keyExpression, &r.key); err != nil {
+		if err := rows.Scan(&root, &rel, &r.name.Schema, &r.name.Name, &r.partitioned, &r.keyExpression, &r.key); err != nil {
 			return nil, nil, fmt.Errorf("read the partitions of the tables that the run writes: %w", err)
 		}
 		rels[rel] = r

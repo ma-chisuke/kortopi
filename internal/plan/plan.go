@@ -130,16 +130,17 @@ type TableInfo struct {
 	Exists  bool
 	Columns []ColumnInfo
 	// PrimaryKey holds the columns of the primary key, in the order of the
-	// key. It is empty for a table without one.
+	// key. It is empty for a table without one, and for a table whose
+	// primary key cannot match rows, which SetAsideKeys holds (ADR-0085).
 	PrimaryKey []string
 	// UniqueKeys holds the columns of each key that can match rows besides
 	// the primary key: a UNIQUE constraint, or a unique index over plain
 	// columns that covers every row.
 	UniqueKeys [][]string
 	// SetAsideKeys holds the unique indexes and constraints that cannot
-	// match rows as a plan compares them, with the reason. Build names them
-	// in its errors, so that a user learns why a key that exists is not
-	// used.
+	// match rows as a plan compares them, with the reason, the primary key
+	// among them. Build names them in its errors, so that a user learns why
+	// a key that exists is not used.
 	SetAsideKeys []SetAsideKey
 	// PartitionOf holds, for a partition, the partitioned tables whose rows
 	// include its rows: its parent first, then the parent of that table, up
@@ -167,6 +168,23 @@ type TableInfo struct {
 	// disabled, or that fires only on a replica, is left out. kortopi does
 	// not write through rules (ADR-0038).
 	Rules []Rule
+	// Keyless is set for a table that can have no key that matches rows,
+	// whatever keys it has, as a partitioned table that holds a foreign
+	// table as a partition (ADR-0085). A plan of the table fails, with or
+	// without a key in the settings, and its error, as the note of an
+	// export, gives the reason and the step of Keyless in place of the keys
+	// of the table, which no step on the table makes match rows.
+	Keyless *Keyless
+}
+
+// Keyless says why a table can have no key that matches rows, and what
+// works in its place, as phrases of the database package for the advice of
+// an error (ADR-0085).
+type Keyless struct {
+	// Reason says why, as in "the table holds a foreign table ...".
+	Reason string
+	// Step says what to declare in place of the table.
+	Step string
 }
 
 // Rule is a rule of the database that rewrites the statements of one kind
@@ -187,8 +205,8 @@ const (
 	RuleOnDelete RuleEvent = "DELETE"
 )
 
-// SetAsideKey is a unique index or constraint that cannot match rows as a
-// plan compares them.
+// SetAsideKey is a unique index or constraint, or the primary key, that
+// cannot match rows as a plan compares them.
 type SetAsideKey struct {
 	// Columns holds the columns of the key, in the order of the key. It is
 	// empty for a unique index that holds an expression, which Index names,
@@ -206,6 +224,13 @@ type SetAsideKey struct {
 	// for one whose index compares the values otherwise than a plan, by its
 	// collation or its operator class.
 	Structural bool
+	// Primary is true for the primary key of the table, which a plan does
+	// not take for its match key when its index is not valid (ADR-0085).
+	// Step then says what makes the key match rows, as a step of the
+	// database package for the advice of an error, such as how to make its
+	// index valid.
+	Primary bool
+	Step    string
 }
 
 // ColumnInfo is what the database knows about a column.

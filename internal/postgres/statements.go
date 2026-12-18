@@ -410,8 +410,7 @@ const (
 // deletesSQL. It names a declared row by its row identifier, ctid, in the
 // temporary table of the declared rows, which kortopi owns, and a stored row
 // by the values of its match key, typed as the key columns are, because the
-// role may lack the privilege to read the system columns of the table, and a
-// partition that is a foreign table may have no row identifiers. The write
+// role may lack the privilege to read the system columns of the table. The write
 // then runs in the settings of the session, and takes those rows: a declared
 // row by its identifier, a stored row by its key, with the equality of the
 // key that the plan used. Everything that depends on the settings, such as

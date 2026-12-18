@@ -186,6 +186,21 @@ func with(info TableInfo, change func(*TableInfo)) TableInfo {
 	return info
 }
 
+// invalidPrimaryKey gives info the primary key ("id"), set aside as one
+// whose index is not valid (ADR-0085).
+func invalidPrimaryKey(info *TableInfo) {
+	info.SetAsideKeys = append(info.SetAsideKeys, SetAsideKey{
+		Columns: []string{"id"}, Reason: "its index is not valid", Structural: true, Primary: true, Step: "make its index valid",
+	})
+}
+
+// keyless makes info a table that can have no key, as one that holds a
+// foreign table as a partition, with the reason and the step that say so
+// (ADR-0085).
+func keyless(info *TableInfo) {
+	info.Keyless = &Keyless{Reason: "it holds a foreign table", Step: "declare its partitions"}
+}
+
 // nullable marks a column of info as one that may be NULL.
 func nullable(name string) func(*TableInfo) {
 	return func(info *TableInfo) {
@@ -543,6 +558,118 @@ func TestBuildErrors(t *testing.T) {
 				`give the table a primary key, or a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
 				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, ` +
 				`and name it with key in [tables."a.t"] of data/kortopi.toml if it is a unique key`,
+		},
+		{
+			// A primary key whose index is not valid is no match key, and
+			// the table has it: the error names it as the primary key, and
+			// the advice gives the step that makes it match rows, not a
+			// primary key to add (ADR-0085).
+			name:  "a primary key that cannot match rows",
+			table: csvTable(tableT, "id", "name"),
+			info:  with(existing(nil, "id", "name"), invalidPrimaryKey),
+			want: `table a.t has no key that can match rows: the primary key ("id") cannot, because its index is not valid: ` +
+				`make its index valid, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, ` +
+				`and name it with key in [tables."a.t"] of data/kortopi.toml`,
+		},
+		{
+			name:  "a primary key and a unique key that cannot match rows",
+			table: csvTable(tableT, "id", "code"),
+			info: with(with(existing(nil, "id", "code"), invalidPrimaryKey), func(i *TableInfo) {
+				i.SetAsideKeys = append(i.SetAsideKeys, SetAsideKey{Columns: []string{"code"}, Reason: "its index uses another collation than column \"code\""})
+			}),
+			want: `table a.t has no key that can match rows: the primary key ("id") cannot, because its index is not valid, ` +
+				`and the unique key ("code") cannot, because its index uses another collation than column "code": ` +
+				`make its index valid, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, ` +
+				`and name it with key in [tables."a.t"] of data/kortopi.toml`,
+		},
+		{
+			name:  "a primary key that cannot match rows, and a unique key",
+			table: csvTable(tableT, "id", "code"),
+			info:  with(with(existing(nil, "id", "code"), invalidPrimaryKey), unique([]string{"code"})),
+			want: `table a.t has no primary key that can match rows: the primary key ("id") cannot, because its index is not valid: ` +
+				`name its unique key ("code") with key in [tables."a.t"] of data/kortopi.toml, or make its index valid`,
+		},
+		{
+			name:  "a primary key that cannot match rows, and a unique key with a column that may be NULL",
+			table: csvTable(tableT, "id", "code"),
+			info:  with(with(with(existing(nil, "id", "code"), invalidPrimaryKey), unique([]string{"code"})), nullable("code")),
+			want: `table a.t has no primary key that can match rows: the primary key ("id") cannot, because its index is not valid, ` +
+				`and its unique key ("code") cannot match rows while column "code" may be NULL: ` +
+				`make the column NOT NULL in the schema, and name the key with key in [tables."a.t"] of data/kortopi.toml, or make its index valid`,
+		},
+		{
+			name:     "chosen key that is a primary key that cannot match rows",
+			table:    csvTable(tableT, "id", "name"),
+			info:     with(existing(nil, "id", "name"), invalidPrimaryKey),
+			settings: config.Table{Key: []string{"id"}},
+			want: `data/kortopi.toml: key ("id") of table a.t is the primary key, which cannot match rows, because its index is not valid, and the table has no other key: ` +
+				`make its index valid, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, ` +
+				`and name it with key in [tables."a.t"] of data/kortopi.toml`,
+		},
+		{
+			name:     "chosen key that is a primary key that cannot match rows, of a table with a unique key",
+			table:    csvTable(tableT, "id", "code"),
+			info:     with(with(existing(nil, "id", "code"), invalidPrimaryKey), unique([]string{"code"})),
+			settings: config.Table{Key: []string{"id"}},
+			want: `data/kortopi.toml: key ("id") of table a.t is the primary key, which cannot match rows, because its index is not valid: ` +
+				`name the columns of one of its keys, ("code"), or make its index valid`,
+		},
+		{
+			name:     "chosen key that is no key, of a table whose primary key cannot match rows",
+			table:    csvTable(tableT, "id", "name"),
+			info:     with(existing(nil, "id", "name"), invalidPrimaryKey),
+			settings: config.Table{Key: []string{"name"}},
+			want: `data/kortopi.toml: key ("name") of table a.t is neither the primary key nor a unique key of the table, and the table has no key that can match rows: ` +
+				`the primary key ("id") cannot, because its index is not valid: ` +
+				`make its index valid, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, ` +
+				`or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class`,
+		},
+		{
+			name:     "chosen key that is no key, of a table whose primary key cannot match rows, with a unique key",
+			table:    csvTable(tableT, "id", "name", "code"),
+			info:     with(with(existing(nil, "id", "name", "code"), invalidPrimaryKey), unique([]string{"code"})),
+			settings: config.Table{Key: []string{"name"}},
+			want: `data/kortopi.toml: key ("name") of table a.t is neither the primary key nor a unique key of the table, so a match could be ambiguous, ` +
+				`and the primary key ("id") cannot match rows, because its index is not valid: name the columns of one of its keys, ("code")`,
+		},
+		{
+			// A table that can have no key, as one that holds a foreign
+			// table as a partition: the error gives the reason and the step
+			// of the table alone, whatever keys it has, and no key to give
+			// the table or to name (ADR-0085).
+			name:  "a table that can have no key, and has none",
+			table: csvTable(tableT, "id", "name"),
+			info:  with(existing(nil, "id", "name"), keyless),
+			want:  `table a.t has no key that can match rows, and can have none: it holds a foreign table: declare its partitions`,
+		},
+		{
+			name:  "a table that can have no key, with a primary key and a unique key that cannot match rows",
+			table: csvTable(tableT, "id", "name"),
+			info: with(with(with(existing(nil, "id", "name"), keyless), invalidPrimaryKey), func(i *TableInfo) {
+				i.SetAsideKeys = append(i.SetAsideKeys, SetAsideKey{Columns: []string{"name"}, Reason: "its index is not valid", Structural: true})
+			}),
+			want: `table a.t has no key that can match rows, and can have none: it holds a foreign table: declare its partitions`,
+		},
+		{
+			name:     "chosen key that is the primary key of a table that can have no key",
+			table:    csvTable(tableT, "id", "name"),
+			info:     with(with(existing(nil, "id", "name"), keyless), invalidPrimaryKey),
+			settings: config.Table{Key: []string{"id"}},
+			want: `data/kortopi.toml: key ("id") of table a.t cannot match rows, since the table has no key that can match rows, and can have none: ` +
+				`it holds a foreign table: declare its partitions`,
+		},
+		{
+			// The key names a column twice, which matters no more than any
+			// other key would.
+			name:     "chosen key that is no key, of a table that can have no key",
+			table:    csvTable(tableT, "id", "name"),
+			info:     with(existing(nil, "id", "name"), keyless),
+			settings: config.Table{Key: []string{"name", "name"}},
+			want: `data/kortopi.toml: key ("name", "name") of table a.t cannot match rows, since the table has no key that can match rows, and can have none: ` +
+				`it holds a foreign table: declare its partitions`,
 		},
 		{
 			// An index of an expression holds no column of its own, so the

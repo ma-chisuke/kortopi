@@ -376,12 +376,14 @@ mode = "insert"
   書く文の種類が多いモードにすると、テーブルのルールの誤りが表に出ることがある。`ON UPDATE` のルールはモード `upsert` か `sync` のテーブルの計画を止め、`ON DELETE` のルールはモード `sync` のテーブルの計画を止める（[ルールを持つテーブル](#ルールを持つテーブル)）。
 
 - `key` は、宣言の行と保存されている行を照合する列を挙げる。`key` がなければ、照合キーは主キーである。`key` の列は、次の条件を満たす。
-  - テーブルの主キーの列か、1つの一意キーの列そのものである。一意キーとは、`UNIQUE` 制約か、部分インデックスでも遅らせられるものでもなく、式を含まない一意インデックスである。
+  - テーブルの主キーの列か、1つの一意キーの列そのものである。一意キーとは、`UNIQUE` 制約か、有効で式を含まず、部分インデックスでも遅らせられるものでもない一意インデックスである。
   - どの列も `NOT NULL` である。
   - どの列も、そのテーブルのファイルが挙げている。
   - どの列の型も、等価性と B-tree の順序を持つ。計画は、それらで行を照合し、並べるからである。
 
   一意インデックスは、主キーのものも含め、キーのどの列についても列の照合順序と型の既定の演算子クラスを使うときだけ、キーとみなす。ほかの照合順序を持つ列に対する `code COLLATE "C"` のインデックスや、`slug text_pattern_ops` のインデックスはキーではない。計画が1つとみなす2つの値をインデックスが区別したり、その逆が起きたりしうるからである。
+
+  主キーも、インデックスが有効なときに限ってキーとみなす。`ALTER TABLE ONLY` がパーティションを持つパーティションテーブルに加える主キーは、インデックスが有効でない。そのテーブルは、キーの値が同じ2つの行を持ちうる（[行を照合できないキー](#行を照合できないキー)）。外部テーブルをどこかの深さでパーティションに持つテーブルは、キーを1つも持てない。
 
   列の順番は、計画がキーを表示する順番と、行を並べる順番を決める。
   キーの値を変えると、更新ではなく削除と挿入になる。データベースが生成する ID にとって何が起きるかは、[kortopi export](export.ja.md#生成される-id-の代わりの自然キー) が示す。
@@ -676,6 +678,51 @@ kortopi: data/kortopi.toml: key ("code") of table facility.rooms is neither the 
 
 主キーも、行を照合できるほかのキーもないときは、助言は一意キーに要ることをすべて挙げる。それは、列が `NOT NULL` であること、`DEFERRABLE` でない `UNIQUE` 制約か、有効で部分的でなく式を持たない一意インデックスであること、そしてそのインデックスが各列の照合順序とその型の既定の演算子クラスを使うことである。
 
+インデックスが有効でない主キーも、キーにならない。そのテーブルはキーの値が同じ2つの行を持ちえて、計画はその2つを1つの行とみなすからである。`ALTER TABLE ONLY` は、パーティションを持つパーティションテーブルにこのような主キーを加え、どのパーティションにもインデックスを作らない。計画と適用はどの書き込みよりも前に止まり、エラーは主キーと、主キーで行を照合できるようにする手順を示す。
+
+```text
+kortopi: table app.r has no key that can match rows: the primary key ("id") cannot, because its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions is: give each partition a primary key of the same columns, and attach the index of each to the index of the primary key with ALTER INDEX ATTACH PARTITION, or drop the primary key and add it again without ONLY, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, and name it with key in [tables."app.r"] of data/kortopi.toml
+```
+
+主キーのインデックスが有効になるのは、どのパーティションにも同じ列のインデックスがアタッチされ、`ALTER INDEX ... ATTACH PARTITION` が最後の1つをアタッチしたときである。すべてのパーティションのインデックスがアタッチ済みなら、そのどれかをもう一度アタッチしても有効になる。パーティションのインデックスは、主キーか `UNIQUE` 制約のものでなければならない。制約を持たない一意インデックスは、アタッチできない。`CREATE TABLE ... PARTITION OF` や `ALTER TABLE ... ATTACH PARTITION` で加えたパーティションには、インデックスがアタッチされる。ただし、それで主キーのインデックスが有効になることはない。主キーを削除して `ONLY` を付けずに加え直しても、インデックスは有効になる。キーの値が同じ2つの行をテーブルが持つあいだは、どちらの手順も失敗するので、先に行を一意にする。
+
+デタッチでパーティションがなくなっても、インデックスはそのままである。そのあと作ったパーティションにはインデックスがアタッチされるが、それでも有効になるものはない。このようなテーブルでは、エラーはキーを加え直す手順を示す。
+
+```text
+kortopi: table app.r has no key that can match rows: the primary key ("id") cannot, because its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions stays after they are all detached: drop the primary key and add it again without ONLY, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, and name it with key in [tables."app.r"] of data/kortopi.toml
+```
+
+このような主キーと、行を照合できる一意キーを持つテーブルは、`key` が一意キーを挙げれば、その一意キーで照合する。`key` がなければ、エラーはその一意キーを示す。主キーの列を挙げる `key` はエラーになる。次の2つの例のうち2つめは、上の最初のエラーのテーブル、つまりほかのキーを持たないテーブルのものである。
+
+```text
+kortopi: table app.r has no primary key that can match rows: the primary key ("id") cannot, because its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions is: name its unique key ("code", "id") with key in [tables."app.r"] of data/kortopi.toml, or give each partition a primary key of the same columns, and attach the index of each to the index of the primary key with ALTER INDEX ATTACH PARTITION, or drop the primary key and add it again without ONLY
+kortopi: data/kortopi.toml: key ("id") of table app.r is the primary key, which cannot match rows, because its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions is, and the table has no other key: give each partition a primary key of the same columns, and attach the index of each to the index of the primary key with ALTER INDEX ATTACH PARTITION, or drop the primary key and add it again without ONLY, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class, and name it with key in [tables."app.r"] of data/kortopi.toml
+```
+
+パーティション自身の主キーが有効なら、パーティションテーブルの主キーが有効でなくても、そのパーティションの行は自身の主キーで照合する。
+
+外部テーブルをどこかの深さでパーティションに持つテーブルは、キーを持てず、テーブル全体としては宣言できない。
+PostgreSQL は、外部テーブルにはインデックスを作らない。
+そのため、外部テーブルを持つパーティションテーブルには、`ONLY` を付けたときを除いて一意インデックスを作らず、`ONLY` で作ったインデックスは有効にならない。
+テーブルに対するどの手順も役に立たない。
+また PostgreSQL は、有効な主キーか一意インデックスを持つテーブルのパーティションに、外部テーブルを加えない。
+このようなテーブルの計画と適用は、テーブルのキーによらず、`key` があっても、どの書き込みよりも前に止まる。外部テーブルを持つパーティションテーブルでも同じである。
+エラーは、テーブルのキーを挙げず、キーを持てない理由と役に立つことを示す。
+1つめは、外部テーブルでなく外部テーブルを持ちもしないパーティションを、それぞれ独自のキーとともに、テーブルの代わりに宣言することである。ローカルのパーティションだけを持つパーティションテーブルも、そのようなキーを持てる。
+2つめは、外部テーブルの行を、それが保存されている場所で宣言することである。
+外部テーブルが読むのは、kortopi が接続できないデータベースのこともあり、データベースでないもののこともある。そのため、助言はこの方法を、kortopi が接続できるデータベースに行が保存されている場合に限って示す。
+
+```text
+kortopi: table app.r has no key that can match rows, and can have none: the table holds a foreign table in its tree of partitions, and a foreign table can have no index, so no primary key or unique key of the table can have a valid index: declare in place of the table the partitions of its tree that neither are nor hold a foreign table, each with a key of its own, and the rows of the foreign tables of the tree where they are stored, if that is a database that kortopi can connect to
+```
+
+どのパーティションも外部テーブルか外部テーブルを持つものであれば、エラーは2つめの方法だけを示す。外部テーブルだけを持つパーティション `app.r_mid` がその例である。`key` があれば、エラーはそのキーについてのものになり、理由と助言は同じである。
+
+```text
+kortopi: table app.r_mid has no key that can match rows, and can have none: the table holds a foreign table in its tree of partitions, and a foreign table can have no index, so no primary key or unique key of the table can have a valid index: declare the rows of the foreign tables of the tree where they are stored, if that is a database that kortopi can connect to
+kortopi: data/kortopi.toml: key ("id") of table app.r cannot match rows, since the table has no key that can match rows, and can have none: the table holds a foreign table in its tree of partitions, and a foreign table can have no index, so no primary key or unique key of the table can have a valid index: declare in place of the table the partitions of its tree that neither are nor hold a foreign table, each with a key of its own, and the rows of the foreign tables of the tree where they are stored, if that is a database that kortopi can connect to
+```
+
 ### ルールを持つテーブル
 
 ```text
@@ -778,4 +825,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:3213fe91cf03a695f7edb2b3c15572a84fd63e34d25aa4230e1e8db23daa07fd -->
+<!-- i18n-source: declaration.md sha256:059709bc0feeaa617118b3a9a42651c05ef0b91b2e5122a84f572a720d9fe913 -->
