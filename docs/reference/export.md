@@ -232,6 +232,18 @@ When the table has neither, no setting helps: a plan of the table fails until th
 note: table misc.tags has neither a primary key nor a unique key, so its rows are sorted by all their columns, and a plan of it fails: a match key must be a primary key or a unique key of the table, so give the table one in the schema
 ```
 
+A table whose primary key cannot match rows, because its index is not valid ([Declaration files](declaration.md#a-key-that-cannot-match-rows)), is exported as a table without a key, sorted by all its columns, and the note says why a plan does not use its primary key:
+
+```text
+note: table app.r has no key that can match rows, so its rows are sorted by all their columns, and a plan of it fails: the primary key ("id") cannot, because its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions is: give each partition a primary key of the same columns, and attach the index of each to the index of the primary key with ALTER INDEX ATTACH PARTITION, or drop the primary key and add it again without ONLY, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class
+```
+
+A table that holds a foreign table as a partition, at any depth, can have no key ([Declaration files](declaration.md#a-key-that-cannot-match-rows)), and is exported in the same way. Its note says why, and what to declare in its place:
+
+```text
+note: table app.r has no key that can match rows, and can have none, so its rows are sorted by all their columns, and a plan of it fails: the table holds a foreign table in its tree of partitions, and a foreign table can have no index, so no primary key or unique key of the table can have a valid index: declare in place of the table the partitions of its tree that neither are nor hold a foreign table, each with a key of its own, and the rows of the foreign tables of the tree where they are stored, if that is a database that kortopi can connect to
+```
+
 The settings may name the key before the first export too. An export does not check the settings against the declaration, so a `key` for a table that no file declares yet sorts its rows at that export.
 
 ## Refresh a declared table

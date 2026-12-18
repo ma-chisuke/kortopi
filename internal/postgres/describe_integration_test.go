@@ -4,7 +4,9 @@ package postgres
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/ma-chisuke/kortopi/internal/declaration"
@@ -295,6 +297,280 @@ func TestDescribeKeysThatMatchAsAPlanDoes(t *testing.T) {
 			checkDiff(t, s, plan.DiffRequest{
 				Table: csvTable("s", "coll", "code", "slug"), Key: []string{"code"}, Compare: []string{"slug"}, Updates: true, Deletes: true,
 			})
+		})
+	}
+}
+
+// A primary key whose index is not valid is no match key: the index could
+// hold two rows that the plan takes for one. It is set aside as a unique
+// index that is not valid is, with the reason and the step that makes it
+// match rows, and its index names no key (ADR-0085). ALTER TABLE ONLY gives
+// such a key to a partitioned table with partitions. A partition with an
+// index of its own keeps its key, and so does a partitioned table whose
+// partitions all have their indexes attached, also when the step attached
+// them. A primary key that is DEFERRABLE stays a primary key.
+//
+// The test pins too what PostgreSQL does with such a key, which the reason,
+// the step, and the reference say: the key is valid on a partitioned table
+// without partitions; ALTER INDEX ATTACH PARTITION makes it valid, also with
+// the index of a UNIQUE constraint, or with an index attached already, and
+// refuses a unique index that is no constraint; a partition that CREATE
+// TABLE PARTITION OF or ATTACH PARTITION adds, after a detach of the
+// partition without an index, and REINDEX make nothing valid; the key added
+// again without ONLY is valid, also on a table that a detach left without
+// partitions, whose key gets a reason and a step of its own; and REINDEX
+// INDEX makes valid the key of a table that is not partitioned.
+//
+// A table whose tree holds a foreign table, at any depth, can have no key,
+// whatever keys it has: Describe tells it from the tree, and says why, and
+// what to declare in its place, which differs where every partition is or
+// holds a foreign table. The test pins that PostgreSQL makes no unique index
+// on such a table, no index on a foreign table, and no foreign key that
+// reaches one, and that a table with a valid key takes no foreign table as a
+// partition. A partitioned partition of such a tree that holds only local
+// partitions keeps its key, and so does a table whose foreign partition is
+// pending detach, which PostgreSQL leaves out of a new index of the tree.
+func TestDescribePrimaryKeyWhoseIndexIsNotValid(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, `
+				CREATE SCHEMA app;
+				CREATE TABLE app.r (id integer NOT NULL, v text) PARTITION BY RANGE (id);
+				CREATE TABLE app.r_a PARTITION OF app.r FOR VALUES FROM (0) TO (10);
+				CREATE TABLE app.r_b PARTITION OF app.r FOR VALUES FROM (10) TO (20);
+				ALTER TABLE ONLY app.r ADD PRIMARY KEY (id);
+				ALTER TABLE app.r_b ADD PRIMARY KEY (id);
+				CREATE TABLE app.u (id integer NOT NULL, code text NOT NULL, CONSTRAINT u_code UNIQUE (code, id)) PARTITION BY RANGE (id);
+				CREATE TABLE app.u_a PARTITION OF app.u FOR VALUES FROM (0) TO (10);
+				ALTER TABLE ONLY app.u ADD PRIMARY KEY (id);
+				CREATE TABLE app.valid (id integer PRIMARY KEY, v text) PARTITION BY RANGE (id);
+				CREATE TABLE app.valid_a PARTITION OF app.valid FOR VALUES FROM (0) TO (10);
+				CREATE TABLE app.attached (id integer NOT NULL, v text) PARTITION BY RANGE (id);
+				CREATE TABLE app.attached_a PARTITION OF app.attached FOR VALUES FROM (0) TO (10);
+				ALTER TABLE ONLY app.attached ADD PRIMARY KEY (id);
+				ALTER TABLE app.attached_a ADD PRIMARY KEY (id);
+				ALTER INDEX app.attached_pkey ATTACH PARTITION app.attached_a_pkey;
+				CREATE TABLE app.t (id integer PRIMARY KEY, v text);
+				UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'app.t_pkey'::regclass;
+				CREATE TABLE app.deferred (id integer PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, v text);
+				CREATE TABLE app.empty (id integer NOT NULL) PARTITION BY RANGE (id);
+				ALTER TABLE ONLY app.empty ADD PRIMARY KEY (id);
+				CREATE TABLE app.uq (id integer NOT NULL) PARTITION BY RANGE (id);
+				CREATE TABLE app.uq_a PARTITION OF app.uq FOR VALUES FROM (0) TO (10);
+				ALTER TABLE ONLY app.uq ADD PRIMARY KEY (id);
+				ALTER TABLE app.uq_a ADD CONSTRAINT uq_a_id UNIQUE (id);
+				ALTER INDEX app.uq_pkey ATTACH PARTITION app.uq_a_id;
+				CREATE TABLE app.refused (id integer NOT NULL) PARTITION BY RANGE (id);
+				CREATE TABLE app.refused_a PARTITION OF app.refused FOR VALUES FROM (0) TO (10);
+				ALTER TABLE ONLY app.refused ADD PRIMARY KEY (id);
+				CREATE UNIQUE INDEX refused_a_id ON app.refused_a (id);
+				DO $$ BEGIN
+					ALTER INDEX app.refused_pkey ATTACH PARTITION app.refused_a_id;
+					RAISE 'ALTER INDEX attached a unique index that is no constraint';
+				EXCEPTION WHEN invalid_object_definition THEN NULL;
+				END $$;
+				CREATE TABLE app.added (id integer NOT NULL) PARTITION BY RANGE (id);
+				CREATE TABLE app.added_a PARTITION OF app.added FOR VALUES FROM (0) TO (10);
+				ALTER TABLE ONLY app.added ADD PRIMARY KEY (id);
+				ALTER TABLE app.added DETACH PARTITION app.added_a;
+				CREATE TABLE app.added_b PARTITION OF app.added FOR VALUES FROM (10) TO (20);
+				CREATE TABLE app.joined (id integer NOT NULL) PARTITION BY RANGE (id);
+				CREATE TABLE app.joined_a PARTITION OF app.joined FOR VALUES FROM (0) TO (10);
+				ALTER TABLE ONLY app.joined ADD PRIMARY KEY (id);
+				ALTER TABLE app.joined DETACH PARTITION app.joined_a;
+				ALTER TABLE app.joined_a ADD PRIMARY KEY (id);
+				ALTER TABLE app.joined ATTACH PARTITION app.joined_a FOR VALUES FROM (0) TO (10);
+				CREATE TABLE app.again (id integer NOT NULL) PARTITION BY RANGE (id);
+				CREATE TABLE app.again_a PARTITION OF app.again FOR VALUES FROM (0) TO (10);
+				ALTER TABLE ONLY app.again ADD PRIMARY KEY (id);
+				ALTER TABLE app.again DETACH PARTITION app.again_a;
+				CREATE TABLE app.again_b PARTITION OF app.again FOR VALUES FROM (10) TO (20);
+				ALTER INDEX app.again_pkey ATTACH PARTITION app.again_b_pkey;
+				CREATE TABLE app.readded (id integer NOT NULL) PARTITION BY RANGE (id);
+				CREATE TABLE app.readded_a PARTITION OF app.readded FOR VALUES FROM (0) TO (10);
+				ALTER TABLE ONLY app.readded ADD PRIMARY KEY (id);
+				ALTER TABLE app.readded DROP CONSTRAINT readded_pkey;
+				ALTER TABLE app.readded ADD PRIMARY KEY (id);
+				CREATE TABLE app.reindexed (id integer PRIMARY KEY);
+				UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'app.reindexed_pkey'::regclass;
+				CREATE TABLE app.detached (id integer NOT NULL) PARTITION BY RANGE (id);
+				CREATE TABLE app.detached_a PARTITION OF app.detached FOR VALUES FROM (0) TO (10);
+				ALTER TABLE ONLY app.detached ADD PRIMARY KEY (id);
+				ALTER TABLE app.detached DETACH PARTITION app.detached_a;
+				CREATE TABLE app.redone (id integer NOT NULL) PARTITION BY RANGE (id);
+				CREATE TABLE app.redone_a PARTITION OF app.redone FOR VALUES FROM (0) TO (10);
+				ALTER TABLE ONLY app.redone ADD PRIMARY KEY (id);
+				ALTER TABLE app.redone DETACH PARTITION app.redone_a;
+				ALTER TABLE app.redone DROP CONSTRAINT redone_pkey;
+				ALTER TABLE app.redone ADD PRIMARY KEY (id);
+				CREATE FOREIGN DATA WRAPPER unreadable;
+				CREATE SERVER nowhere FOREIGN DATA WRAPPER unreadable;
+				CREATE TABLE app.f (id integer NOT NULL, v text) PARTITION BY RANGE (id);
+				CREATE TABLE app.f_local PARTITION OF app.f FOR VALUES FROM (0) TO (10);
+				CREATE TABLE app.f_mid PARTITION OF app.f FOR VALUES FROM (10) TO (30) PARTITION BY RANGE (id);
+				CREATE FOREIGN TABLE app.f_far PARTITION OF app.f_mid FOR VALUES FROM (10) TO (20) SERVER nowhere;
+				CREATE TABLE app.f_mid_a PARTITION OF app.f_mid FOR VALUES FROM (20) TO (30);
+				CREATE TABLE app.f_side PARTITION OF app.f FOR VALUES FROM (30) TO (40) PARTITION BY RANGE (id);
+				CREATE TABLE app.f_side_a PARTITION OF app.f_side FOR VALUES FROM (30) TO (40);
+				ALTER TABLE ONLY app.f ADD PRIMARY KEY (id);
+				ALTER TABLE ONLY app.f_mid ADD PRIMARY KEY (id);
+				ALTER TABLE app.f_side ADD PRIMARY KEY (id);
+				ALTER INDEX app.f_pkey ATTACH PARTITION app.f_side_pkey;
+				ALTER TABLE app.f_local ADD PRIMARY KEY (id);
+				ALTER INDEX app.f_pkey ATTACH PARTITION app.f_local_pkey;
+				ALTER TABLE app.f_mid_a ADD PRIMARY KEY (id);
+				ALTER INDEX app.f_mid_pkey ATTACH PARTITION app.f_mid_a_pkey;
+				DO $$ BEGIN
+					CREATE UNIQUE INDEX f_id ON app.f (id);
+					RAISE 'CREATE UNIQUE INDEX made a unique index on a table that holds a foreign table';
+				EXCEPTION WHEN wrong_object_type THEN NULL;
+				END $$;
+				DO $$ BEGIN
+					ALTER TABLE app.f_mid DROP CONSTRAINT f_mid_pkey;
+					ALTER TABLE app.f_mid ADD PRIMARY KEY (id);
+					RAISE 'ADD PRIMARY KEY made a primary key without ONLY on a table that holds a foreign table';
+				EXCEPTION WHEN wrong_object_type THEN NULL;
+				END $$;
+				DO $$ BEGIN
+					CREATE INDEX f_far_id ON app.f_far (id);
+					RAISE 'CREATE INDEX made an index on a foreign table';
+				EXCEPTION WHEN wrong_object_type THEN NULL;
+				END $$;
+				CREATE TABLE app.n (id integer NOT NULL) PARTITION BY RANGE (id);
+				CREATE TABLE app.n_local PARTITION OF app.n FOR VALUES FROM (0) TO (10);
+				CREATE FOREIGN TABLE app.n_far PARTITION OF app.n FOR VALUES FROM (10) TO (20) SERVER nowhere;
+				CREATE UNIQUE INDEX n_id ON ONLY app.n (id);
+				CREATE TABLE app.g (id integer NOT NULL) PARTITION BY RANGE (id);
+				CREATE FOREIGN TABLE app.g_far PARTITION OF app.g FOR VALUES FROM (0) TO (10) SERVER nowhere;
+				CREATE TABLE app.g_mid PARTITION OF app.g FOR VALUES FROM (10) TO (30) PARTITION BY RANGE (id);
+				CREATE FOREIGN TABLE app.g_mid_far PARTITION OF app.g_mid FOR VALUES FROM (10) TO (20) SERVER nowhere;
+				CREATE TABLE app.pend (id integer NOT NULL) PARTITION BY RANGE (id);
+				CREATE TABLE app.pend_local PARTITION OF app.pend FOR VALUES FROM (0) TO (10);
+				CREATE FOREIGN TABLE app.pend_far PARTITION OF app.pend FOR VALUES FROM (10) TO (20) SERVER nowhere;
+				ALTER TABLE ONLY app.pend ADD PRIMARY KEY (id);
+				ALTER TABLE app.pend_local ADD PRIMARY KEY (id);
+				ALTER INDEX app.pend_pkey ATTACH PARTITION app.pend_local_pkey;
+				CREATE TABLE app.k (id integer PRIMARY KEY) PARTITION BY RANGE (id);
+				CREATE FOREIGN TABLE app.k_far (id integer NOT NULL) SERVER nowhere;
+				DO $$ BEGIN
+					CREATE FOREIGN TABLE app.k_new PARTITION OF app.k FOR VALUES FROM (0) TO (10) SERVER nowhere;
+					RAISE 'CREATE FOREIGN TABLE made a partition of a table with a valid key';
+				EXCEPTION WHEN wrong_object_type THEN NULL;
+				END $$;
+				DO $$ BEGIN
+					ALTER TABLE app.k ATTACH PARTITION app.k_far FOR VALUES FROM (10) TO (20);
+					RAISE 'ATTACH PARTITION attached a foreign table to a table with a valid key';
+				EXCEPTION WHEN wrong_object_type THEN NULL;
+				END $$;
+				CREATE TABLE app.p (id integer PRIMARY KEY);
+				CREATE TABLE app.fk (id integer NOT NULL, p integer REFERENCES app.p ON DELETE CASCADE) PARTITION BY RANGE (id);
+				DO $$ BEGIN
+					CREATE FOREIGN TABLE app.fk_far PARTITION OF app.fk FOR VALUES FROM (0) TO (10) SERVER nowhere;
+					RAISE 'CREATE FOREIGN TABLE made a partition of a table with a foreign key';
+				EXCEPTION WHEN wrong_object_type THEN NULL;
+				END $$;
+				DO $$ BEGIN
+					ALTER TABLE app.f_mid ADD FOREIGN KEY (id) REFERENCES app.p ON DELETE CASCADE;
+					RAISE 'ADD FOREIGN KEY made a foreign key on a table that holds a foreign table';
+				EXCEPTION WHEN wrong_object_type THEN NULL;
+				END $$;
+				DO $$ BEGIN
+					ALTER TABLE app.k_far ADD FOREIGN KEY (id) REFERENCES app.p;
+					RAISE 'ADD FOREIGN KEY made a foreign key on a foreign table';
+				EXCEPTION WHEN feature_not_supported THEN NULL;
+				END $$;
+			`)
+			// The index of the primary key of app.pend is not valid while
+			// its foreign partition is there, and becomes valid when an
+			// attach checks it again with the partition pending detach.
+			db.LeaveDetachPending(t, "app.pend", "app.pend_far")
+			db.Exec(t, `ALTER INDEX app.pend_pkey ATTACH PARTITION app.pend_local_pkey`)
+			// REINDEX of a partitioned index runs outside a transaction
+			// block, so each runs alone.
+			db.Exec(t, `REINDEX INDEX app.r_pkey`)
+			db.Exec(t, `REINDEX TABLE app.r`)
+			db.Exec(t, `REINDEX INDEX app.reindexed_pkey`)
+			s := db.session(t, t.TempDir())
+			name := func(table string) declaration.TableName { return declaration.TableName{Schema: "app", Name: table} }
+			partitioned := plan.SetAsideKey{
+				Columns:    []string{"id"},
+				Reason:     "its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions is",
+				Structural: true,
+				Primary:    true,
+				Step: "give each partition a primary key of the same columns, and attach the index of each to the index of the primary key with ALTER INDEX ATTACH PARTITION, " +
+					"or drop the primary key and add it again without ONLY",
+			}
+			reason := "the table holds a foreign table in its tree of partitions, and a foreign table can have no index, " +
+				"so no primary key or unique key of the table can have a valid index"
+			foreign := "the rows of the foreign tables of the tree where they are stored, if that is a database that kortopi can connect to"
+			local := &plan.Keyless{Reason: reason, Step: "declare in place of the table the partitions of its tree that neither are nor hold a foreign table, " +
+				"each with a key of its own, and " + foreign}
+			remote := &plan.Keyless{Reason: reason, Step: "declare " + foreign}
+			type keys struct {
+				primary []string
+				unique  [][]string
+				aside   []plan.SetAsideKey
+				// indexes are the names of the indexes that name a key.
+				indexes []string
+				keyless *plan.Keyless
+			}
+			want := map[declaration.TableName]keys{
+				name("r"):        {aside: []plan.SetAsideKey{partitioned}},
+				name("r_a"):      {},
+				name("r_b"):      {primary: []string{"id"}, indexes: []string{"r_b_pkey"}},
+				name("u"):        {unique: [][]string{{"code", "id"}}, aside: []plan.SetAsideKey{partitioned}, indexes: []string{"u_a_code_id_key", "u_code"}},
+				name("valid"):    {primary: []string{"id"}, indexes: []string{"valid_a_pkey", "valid_pkey"}},
+				name("attached"): {primary: []string{"id"}, indexes: []string{"attached_a_pkey", "attached_pkey"}},
+				name("t"): {aside: []plan.SetAsideKey{{
+					Columns: []string{"id"}, Reason: "its index is not valid", Structural: true, Primary: true, Step: "rebuild the index of the primary key with REINDEX INDEX",
+				}}},
+				name("deferred"):  {primary: []string{"id"}, indexes: []string{"deferred_pkey"}},
+				name("empty"):     {primary: []string{"id"}, indexes: []string{"empty_pkey"}},
+				name("uq"):        {primary: []string{"id"}, indexes: []string{"uq_a_id", "uq_pkey"}},
+				name("refused"):   {aside: []plan.SetAsideKey{partitioned}},
+				name("added"):     {aside: []plan.SetAsideKey{partitioned}},
+				name("joined"):    {aside: []plan.SetAsideKey{partitioned}},
+				name("again"):     {primary: []string{"id"}, indexes: []string{"again_b_pkey", "again_pkey"}},
+				name("readded"):   {primary: []string{"id"}, indexes: []string{"readded_a_pkey", "readded_pkey"}},
+				name("reindexed"): {primary: []string{"id"}, indexes: []string{"reindexed_pkey"}},
+				name("detached"): {aside: []plan.SetAsideKey{{
+					Columns:    []string{"id"},
+					Reason:     "its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions stays after they are all detached",
+					Structural: true, Primary: true, Step: "drop the primary key and add it again without ONLY",
+				}}},
+				name("redone"): {primary: []string{"id"}, indexes: []string{"redone_pkey"}},
+				name("f"):      {aside: []plan.SetAsideKey{partitioned}, keyless: local},
+				name("f_mid"):  {aside: []plan.SetAsideKey{partitioned}, keyless: local},
+				name("n"): {aside: []plan.SetAsideKey{{
+					Columns: []string{"id"}, Reason: unusableIndexes["invalid"], Structural: true,
+				}}, keyless: local},
+				name("g"):       {keyless: remote},
+				name("g_mid"):   {keyless: remote},
+				name("pend"):    {primary: []string{"id"}, indexes: []string{"pend_local_pkey", "pend_pkey"}},
+				name("f_local"): {primary: []string{"id"}, indexes: []string{"f_local_pkey"}},
+				name("f_mid_a"): {primary: []string{"id"}, indexes: []string{"f_mid_a_pkey"}},
+				name("f_side"):  {primary: []string{"id"}, indexes: []string{"f_side_a_pkey", "f_side_pkey"}},
+				name("k"):       {primary: []string{"id"}, indexes: []string{"k_pkey"}},
+			}
+			names := make([]declaration.TableName, 0, len(want))
+			for n := range want {
+				names = append(names, n)
+			}
+			infos, err := s.Describe(t.Context(), names)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for n, w := range want {
+				info := infos[n]
+				got := keys{
+					primary: info.PrimaryKey, unique: info.UniqueKeys, aside: info.SetAsideKeys, indexes: slices.Sorted(maps.Keys(s.tables[n].keyIndexes)),
+					keyless: info.Keyless,
+				}
+				if !reflect.DeepEqual(got, w) {
+					t.Errorf("keys of %s:\ngot  %+v\nwant %+v", n, got, w)
+				}
+			}
 		})
 	}
 }

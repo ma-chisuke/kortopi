@@ -232,6 +232,18 @@ note: table misc.pairs has no primary key, so its rows are sorted by all their c
 note: table misc.tags has neither a primary key nor a unique key, so its rows are sorted by all their columns, and a plan of it fails: a match key must be a primary key or a unique key of the table, so give the table one in the schema
 ```
 
+インデックスが有効でないために主キーで行を照合できないテーブル（[宣言のファイル](declaration.ja.md#行を照合できないキー)）は、キーのないテーブルとして、すべての列で行を並べて書き出す。注記は、計画がその主キーを使わない理由を示す。
+
+```text
+note: table app.r has no key that can match rows, so its rows are sorted by all their columns, and a plan of it fails: the primary key ("id") cannot, because its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions is: give each partition a primary key of the same columns, and attach the index of each to the index of the primary key with ALTER INDEX ATTACH PARTITION, or drop the primary key and add it again without ONLY, or give the table a unique key that can match rows, whose columns are NOT NULL: a UNIQUE constraint that is not DEFERRABLE, or a unique index that is valid, not partial, and holds no expression, and whose index uses the collation of each column and its default operator class
+```
+
+外部テーブルをどこかの深さでパーティションに持つテーブルは、キーを持てない（[宣言のファイル](declaration.ja.md#行を照合できないキー)）。そのテーブルも同じように書き出し、注記はその理由と、代わりに宣言するものを示す。
+
+```text
+note: table app.r has no key that can match rows, and can have none, so its rows are sorted by all their columns, and a plan of it fails: the table holds a foreign table in its tree of partitions, and a foreign table can have no index, so no primary key or unique key of the table can have a valid index: declare in place of the table the partitions of its tree that neither are nor hold a foreign table, each with a key of its own, and the rows of the foreign tables of the tree where they are stored, if that is a database that kortopi can connect to
+```
+
 最初の書き出しの前にキーを指定してもよい。書き出しは設定を宣言と照らし合わせない。そのため、まだどのファイルも宣言していないテーブルの `key` も、その書き出しで行を並べる。
 
 ## 宣言したテーブルを書き出し直す
@@ -632,4 +644,4 @@ kortopi: invalid value for flag --format: give csv or sql
 
 この振る舞いの理由は、[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0028](../adr/ADR-0028-export-named-tables-into-a-file-each.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0076](../adr/ADR-0076-move-every-file-of-an-export-into-place-after-a-failed-write-to-standard-output.ja.md)・[ADR-0077](../adr/ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.ja.md)・[ADR-0079](../adr/ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.ja.md) にある。
 
-<!-- i18n-source: export.md sha256:1bc8b1cdea4db24180dbd8da53b5e2985701e7923b7155c0788492f09b5a23ba -->
+<!-- i18n-source: export.md sha256:091346051e1d1cef6a46207cdaf07205e30c8aadcb65ca822636387c6f0d34b5 -->

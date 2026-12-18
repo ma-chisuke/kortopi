@@ -437,12 +437,28 @@ func prepare(decl *declaration.Declaration, declared map[declaration.TableName]*
 		key = j.req.Columns
 		settingsFile := filepath.Join(decl.Dir, config.FileName)
 		keys, advice := plan.UniqueKeyAdvice(info, name, settingsFile)
+		// A table whose primary key cannot match rows has one, and the note
+		// says why a plan does not use it (ADR-0085).
+		lacks := "no primary key"
+		if pk := plan.SetAsidePrimaryKey(info); pk != "" && advice != "" {
+			lacks = "no primary key that can match rows"
+			if len(keys) > 0 {
+				advice = pk + ": " + advice
+			} else {
+				advice = pk + ", and " + advice
+			}
+		}
 		switch {
+		case info.Keyless != nil:
+			// No key of the table can match rows, nor any key that the
+			// table could be given (ADR-0085).
+			note = fmt.Sprintf("note: table %s has no key that can match rows, and can have none, so its rows are sorted by all their columns, and a plan of it fails: %s: %s",
+				name, info.Keyless.Reason, info.Keyless.Step)
 		case len(keys) > 0:
-			note = fmt.Sprintf("note: table %s has no primary key, so its rows are sorted by all their columns, and a plan of it needs a key: %s", name, advice)
+			note = fmt.Sprintf("note: table %s has %s, so its rows are sorted by all their columns, and a plan of it needs a key: %s", name, lacks, advice)
 		case advice != "":
 			// A plan refuses a key column that may be NULL.
-			note = fmt.Sprintf("note: table %s has no primary key, so its rows are sorted by all their columns, and a plan of it fails: %s", name, advice)
+			note = fmt.Sprintf("note: table %s has %s, so its rows are sorted by all their columns, and a plan of it fails: %s", name, lacks, advice)
 		case len(info.SetAsideKeys) > 0:
 			// The table has keys, but none that can match rows as a plan
 			// compares them (ADR-0023).

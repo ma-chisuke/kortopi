@@ -40,6 +40,9 @@ type tableMeta struct {
 	// setAsideKeys are the unique keys that cannot match rows as a plan
 	// compares them.
 	setAsideKeys []plan.SetAsideKey
+	// keyless is set for a table that can have no key that matches rows
+	// (keylessTree).
+	keyless *plan.Keyless
 	// oid is the OID of the table.
 	oid uint32
 	// keyIndexes holds the columns of the index of each key, by the name of
@@ -104,7 +107,7 @@ func (m *tableMeta) info() plan.TableInfo {
 		Exists: m.exists, PrimaryKey: m.primaryKey, UniqueKeys: m.uniqueKeys, SetAsideKeys: m.setAsideKeys, PartitionOf: m.partitionOf,
 		Partitions: m.partitions,
 		NearNames:  m.nearNames, NearSchemas: m.nearSchemas,
-		Rules: m.rules,
+		Rules: m.rules, Keyless: m.keyless,
 	}
 	for _, c := range m.columns {
 		info.Columns = append(info.Columns, plan.ColumnInfo{
@@ -296,6 +299,10 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 				WHERE c.relkind = 'p' AND pt.relid <> c.oid
 				ORDER BY pt.level, partns.nspname COLLATE pg_catalog."C", pc.relname COLLATE pg_catalog."C"),
 			c.relhasrules,
+			c.relkind = 'p' AND `+holdsForeignSQL("c.oid")+`,
+			CASE WHEN c.relkind = 'p' AND `+holdsForeignSQL("c.oid")+` THEN EXISTS (SELECT FROM pg_catalog.pg_partition_tree(c.oid::pg_catalog.regclass) AS lt
+				JOIN pg_catalog.pg_class AS lc ON lc.oid = lt.relid
+				WHERE lt.relid <> c.oid AND lc.relkind <> 'f' AND NOT `+holdsForeignSQL("lt.relid")+`) ELSE false END,
 			`+ownedSequenceSQL+`
 		FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) AS r(nspname, relname)
 		JOIN pg_catalog.pg_namespace AS n ON n.nspname = r.nspname
@@ -313,7 +320,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 	for rows.Next() {
 		var schema, table, kind string
 		var oid uint32
-		var rowSecurity, hasRules bool
+		var rowSecurity, hasRules, foreignTree, localPartitions bool
 		// The functions of the privileges read the newest catalogs, and give
 		// NULL for a table of the snapshot that is gone.
 		var schemaUsage, selectable, insertable, updatable, deletable *bool
@@ -325,7 +332,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 		var partitionOf, partitions [][]string
 		var sequence []string
 		if err := rows.Scan(&schema, &table, &oid, &kind, &rowSecurity, &schemaUsage, &column, &notNull, &generated, &identityAlways, &typ, &hasDefault, &typeName, &collatable,
-			&selectable, &insertable, &updatable, &deletable, &partitionOf, &partitions, &hasRules, &sequence); err != nil {
+			&selectable, &insertable, &updatable, &deletable, &partitionOf, &partitions, &hasRules, &foreignTree, &localPartitions, &sequence); err != nil {
 			return nil, fmt.Errorf("read the columns of the tables: %w", err)
 		}
 		m := metas[declaration.TableName{Schema: schema, Name: table}]
@@ -356,6 +363,9 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 		m.hasRules = hasRules
 		m.oid = oid
 		m.partitionOf, m.partitions = tableNames(partitionOf), tableNames(partitions)
+		if foreignTree {
+			m.keyless = keylessTree(localPartitions)
+		}
 		byOID[oid] = m
 		if column != nil {
 			col := columnMeta{
@@ -497,11 +507,74 @@ var unusableIndexes = map[string]string{
 	"partial":    "its index is partial, so it holds only the rows that its WHERE clause selects",
 }
 
+// invalidPrimaryKey says why a primary key whose index is not valid cannot
+// match rows, and what makes it match rows, for the error of a key
+// (ADR-0085). ALTER TABLE ONLY adds such a key to a partitioned table with
+// partitions. PostgreSQL 15 to 18 mark its index valid when ALTER INDEX
+// ATTACH PARTITION attaches to it the index of a partition, even one that is
+// attached already, and every partition has an index attached; CREATE TABLE
+// PARTITION OF and ATTACH PARTITION attach the index of the new partition,
+// and mark nothing valid. The index stays as it is when DETACH PARTITION
+// leaves the table without partitions: no index is left to attach, and a
+// new partition does not make it valid, but adding the key again without
+// ONLY makes a valid one. On a table that is not partitioned, only a change
+// of the catalogs makes such a key, and REINDEX makes its index valid.
+//
+// A table that holds a foreign table in its tree can have no key at all,
+// and its errors say so in place of the keys (keylessTree).
+func invalidPrimaryKey(partitioned, partitions bool) (reason, step string) {
+	switch {
+	case partitioned && partitions:
+		return "its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions is",
+			"give each partition a primary key of the same columns, and attach the index of each to the index of the primary key with ALTER INDEX ATTACH PARTITION, " +
+				"or drop the primary key and add it again without ONLY"
+	case partitioned:
+		return "its index is not valid, as the index of a primary key that ALTER TABLE ONLY added to a partitioned table with partitions stays after they are all detached",
+			"drop the primary key and add it again without ONLY"
+	}
+	return "its index is not valid", "rebuild the index of the primary key with REINDEX INDEX"
+}
+
+// holdsForeignSQL is an SQL condition that is true when the relation rel, an
+// expression of type regclass or oid, is a foreign table or holds one in its
+// tree of partitions, at any depth. pg_partition_tree leaves out a partition
+// that is pending detach, as PostgreSQL 15 to 18 do when they make an index
+// of the tree.
+func holdsForeignSQL(rel string) string {
+	return `EXISTS (SELECT FROM pg_catalog.pg_partition_tree(` + rel + `::pg_catalog.regclass) AS ft
+				JOIN pg_catalog.pg_class AS fc ON fc.oid = ft.relid WHERE fc.relkind = 'f')`
+}
+
+// keylessTree says why a partitioned table that holds a foreign table in its
+// tree of partitions, at any depth, can have no key that matches rows, and
+// what works in its place (ADR-0085). PostgreSQL 15 to 18 make no index on a
+// foreign table, and so refuse a unique index of a partitioned table that
+// holds one, but with ONLY, whose index stays not valid, since no index of
+// the foreign table can be attached to it. Nor do they take a foreign table
+// as a partition of a table whose primary key or unique index is valid.
+//
+// The partitions of the tree that neither are nor hold a foreign table, when
+// local is true, can have keys of their own, and be declared in place of the
+// table. The rows of the foreign tables can be declared only where they are
+// stored, as in the database that postgres_fdw reads, when kortopi can
+// connect to it.
+func keylessTree(local bool) *plan.Keyless {
+	const reason = "the table holds a foreign table in its tree of partitions, and a foreign table can have no index, " +
+		"so no primary key or unique key of the table can have a valid index"
+	const foreign = "the rows of the foreign tables of the tree where they are stored, if that is a database that kortopi can connect to"
+	if local {
+		return &plan.Keyless{Reason: reason, Step: "declare in place of the table the partitions of its tree that neither are nor hold a foreign table, " +
+			"each with a key of its own, and " + foreign}
+	}
+	return &plan.Keyless{Reason: reason, Step: "declare " + foreign}
+}
+
 // readKeys fills in the primary key and the unique keys of the tables. A
 // unique key is a UNIQUE constraint or a unique index that is valid, not
 // partial, not deferrable, and has no expression among its columns; it lists
 // the key columns, not the INCLUDE columns. A unique index of another kind is
-// set aside with the reason.
+// set aside with the reason, and so is a primary key whose index is not
+// valid (ADR-0085).
 //
 // A plan matches rows with the collation of each column and the default
 // equality of its type. A key is kept only when its index agrees: for every
@@ -531,8 +604,8 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 				JOIN pg_catalog.pg_opclass AS oc ON oc.oid = k.opclass
 				WHERE k.n <= i.indnkeyatts AND (k.coll IS DISTINCT FROM a.attcollation OR NOT oc.opcdefault)
 				ORDER BY k.n LIMIT 1),
-			CASE WHEN i.indisprimary THEN ''
-				WHEN NOT i.indisvalid THEN 'invalid'
+			CASE WHEN NOT i.indisvalid THEN 'invalid'
+				WHEN i.indisprimary THEN ''
 				WHEN NOT i.indimmediate THEN 'deferrable'
 				WHEN i.indexprs IS NOT NULL THEN 'expression'
 				WHEN i.indpred IS NOT NULL THEN 'partial'
@@ -563,8 +636,14 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 			// A unique index that no key can use for what it holds or when it
 			// checks the rows (ADR-0023), named so that an error can say why.
 			k := plan.SetAsideKey{Columns: columns, Reason: unusableIndexes[kind], Structural: true}
-			if kind == "expression" {
+			switch {
+			case kind == "expression":
 				k = plan.SetAsideKey{Index: index, Expression: expression, Reason: unusableIndexes[kind], Structural: true}
+			case primary:
+				// A primary key whose index is not valid, which can hold
+				// two rows with one value of the key (ADR-0085).
+				k.Primary = true
+				k.Reason, k.Step = invalidPrimaryKey(m.partitioned, len(m.partitions) > 0)
 			}
 			m.setAsideKeys = append(m.setAsideKeys, k)
 			continue
