@@ -39,7 +39,7 @@ apply は、テーブルを一度読むと、終わるまでそのテーブル�
 
 PostgreSQL 15 から 18 は、次のように振る舞う。この記録のテストがそれを確かめる。
 
-- `INSERT ... ON CONFLICT (<列>) DO NOTHING` は、競合の判定に一意インデックスを使う。ただし、有効で部分インデックスでなく、式を含まないものに限る。キーの列も、ちょうどそれらの列でなければならないが、順は問わない。そのようなインデックスがなければ、`there is no unique or exclusion constraint matching the ON CONFLICT specification`（SQLSTATE `42P10`）で失敗する。`INCLUDE` に列を足したインデックス、`NULLS NOT DISTINCT` のもの、`DEFERRABLE` のものは使える。
+- `INSERT ... ON CONFLICT (<列>) DO NOTHING` は、競合の判定に一意インデックスを使う。ただし、有効で部分インデックスでなく、式を含まないものに限る。キーの列も、ちょうどそれらの列でなければならないが、順は問わない。そのようなインデックスがなければ、`there is no unique or exclusion constraint matching the ON CONFLICT specification`（SQLSTATE `42P10`）で失敗する。`INCLUDE` に列を足したインデックスと、`NULLS NOT DISTINCT` のものは使える。`DEFERRABLE` のものが使えるのは、`EXPLAIN` のように文の実行計画を立てるあいだだけである。挿入そのものは、実行すると失敗する。エラーは `ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters`（SQLSTATE `55000`）である。
 - 競合の判定に使う各列には、照合順序と演算子クラスを書ける。`"code" COLLATE "pg_catalog"."default" "pg_catalog"."text_ops"` がその例である。そのときインデックスは、その列にその照合順序を持ち、書いたものと演算子族と入力の型が同じ演算子クラスを持たなければならない。書かなければ、照合順序と演算子クラスを問わず、その列の一意インデックスが使われる。非決定的な照合順序の列での `"C"` のものや、`citext` の列での `text_ops` のものも使われる。それらは、列が等しいとする値を区別して保つ。
 - プランナーは、文がテーブルにロックを取ると、最新のカタログを読む。スナップショットのあとでほかのセッションが削除したキーは、その文にとってはない。一方、トランザクションでのカタログの問い合わせは、まだそのキーを示す。
 - `ANALYZE` のない `EXPLAIN` は、文の実行計画を立てて権限を検査し、ロックを取るが、何も実行しない。行を書かず、トリガーを発火させない。挿入では、そのロックは挿入のロックである `ROW EXCLUSIVE` である。競合の判定に使う列には、`SELECT` が要る。
@@ -185,6 +185,7 @@ apply のトランザクション自身がキーを削除するか置き換え�
 - 悪い点：SQL としての計画が変わる。重複したキーで apply が止まる場合も、スクリプトは止まらなくなる。
 - 悪い点：スナップショットのあとで別のトランザクションが挿入した行は、エラーなしに飛ばされる。今は、apply が失敗してもう一度実行するよう求める。飛ばしたことが何を意味するかは、書き込みの行数の確認が決めることになる。
 - 悪い点：PostgreSQL は同じテーブルでそれを拒むので、そこでは挿入が失敗する。
+- 悪い点：照合キーが `DEFERRABLE` の主キーであるテーブルでは、挿入がどれも失敗する。PostgreSQL は、文の実行計画を立てるときにはそのキーを競合の判定に使うが、文を実行するときには拒む。
 
 ## 補足
 
@@ -193,4 +194,4 @@ apply のトランザクション自身がキーを削除するか置き換え�
 - [DROP INDEX](https://www.postgresql.org/docs/current/sql-dropindex.html)：`CONCURRENTLY` について
 - 利用者のためのリファレンス：[docs/reference/apply.ja.md](../reference/apply.ja.md#ほかのセッションが削除するか置き換えた照合キー)
 
-<!-- i18n-source: ADR-0086-check-the-match-key-of-a-table-right-before-the-insert-of-an-apply.md sha256:379cb4912b72420b239f055ab53ad119cda9f3c2d1c93443e6f6cfb8d6a1b75e -->
+<!-- i18n-source: ADR-0086-check-the-match-key-of-a-table-right-before-the-insert-of-an-apply.md sha256:90395bb1314b76ef4f96a0263a64078aefd13deb03e9e8f7135ab68b0fd6b90c -->

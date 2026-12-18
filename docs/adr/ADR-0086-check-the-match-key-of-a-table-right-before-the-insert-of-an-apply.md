@@ -39,7 +39,7 @@ While it waits, the index is still there, and PostgreSQL still keeps two rows wi
 
 PostgreSQL 15 to 18 do the following, as the tests of this record find:
 
-- `INSERT ... ON CONFLICT (<columns>) DO NOTHING` takes as its arbiter only a unique index that is valid, not partial, holds no expression, and has exactly these columns as its key columns, in any order. Without one, it fails with `there is no unique or exclusion constraint matching the ON CONFLICT specification` (SQLSTATE `42P10`). An index whose `INCLUDE` holds more columns, one with `NULLS NOT DISTINCT`, and one that is `DEFERRABLE` serve.
+- `INSERT ... ON CONFLICT (<columns>) DO NOTHING` takes as its arbiter only a unique index that is valid, not partial, holds no expression, and has exactly these columns as its key columns, in any order. Without one, it fails with `there is no unique or exclusion constraint matching the ON CONFLICT specification` (SQLSTATE `42P10`). An index whose `INCLUDE` holds more columns and one with `NULLS NOT DISTINCT` serve. One that is `DEFERRABLE` serves only while the statement is planned, as by `EXPLAIN`: the insert itself fails when it runs, with `ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters` (SQLSTATE `55000`).
 - Each column of the arbiter can name a collation and an operator class, as `"code" COLLATE "pg_catalog"."default" "pg_catalog"."text_ops"`. The index must then have that collation on the column, and an operator class of the same family and input type as the one named. Without them, a unique index on the columns of any collation or operator class serves: one of `"C"` on a column of a nondeterministic collation, or one of `text_ops` on a column of `citext`, which keep apart values that the column takes for equal.
 - The planner reads the newest catalogs once the statement holds its lock on the table: a key that another session dropped after the snapshot is gone for the statement, while a query of the catalogs in the transaction still shows it.
 - `EXPLAIN` without `ANALYZE` plans the statement, checks its privileges, and takes its locks, and runs nothing: it writes no row and fires no trigger. For an insert, the lock is `ROW EXCLUSIVE`, the lock of the insert. The arbiter needs `SELECT` on its columns.
@@ -185,6 +185,7 @@ This refines ADR-0047:
 - Bad, because the plan as SQL would change, and a script would no longer stop on a duplicate key where the apply of the plan stops.
 - Bad, because a row that another transaction inserts after the snapshot would be skipped without an error, where the apply fails and asks to run it again today, and the counts of the writes would decide what that means.
 - Bad, because PostgreSQL refuses it on the same tables, which would then fail.
+- Bad, because the insert would fail on every table whose match key is a `DEFERRABLE` primary key, which PostgreSQL takes as the arbiter when it plans the statement, and refuses when it runs it.
 
 ## More Information
 
