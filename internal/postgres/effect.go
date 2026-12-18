@@ -725,14 +725,18 @@ func (w *walk) parents(e edge, root *loadedTable, i, lv int) string {
 }
 
 // keyMatch returns the condition that the referencing values refs, one for
-// each column of e, reference the row s: the columns of the foreign key are
-// equal with its own operators and collations, as PostgreSQL checks the key.
+// each column of e, reference the row s, as the action ON DELETE of e finds
+// the referencing rows: the columns of the foreign key are equal by its own
+// operators, and, where the two columns of a pair have different
+// collations, by the collation by which the action finds the rows
+// (actionCollation), which the condition names, since it compares values of
+// the two columns.
 func keyMatch(e edge, refs []string) string {
 	parts := make([]string, len(e.columns))
 	for i := range e.columns {
 		ref := refs[i]
-		if i < len(e.collations) && e.collations[i] != "" {
-			ref = "(" + ref + " COLLATE " + e.collations[i] + ")"
+		if i < len(e.collations) {
+			ref = collated(ref, e.collations[i])
 		}
 		// The operators of a foreign key take the referenced value first.
 		parts[i] = equalExpr(e.ops[i], storedAlias+"."+quoteIdent(e.referenced[i]), ref)
@@ -1087,18 +1091,7 @@ func (w *walk) edgesTo(ctx context.Context, targets []uint32) ([]edge, error) {
 				JOIN pg_catalog.pg_namespace AS on_ ON on_.oid = o.oprnamespace ORDER BY k.i),
 			ARRAY(SELECT o.oprname::pg_catalog.text FROM pg_catalog.unnest(co.conpfeqop) WITH ORDINALITY AS k(op, i)
 				JOIN pg_catalog.pg_operator AS o ON o.oid = k.op ORDER BY k.i),
-			ARRAY(SELECT COALESCE(cn.nspname::pg_catalog.text, '') FROM ROWS FROM (pg_catalog.unnest(co.conkey), pg_catalog.unnest(co.confkey))
-					WITH ORDINALITY AS k(fk, pk, i)
-				JOIN pg_catalog.pg_attribute AS fa ON fa.attrelid = co.conrelid AND fa.attnum = k.fk
-				JOIN pg_catalog.pg_attribute AS pa ON pa.attrelid = co.confrelid AND pa.attnum = k.pk
-				LEFT JOIN pg_catalog.pg_collation AS cl ON cl.oid = pa.attcollation AND pa.attcollation <> fa.attcollation
-				LEFT JOIN pg_catalog.pg_namespace AS cn ON cn.oid = cl.collnamespace ORDER BY k.i),
-			ARRAY(SELECT COALESCE(cl.collname::pg_catalog.text, '') FROM ROWS FROM (pg_catalog.unnest(co.conkey), pg_catalog.unnest(co.confkey))
-					WITH ORDINALITY AS k(fk, pk, i)
-				JOIN pg_catalog.pg_attribute AS fa ON fa.attrelid = co.conrelid AND fa.attnum = k.fk
-				JOIN pg_catalog.pg_attribute AS pa ON pa.attrelid = co.confrelid AND pa.attnum = k.pk
-				LEFT JOIN pg_catalog.pg_collation AS cl ON cl.oid = pa.attcollation AND pa.attcollation <> fa.attcollation
-				ORDER BY k.i),
+			`+keyCollationsSQL()+`,
 			ARRAY(SELECT a.attname::pg_catalog.text
 				FROM pg_catalog.unnest(COALESCE(NULLIF(co.confdelsetcols, '{}'::pg_catalog.int2[]), co.conkey)) WITH ORDINALITY AS k(attnum, i)
 				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = co.conrelid AND a.attnum = k.attnum ORDER BY k.i),
@@ -1135,13 +1128,14 @@ func (w *walk) edgesTo(ctx context.Context, targets []uint32) ([]edge, error) {
 		var e edge
 		var partitioned, toPartitioned bool
 		var action string
-		var schemas, ops, collSchemas, collNames []string
+		var schemas, ops, refCollSchemas, refCollNames, collSchemas, collNames []string
+		var refDeterministic []bool
 		// The functions of the privileges read the newest catalogs, and give
 		// NULL for a table of the snapshot that is gone.
 		var schemaUsage, tableSelect, refColumns, refTable *bool
 		if err := rows.Scan(&e.name, &e.fromOID, &e.table.Schema, &e.table.Name, &partitioned,
 			&e.toOID, &e.toTable.Schema, &e.toTable.Name, &toPartitioned, &action, &e.self, &e.inTree,
-			&e.columns, &e.referenced, &schemas, &ops, &collSchemas, &collNames, &e.set,
+			&e.columns, &e.referenced, &schemas, &ops, &refCollSchemas, &refCollNames, &refDeterministic, &collSchemas, &collNames, &e.set,
 			&schemaUsage, &tableSelect, &e.rowSecurity, &refColumns, &refTable, &e.top, &e.triggersDisabled, &e.refTargets); err != nil {
 			return nil, fmt.Errorf("read the foreign keys that reference the rows to delete: %w", err)
 		}
@@ -1162,17 +1156,15 @@ func (w *walk) edgesTo(ctx context.Context, targets []uint32) ([]edge, error) {
 			e.to = "ONLY " + e.to
 		}
 		e.onDelete = onDeleteActions[action]
+		refCollations := qualifiedCollations(refCollSchemas, refCollNames, len(ops))
+		collations := qualifiedCollations(collSchemas, collNames, len(ops))
 		for i := range ops {
 			eq := equality{kind: compareOperator, schema: schemas[i], op: ops[i]}
 			if !validOperator(ops[i]) {
 				eq = textEquality
 			}
 			e.ops = append(e.ops, eq)
-			collation := ""
-			if i < len(collNames) && collNames[i] != "" {
-				collation = quoteIdent(collSchemas[i]) + "." + quoteIdent(collNames[i])
-			}
-			e.collations = append(e.collations, collation)
+			e.collations = append(e.collations, actionCollation(false, e.onDelete, refCollations[i], i >= len(refDeterministic) || refDeterministic[i], collations[i]))
 		}
 		edges = append(edges, e)
 	}

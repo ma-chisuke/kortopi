@@ -508,7 +508,7 @@ func (s *Session) readUpdateKeys(ctx context.Context, oids []uint32, columns []s
 		k.collations = qualifiedCollations(collSchemas, collNames, len(k.columns))
 		k.reachCollations = make([]string, len(k.columns))
 		for j := range k.reachCollations {
-			k.reachCollations[j] = actionCollation(k.action, refCollations[j], j >= len(refDeterministic) || refDeterministic[j], k.collations[j])
+			k.reachCollations[j] = actionCollation(true, k.action, refCollations[j], j >= len(refDeterministic) || refDeterministic[j], k.collations[j])
 		}
 		if len(opNames) == len(k.columns) && len(k.refColumns) == len(k.columns) && !slices.ContainsFunc(opNames, func(op string) bool { return !validOperator(op) }) {
 			for i, op := range opNames {
@@ -532,18 +532,19 @@ func qualifiedCollations(schemas, names []string, n int) []string {
 	return out
 }
 
-// actionCollation returns the collation by which the action ON UPDATE
-// action of a foreign key finds the referencing rows of a column of the key
-// whose collation col differs from the collation ref of its referenced
-// column, or "" where the two are the same, as PostgreSQL 15 to 17 do:
-// CASCADE by the collation of the column of the key, and SET NULL and SET
-// DEFAULT by the collation of the referenced column where that collation is
-// nondeterministic, and by the one of the column of the key otherwise.
-// PostgreSQL 18 refuses a key whose columns have different collations where
-// one is nondeterministic, and two deterministic collations take the same
-// values for equal, so the choice is the same there.
-func actionCollation(action, ref string, refDeterministic bool, col string) string {
-	if action != "CASCADE" && !refDeterministic {
+// actionCollation returns the collation by which the action action of a
+// foreign key, ON UPDATE where onUpdate is true and ON DELETE otherwise,
+// finds the referencing rows of a column of the key whose collation col
+// differs from the collation ref of its referenced column, or "" where the
+// two are the same, as PostgreSQL 15 to 17 do: by the collation of the
+// referenced column where that collation is nondeterministic, and by the
+// one of the column of the key otherwise, but CASCADE ON UPDATE by the
+// collation of the column of the key always. PostgreSQL 18 refuses a key
+// whose columns have different collations where one is nondeterministic,
+// and two deterministic collations take the same values for equal, so the
+// choice is the same there.
+func actionCollation(onUpdate bool, action, ref string, refDeterministic bool, col string) string {
+	if !refDeterministic && (!onUpdate || action != "CASCADE") {
 		return ref
 	}
 	return col

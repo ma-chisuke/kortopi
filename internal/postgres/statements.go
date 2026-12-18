@@ -566,10 +566,11 @@ type foreignKey struct {
 	to string
 	// columns are the referencing columns, and referenced the columns of
 	// the table that they point at, in the same order. ops are the equality
-	// operators of the foreign key, one for each pair, and collations the
-	// collation of each referenced column, qualified and quoted, where it
-	// differs from that of the referencing column, as PostgreSQL itself
-	// compares them.
+	// operators of the foreign key, one for each pair, and collations, for
+	// each pair whose two columns have different collations, the collation
+	// by which the action ON DELETE of the key finds the referencing rows
+	// (actionCollation), qualified and quoted, and "" for a pair of the same
+	// collation, as PostgreSQL itself compares them.
 	columns    []string
 	referenced []string
 	ops        []equality
