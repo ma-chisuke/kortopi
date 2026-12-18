@@ -1359,6 +1359,7 @@ It needs the privileges of the insert, and `SELECT` on the columns of the key, w
 The apply stops when the key is gone, when another session replaced it with a partial unique index, with a unique index on other columns, or with one of another collation or operator class, and when its index is not valid.
 `DROP INDEX CONCURRENTLY` makes the index not valid before it waits for the apply, which stops then although the index still refuses a row with a key that the table holds.
 A unique index on the same columns, with the same collations and operator classes, passes, whatever its name, and the insert then fails on a row with a key that the table holds.
+The apply looks the name of that index up among the keys of its snapshot: under the name of the key, the error is the one of another transaction in [A concurrent change](#a-concurrent-change), and under another name, the apply takes the index for a unique key other than the match key, and the error is the one of [A value of another unique key](#a-value-of-another-unique-key).
 The error says `unique key` for a match key that `key` names, and the apply changes nothing: run it again, and it plans with the keys that the table has then.
 
 A key that the transaction of the apply dropped or replaced itself is missing from what the transaction reads too, and the error names the transaction: a trigger or a rule of an earlier write of the apply, or an event trigger on DDL commands, which the temporary tables of the apply fire:

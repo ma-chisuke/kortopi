@@ -188,6 +188,21 @@ func TestInsertAfterTheMatchKeyChanged(t *testing.T) {
 			dump: []string{"app.labels"}, rows: theirs,
 		},
 		{
+			// An index of another name refuses the row b too, but the error
+			// of the insert looks the name up in the keys that the snapshot
+			// shows, and takes it for another unique key.
+			name: "replaced by a unique index of another name on the same column", schema: labelsSchema, files: labelsFiles, table: labels,
+			between: dropped + `CREATE UNIQUE INDEX labels_code ON app.labels (code); ` + other,
+			want: `insert into table app.labels: duplicate key value violates unique constraint "labels_code" (detail: Key (code)=(b) already exists.) ` +
+				"(constraint: labels_code): another row already holds the value of a unique key other than the match key: " +
+				"the row may be another declared row, another row to insert, with a declared value, a value of on_insert, " +
+				"or the default of a column that the declaration does not name, or a row that another transaction wrote after the apply read the table: " +
+				"change the value that the rows give the key, change or delete that row first " +
+				"(declare its new value in an earlier apply, or delete it with a statement of your own), and then declare the new row, " +
+				"or run the apply again, if another transaction wrote it",
+			dump: []string{"app.labels"}, rows: theirs,
+		},
+		{
 			name:   "deferrable primary key",
 			schema: `CREATE SCHEMA app; CREATE TABLE app.labels (code text PRIMARY KEY DEFERRABLE, name text); INSERT INTO app.labels VALUES ('a', 'Alpha');`,
 			files:  labelsFiles, table: labels, dump: []string{"app.labels"}, rows: added,
