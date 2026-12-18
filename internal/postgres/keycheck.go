@@ -30,10 +30,17 @@ import (
 // checks nothing (ADR-0029, ADR-0080).
 //
 // So right before the insert, in the same batch and with the same settings,
-// the apply runs EXPLAIN of the insert with the match key as the arbiter of
-// a conflict (keyProbeSQL). PostgreSQL plans it from the newest catalogs,
-// and only when the table has a unique index that is valid, not partial, and
-// on exactly the columns of the key; it fails with 42P10 otherwise. EXPLAIN
+// the apply runs EXPLAIN of the insert with the match key as the arbiter of a
+// conflict (keyProbeSQL). Each column of the arbiter names the collation and
+// the operator class of the index of the key in the snapshot, which match the
+// column as the plan compares it (readKeys): without them, PostgreSQL takes a
+// unique index of any collation or class on the columns, such as one of "C"
+// on a column of a nondeterministic collation, or one of text_ops on a column
+// of citext, which keeps apart two keys that the plan takes for one.
+// PostgreSQL plans the statement from the newest catalogs, and only when the
+// table has a unique index that is valid, not partial, and on exactly the
+// columns of the key, each with the named collation and an operator class of
+// the same family and input type; it fails with 42P10 otherwise. EXPLAIN
 // without ANALYZE runs nothing: it inserts no row and fires no trigger. Its
 // statement is the insert itself, so it needs the privileges of the insert,
 // and SELECT on the columns of the key, which the plan read already. Any
@@ -52,13 +59,40 @@ import (
 const invalidColumnReference = "42P10"
 
 // keyArbiter is the index of a key that can match rows, as the snapshot of
-// the apply shows it, and as the check of the match key needs it.
+// the apply shows it, and as the check of the match key names it in the
+// arbiter of a conflict.
 type keyArbiter struct {
 	// columns are the key columns, in the order of the index.
 	columns []string
+	// elements are the columns of the arbiter, in SQL: each with the
+	// collation of the index, for a collatable column, and its operator
+	// class, as in "code" COLLATE "pg_catalog"."default" "pg_catalog"."text_ops".
+	elements []string
+	// collations and classes hold, for each column, the OID of the
+	// collation of the index, 0 for none, and of its operator class, as text.
+	collations, classes []string
 	// exclusion is true for an index that is an exclusion index too, as that
 	// of a key WITHOUT OVERLAPS, which the apply does not check.
 	exclusion bool
+}
+
+// newKeyArbiter returns the arbiter of the index of a key with the key
+// columns columns, from the rows that readKeys reads for each of them: the
+// name of the column, the schema and the name of the collation of the index,
+// empty for none, the schema and the name of its operator class, and the
+// OIDs of both.
+func newKeyArbiter(columns []string, exclusion bool, rows [][]string) keyArbiter {
+	a := keyArbiter{columns: columns, exclusion: exclusion}
+	for _, r := range rows {
+		e := quoteIdent(r[0])
+		if r[2] != "" {
+			e += " COLLATE " + quoteIdent(r[1]) + "." + quoteIdent(r[2])
+		}
+		a.elements = append(a.elements, e+" "+quoteIdent(r[3])+"."+quoteIdent(r[4]))
+		a.collations = append(a.collations, r[5])
+		a.classes = append(a.classes, r[6])
+	}
+	return a
 }
 
 // keyArbiter returns the index of the match key of the table, as the
@@ -72,7 +106,7 @@ func (lt *loadedTable) keyArbiter() (keyArbiter, bool) {
 	}
 	key := lt.c.keyNames()
 	for _, a := range lt.meta.arbiters {
-		if len(a.columns) == len(key) && !slices.ContainsFunc(key, func(name string) bool {
+		if len(a.columns) == len(key) && len(a.elements) == len(key) && !slices.ContainsFunc(key, func(name string) bool {
 			return !slices.Contains(a.columns, name)
 		}) {
 			return a, !a.exclusion
@@ -82,20 +116,39 @@ func (lt *loadedTable) keyArbiter() (keyArbiter, bool) {
 }
 
 // keyHeldSQL reports whether the transaction of the apply, which sees its
-// snapshot and what it changed itself, shows the table $1 with a unique
-// index that is valid, not partial, without an expression, and on exactly
-// the columns $2, sorted by their bytes: an index that PostgreSQL would take
-// as the arbiter of a conflict on them. The snapshot shows one: a match key
-// is such an index (ADR-0023, ADR-0085). So when the probe finds none and
-// this finds one, another session changed the key after the snapshot, and
-// when this finds none either, the transaction changed it.
+// snapshot and what it changed itself, shows the table $1 with an index that
+// PostgreSQL would take as the arbiter of the probe, by the rules with which
+// it infers one: a unique index that is valid, not partial, not an exclusion
+// index, and without an expression, whose key columns are, as a set, the
+// columns $2, and that has, for each of them, a key column of that name with
+// the collation $3 of the same place, or any for 0, and with an operator
+// class of the family and the input type of the class $4 of the same place.
+// The snapshot shows one: the index of the match key (keyArbiter). So when
+// the probe finds none and this finds one, another session changed the key
+// after the snapshot, and when this finds none either, the transaction
+// changed it.
 const keyHeldSQL = `SELECT EXISTS (SELECT FROM pg_catalog.pg_index AS i
-	WHERE i.indrelid = $1::pg_catalog.oid AND i.indisunique AND i.indisvalid AND i.indpred IS NULL AND i.indexprs IS NULL
-		AND ARRAY(SELECT a.attname::pg_catalog.text
-			FROM pg_catalog.unnest(i.indkey::pg_catalog.int2[]) WITH ORDINALITY AS k(attnum, n)
-			JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
-			WHERE k.n <= i.indnkeyatts
-			ORDER BY a.attname::pg_catalog.text COLLATE pg_catalog."C") = ($2::pg_catalog.text[] COLLATE pg_catalog."C"))`
+	CROSS JOIN LATERAL (SELECT ARRAY(SELECT a.attname::pg_catalog.text COLLATE pg_catalog."C"
+		FROM pg_catalog.unnest(i.indkey::pg_catalog.int2[]) WITH ORDINALITY AS k(attnum, n)
+		JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+		WHERE k.n <= i.indnkeyatts) AS names) AS c
+	WHERE i.indrelid = $1::pg_catalog.oid AND i.indisunique AND i.indisvalid AND NOT i.indisexclusion
+		AND i.indpred IS NULL AND i.indexprs IS NULL
+		AND c.names @> $2::pg_catalog.text[] AND c.names <@ $2::pg_catalog.text[]
+		AND NOT EXISTS (SELECT
+			FROM ROWS FROM (pg_catalog.unnest($2::pg_catalog.text[]),
+				pg_catalog.unnest($3::pg_catalog.oid[]),
+				pg_catalog.unnest($4::pg_catalog.oid[])) AS g(name, coll, opclass)
+			JOIN pg_catalog.pg_opclass AS gc ON gc.oid = g.opclass
+			WHERE NOT EXISTS (SELECT
+				FROM ROWS FROM (pg_catalog.unnest(i.indkey::pg_catalog.int2[]),
+					pg_catalog.unnest(i.indcollation::pg_catalog.oid[]),
+					pg_catalog.unnest(i.indclass::pg_catalog.oid[])) WITH ORDINALITY AS k(attnum, coll, opclass, n)
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+				JOIN pg_catalog.pg_opclass AS oc ON oc.oid = k.opclass
+				WHERE k.n <= i.indnkeyatts AND a.attname::pg_catalog.text COLLATE pg_catalog."C" = g.name
+					AND (g.coll = 0 OR g.coll = k.coll)
+					AND oc.opcfamily = gc.opcfamily AND oc.opcintype = gc.opcintype)))`
 
 // keyCheck is the check of the match key of a table before its insert.
 type keyCheck struct {
@@ -105,26 +158,27 @@ type keyCheck struct {
 	read, held bool
 }
 
-// keyCheck returns the statements of the check of the match key before the
-// insert of the rows of the temporary tables picked and values: the read in
-// the transaction, which goes last among the statements that prepare the
-// insert, after every DDL command of kortopi in its batch, and the probe,
-// which runs right before the insert.
-func (lt *loadedTable) keyCheck(picked, values string) (read batchStatement, probe *batchStatement) {
+// keyCheck returns the statements of the check of the match key, whose
+// index is a, before the insert of the rows of the temporary tables picked
+// and values: the read in the transaction, which goes last among the
+// statements that prepare the insert, after every DDL command of kortopi in
+// its batch, and the probe, which runs right before the insert.
+func (lt *loadedTable) keyCheck(a keyArbiter, picked, values string) (read batchStatement, probe *batchStatement) {
 	k := &keyCheck{lt: lt}
-	names := lt.c.keyNames()
-	slices.Sort(names)
-	quoted := make([]string, len(names))
-	for i, name := range names {
+	quoted := make([]string, len(a.columns))
+	for i, name := range a.columns {
 		quoted[i] = `"` + strings.ReplaceAll(strings.ReplaceAll(name, `\`, `\\`), `"`, `\"`) + `"`
 	}
 	read = batchStatement{
 		what: "read the match key of table " + lt.meta.name.String() + " before its insert", sql: keyHeldSQL,
-		params: [][]byte{[]byte(strconv.FormatUint(uint64(lt.meta.oid), 10)), []byte("{" + strings.Join(quoted, ",") + "}")},
-		read:   k.readHeld,
+		params: [][]byte{
+			[]byte(strconv.FormatUint(uint64(lt.meta.oid), 10)), []byte("{" + strings.Join(quoted, ",") + "}"),
+			[]byte("{" + strings.Join(a.collations, ",") + "}"), []byte("{" + strings.Join(a.classes, ",") + "}"),
+		},
+		read: k.readHeld,
 	}
 	probe = &batchStatement{
-		what: "check the match key of table " + lt.meta.name.String() + " before its insert", sql: lt.c.keyProbeSQL(picked, values),
+		what: "check the match key of table " + lt.meta.name.String() + " before its insert", sql: lt.c.keyProbeSQL(picked, values, a.elements),
 		explain: k.explain,
 	}
 	return read, probe

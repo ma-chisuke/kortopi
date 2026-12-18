@@ -64,7 +64,7 @@ type tableMeta struct {
 	// (user_catalog_table).
 	noKeyCheck bool
 	// arbiters holds the index of each key that can match rows, the primary
-	// key first, as the check of the match key before an insert needs it
+	// key first, as the check of the match key before an insert names it
 	// (keyCheck, ADR-0086).
 	arbiters []keyArbiter
 }
@@ -627,7 +627,19 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 			CASE WHEN i.indexprs IS NOT NULL THEN pg_catalog.array_to_string(ARRAY(
 				SELECT pg_catalog.pg_get_indexdef(i.indexrelid, k.n, true)
 				FROM pg_catalog.generate_series(1, i.indnkeyatts::pg_catalog.int4) AS k(n) ORDER BY k.n), ', ') ELSE '' END,
-			i.indisexclusion
+			i.indisexclusion,
+			ARRAY(SELECT ARRAY[a.attname::pg_catalog.text, COALESCE(cn.nspname::pg_catalog.text, ''), COALESCE(co.collname::pg_catalog.text, ''),
+					ocn.nspname::pg_catalog.text, oc.opcname::pg_catalog.text, k.coll::pg_catalog.text, k.opclass::pg_catalog.text]
+				FROM ROWS FROM (pg_catalog.unnest(i.indkey::pg_catalog.int2[]),
+					pg_catalog.unnest(i.indcollation::pg_catalog.oid[]),
+					pg_catalog.unnest(i.indclass::pg_catalog.oid[])) WITH ORDINALITY AS k(attnum, coll, opclass, n)
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+				LEFT JOIN pg_catalog.pg_collation AS co ON co.oid = k.coll
+				LEFT JOIN pg_catalog.pg_namespace AS cn ON cn.oid = co.collnamespace
+				JOIN pg_catalog.pg_opclass AS oc ON oc.oid = k.opclass
+				JOIN pg_catalog.pg_namespace AS ocn ON ocn.oid = oc.opcnamespace
+				WHERE k.n <= i.indnkeyatts
+				ORDER BY k.n)
 		FROM pg_catalog.pg_index AS i
 		JOIN pg_catalog.pg_class AS ic ON ic.oid = i.indexrelid
 		WHERE i.indrelid = ANY ($1::pg_catalog.oid[]) AND i.indisunique
@@ -643,7 +655,8 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 		var partitions, columns, setAside []string
 		var kind, expression string
 		var exclusion bool
-		if err := rows.Scan(&oid, &primary, &index, &partitions, &columns, &setAside, &kind, &expression, &exclusion); err != nil {
+		var arbiter [][]string
+		if err := rows.Scan(&oid, &primary, &index, &partitions, &columns, &setAside, &kind, &expression, &exclusion, &arbiter); err != nil {
 			return fmt.Errorf("read the keys of the tables: %w", err)
 		}
 		m := byOID[oid]
@@ -671,10 +684,10 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 			m.setAsideKeys = append(m.setAsideKeys, plan.SetAsideKey{Columns: columns, Reason: reason})
 		case primary:
 			m.primaryKey = columns
-			m.arbiters = append(m.arbiters, keyArbiter{columns: columns, exclusion: exclusion})
+			m.arbiters = append(m.arbiters, newKeyArbiter(columns, exclusion, arbiter))
 		default:
 			m.uniqueKeys = append(m.uniqueKeys, columns)
-			m.arbiters = append(m.arbiters, keyArbiter{columns: columns, exclusion: exclusion})
+			m.arbiters = append(m.arbiters, newKeyArbiter(columns, exclusion, arbiter))
 		}
 		if len(setAside) != 2 {
 			// The index of a partition names an error on a row of that

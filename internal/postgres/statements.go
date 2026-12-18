@@ -491,13 +491,14 @@ func (c *comparison) insertSQL(picked, values string) string {
 
 // keyProbeSQL returns the statement that plans the insert of insertSQL,
 // and runs none of it: EXPLAIN of the same statement, with a conflict on
-// the columns of the match key as its arbiter. PostgreSQL plans it only
-// when the table has, in its newest catalogs, a unique index that is valid,
-// not partial, and on exactly those columns (keyCheck, ADR-0086). The
-// clause goes at the end, where the grammar puts it: the insert has no
-// RETURNING.
-func (c *comparison) keyProbeSQL(picked, values string) string {
-	return "EXPLAIN " + c.insertSQL(picked, values) + " ON CONFLICT (" + quoteColumns("", c.keyNames()) + ") DO NOTHING"
+// arbiter as its arbiter, the columns of the match key, each with its
+// collation and operator class (keyArbiter). PostgreSQL plans it only when
+// the table has, in its newest catalogs, a unique index that is valid, not
+// partial, and on exactly those columns, with that collation and an
+// operator class of that family (keyCheck, ADR-0086). The clause goes at
+// the end, where the grammar puts it: the insert has no RETURNING.
+func (c *comparison) keyProbeSQL(picked, values string, arbiter []string) string {
+	return "EXPLAIN " + c.insertSQL(picked, values) + " ON CONFLICT (" + strings.Join(arbiter, ", ") + ") DO NOTHING"
 }
 
 // insertValuesSQL returns the statement that inserts the values of

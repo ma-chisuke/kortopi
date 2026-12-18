@@ -402,9 +402,9 @@ func (s *Session) Insert(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 			batchStatement{what: "read the values of on_insert of table " + table.String(), sql: lt.c.insertValuesSQL(values)})
 	}
 	var probe *batchStatement
-	if _, ok := lt.keyArbiter(); ok {
+	if a, ok := lt.keyArbiter(); ok {
 		var read batchStatement
-		read, probe = lt.keyCheck(picked, values)
+		read, probe = lt.keyCheck(a, picked, values)
 		prepare = append(prepare, read)
 	}
 	return s.write(ctx, lt, "insert into", prepare, lt.c.insertSQL(picked, values), probe)
