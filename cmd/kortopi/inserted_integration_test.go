@@ -72,9 +72,9 @@ func TestApplyInsertionsWhereTheDeletionsReachCommand(t *testing.T) {
 			code, stdout, stderr := runTest(t, append([]string{"apply", "--dir", without, "--allow-delete"}, e.conn...), e.dialects(t))
 			checkRun(t, code, stdout, stderr, exitError, planText+names,
 				"kortopi: after its first deletion, the database counted 1 insertion in table app.orders for the transaction, and the plan counted 0: "+
-					"a trigger, a rule, or a constraint trigger deferred to the commit inserted rows into the table, which the deletions reach, "+
+					"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger inserted rows into the table, which the deletions reach, "+
 					"or attempted to in a block that it rolled back, which the count holds too, so nothing was written: "+
-					"find the trigger, the rule, or the constraint trigger that inserts rows into table app.orders, on that table or on another, and change it, "+
+					"find what inserts rows into table app.orders, among the triggers, the rules, and the event triggers that the plan names, and change it, "+
 					"or, if it inserts rows into table app.orders on purpose, name the table in allow_unplanned_changes of "+filepath.Join(without, "kortopi.toml")+"\n"+
 					"kortopi: nothing was changed\n")
 			if got := rows(); !slices.Equal(got, before) {
@@ -83,7 +83,7 @@ func TestApplyInsertionsWhereTheDeletionsReachCommand(t *testing.T) {
 
 			dir := writeFiles(t, with(declared, map[string]string{"kortopi.toml": "allow_unplanned_changes = [\"app.orders\"]\n\n" + sync}))
 			planWith := planText + lines(
-				"The deletion may also delete, update, or insert rows of app.orders beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.",
+				"The writes may also delete, update, or insert rows of app.orders beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.",
 			) + names
 			code, stdout, stderr = runTest(t, append([]string{"apply", "--dir", dir, "--allow-delete"}, e.conn...), e.dialects(t))
 			checkRun(t, code, stdout, stderr, exitOK, planWith+lines(

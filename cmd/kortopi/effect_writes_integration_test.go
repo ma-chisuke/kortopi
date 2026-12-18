@@ -223,9 +223,9 @@ func TestApplyAfterItsWrites(t *testing.T) {
 						"Plan: 1 to insert, 0 to update, 1 to delete in 1 table.",
 						"Through foreign keys, the deletion also deletes 1 row.",
 					),
-					wantErr: `kortopi: an apply that deletes rows needs track_counts = on, but the session has "off": ` +
-						"the apply checks before its commit what its deletions did by the counts of the rows that its transaction deleted and updated, " +
-						"which PostgreSQL keeps only with track_counts on: apply in a session that leaves track_counts on, as it is by default\n" +
+					wantErr: `kortopi: an apply that writes rows needs track_counts = on, but the session has "off": ` +
+						"the apply checks before its commit that the database counted no deletion and no update beyond its plan, " +
+						"and PostgreSQL keeps those counts only with track_counts on: apply in a session that leaves track_counts on, as it is by default\n" +
 						"kortopi: nothing was changed\n",
 					wantRows: []string{"plan basic legacy", "orders 1 2"},
 				},

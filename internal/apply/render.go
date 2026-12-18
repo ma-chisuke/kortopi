@@ -12,11 +12,11 @@ import (
 // which Options.Planned shows: a blank line and the count of the rows
 // inserted, updated, and deleted, and a line of the rows that the deletions
 // also deleted and changed through foreign keys (ADR-0039), and a line for
-// each table of allow_unplanned_changes that the deletions changed beyond
-// the plan, with what they did there (ADR-0051). When updates
-// found fewer rows to update than the plan shows, a line says which, and that
-// the other writes of the apply had done their work already, as the check
-// before the commit confirmed (ADR-0042). A line follows for each sequence
+// each table of allow_unplanned_changes that the transaction changed beyond
+// the plan, with what it did there (ADR-0051, ADR-0084). When writes found
+// fewer rows than the plan shows, a line says which, and that the other
+// writes of the apply had done their work already, as the check of the
+// counts and the check before the commit confirmed (ADR-0042, ADR-0084). A line follows for each sequence
 // of the plan: where the apply moved it, as the database read it after the
 // move, or why it left it, without the advice, which SequenceNotes gives
 // (ADR-0045). When
@@ -117,16 +117,19 @@ func noted(s *plan.Sequence) bool {
 	return s.Advice != "" || s.Unread || s.Unknown
 }
 
-// unplannedLine returns the line of what the deletions did beyond the plan to
-// a table of allow_unplanned_changes (ADR-0051), as in "Unplanned changes in
-// shop.category_labels, by the counts of the database: 2 deletions." It
-// claims no more than the counts show, which are counts of the database for
-// the transaction and not rows that the table lost or gained: the deletions
-// beyond those that the plan counted, the insertions, and the updates. The
-// database counts what a block of a trigger rolled back too, and a row that
-// moves to another partition as a deletion and an insertion. In a table
-// where the actions SET NULL and SET DEFAULT of the deletions can update rows
-// too, only the updates beyond their most are beyond the plan for certain.
+// unplannedLine returns the line of what the transaction did beyond the
+// plan to a table of allow_unplanned_changes (ADR-0051), as in "Unplanned
+// changes in shop.category_labels, by the counts of the database: 2
+// deletions." It claims no more than the counts show, which are counts of
+// the database for the transaction and not rows that the table lost or
+// gained: the deletions beyond those that the plan counted, the insertions
+// beyond those of the plan, and the updates. The database counts what a
+// block of a trigger rolled back too, and a row that moves to another
+// partition as a deletion and an insertion. In a table where the plan can
+// update rows too, by its own updates or by its foreign keys, only the
+// updates beyond the most that it allows are beyond the plan for certain.
+// A table whose counts the transaction set back, as a TRUNCATE does, gets a
+// line that says so, with what the database counted since (ADR-0084).
 func unplannedLine(u Unplanned) string {
 	var parts []string
 	if u.Deleted > 0 {
@@ -135,19 +138,38 @@ func unplannedLine(u Unplanned) string {
 	if u.Inserted > 0 {
 		parts = append(parts, plural(u.Inserted, "insertion", "insertions"))
 	}
+	if u.SetBack {
+		if u.Updates > 0 {
+			parts = append(parts, plural(u.Updates, "update", "updates"))
+		}
+		since := "no deletion, update, or insertion"
+		if len(parts) > 0 {
+			since = joinAnd(parts)
+		}
+		return "Unplanned changes in " + plan.FormatTable(u.Table) + ": the transaction set its counts back, as a TRUNCATE does, and the database counted " +
+			since + " since."
+	}
 	if u.Updates > u.MostUpdates {
 		updates := plural(u.Updates, "update", "updates")
 		if u.MostUpdates > 0 {
-			updates += fmt.Sprintf(", at most %d of them by foreign keys", u.MostUpdates)
+			by := "foreign keys"
+			switch {
+			case u.PlannedUpdates >= u.MostUpdates:
+				by = "the plan"
+			case u.PlannedUpdates > 0:
+				by = "the plan and its foreign keys"
+			}
+			updates += fmt.Sprintf(", at most %d of them by %s", u.MostUpdates, by)
 		}
 		parts = append(parts, updates)
 	}
 	return "Unplanned changes in " + plan.FormatTable(u.Table) + ", by the counts of the database: " + joinAnd(parts) + "."
 }
 
-// unevenLines returns the line of the updates that found fewer rows to
-// update than the plan shows, whose rows the other writes of the apply had
-// brought to their declared values already, or nothing.
+// unevenLines returns the line of the writes that found fewer rows than the
+// plan shows, whose work the other writes of the apply had done already, or
+// nothing: rows to insert that were there already, rows to delete that were
+// gone already, and rows to update that held their declared values already.
 func unevenLines(uneven []Uneven) []string {
 	if len(uneven) == 0 {
 		return nil
@@ -155,7 +177,14 @@ func unevenLines(uneven []Uneven) []string {
 	fewer := make([]string, len(uneven))
 	for i, u := range uneven {
 		n := u.Planned - u.Wrote
-		fewer[i] = rowsTo(n, KindUpdate) + " of " + u.Table.String() + " held " + word(n, "its", "their") + " declared values already"
+		switch u.Kind {
+		case KindInsert:
+			fewer[i] = rowsTo(n, KindInsert) + " into " + u.Table.String() + " " + word(n, "was", "were") + " there already"
+		case KindDelete:
+			fewer[i] = rowsTo(n, KindDelete) + " from " + u.Table.String() + " " + word(n, "was", "were") + " gone already"
+		default:
+			fewer[i] = rowsTo(n, KindUpdate) + " of " + u.Table.String() + " held " + word(n, "its", "their") + " declared values already"
+		}
 	}
 	return []string{"Fewer than planned: " + joinAnd(fewer) + ", after the other writes of the apply."}
 }

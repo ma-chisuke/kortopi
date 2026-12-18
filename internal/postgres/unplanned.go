@@ -24,9 +24,9 @@ type unplannedRelation struct {
 // Unplanned reports what the catalogs say about each table that the settings
 // name in allow_unplanned_changes, in the order of names: whether the
 // database has an ordinary or a partitioned table, or a materialized view,
-// of the name, whose rows the counts of CheckEffect cover, as a trigger that
+// of the name, whose rows the counts of CheckCounts cover, as a trigger that
 // refreshes the view changes them, and, for a partition, the partitioned
-// table at the top of its tree, with which CheckEffect counts its rows. It
+// table at the top of its tree, with which CheckCounts counts its rows. It
 // reads pg_class and pg_namespace alone, which every role may read, and no
 // row of a table. The session keeps the tables that it found, which an
 // apply holds to be there after its deletions, under the same names
@@ -41,11 +41,14 @@ func (s *Session) Unplanned(ctx context.Context, names []declaration.TableName) 
 		return nil, err
 	}
 	out := make([]plan.UnplannedTable, len(relations))
-	s.unplannedOIDs = nil
+	s.unplannedOIDs, s.unplannedTops = nil, make(map[uint32]declaration.TableName)
 	for i, r := range relations {
 		out[i] = plan.UnplannedTable{Name: r.name, Missing: r.oid == 0, Top: r.top, Near: r.near}
 		if r.oid != 0 {
 			s.unplannedOIDs = append(s.unplannedOIDs, r.oid)
+			if r.top == (declaration.TableName{}) {
+				s.unplannedTops[r.oid] = r.name
+			}
 		}
 	}
 	return out, nil

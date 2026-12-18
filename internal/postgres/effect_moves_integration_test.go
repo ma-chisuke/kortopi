@@ -4,7 +4,6 @@ package postgres
 
 import (
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ma-chisuke/kortopi/internal/config"
@@ -65,10 +64,9 @@ func TestApplyEffectThatMovesRowsBetweenPartitions(t *testing.T) {
 						CREATE FUNCTION m.open() RETURNS trigger LANGUAGE plpgsql AS $$
 							BEGIN INSERT INTO t.shop VALUES (99, 1); RETURN OLD; END $$;
 						CREATE TRIGGER open AFTER DELETE ON m.region FOR EACH ROW EXECUTE FUNCTION m.open();`,
-					keep:  "id,code\n1,east\n3,south\n",
-					steps: []string{"m.region 1 SET NULL t.shop.shop_region_id_fkey(region_id) -> m.region set region_id: 2"},
-					wantErr: "after its first deletion, the database counted 2 deletions and 3 insertions in table t.shop for the transaction, " +
-						"and the plan counted 0 deletions, and one more deletion and one insertion for each row that SET NULL or SET DEFAULT moves to another partition",
+					keep:     "id,code\n1,east\n3,south\n",
+					steps:    []string{"m.region 1 SET NULL t.shop.shop_region_id_fkey(region_id) -> m.region set region_id: 2"},
+					wantErr:  insertionsError("3 insertions in table t.shop for the transaction, and the plan counted 2", "t.shop", ""),
 					wantRows: []string{"t.shop_1 1 1", "t.shop_2 2 2", "t.shop_2 3 2"},
 				},
 			} {
@@ -87,7 +85,7 @@ func TestApplyEffectThatMovesRowsBetweenPartitions(t *testing.T) {
 					got, err := applyAll(t.Context(), s, []plan.DiffRequest{req}, true)
 					switch {
 					case tt.wantErr != "":
-						if err == nil || !strings.HasPrefix(err.Error(), tt.wantErr) {
+						if err == nil || err.Error() != tt.wantErr {
 							t.Errorf("apply: %v\nwant %s", err, tt.wantErr)
 						}
 						if err := s.Close(t.Context()); err != nil {

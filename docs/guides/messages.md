@@ -1,7 +1,9 @@
 # Write a message of kortopi
 
 kortopi prints errors as `kortopi: <message>` and notes as `note: <message>`, on standard error, one line for each.
-A failed connection is the one error of several lines: a line that names the database and the user, and an indented line for each attempt to connect, each line with the prefix `kortopi:`.
+A few errors have several lines instead, each with the prefix `kortopi:`.
+A failed connection has a line that names the database and the user, and an indented line for each attempt to connect.
+The errors of the check of the counts of an apply and of its check before the commit have a line for each table, and a last line with the causes and the step.
 This guide gives the form of such a message, so that the messages of all commands read alike.
 It covers errors and notes, not the lines of a plan, whose form [kortopi plan](../reference/plan.md#read-the-output) gives.
 The messages are in English only (ADR-0003).
@@ -25,7 +27,7 @@ Within a part, join clauses with a comma and a conjunction, such as "because" or
 
 ```text
 kortopi: data/seed.sql:2: the table name room_types has no schema: write it with its schema, as <schema>.room_types
-kortopi: flag --max-delete needs --allow-delete, without which an apply deletes no row: add --allow-delete, or remove --max-delete
+kortopi: flag --max-delete needs --allow-delete, or a table that allow_unplanned_changes of data/kortopi.toml names, without either of which the limit has no effect: an apply without --allow-delete deletes no row of its plan, and counts against the limit only the deletions beyond the plan in the tables of the setting: add --allow-delete, or remove --max-delete
 ```
 
 Advice of two steps in order is the one place for a semicolon: where the second step is for the case that the first does not help, the second follows the first after `; if it stops again,`, inside the last part (ADR-0083).

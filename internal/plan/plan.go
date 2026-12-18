@@ -325,6 +325,11 @@ type Table struct {
 	// have yet. DeclaredRows then holds the number of its declared rows.
 	PendingTable bool
 	DeclaredRows int
+	// Partition is true for a declared table that is a partition of a
+	// partitioned table. A deletion there must pick as many rows as the plan
+	// shows: the counts of its tree cannot tell a row that another write
+	// deleted from one that an update moved to another partition (ADR-0084).
+	Partition bool
 	// PendingColumns holds the declared columns that the table does not have
 	// yet.
 	PendingColumns []string
@@ -355,9 +360,10 @@ type Plan struct {
 	Tables []Table
 	// Unplanned holds the tables that the settings name in
 	// allow_unplanned_changes, as the database knows them, sorted by schema
-	// and then by name, for a plan with rows to delete (ADR-0051). It is
-	// empty for a plan without them: only the check after the deletions of an
-	// apply lets such tables change beyond the plan.
+	// and then by name, for a plan with a row to insert, to update, or to
+	// delete (ADR-0051, ADR-0084). It is empty for a plan without one: the
+	// check of the counts of an apply, which lets such tables change beyond
+	// the plan, runs only in an apply that writes.
 	Unplanned []UnplannedTable
 	// Triggers names the triggers, the rules, and the event triggers that
 	// the run can fire, for a plan with a row to insert, update, or delete

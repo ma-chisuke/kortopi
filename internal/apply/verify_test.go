@@ -30,16 +30,18 @@ func changed(id, stored, declared string) plan.Update {
 	return plan.Update{Key: []plan.Value{{Text: id}}, Changes: []plan.Change{{Column: "name", Old: plan.Value{Text: stored}, New: plan.Value{Text: declared}}}}
 }
 
-// leftOutError is the error of an apply without --allow-delete whose writes
-// deleted rows of a table whose rows to delete the run left out, or inserted
-// other rows into it than its insert wrote, by the counts of the database.
-func leftOutError(file, table, deleted, inserted string, wrote int) string {
+// leftOutError is the error of an apply without --allow-delete whose
+// transaction deleted rows of a table whose rows to delete the run left out,
+// or inserted other rows into it than the rows to insert of the plan, by the
+// counts of the database.
+func leftOutError(file, table, deleted, inserted string, planned int) string {
 	return file + ": after the writes of the apply, table " + table + " holds as many rows that the declaration lacks as the plan shows, " +
-		"but the writes deleted " + deleted + " of the table and inserted " + inserted + " into it, by the counts of the database, " +
-		"of which the insert of the apply wrote " + strconv.Itoa(wrote) + ": " +
-		"an apply without --allow-delete deletes no row of a table of mode sync and inserts into it only the rows of its insert, " +
-		"so a trigger or a rule of a write deleted or inserted rows of the table, and the apply stops before its commit: " +
-		"change the trigger or the rule that deletes or inserts rows of table " + table + " while the apply writes, " +
+		"but the transaction deleted " + deleted + " of the table and inserted " + inserted + " into it, by the counts of the database, " +
+		"and the plan inserts " + strconv.Itoa(planned) + ": " +
+		"an apply without --allow-delete deletes no row of a table of mode sync and inserts into it only the rows that its plan shows, " +
+		"so a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger deleted or inserted rows of the table, " +
+		"and the apply stops before its commit: find what deletes or inserts rows of table " + table +
+		", among the triggers, the rules, and the event triggers that the plan names, and change it, " +
 		`or give the table mode upsert in [tables."` + table + `"] of kortopi.toml, which leaves the rows that the declaration lacks to other writes`
 }
 
@@ -52,11 +54,12 @@ func leftOutError(file, table, deleted, inserted string, wrote int) string {
 // whose counts differed from the plan.
 //
 // Without --allow-delete, a table whose rows to delete the run left out must
-// also have lost no row and gained none but those of its insert, by the
-// counts of the database, which show a row deleted and another added. A table
-// that the database does not count is checked by the number of its rows that
-// the declaration lacks alone, and a database that cannot count stops the
-// apply before its first write.
+// also have lost no row and gained none but the rows to insert of its plan,
+// by the counts of the database from the beginning of the transaction, which
+// show a row deleted and another added (ADR-0084). A table that the database
+// does not count is checked by the number of its rows that the declaration
+// lacks alone, and a database that cannot count stops the apply before its
+// first write.
 func TestRunChecksTheResult(t *testing.T) {
 	t.Parallel()
 
@@ -66,8 +69,8 @@ func TestRunChecksTheResult(t *testing.T) {
 		child:  {Inserts: []plan.Row{row("2", "x")}},
 	}
 	planned := []string{"Describe a.child z.parent", "Diff a.child", "Diff z.parent"}
-	writes := []string{"PrepareLeftOut z.parent", "ForeignKeys a.child z.parent", "Insert a.child", "Update z.parent"}
-	deletes := []string{"PrepareDeletes", "ForeignKeys a.child z.parent", "Insert a.child", "Update z.parent", "Delete z.parent", "CheckEffect"}
+	writes := []string{"PrepareWrites", "ForeignKeys a.child z.parent", "Insert a.child", "Update z.parent", "CheckCounts"}
+	deletes := []string{"PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert a.child", "Update z.parent", "Delete z.parent", "CheckCounts"}
 	again := []string{"DiffAgain a.child", "DiffAgain z.parent"}
 	all := Options{AllowDelete: true, MaxDelete: DefaultMaxDelete}
 	causes := "the database did something else with the writes of the apply than the declaration says, so the apply stops before its commit: " +
@@ -102,34 +105,34 @@ func TestRunChecksTheResult(t *testing.T) {
 		},
 		{
 			name: "as declared, with the deletions left out",
-			want: slices.Concat(planned, writes, again, []string{"CountLeftOut", "PrepareCommit", "Commit"}),
+			want: slices.Concat(planned, writes, again, []string{"PrepareCommit", "Commit"}),
 		},
 		{
 			// A row that the declaration lacks deleted, and another added:
 			// the number of such rows is as the plan shows.
 			name:    "a row deleted and another added where the run left the deletions out",
 			counted: map[declaration.TableName]Written{parent: {Deleted: 1, Inserted: 1}},
-			want:    slices.Concat(planned, writes, again, []string{"CountLeftOut"}),
+			want:    slices.Concat(planned, writes, again),
 			wantErr: leftOutError("z/parent.csv", "z.parent", "1 row", "1 row", 0),
 		},
 		{
 			name:    "a row deleted where the run left the deletions out",
 			counted: map[declaration.TableName]Written{parent: {Deleted: 1}},
-			want:    slices.Concat(planned, writes, again, []string{"CountLeftOut"}),
+			want:    slices.Concat(planned, writes, again),
 			wantErr: leftOutError("z/parent.csv", "z.parent", "1 row", "0 rows", 0),
 		},
 		{
 			name:  "rows to insert into a table whose deletions the run left out, as the plan shows",
 			diffs: inserting,
-			want: slices.Concat([]string{"Describe a.child z.parent", "Diff a.child", "Diff z.parent", "PrepareLeftOut z.parent", "ForeignKeys a.child z.parent",
-				"Insert z.parent"}, again, []string{"CountLeftOut", "PrepareCommit", "Commit"}),
+			want: slices.Concat([]string{"Describe a.child z.parent", "Diff a.child", "Diff z.parent", "PrepareWrites", "ForeignKeys a.child z.parent",
+				"Insert z.parent", "CheckCounts"}, again, []string{"PrepareCommit", "Commit"}),
 		},
 		{
 			name:    "a row inserted beside those of the insert where the run left the deletions out",
 			diffs:   inserting,
 			counted: map[declaration.TableName]Written{parent: {Inserted: 3}},
-			want: slices.Concat([]string{"Describe a.child z.parent", "Diff a.child", "Diff z.parent", "PrepareLeftOut z.parent", "ForeignKeys a.child z.parent",
-				"Insert z.parent"}, again, []string{"CountLeftOut"}),
+			want: slices.Concat([]string{"Describe a.child z.parent", "Diff a.child", "Diff z.parent", "PrepareWrites", "ForeignKeys a.child z.parent",
+				"Insert z.parent", "CheckCounts"}, again),
 			wantErr: leftOutError("z/parent.csv", "z.parent", "0 rows", "3 rows", 2),
 		},
 		{
@@ -137,20 +140,30 @@ func TestRunChecksTheResult(t *testing.T) {
 			// partitions.
 			name:    "a table that the database does not count",
 			counted: map[declaration.TableName]Written{},
-			want:    slices.Concat(planned, writes, again, []string{"CountLeftOut", "PrepareCommit", "Commit"}),
+			want:    slices.Concat(planned, writes, again, []string{"PrepareCommit", "Commit"}),
 		},
 		{
 			// track_counts off, in PostgreSQL.
 			name:    "a database that cannot count what the writes do to the tables whose deletions the run left out",
-			fail:    map[string]error{"PrepareLeftOut z.parent": errors.New("an apply without --allow-delete that leaves rows to delete in place needs the counts")},
-			want:    slices.Concat(planned, []string{"PrepareLeftOut z.parent"}),
+			fail:    map[string]error{"PrepareWrites": errors.New("an apply without --allow-delete that leaves rows to delete in place needs the counts")},
+			want:    slices.Concat(planned, []string{"PrepareWrites"}),
 			wantErr: "an apply without --allow-delete that leaves rows to delete in place needs the counts",
 		},
 		{
 			name:    "the counts fail",
-			fail:    map[string]error{"CountLeftOut": errors.New("connection reset")},
-			want:    slices.Concat(planned, writes, again, []string{"CountLeftOut"}),
+			fail:    map[string]error{"CheckCounts": errors.New("connection reset")},
+			want:    slices.Concat(planned, writes),
 			wantErr: "connection reset",
+		},
+		{
+			// Another write inserted a row to insert first: the counts hold
+			// as many insertions as the plan shows (ADR-0084).
+			name:    "a row to insert that another write inserted first, where the run left the deletions out",
+			diffs:   inserting,
+			changed: map[string]int{"Insert z.parent": 1},
+			counted: map[declaration.TableName]Written{parent: {Inserted: 2}},
+			want: slices.Concat([]string{"Describe a.child z.parent", "Diff a.child", "Diff z.parent", "PrepareWrites", "ForeignKeys a.child z.parent",
+				"Insert z.parent", "CheckCounts"}, again, []string{"PrepareCommit", "Commit"}),
 		},
 		{
 			name: "a value that a trigger changed",
@@ -188,7 +201,7 @@ func TestRunChecksTheResult(t *testing.T) {
 			// declaration lacks leaves one row to delete, with another key.
 			name: "a row to delete that the run left out, with another key after the writes",
 			left: map[declaration.TableName]plan.TableDiff{parent: {Deletes: []plan.Row{keyRow("7")}}},
-			want: slices.Concat(planned, writes, again, []string{"CountLeftOut", "PrepareCommit", "Commit"}),
+			want: slices.Concat(planned, writes, again, []string{"PrepareCommit", "Commit"}),
 		},
 		{
 			name: "more rows to delete than the run left out, without --allow-delete",
@@ -223,7 +236,7 @@ func TestRunChecksTheResult(t *testing.T) {
 				"+ id=0  name=z, ~ id=1  name: A -> a, ~ id=2  name: A -> a, ~ id=3  name: A -> a, ~ id=4  name: A -> a, and 4 more: " +
 				"declare only rows that the table keeps after the writes, each with its key as the table stores it, or change what takes the rows away or changes their keys, " + valueAdvice + ", and " +
 				`declare the rows that the writes add to the table, or give the table mode upsert in [tables."z.parent"] of kortopi.toml, which deletes no row` + "\n" +
-				causes + ", and the updates that found fewer rows to update than the plan shows are the place to look first: " +
+				causes + ", and the writes that found fewer rows than the plan shows are the place to look first: " +
 				"the update of table z.parent wrote 0 rows, and the plan has 1",
 		},
 	}

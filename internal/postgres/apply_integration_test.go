@@ -76,20 +76,23 @@ type applyResult struct {
 }
 
 // applyAll applies reqs as the package apply does: it compares every table,
-// computes the effect of the deletions, defers the deferrable foreign keys,
-// inserts and updates from referenced to referencing tables, and, when
-// allowDelete is true, computes the effect again, stops on a declared row in
-// the way, deletes the other way, and checks the effect. It holds the count
-// of every write to the plan with apply.CheckCount, as the package apply
-// does. It then compares every table again, stops when a difference is left
-// but as many rows to delete as it left out, and, without allowDelete, when
-// the writes deleted rows of a table with rows to delete or inserted other
-// rows into it than its insert wrote, by CountLeftOut, and commits. It does
-// not compare the two effects, which the package apply does.
+// computes the effect of the deletions, reads the triggers that the writes
+// can fire, stops when there is nothing to write, prepares the writes, defers the deferrable foreign keys, inserts
+// and updates from referenced to referencing tables, and, when allowDelete is
+// true, computes the effect again, stops on a declared row in the way, and
+// deletes the other way. It holds the count of every write to the plan with
+// apply.CheckCount, as the package apply does, and then checks the counts of
+// the transaction with CheckCounts, without tables of
+// allow_unplanned_changes. It then compares every table again, stops when a
+// difference is left but as many rows to delete as it left out, and, without
+// allowDelete, when the transaction deleted rows of a table with rows to
+// delete or inserted other rows into it than its plan shows, and commits. It
+// does not compare the two effects, which the package apply does.
 func applyAll(ctx context.Context, s *Session, reqs []plan.DiffRequest, allowDelete bool) (applyResult, error) {
 	var r applyResult
 	byName := make(map[declaration.TableName]plan.DiffRequest, len(reqs))
-	diffs := make(map[declaration.TableName]plan.TableDiff, len(reqs))
+	tables := make(map[declaration.TableName]*plan.Table, len(reqs))
+	var planned []plan.Table
 	names := make([]declaration.TableName, 0, len(reqs))
 	var deleting []declaration.TableName
 	for _, req := range reqs {
@@ -97,33 +100,48 @@ func applyAll(ctx context.Context, s *Session, reqs []plan.DiffRequest, allowDel
 		if err != nil {
 			return r, err
 		}
-		byName[req.Table.Name], diffs[req.Table.Name] = req, d
+		mode := config.ModeUpsert
+		switch {
+		case req.Deletes:
+			mode = config.ModeSync
+		case !req.Updates:
+			mode = config.ModeInsert
+		}
+		byName[req.Table.Name] = req
+		planned = append(planned, plan.Table{Name: req.Table.Name, Mode: mode, Key: req.Key, Compare: req.Compare, OnInsert: req.OnInsert, Diff: d})
 		names = append(names, req.Table.Name)
 		if len(d.Deletes) > 0 {
 			deleting = append(deleting, req.Table.Name)
 		}
 	}
+	for i := range planned {
+		tables[planned[i].Name] = &planned[i]
+	}
 	// write runs a write of the table name, and holds its count to the plan.
-	write := func(name declaration.TableName, kind string, planned int, statement func(context.Context, plan.DiffRequest) (apply.Count, error)) (int, error) {
+	write := func(name declaration.TableName, kind string, statement func(context.Context, plan.DiffRequest) (apply.Count, error)) (int, error) {
 		c, err := statement(ctx, byName[name])
 		if err != nil {
 			return 0, err
 		}
-		return c.Wrote, apply.CheckCount(name, kind, planned, c)
+		return c.Wrote, apply.CheckCount(tables[name], kind, c)
 	}
 	// As plan.Build does; the conflicts are left to the deletions.
 	if _, err := s.Effects(ctx, deleting); err != nil {
 		return r, err
 	}
-	if allowDelete && len(deleting) > 0 {
-		if err := s.PrepareDeletes(ctx); err != nil {
+	if writes := plan.Writing(planned); len(writes) > 0 {
+		if _, err := s.Triggers(ctx, writes); err != nil {
 			return r, err
 		}
 	}
-	if !allowDelete && len(deleting) > 0 {
-		if err := s.PrepareLeftOut(ctx, deleting); err != nil {
-			return r, err
-		}
+	// As apply.Run does, an apply with nothing to write writes nothing,
+	// and checks and commits nothing.
+	if len(apply.Writes(&plan.Plan{Tables: planned}, allowDelete)) == 0 {
+		return r, nil
+	}
+	deletes := allowDelete && len(deleting) > 0
+	if err := s.PrepareWrites(ctx, deletes); err != nil {
+		return r, err
 	}
 	keys, err := s.ForeignKeys(ctx, names)
 	if err != nil {
@@ -142,20 +160,20 @@ func applyAll(ctx context.Context, s *Session, reqs []plan.DiffRequest, allowDel
 	if err != nil {
 		return r, err
 	}
-	inserted := make(map[declaration.TableName]int)
+	updated := make(map[declaration.TableName]int)
 	for _, name := range order {
-		n, err := write(name, apply.KindInsert, len(diffs[name].Inserts), s.Insert)
+		n, err := write(name, apply.KindInsert, s.Insert)
 		if err != nil {
 			return r, err
 		}
 		r.inserted += n
-		inserted[name] = n
-		if n, err = write(name, apply.KindUpdate, len(diffs[name].Updates), s.Update); err != nil {
+		if n, err = write(name, apply.KindUpdate, s.Update); err != nil {
 			return r, err
 		}
 		r.updated += n
+		updated[name] = n
 	}
-	if allowDelete && len(deleting) > 0 {
+	if deletes {
 		again, err := s.Effects(ctx, deleting)
 		if err != nil {
 			return r, err
@@ -164,15 +182,20 @@ func applyAll(ctx context.Context, s *Session, reqs []plan.DiffRequest, allowDel
 			return r, fmt.Errorf("after the inserts and updates, %d foreign keys reach declared rows: %+v", len(again.Conflicts), again.Conflicts)
 		}
 		for _, name := range slices.Backward(order) {
-			n, err := write(name, apply.KindDelete, len(diffs[name].Deletes), s.Delete)
+			n, err := write(name, apply.KindDelete, s.Delete)
 			if err != nil {
 				return r, err
 			}
 			r.deleted += n
 		}
-		if err := s.checkEffect(ctx); err != nil {
-			return r, err
-		}
+	}
+	written := make([]apply.TableWrites, 0, len(planned))
+	for i := range planned {
+		written = append(written, apply.TableWrites{Plan: &planned[i], Deletes: allowDelete, Updated: updated[planned[i].Name]})
+	}
+	counted, err := s.CheckCounts(ctx, written, nil)
+	if err != nil {
+		return r, err
 	}
 	for _, req := range reqs {
 		left, err := s.DiffAgain(ctx, req)
@@ -181,20 +204,16 @@ func applyAll(ctx context.Context, s *Session, reqs []plan.DiffRequest, allowDel
 		}
 		skipped := 0
 		if !allowDelete {
-			skipped = len(diffs[req.Table.Name].Deletes)
+			skipped = len(tables[req.Table.Name].Diff.Deletes)
 		}
 		if len(left.Inserts)+len(left.Updates) > 0 || len(left.Deletes) != skipped {
 			return r, fmt.Errorf("after the writes, table %s differs: %v", req.Table.Name, diffLines(left))
 		}
 	}
-	if !allowDelete && len(deleting) > 0 {
-		counts, err := s.CountLeftOut(ctx)
-		if err != nil {
-			return r, err
-		}
-		for name, w := range counts {
-			if w.Deleted != 0 || w.Inserted != inserted[name] {
-				return r, fmt.Errorf("after the writes, table %s lost %d rows and gained %d, and its insert wrote %d", name, w.Deleted, w.Inserted, inserted[name])
+	if !allowDelete {
+		for name, w := range counted.LeftOut {
+			if want := len(tables[name].Diff.Inserts); w.Deleted != 0 || w.Inserted != want {
+				return r, fmt.Errorf("after the writes, table %s lost %d rows and gained %d, and its plan inserts %d", name, w.Deleted, w.Inserted, want)
 			}
 		}
 	}
@@ -485,15 +504,16 @@ func TestApplySelfReferenceAndCycle(t *testing.T) {
 			}
 			checkEmpty(t, db, dir, reqs)
 
-			// A deferred foreign key that fails at the commit.
+			// A deferred foreign key that fails when the apply runs the
+			// constraints deferred to the commit after its writes (ADR-0084).
 			bad := writeFiles(t, map[string]string{"app/x.csv": "id,y_id\n1,1\n2,7\n", "app/y.csv": "id,x_id\n1,1\n"})
 			s = db.applySession(t, db.Config, bad)
 			_, err = applyAll(t.Context(), s, []plan.DiffRequest{
 				request(t, s, csvTable("app", "x", "id", "y_id"), nil, config.ModeSync),
 				request(t, s, csvTable("app", "y", "id", "x_id"), nil, config.ModeSync),
 			}, true)
-			wantError(t, err, `commit: insert or update on table "x" violates foreign key constraint "x_y"`,
-				"(constraint: x_y): a deferred foreign key failed at the commit")
+			wantError(t, err, `run the constraints deferred to the commit: insert or update on table "x" violates foreign key constraint "x_y"`,
+				"(constraint: x_y): a foreign key deferred to the commit failed when the apply checked it after every write: ")
 		})
 	}
 }

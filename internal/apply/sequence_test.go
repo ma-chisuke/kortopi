@@ -60,8 +60,8 @@ func TestRunMovesSequences(t *testing.T) {
 	sync := config.New(map[declaration.TableName]config.Table{parent: {Mode: config.ModeSync}})
 	before := []string{
 		"Describe a.child z.parent", "Diff a.child", "Sequences a.child id", "Diff z.parent", "Sequences z.parent id",
-		"PrepareLeftOut z.parent", "ForeignKeys a.child z.parent", "Insert a.child", "Insert z.parent",
-		"DiffAgain a.child", "DiffAgain z.parent", "CountLeftOut",
+		"PrepareWrites", "ForeignKeys a.child z.parent", "Insert a.child", "Insert z.parent",
+		"CheckCounts", "DiffAgain a.child", "DiffAgain z.parent",
 	}
 	tests := []struct {
 		name string

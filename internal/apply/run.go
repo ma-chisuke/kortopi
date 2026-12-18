@@ -28,12 +28,18 @@ import (
 //
 // Before the first deletion, Run asks the database for the effect of the
 // deletions again, after the inserts and updates, and stops when it differs
-// from the effect of the plan (ADR-0039). After the deletions, and before the
-// commit, it lets the database check that they did what the effect counted.
+// from the effect of the plan (ADR-0039).
+//
+// After the last write, Run lets the database check the counts that it kept
+// of the rows that the transaction deleted, updated, and inserted, from the
+// beginning of the transaction (CheckCounts, ADR-0084): in every table, the
+// deletions and the updates must be those of the plan and of what the
+// foreign keys of its writes do, so a trigger that deletes or updates a row
+// that the plan does not show stops the apply, whichever write fires it.
 // The tables that the settings name in allow_unplanned_changes may change
-// beyond the plan there, and Result.Unplanned says how: the rows that the
-// deletions delete beyond the plan count against Options.MaxDelete, which
-// Run checks again then (ADR-0051).
+// beyond the plan, and Result.Unplanned says how: the deletions that the
+// database counts there beyond the plan count against Options.MaxDelete,
+// which Run checks again then (ADR-0051).
 //
 // Last, before the commit, Run lets the database compare every declared
 // table again, and stops when a difference is left that the run does not
@@ -41,16 +47,14 @@ import (
 // left out without Options.AllowDelete (ADR-0042), as many of them as the
 // plan shows. Without Options.AllowDelete, a table whose rows to delete the
 // apply leaves in place must also have lost no row to the writes, and gained
-// none but those of its insert. The database counts the rows that the writes
-// delete and insert, from PrepareLeftOut, before the first write, to
-// CountLeftOut, and its counts show a row deleted and another added, which
-// leave the number of rows as it was.
-// An apply writes only the rows that its plan shows, so every
-// write is held to the plan (CheckCount): an insert and a deletion must write
-// as many rows as the plan shows. An update must not pick more, and one that
-// picks fewer goes on, because the other writes of the apply can have done
-// its work already: the comparison decides, and the result names such
-// updates in Result.Uneven.
+// none but the rows to insert of the plan, by the same counts of the
+// database, which show a row deleted and another added, which leave the
+// number of rows as it was.
+// An apply writes only the rows that its plan shows, so every write must
+// write the rows that its pick took, and pick no more than the plan shows
+// (CheckCount). A write that picks fewer goes on where another write of the
+// apply can have done its work, and the counts and the comparison hold the
+// result: the result names such writes in Result.Uneven.
 //
 // After every check, Run lets the database move the sequences of the columns
 // that the apply wrote explicit values into, beyond those values (ADR-0045).
@@ -107,15 +111,9 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 		return r, nil
 	}
 	deleting := plan.Deleting(p.Tables)
-	switch {
-	case opts.AllowDelete && len(deleting) > 0:
-		if err := db.PrepareDeletes(ctx); err != nil {
-			return nil, err
-		}
-	case len(deleting) > 0:
-		if err := db.PrepareLeftOut(ctx, deleting); err != nil {
-			return nil, err
-		}
+	deletes := opts.AllowDelete && len(deleting) > 0
+	if err := db.PrepareWrites(ctx, deletes); err != nil {
+		return nil, err
 	}
 
 	keys, err := db.ForeignKeys(ctx, names)
@@ -132,8 +130,8 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 		}
 	}
 
-	// inserted holds the rows that the insert of each table wrote.
-	inserted := make(map[declaration.TableName]int)
+	// updated holds the rows that the update of each table wrote.
+	updated := make(map[declaration.TableName]int)
 	for _, name := range sorted {
 		t, req := tables[name], rec.requests[name]
 		for _, w := range []struct {
@@ -149,19 +147,19 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 			if err != nil {
 				return nil, err
 			}
-			if err := CheckCount(name, w.kind, w.planned, c); err != nil {
+			if err := CheckCount(t, w.kind, c); err != nil {
 				return nil, err
 			}
 			*w.total += c.Wrote
-			if w.kind == KindInsert {
-				inserted[name] = c.Wrote
+			if w.kind == KindUpdate {
+				updated[name] = c.Wrote
 			}
 			if c.Wrote < w.planned {
-				r.Uneven = append(r.Uneven, Uneven{Table: name, Wrote: c.Wrote, Planned: w.planned})
+				r.Uneven = append(r.Uneven, Uneven{Table: name, Kind: w.kind, Wrote: c.Wrote, Planned: w.planned})
 			}
 		}
 	}
-	if opts.AllowDelete && len(deleting) > 0 {
+	if deletes {
 		if err := checkEffectAgain(ctx, decl, db, p, deleting); err != nil {
 			return nil, err
 		}
@@ -171,23 +169,36 @@ func Run(ctx context.Context, decl *declaration.Declaration, settings *config.Se
 			if err != nil {
 				return nil, err
 			}
-			if err := CheckCount(name, KindDelete, len(t.Diff.Deletes), c); err != nil {
+			if err := CheckCount(t, KindDelete, c); err != nil {
 				return nil, err
 			}
 			r.Deleted += c.Wrote
+			if c.Wrote < len(t.Diff.Deletes) {
+				r.Uneven = append(r.Uneven, Uneven{Table: name, Kind: KindDelete, Wrote: c.Wrote, Planned: len(t.Diff.Deletes)})
+			}
 		}
-		if r.Unplanned, err = db.CheckEffect(ctx, p.UnplannedNames()); err != nil {
-			return nil, err
-		}
-		if err := checkDeletesAfter(p, opts.MaxDelete, r.Unplanned); err != nil {
-			return nil, err
-		}
+	}
+	// An interrupt during the writes stops the apply before it checks.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	written := make([]TableWrites, len(p.Tables))
+	for i := range p.Tables {
+		written[i] = TableWrites{Plan: &p.Tables[i], Deletes: opts.AllowDelete, Updated: updated[p.Tables[i].Name]}
+	}
+	counted, err := db.CheckCounts(ctx, written, p.UnplannedNames())
+	if err != nil {
+		return nil, err
+	}
+	r.Unplanned = counted.Unplanned
+	if err := checkDeletesAfter(p, opts, r.Unplanned); err != nil {
+		return nil, err
 	}
 	if err := checkResult(ctx, decl, db, p, rec.requests, opts.AllowDelete, r.Uneven); err != nil {
 		return nil, err
 	}
 	if !opts.AllowDelete && len(deleting) > 0 {
-		if err := checkLeftOut(ctx, decl, db, p, inserted); err != nil {
+		if err := checkLeftOut(decl, p, counted.LeftOut); err != nil {
 			return nil, err
 		}
 	}
@@ -375,17 +386,19 @@ func checkDeletes(p *plan.Plan, limit int) error {
 		verb, rows(c.total()), limit, listGroups(c.groups()), c.total())
 }
 
-// checkDeletesAfter checks the limit on the rows that an apply deletes again
-// after its deletions, before its commit, with the deletions beyond the plan
-// that the database counted in the tables of allow_unplanned_changes, which
-// the plan cannot count (ADR-0051). The rows that the plan counts passed the
-// limit before the first write already. The count of the database can exceed
-// the rows that are gone, since it holds what a block of a trigger rolled
-// back and both halves of a move between partitions, so the check errs on
-// the side of stopping, and its error says so. Updates beyond the plan do
-// not count: the database counts updates, which can change one row more than
-// once, and not the rows that they change.
-func checkDeletesAfter(p *plan.Plan, limit int, unplanned []Unplanned) error {
+// checkDeletesAfter checks the limit on the rows that an apply deletes
+// again after its writes, before its commit, with the deletions beyond the
+// plan that the database counted in the tables of allow_unplanned_changes,
+// which the plan cannot count, in every apply (ADR-0051, ADR-0084). The rows
+// that the plan counts passed the limit before the first write already, and
+// count again only with Options.AllowDelete: without it, the apply deletes
+// none of them. The count of the database can exceed the rows that are
+// gone, since it holds what a block of a trigger rolled back and both halves
+// of a move between partitions, so the check errs on the side of stopping,
+// and its error says so. Updates beyond the plan do not count: the database
+// counts updates, which can change one row more than once, and not the rows
+// that they change.
+func checkDeletesAfter(p *plan.Plan, opts Options, unplanned []Unplanned) error {
 	var beyond int
 	by := make(map[declaration.TableName]int)
 	for _, u := range unplanned {
@@ -394,9 +407,12 @@ func checkDeletesAfter(p *plan.Plan, limit int, unplanned []Unplanned) error {
 			by[u.Table] += u.Deleted
 		}
 	}
-	c, _ := countDeletes(p)
+	var c deleteCounts
+	if opts.AllowDelete {
+		c, _ = countDeletes(p)
+	}
 	total := c.total() + beyond
-	if beyond == 0 || total <= limit {
+	if beyond == 0 || total <= opts.MaxDelete {
 		return nil
 	}
 	names := slices.SortedFunc(maps.Keys(by), compareNames)
@@ -404,12 +420,16 @@ func checkDeletesAfter(p *plan.Plan, limit int, unplanned []Unplanned) error {
 	for i, n := range names {
 		in[i] = strconv.Itoa(by[n]) + " in " + n.String()
 	}
-	groups := append(c.groups(), plural(beyond, "deletion", "deletions")+" beyond the plan in tables that "+config.UnplannedKey+
+	var groups []string
+	if c.deletes > 0 {
+		groups = c.groups()
+	}
+	groups = append(groups, plural(beyond, "deletion", "deletions")+" beyond the plan in tables that "+config.UnplannedKey+
 		" names, by the counts of the database ("+joinAnd(in)+")")
 	return fmt.Errorf("the deletions of the apply come to %d, more than the limit of %d: %s, so the apply stops before its commit: "+
 		"a count of the database can exceed the rows that are gone, since it holds what a block of a trigger rolled back and both halves of a move between partitions: "+
 		"check the triggers and the rules that delete rows of these tables, and if the deletions are right, raise the limit with --max-delete %d",
-		total, limit, listGroups(groups), total)
+		total, opts.MaxDelete, listGroups(groups), total)
 }
 
 // deleteCounts are the rows that the deletions of a plan delete and change,

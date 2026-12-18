@@ -38,15 +38,23 @@ func skippedByTrigger(table, wrote, picked string) string {
 
 // writtenBefore is the error of an insert of table whose pick found none of
 // the one row to insert of the plan, because another write had written it
-// first.
-func writtenBefore(table string) string {
+// first, in a table whose values the comparison before the commit does not
+// all read, as since says (ADR-0084).
+func writtenBefore(table, since string) string {
 	return "the insert into table " + table + " found 0 rows to insert, but the plan has 1: " +
 		"another write of the apply had written declared rows of the table before the insert, " +
-		"and an apply writes only the rows that its plan shows, the way that it shows them, so it stops: " +
-		"if the cascade of a foreign key into a column of the match key wrote them, change the referenced key first, and then apply: " +
-		"with an apply of the schema of the referenced table alone, through --schema, when the referencing table is in another schema, " +
-		"or else with an UPDATE of your own on the referenced row, which the cascade follows; " +
-		"if a trigger or a rule wrote them, change it so that it does not write rows of table " + table + ", or leave the table out of the declaration"
+		"and the comparison before the commit cannot tell whether they hold the values that the insert would give, since " + since + ", so the apply stops: " +
+		"change the trigger or the rule that writes rows of table " + table + " while the apply writes, " +
+		"or, where an action ON UPDATE of a foreign key wrote them by changing a column of the match key, " +
+		"change the referenced key with an UPDATE of your own before the apply, which the action follows, " +
+		"or leave the table out of the declaration"
+}
+
+// keyCascadeCounts is the error of the counts of an apply whose update of
+// m.currency cascades into the match key of sales.price, which the plan does
+// not update (ADR-0084), with the line of the table.
+func keyCascadeCounts(line string) string {
+	return "table sales.price: the database counted " + line + "\n" + countsBeyond + countsCauses + countsOnUpdate + findTable + countsKeyStep
 }
 
 // keyCascade holds the tables of issue 26 with the cascaded column in the
@@ -78,15 +86,31 @@ func swapSchema(partition, partitions string) string {
 // writes deleted rows of a table whose rows to delete it leaves in place, or
 // inserted other rows into it than its insert wrote, by the counts of the
 // transaction (ADR-0042).
-func leftOutError(file, table, deleted, inserted string, wrote int) string {
+func leftOutError(file, table, deleted, inserted string, planned int) string {
 	return file + ": after the writes of the apply, table " + table + " holds as many rows that the declaration lacks as the plan shows, " +
-		"but the writes deleted " + deleted + " of the table and inserted " + inserted + " into it, by the counts of the database, " +
-		"of which the insert of the apply wrote " + strconv.Itoa(wrote) + ": " +
-		"an apply without --allow-delete deletes no row of a table of mode sync and inserts into it only the rows of its insert, " +
-		"so a trigger or a rule of a write deleted or inserted rows of the table, and the apply stops before its commit: " +
-		"change the trigger or the rule that deletes or inserts rows of table " + table + " while the apply writes, " +
+		"but the transaction deleted " + deleted + " of the table and inserted " + inserted + " into it, by the counts of the database, " +
+		"and the plan inserts " + strconv.Itoa(planned) + ": " +
+		"an apply without --allow-delete deletes no row of a table of mode sync and inserts into it only the rows that its plan shows, " +
+		"so a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger deleted or inserted rows of the table, " +
+		"and the apply stops before its commit: find what deletes or inserts rows of table " + table + ", " +
+		"among the triggers, the rules, and the event triggers that the plan names, and change it, " +
 		`or give the table mode upsert in [tables."` + table + `"] of {dir}/kortopi.toml, which leaves the rows that the declaration lacks to other writes`
 }
+
+// syncDeletion is the error of the counts of an apply without
+// --allow-delete in which a trigger deleted a row of app.t, a declared table
+// of mode sync, or of a declared partition of mode sync of its tree, which
+// the plan does not delete (ADR-0084).
+const syncDeletion = "table app.t: the database counted 1 deletion in the transaction of the apply, and the plan has 0, " +
+	"and naming the table does not help, since the row is declared or left in place: " +
+	"remove from the declaration the rows that the trigger deletes, or, where it deletes rows that the apply leaves in place, apply with --allow-delete, " +
+	"or change the trigger\n" + countsBeyond + countsCauses + findTable
+
+// keyCascadeMove is the line of the error of the counts of an apply whose
+// update of m.currency cascades into the partition key of sales.price.
+const keyCascadeMove = `1 update or move to another partition in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, ` +
+	"and the plan has 0, and naming the table in allow_unplanned_changes does not help, since an update can move its rows to another partition, " +
+	"which its counts cannot tell from a row that a trigger deletes and another that it inserts"
 
 // partitionedPrice holds the tables of issue 26 with sales.price partitioned
 // by the cascaded column: a change of JPY moves a row of sales.price_a to
@@ -276,49 +300,26 @@ func TestApplyChecksTheResult(t *testing.T) {
 					wantResult: "0 inserted, 1 updated, 0 deleted, [update of c.b: 0 of 1, update of c.c: 0 of 1]",
 				},
 				{
-					// The plan shows an insert and a deletion for what the
-					// cascade does as one change of the key: the insert finds
-					// the row there already.
-					name:   "a cascade into a column of the match key",
-					schema: keyCascade + `INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p1', 100);`,
-					files: map[string]string{
-						"m/currency.csv":  "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
-						"sales/price.csv": "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
-					},
-					tables:  []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
-					rows:    keyCascadeRows,
-					wantErr: writtenBefore("sales.price"),
-				},
-				{
-					name:   "a cascade into a column of the match key, in mode sync with --allow-delete",
-					schema: keyCascade + `INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p1', 100);`,
-					files: map[string]string{
-						"m/currency.csv":  "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
-						"sales/price.csv": "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
-					},
-					tables:  []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
-					modes:   map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price"}: config.ModeSync},
-					delete:  true,
-					rows:    keyCascadeRows,
-					wantErr: writtenBefore("sales.price"),
-				},
-				{
-					name:   "a cascade into a column of the match key, in mode sync without --allow-delete",
-					schema: keyCascade + `INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p1', 100);`,
-					files: map[string]string{
-						"m/currency.csv":  "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
-						"sales/price.csv": "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
-					},
-					tables:  []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
-					modes:   map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price"}: config.ModeSync},
-					rows:    keyCascadeRows,
-					wantErr: writtenBefore("sales.price"),
-				},
-				{
 					// The stored row that the declaration lacks gets another
-					// key from the cascade: it is still the one row to delete
-					// that the run leaves out.
+					// key from the cascade: an update that the plan does not
+					// show, which stops the apply (ADR-0084).
 					name:   "a left-out deletion whose key a cascade changes, without --allow-delete",
+					schema: keyCascade + `INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p9', 5);`,
+					files: map[string]string{
+						"m/currency.csv":  "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
+						"sales/price.csv": "currency_iso,product,amount\nUSD,p2,1.50\n",
+					},
+					tables: []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
+					modes:  map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price"}: config.ModeSync},
+					rows:   keyCascadeRows,
+					wantErr: keyCascadeCounts(`1 update in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 0`) +
+						nameIt("{dir}/kortopi.toml", "sales.price"),
+				},
+				{
+					// Named in the settings, the table may be updated beyond
+					// the plan: the row is still the one row to delete that the
+					// run leaves out.
+					name:   "a left-out deletion whose key a cascade changes, without --allow-delete, in a table that allow_unplanned_changes names",
 					schema: keyCascade + `INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p9', 5);`,
 					files: map[string]string{
 						"m/currency.csv":  "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
@@ -326,11 +327,15 @@ func TestApplyChecksTheResult(t *testing.T) {
 					},
 					tables:     []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
 					modes:      map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price"}: config.ModeSync},
+					unplanned:  []declaration.TableName{{Schema: "sales", Name: "price"}},
 					rows:       keyCascadeRows,
 					wantRows:   []string{"currency JPN USD", "price USD/p2 JPN/p9"},
 					wantResult: "0 inserted, 1 updated, 0 deleted, []",
 				},
 				{
+					// The cascade updates the row that the plan deletes, which
+					// its action reaches, and the deletion then deletes it by its
+					// new key: the update is within the allowance (ADR-0084).
 					name:   "a deletion whose key a cascade changes, with --allow-delete",
 					schema: keyCascade + `INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p9', 5);`,
 					files: map[string]string{
@@ -359,7 +364,7 @@ func TestApplyChecksTheResult(t *testing.T) {
 					tables:  []declaration.Table{csvTable("a", "x", "id"), csvTable("b", "y", "id", "v")},
 					modes:   map[declaration.TableName]config.Mode{{Schema: "b", Name: "y"}: config.ModeInsert},
 					rows:    "SELECT coalesce(string_agg(id || '=' || v, ' '), 'none') FROM b.y",
-					wantErr: writtenBefore("b.y"),
+					wantErr: writtenBefore("b.y", "the table has mode insert, whose values beyond the key the comparison does not read"),
 				},
 				{
 					// The value of on_insert is not compared: the row that the
@@ -375,27 +380,26 @@ func TestApplyChecksTheResult(t *testing.T) {
 					tables:   []declaration.Table{csvTable("a", "x", "id"), csvTable("b", "y", "id", "v")},
 					onInsert: map[declaration.TableName][]config.InsertValue{{Schema: "b", Name: "y"}: {{Column: "origin", Value: "kortopi"}}},
 					rows:     "SELECT coalesce(string_agg(id || '=' || v || '/' || origin, ' '), 'none') FROM b.y",
-					wantErr:  writtenBefore("b.y"),
+					wantErr:  writtenBefore("b.y", "the insert gives its rows values of on_insert, which the comparison does not read"),
 				},
 				{
 					// The update of a.t fires a trigger that deletes the row to
-					// delete first: a deletion keeps its strict count.
+					// delete first: the deletion finds fewer rows and goes on,
+					// since the database counted the deletion (issue 145,
+					// ADR-0084).
 					name: "a trigger that deletes a row that the plan deletes, with --allow-delete",
 					schema: `CREATE SCHEMA app; CREATE TABLE app.t (id int PRIMARY KEY, v text);
 						INSERT INTO app.t VALUES (1, 'a'), (9, 'old');
 						CREATE FUNCTION app.drop_old() RETURNS trigger LANGUAGE plpgsql AS $$
 						BEGIN DELETE FROM app.t WHERE id = 9; RETURN NEW; END $$;
 						CREATE TRIGGER drop_old AFTER UPDATE ON app.t FOR EACH ROW EXECUTE FUNCTION app.drop_old();`,
-					files:  map[string]string{"app/t.csv": "id,v\n1,b\n"},
-					tables: []declaration.Table{csvTable("app", "t", "id", "v")},
-					modes:  map[declaration.TableName]config.Mode{{Schema: "app", Name: "t"}: config.ModeSync},
-					delete: true,
-					rows:   "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
-					wantErr: "the deletion from table app.t found 0 rows to delete, but the plan has 1: " +
-						"another write of the apply had deleted rows that the plan deletes before the deletion, through a trigger, a rule, or the action of a foreign key, " +
-						"and an apply deletes exactly the rows that its plan shows, so it stops: " +
-						"delete those rows first, in an apply with --allow-delete whose declaration changes nothing else, " +
-						"or change the trigger, the rule, or the foreign key that deletes them while the apply writes",
+					files:      map[string]string{"app/t.csv": "id,v\n1,b\n"},
+					tables:     []declaration.Table{csvTable("app", "t", "id", "v")},
+					modes:      map[declaration.TableName]config.Mode{{Schema: "app", Name: "t"}: config.ModeSync},
+					delete:     true,
+					rows:       "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
+					wantRows:   []string{"1=b"},
+					wantResult: "0 inserted, 1 updated, 0 deleted, [delete of app.t: 0 of 1]",
 				},
 				{
 					name: "a trigger that writes a declared row of another table to its declared values",
@@ -425,9 +429,10 @@ func TestApplyChecksTheResult(t *testing.T) {
 					files:  map[string]string{"a/x.csv": "id\n1\n", "b/y.csv": "id,v\n1,old\n"},
 					tables: []declaration.Table{csvTable("a", "x", "id"), csvTable("b", "y", "id", "v")},
 					rows:   "SELECT 'x ' || (SELECT count(*) FROM a.x) || ' y ' || (SELECT string_agg(id || '=' || v, ' ') FROM b.y)",
-					wantErr: "{dir}/b/y.csv: after the writes of the apply, table b.y still differs from the declaration in 1 row to update: ~ id=1  v: touched -> old: " +
-						"declare each value as the table stores it after the writes, or leave its column out of {dir}/b/y.csv, " +
-						`and give the column a value in on_insert of [tables."b.y"] in {dir}/kortopi.toml if new rows need one` + "\n" + resultCauses,
+					// The counts show the update, which the plan does not show,
+					// before the comparison would show the value (ADR-0084).
+					wantErr: "table b.y: the database counted 1 update in the transaction of the apply, and the plan has 0\n" +
+						countsBeyond + countsCauses + countsOnUpdate + findTable + nameIt("{dir}/kortopi.toml", "b.y"),
 				},
 				{
 					// The update of b.y would write the touched row back: an
@@ -502,87 +507,103 @@ func TestApplyChecksTheResult(t *testing.T) {
 					tables: []declaration.Table{csvTable("app", "t", "id", "v")},
 					modes:  map[declaration.TableName]config.Mode{{Schema: "app", Name: "t"}: config.ModeSync},
 					rows:   "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
-					wantErr: "{dir}/app/t.csv: after the writes of the apply, table app.t holds 0 rows that the declaration lacks, 1 fewer than the plan shows to delete, " +
-						"which an apply without --allow-delete leaves in place, so the writes deleted rows of the table or moved them out of it, " +
-						"as a change of a partition key does, which such an apply never does: " +
-						"change the trigger, the rule, or the foreign key that deletes or moves rows of table app.t while the apply writes, " +
-						"delete those rows first, in an apply with --allow-delete whose declaration changes nothing else, " +
-						"or, when the rows should move, make the change that moves them first, with a statement of your own\n" +
-						resultCauses,
+					// The counts show the deletion, which the plan does not show,
+					// before the comparison would show the row gone (ADR-0084).
+					wantErr: syncDeletion,
 				},
 				{
 					// The cascade changes the partition key of the row that
 					// the declaration lacks, which moves it to the other
-					// partition: the declared partition lost it.
+					// partition: an update that the plan does not show, in a
+					// tree where naming the table does not help (ADR-0084).
 					name:   "mode sync without --allow-delete, and a left-out deletion that a cascade moves out of a declared partition",
 					schema: partitionedPrice,
 					files: map[string]string{
 						"m/currency.csv":    "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
 						"sales/price_a.csv": "currency_iso,product,amount\nUSD,p2,1.50\n",
 					},
-					tables: []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price_a", "currency_iso", "product", "amount")},
-					modes:  map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price_a"}: config.ModeSync},
-					rows:   partitionedPriceRows,
-					wantErr: "{dir}/sales/price_a.csv: after the writes of the apply, table sales.price_a holds 0 rows that the declaration lacks, 1 fewer than the plan shows to delete, " +
-						"which an apply without --allow-delete leaves in place, so the writes deleted rows of the table or moved them out of it, " +
-						"as a change of a partition key does, which such an apply never does: " +
-						"change the trigger, the rule, or the foreign key that deletes or moves rows of table sales.price_a while the apply writes, " +
-						"delete those rows first, in an apply with --allow-delete whose declaration changes nothing else, " +
-						"or, when the rows should move, make the change that moves them first, with a statement of your own\n" +
-						resultCauses,
+					tables:  []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price_a", "currency_iso", "product", "amount")},
+					modes:   map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price_a"}: config.ModeSync},
+					rows:    partitionedPriceRows,
+					wantErr: keyCascadeCounts(keyCascadeMove),
 				},
 				{
 					// The row moves within the declared table, which still
-					// holds it.
+					// holds it, but the move is an update that the plan does not
+					// show (ADR-0084).
 					name:   "mode sync without --allow-delete, and a left-out deletion that a cascade moves within the declared partitioned table",
 					schema: partitionedPrice,
 					files: map[string]string{
 						"m/currency.csv":  "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n",
 						"sales/price.csv": "currency_iso,product,amount\nUSD,p2,1.50\n",
 					},
-					tables:     []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
-					modes:      map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price"}: config.ModeSync},
-					rows:       partitionedPriceRows,
-					wantRows:   []string{"currency JPN USD", "price sales.price_b:JPN/p9 sales.price_a:USD/p2"},
-					wantResult: "0 inserted, 1 updated, 0 deleted, []",
+					tables:  []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")},
+					modes:   map[declaration.TableName]config.Mode{{Schema: "sales", Name: "price"}: config.ModeSync},
+					rows:    partitionedPriceRows,
+					wantErr: keyCascadeCounts(keyCascadeMove),
 				},
 				{
 					// The trigger deletes the row that the declaration lacks and
 					// adds another: the table holds as many such rows as the plan
-					// shows, and the counts of the transaction show both.
+					// shows, and the counts of the transaction show the deletion
+					// beyond the plan (ADR-0084).
 					name:    "mode sync without --allow-delete, and a trigger that replaces a left-out deletion with another row",
 					schema:  swapSchema("", ""),
 					files:   map[string]string{"app/t.csv": "id,v\n1,b\n"},
 					tables:  []declaration.Table{csvTable("app", "t", "id", "v")},
 					modes:   map[declaration.TableName]config.Mode{{Schema: "app", Name: "t"}: config.ModeSync},
 					rows:    "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
-					wantErr: leftOutError("{dir}/app/t.csv", "app.t", "1 row", "1 row", 0),
+					wantErr: syncDeletion,
 				},
 				{
-					// A partition has counts of its own, which show the row that
-					// the trigger deletes and the one that it adds.
+					// Named in the settings, the table may lose rows beyond the
+					// plan, and the check of the rows left in place still finds
+					// both.
+					name:      "mode sync without --allow-delete, and a trigger that replaces a left-out deletion with another row, in a table that allow_unplanned_changes names",
+					schema:    swapSchema("", ""),
+					files:     map[string]string{"app/t.csv": "id,v\n1,b\n"},
+					tables:    []declaration.Table{csvTable("app", "t", "id", "v")},
+					modes:     map[declaration.TableName]config.Mode{{Schema: "app", Name: "t"}: config.ModeSync},
+					unplanned: []declaration.TableName{{Schema: "app", Name: "t"}},
+					rows:      "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
+					wantErr:   leftOutError("{dir}/app/t.csv", "app.t", "1 row", "1 row", 0),
+				},
+				{
+					// The deletion in a declared partition of mode sync, which
+					// the counts of the tree show: naming the tree does not
+					// help.
 					name:    "mode sync without --allow-delete, and a trigger that replaces a left-out deletion of a declared partition",
 					schema:  swapSchema(" PARTITION BY RANGE (id)", "CREATE TABLE app.t_low PARTITION OF app.t FOR VALUES FROM (0) TO (100);"),
 					files:   map[string]string{"app/t_low.csv": "id,v\n1,b\n"},
 					tables:  []declaration.Table{csvTable("app", "t_low", "id", "v")},
 					modes:   map[declaration.TableName]config.Mode{{Schema: "app", Name: "t_low"}: config.ModeSync},
 					rows:    "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
-					wantErr: leftOutError("{dir}/app/t_low.csv", "app.t_low", "1 row", "1 row", 0),
+					wantErr: syncDeletion,
 				},
 				{
-					// The known limit (ADR-0042): the counts of a partitioned
-					// table show a row that moves between its partitions as a
-					// deletion and an insertion, so the check holds it to the
-					// number of its rows that the declaration lacks alone, which
-					// a row deleted and another added leave as it was.
-					name:       "mode sync without --allow-delete, and a trigger that replaces a left-out deletion of a declared partitioned table",
-					schema:     swapSchema(" PARTITION BY RANGE (id)", "CREATE TABLE app.t_low PARTITION OF app.t FOR VALUES FROM (0) TO (100);"),
-					files:      map[string]string{"app/t.csv": "id,v\n1,b\n"},
-					tables:     []declaration.Table{csvTable("app", "t", "id", "v")},
-					modes:      map[declaration.TableName]config.Mode{{Schema: "app", Name: "t"}: config.ModeSync},
-					rows:       "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
-					wantRows:   []string{"1=b 10=new"},
-					wantResult: "0 inserted, 1 updated, 0 deleted, []",
+					// A partition has counts of its own, which show the row that
+					// the trigger deletes and the one that it adds, also when the
+					// settings name its tree.
+					name:      "mode sync without --allow-delete, and a trigger that replaces a left-out deletion of a declared partition, in a tree that allow_unplanned_changes names",
+					schema:    swapSchema(" PARTITION BY RANGE (id)", "CREATE TABLE app.t_low PARTITION OF app.t FOR VALUES FROM (0) TO (100);"),
+					files:     map[string]string{"app/t_low.csv": "id,v\n1,b\n"},
+					tables:    []declaration.Table{csvTable("app", "t_low", "id", "v")},
+					modes:     map[declaration.TableName]config.Mode{{Schema: "app", Name: "t_low"}: config.ModeSync},
+					unplanned: []declaration.TableName{{Schema: "app", Name: "t"}},
+					rows:      "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
+					wantErr:   leftOutError("{dir}/app/t_low.csv", "app.t_low", "1 row", "1 row", 0),
+				},
+				{
+					// The counts of a partitioned table show the row that the
+					// trigger deletes, which ends the known limit of ADR-0042
+					// for such a table (ADR-0084).
+					name:    "mode sync without --allow-delete, and a trigger that replaces a left-out deletion of a declared partitioned table",
+					schema:  swapSchema(" PARTITION BY RANGE (id)", "CREATE TABLE app.t_low PARTITION OF app.t FOR VALUES FROM (0) TO (100);"),
+					files:   map[string]string{"app/t.csv": "id,v\n1,b\n"},
+					tables:  []declaration.Table{csvTable("app", "t", "id", "v")},
+					modes:   map[declaration.TableName]config.Mode{{Schema: "app", Name: "t"}: config.ModeSync},
+					rows:    "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
+					wantErr: syncDeletion,
 				},
 				{
 					name: "mode sync without --allow-delete, as declared",
@@ -627,12 +648,9 @@ func TestApplyChecksTheResult(t *testing.T) {
 					modes:  map[declaration.TableName]config.Mode{{Schema: "app", Name: "t"}: config.ModeSync},
 					delete: true,
 					rows:   "SELECT string_agg(id || '=' || v, ' ' ORDER BY id) FROM app.t",
-					wantErr: "after its first deletion, the database counted 1 insertion in table app.t for the transaction, and the plan counted 0: " +
-						"a trigger, a rule, or a constraint trigger deferred to the commit inserted rows into the table, which the deletions reach, " +
-						"or attempted to in a block that it rolled back, which the count holds too, so nothing was written: " +
-						"find the trigger, the rule, or the constraint trigger that inserts rows into table app.t, on that table or on another, and change it" +
-						", or, if no row that it inserts into table app.t stays, as when a block rolls the insertion back, name the table in allow_unplanned_changes of {dir}/kortopi.toml: " +
-						"a row that stays in a declared table or partition of mode sync is one that the declaration lacks, which the comparison before the commit stops on, named or not",
+					wantErr: insertionsError("1 insertion in table app.t for the transaction, and the plan counted 0", "app.t",
+						", or, if no row that it inserts into table app.t stays, as when a block rolls the insertion back, name the table in allow_unplanned_changes of {dir}/kortopi.toml: "+
+							"a row that stays in a declared table or partition of mode sync is one that the declaration lacks, which the comparison before the commit stops on, named or not"),
 				},
 				{
 					name:      "mode sync with --allow-delete, and a row that a trigger of the deletion adds, in a table that allow_unplanned_changes names",
@@ -929,7 +947,7 @@ func applyThrough(t *testing.T, cfg *pgx.ConnConfig, decl *declaration.Declarati
 func resultText(r *apply.Result) string {
 	uneven := make([]string, len(r.Uneven))
 	for i, u := range r.Uneven {
-		uneven[i] = fmt.Sprintf("update of %s: %d of %d", u.Table, u.Wrote, u.Planned)
+		uneven[i] = fmt.Sprintf("%s of %s: %d of %d", u.Kind, u.Table, u.Wrote, u.Planned)
 	}
 	return fmt.Sprintf("%d inserted, %d updated, %d deleted, [%s]", r.Inserted, r.Updated, r.Deleted, strings.Join(uneven, ", "))
 }

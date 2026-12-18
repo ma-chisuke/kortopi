@@ -212,16 +212,22 @@ type Session struct {
 	// transaction had deleted, updated, and inserted then, by relation.
 	deletesChecked bool
 	writtenBefore  relationCounts
-	// leftOut holds the tables whose rows to delete an apply without
-	// --allow-delete leaves in place and whose writes CountLeftOut counts,
-	// and leftOutBefore the counters of the rows that the transaction had
-	// deleted and inserted before its first write, by relation (ADR-0042).
-	leftOut       []*loadedTable
-	leftOutBefore relationCounts
+	// writtenStart holds the counters of the rows that the connection of an
+	// apply had deleted, updated, and inserted when its transaction began,
+	// by relation, which CheckCounts takes from the counters at its end, and
+	// trackCounts the setting track_counts then, which PrepareWrites checks
+	// (readStart, ADR-0084).
+	writtenStart relationCounts
+	trackCounts  string
+	// updateKeys holds the foreign keys ON UPDATE CASCADE, SET NULL, or SET
+	// DEFAULT that the updates of the plan can run, and those that such an
+	// action can run in turn, as Triggers read them last, for the bounds of
+	// CheckCounts (ADR-0084).
+	updateKeys []updateKey
 	// effect is the temporary table of the rows that the deletions reach,
 	// which Effects made last (ADR-0039), and effectUpdates the most updates
 	// that the deletions may make in each partitioned table at the top of a
-	// relation, as it counted them; CheckEffect compares the counts with them.
+	// relation, as it counted them; CheckCounts compares the counts with them.
 	effect        string
 	effectUpdates map[uint32]int64
 	// effectMoves holds the partitioned tables at the top of a relation in
@@ -234,20 +240,23 @@ type Session struct {
 	// the triggers of (ADR-0081).
 	effectMet []metKey
 	// effectRelations holds the tables whose schema decides what the
-	// deletions do, as Effects found them last, which CheckEffect compares
+	// deletions do, as Effects found them last, which CheckCounts compares
 	// with the newest catalogs (ADR-0048).
 	effectRelations []uint32
 	// unplannedOIDs holds the tables of allow_unplanned_changes that
-	// Unplanned found in the snapshot, by their OIDs. reachable holds the
+	// Unplanned found in the snapshot, by their OIDs, and unplannedTops
+	// those of them that are no partitions, with their names, by which
+	// CheckCounts tells the counts of such a table. reachable holds the
 	// relations that the deletions can reach and the declared tables, as the
 	// transaction saw them before the first deletion, and reachableLocks the
-	// locks in ACCESS EXCLUSIVE mode that it held then, which CheckEffect
+	// locks in ACCESS EXCLUSIVE mode that it held then, which CheckCounts
 	// reads again (ADR-0063).
 	unplannedOIDs  []uint32
+	unplannedTops  map[uint32]declaration.TableName
 	reachable      []reachableRelation
 	reachableLocks exclusiveLocks
 	// schemaBefore is the schema of the tables of effectRelations as the
-	// transaction saw it before its first write, which PrepareDeletes read,
+	// transaction saw it before its first write, which PrepareWrites read,
 	// and schemaAfter the same after the deletions, which checkReachable
 	// read, and which checkSchema compares with the newest catalogs
 	// (ADR-0082).
@@ -345,10 +354,6 @@ type Session struct {
 	// the stored rows that the declaration lacks, before the count, so that
 	// a test can make PostgreSQL end the count (countUndeclared).
 	beforeCount func(ctx context.Context, tx pgx.Tx) error
-	// deferredChecked is true once the apply has run the constraints that
-	// wait for the commit, before its first move of a sequence
-	// (checkDeferred).
-	deferredChecked bool
 	// sequenceHook, when it is set, runs in the savepoint of each statement
 	// on a sequence, right before the statement, with the name of its step
 	// (onSequence), for the tests of a statement that PostgreSQL ends or
@@ -958,7 +963,7 @@ func (s *Session) begin(ctx context.Context, wait io.Writer) error {
 		return fmt.Errorf("read the role of the session: %w", err)
 	}
 	if s.apply {
-		return s.checkReplicationRole(ctx)
+		return s.readStart(ctx)
 	}
 	return nil
 }
@@ -1192,14 +1197,42 @@ func (s *Session) waitForLock(ctx context.Context, database string) error {
 	return nil
 }
 
-// checkReplicationRole returns an error when session_replication_role is
-// not origin. A superuser can set it to replica or local, and then the
-// triggers of foreign keys do not fire, so an apply could commit rows that
-// break its foreign keys. kortopi reads the setting, and does not change it.
-func (s *Session) checkReplicationRole(ctx context.Context) error {
+// readStart reads, in one batch, session_replication_role, track_counts,
+// which PrepareWrites checks, and the counts that the database keeps of the
+// rows that the connection deleted, updated, and inserted, which the check
+// of the counts of the apply takes from those at its end (ADR-0084): they
+// hold what the connection counted before the transaction and has not
+// reported to the statistics of the server yet. The transaction has written
+// nothing then, and has created no temporary table, whose creation fires the
+// event triggers on DDL commands.
+//
+// It returns an error when session_replication_role is not origin. A
+// superuser can set it to replica or local, and then the triggers of
+// foreign keys do not fire, so an apply could commit rows that break its
+// foreign keys. kortopi reads the setting, and does not change it.
+func (s *Session) readStart(ctx context.Context) error {
+	b := &pgx.Batch{}
+	b.Queue("SELECT pg_catalog.current_setting('session_replication_role')")
+	b.Queue(trackCountsSQL)
+	b.Queue(writtenSQL)
+	br := s.tx.SendBatch(ctx, b)
+	defer func() { _ = br.Close() }()
 	var role string
-	if err := s.tx.QueryRow(ctx, "SELECT pg_catalog.current_setting('session_replication_role')").Scan(&role); err != nil {
+	if err := br.QueryRow().Scan(&role); err != nil {
 		return fmt.Errorf("read session_replication_role: %w", err)
+	}
+	if err := br.QueryRow().Scan(&s.trackCounts); err != nil {
+		return fmt.Errorf("read track_counts: %w", err)
+	}
+	rows, err := br.Query()
+	if err != nil {
+		return fmt.Errorf("%s: %w", writtenWhat, err)
+	}
+	if s.writtenStart, err = scanWritten(rows); err != nil {
+		return err
+	}
+	if err := br.Close(); err != nil {
+		return fmt.Errorf("%s: %w", writtenWhat, err)
 	}
 	if role != "origin" {
 		return fmt.Errorf("an apply needs session_replication_role = origin, but the session has %q: "+

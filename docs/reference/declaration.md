@@ -407,7 +407,7 @@ A table that the file does not name uses mode `upsert` and matches rows by its p
 
 ### Tables that may change beyond the plan
 
-`allow_unplanned_changes` names the tables whose rows the deletions of an apply may delete, update, or insert beyond what its plan shows, through a trigger, a rule, or a constraint trigger deferred to the commit, which a plan cannot follow:
+`allow_unplanned_changes` names the tables whose rows the writes of an apply may delete, update, or insert beyond what its plan shows, through a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger, which a plan cannot follow:
 
 ```toml
 allow_unplanned_changes = ["shop.category_labels", "shop.totals"]
@@ -416,11 +416,11 @@ allow_unplanned_changes = ["shop.category_labels", "shop.totals"]
 mode = "sync"
 ```
 
-An apply that deletes stops before its commit when a table lost or changed rows that its plan did not count, or when a table that its deletions reach gained rows ([kortopi apply](apply.md#the-guards-on-deletions)), so a table whose trigger keeps other tables in step, as one that deletes the labels of a category and counts the categories, could never delete a row.
+An apply stops before its commit when the database counted for its transaction a deletion or an update that its plan did not count in a table, or when a table that its deletions reach gained rows ([kortopi apply](apply.md#the-counts-of-the-transaction)), so a table whose trigger keeps other tables in step, as one that deletes the labels of a category and counts the categories, could never be written.
 For a table of the setting, the apply does not stop on what the database counts beyond the plan, counts the deletions there against `--max-delete`, and says after its commit what the database counted ([Tables that may change beyond the plan](apply.md#tables-that-may-change-beyond-the-plan)).
 Nor does it stop on a lock in `ACCESS EXCLUSIVE` mode that a trigger of the deletions takes on such a table, as a `TRUNCATE` takes it: a change of the definition of the table, such as `DROP COLUMN` or `ALTER COLUMN ... TYPE`, which no count shows, then commits, and the apply says nothing of it ([Known limits](apply.md#known-limits)).
-Every other table stops the apply as before.
-A `TRUNCATE` of a named table still stops the apply when the transaction wrote the table before its first deletion, as a trigger of a declared table that rebuilds a table of totals on every statement writes it in the inserts and updates of the apply: the counts then fall below those of the first deletion ([kortopi apply](apply.md#rows-that-a-trigger-inserts-where-the-deletions-reach)).
+Every other table is held to the plan.
+A `TRUNCATE` of a named table stops the apply only where the deletions reach its tree, whose checks need its counts ([kortopi apply](apply.md#rows-that-a-trigger-inserts-where-the-deletions-reach)). Elsewhere, as for a table of totals that a trigger of a declared table rebuilds on every statement, the apply goes on, and the line after its commit says that the transaction set the counts of the table back, with what the database counted since.
 A table that the deletions do not reach, and that is not declared, needs no name for a `TRUNCATE` and the insertions after it, which are not checked there.
 
 - The key stands at the top of the file, before the first section: a key after a section belongs to that section, and is an unknown setting of the table there.

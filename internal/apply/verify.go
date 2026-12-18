@@ -35,8 +35,8 @@ const resultCauses = "a trigger that changes the values that a write gives, skip
 // its rows as a plan does, at most maxLeftRows of them, with their number,
 // and says what to do. A last line says what can make the database do
 // something else with the writes than the declaration says, and names the
-// updates of uneven, which found fewer rows to update than the plan shows:
-// they point at where it happened.
+// writes of uneven, which found fewer rows than the plan shows: they point
+// at where it happened.
 func checkResult(ctx context.Context, decl *declaration.Declaration, db Database, p *plan.Plan, requests map[declaration.TableName]plan.DiffRequest,
 	allowDelete bool, uneven []Uneven,
 ) error {
@@ -71,7 +71,7 @@ func checkResult(ctx context.Context, decl *declaration.Declaration, db Database
 		for i, u := range uneven {
 			writes[i] = u.phrase()
 		}
-		last += ", and the updates that found fewer rows to update than the plan shows are the place to look first: " + joinAnd(writes)
+		last += ", and the writes that found fewer rows than the plan shows are the place to look first: " + joinAnd(writes)
 	}
 	return errors.New(strings.Join(append(lines, last), "\n"))
 }
@@ -144,40 +144,44 @@ func leftLines(file, settingsFile string, t *plan.Table, left plan.TableDiff, al
 
 // checkLeftOut returns an error, after the check before the commit of an
 // apply without --allow-delete, for each table of mode sync whose rows to
-// delete the apply leaves in place and from which the writes deleted rows, or
-// into which they inserted other rows than its insert wrote, by the counts of
-// the database (ADR-0042). inserted holds the rows that the insert of each
-// table wrote. The check before the commit counts the rows that such a table
-// holds and the declaration lacks, which a row deleted and another added
-// leave as many as before; the counts of the database show both. A table
-// that CountLeftOut leaves out is checked by that number alone.
-func checkLeftOut(ctx context.Context, decl *declaration.Declaration, db Database, p *plan.Plan, inserted map[declaration.TableName]int) error {
-	counts, err := db.CountLeftOut(ctx)
-	if err != nil {
-		return err
-	}
+// delete the apply leaves in place and from which the transaction deleted
+// rows, or into which it inserted other rows than the rows to insert of the
+// plan, by the counts of the database from the beginning of the transaction,
+// which CheckCounts read, counts (ADR-0042, ADR-0084). The check before the
+// commit counts the rows that such a table holds and the declaration lacks,
+// which a row deleted and another added leave as many as before; the counts
+// of the database show both. A table that counts leaves out is checked by
+// that number alone.
+func checkLeftOut(decl *declaration.Declaration, p *plan.Plan, counts map[declaration.TableName]Written) error {
 	settingsFile := filepath.Join(decl.Dir, config.FileName)
 	var lines []string
 	for i := range p.Tables {
 		t := &p.Tables[i]
 		w, ok := counts[t.Name]
-		if !ok || w.Deleted == 0 && w.Inserted == inserted[t.Name] {
+		if !ok || w.Deleted == 0 && w.Inserted == len(t.Diff.Inserts) {
 			continue
 		}
 		lines = append(lines, fmt.Sprintf("%s: after the writes of the apply, table %s holds as many rows that the declaration lacks as the plan shows, "+
-			"but the writes deleted %s of the table and inserted %s into it, by the counts of the database, of which the insert of the apply wrote %d: "+
-			"an apply without --allow-delete deletes no row of a table of mode %s and inserts into it only the rows of its insert, "+
-			"so a trigger or a rule of a write deleted or inserted rows of the table, and the apply stops before its commit: "+
-			"change the trigger or the rule that deletes or inserts rows of table %s while the apply writes, "+
+			"but the transaction deleted %s of the table and inserted %s into it, by the counts of the database, and the plan inserts %d: "+
+			"an apply without --allow-delete deletes no row of a table of mode %s and inserts into it only the rows that its plan shows, "+
+			"so %s deleted or inserted rows of the table, and the apply stops before its commit: "+
+			"find what deletes or inserts rows of table %s, among the triggers, the rules, and the event triggers that the plan names, and change it, "+
 			"or give the table mode %s in [tables.%s] of %s, which leaves the rows that the declaration lacks to other writes",
-			decl.Tables[i].Path(decl.Dir), t.Name, rows(w.Deleted), rows(w.Inserted), inserted[t.Name], config.ModeSync,
-			t.Name, config.ModeUpsert, strconv.Quote(t.Name.String()), settingsFile))
+			decl.Tables[i].Path(decl.Dir), t.Name, rows(w.Deleted), rows(w.Inserted), len(t.Diff.Inserts), config.ModeSync,
+			countCauses, t.Name, config.ModeUpsert, strconv.Quote(t.Name.String()), settingsFile))
 	}
 	if len(lines) == 0 {
 		return nil
 	}
 	return errors.New(strings.Join(lines, "\n"))
 }
+
+// countCauses names what can delete, update, or insert rows in the
+// transaction of an apply beyond its plan, in the errors of the counts of
+// the database (ADR-0082, ADR-0084): a trigger, a rule, or a constraint
+// trigger deferred to the commit, which the writes of the apply fire, or an
+// event trigger on DDL commands, which its temporary tables fire.
+const countCauses = "a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger"
 
 // firstRows returns the lines of the first maxLeftRows rows of d, a
 // difference of table t, as a plan prints them: rows to insert first, then
@@ -210,8 +214,15 @@ func rowsTo(n int, kind string) string {
 	return rows(n) + " to " + kind
 }
 
-// phrase says what the update did and what the plan shows, as in "the
+// phrase says what the write did and what the plan shows, as in "the
 // update of table sales.price wrote 0 rows, and the plan has 1".
 func (u Uneven) phrase() string {
-	return fmt.Sprintf("the update of table %s wrote %s, and the plan has %d", u.Table, rows(u.Wrote), u.Planned)
+	what := "the update of table "
+	switch u.Kind {
+	case KindInsert:
+		what = "the insert into table "
+	case KindDelete:
+		what = "the deletion from table "
+	}
+	return fmt.Sprintf("%s%s wrote %s, and the plan has %d", what, u.Table, rows(u.Wrote), u.Planned)
 }

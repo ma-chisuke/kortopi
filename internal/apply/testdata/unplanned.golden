@@ -9,10 +9,11 @@ catalog.plans (sync, key: code)
 
 Plan: 1 to insert, 1 to update, 1 to delete in 1 table.
 Through foreign keys, the deletion also deletes 2 rows and changes 1 row.
-The deletion may also delete, update, or insert rows of billing.invoices, shop.category_labels, shop.quiet, and shop.totals beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.
+The writes may also delete, update, or insert rows of billing.invoices, shop.category_labels, shop.quiet, and shop.totals beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.
 
 Applied: 1 inserted, 1 updated, 1 deleted.
 Through foreign keys, the deletion also deleted 2 rows and changed 1 row.
 Unplanned changes in billing.invoices, by the counts of the database: 1 deletion, 2 insertions, and 7 updates, at most 5 of them by foreign keys.
 Unplanned changes in shop.category_labels, by the counts of the database: 2 deletions.
+Unplanned changes in shop.quiet: the transaction set its counts back, as a TRUNCATE does, and the database counted 2 insertions since.
 Unplanned changes in shop.totals, by the counts of the database: 1 update.

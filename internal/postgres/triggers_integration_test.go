@@ -5,6 +5,7 @@ package postgres
 import (
 	"context"
 	"maps"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -552,6 +553,10 @@ func printedNames(t *testing.T, lines []string) map[string][]string {
 // are not named.
 // This schema holds none of the cases where the names are more than fires,
 // so every name that the plan prints fired too.
+// The actions ON UPDATE of c.codes and c.marks update rows that the plan
+// does not update, so the counts stop the apply before its commit
+// (ADR-0084), and the test reads what fired in its transaction, right after
+// the counts.
 func TestNamedTriggersCoverThoseThatFire(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -572,17 +577,24 @@ func TestNamedTriggersCoverThoseThatFire(t *testing.T) {
 			settings := config.New(map[declaration.TableName]config.Table{
 				tn("c", "events"): {Mode: config.ModeUpsert}, tn("c", "plans"): {Mode: config.ModeSync}, tn("c", "tags"): {Mode: config.ModeUpsert},
 			})
-			r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: true, MaxDelete: 100})
-			if err != nil {
-				t.Fatalf("apply: %v", err)
+			s, p, r, err := applyReading(t, db, decl, settings, apply.Options{AllowDelete: true, MaxDelete: 100}, "SELECT DISTINCT name, op FROM c.fired ORDER BY name, op")
+			want := `table c.codes: the database counted 1 update in the transaction of the apply, which foreign key "codes_plan_name_fkey" (ON UPDATE CASCADE) can make, and the plan has 0` + "\n" +
+				`table c.marks: the database counted 1 update or move to another partition in the transaction of the apply, which foreign key "marks_plan_name_fkey" (ON UPDATE CASCADE) can make, ` +
+				"and the plan has 0, and naming the table in allow_unplanned_changes does not help, since an update can move its rows to another partition, " +
+				"which its counts cannot tell from a row that a trigger deletes and another that it inserts\n" +
+				countsBeyond + countsCauses + countsOnUpdate + findTables + countsKeyStep +
+				", or, if it changes them on purpose, name the one that naming lets through in allow_unplanned_changes of " + filepath.Join(dir, "kortopi.toml") +
+				`, as allow_unplanned_changes = ["c.codes"]`
+			if r != nil || err == nil || err.Error() != want {
+				t.Fatalf("apply = %+v, %v, want the error of the counts:\n%s", r, err, want)
 			}
-			if !r.Committed {
-				t.Fatalf("the apply did not commit: %+v", r)
+			if p == nil {
+				t.Fatal("the apply gave no plan")
 			}
-			lines := r.Plan.TriggerLines(false)
+			lines := p.TriggerLines(false)
 			printed := printedNames(t, lines)
 			fired := make(map[string][]string)
-			for _, row := range db.Query(t, "SELECT DISTINCT name, op FROM c.fired ORDER BY name, op") {
+			for _, row := range s.rows {
 				fired[row[0]] = append(fired[row[0]], row[1])
 			}
 			for name, ops := range fired {
@@ -845,6 +857,12 @@ CREATE TRIGGER loose_stmt AFTER UPDATE ON u.loose FOR EACH STATEMENT EXECUTE FUN
 // moves between partitions, since PostgreSQL turns such an update into a
 // deletion and an insertion, and for the trigger AFTER DELETE of the row
 // that does not move.
+//
+// The actions update rows that the plan does not update, so the counts stop
+// the first apply before its commit (ADR-0084), and the test reads what
+// fired and what the actions did in its transaction, right after the
+// counts. The second apply, whose settings name the tables of the actions in
+// allow_unplanned_changes, commits.
 func TestTriggersOfActionsOnUpdate(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
@@ -872,19 +890,45 @@ func TestTriggersOfActionsOnUpdate(t *testing.T) {
 
 			db.Exec(t, "TRUNCATE u.fired")
 			dir := writeFiles(t, files)
-			r, err := applyWith(t, db, &declaration.Declaration{Dir: dir, Tables: []declaration.Table{table}},
-				config.New(map[declaration.TableName]config.Table{table.Name: {Mode: config.ModeSync}}), apply.Options{AllowDelete: true, MaxDelete: 100})
-			if err != nil {
-				t.Fatalf("apply: %v", err)
+			// What fired, and then what the actions did, in one query.
+			s, p, r, err := applyReading(t, db, &declaration.Declaration{Dir: dir, Tables: []declaration.Table{table}},
+				config.New(map[declaration.TableName]config.Table{table.Name: {Mode: config.ModeSync}}), apply.Options{AllowDelete: true, MaxDelete: 100},
+				`SELECT * FROM (SELECT DISTINCT 'fired', name, op FROM u.fired) f
+				UNION ALL SELECT 'spread', tableoid::regclass::text, coalesce(plan_code, 'NULL') FROM u.spread
+				UNION ALL SELECT 'parts', tableoid::regclass::text, plan_code FROM u.parts
+				UNION ALL SELECT 'nulls', '', coalesce(plan_code, 'NULL') FROM u.nulls
+				UNION ALL SELECT 'defaults', '', plan_code FROM u.defaults
+				UNION ALL SELECT 'off', '', plan_code FROM u.off
+				UNION ALL SELECT 'plans', coalesce(parent_id::text, 'NULL'), parent_code FROM u.plans WHERE id = 5`+
+					map[bool]string{true: ` UNION ALL SELECT 'loose', '', plan_code FROM u.loose`}[srv.Major >= enforcedSince])
+			wantErr := `table u.defaults: the database counted 1 update in the transaction of the apply, which foreign key "defaults_plan_code_fkey" (ON UPDATE SET DEFAULT) can make, and the plan has 0` + "\n" +
+				`table u.nulls: the database counted 1 update in the transaction of the apply, which foreign key "nulls_plan_code_fkey" (ON UPDATE SET NULL) can make, and the plan has 0` + "\n" +
+				`table u.parts: the database counted 1 update or move to another partition in the transaction of the apply, which foreign key "parts_plan_code_fkey" (ON UPDATE CASCADE) can make, ` +
+				"and the plan has 0, and naming the table in allow_unplanned_changes does not help, since an update can move its rows to another partition, " +
+				"which its counts cannot tell from a row that a trigger deletes and another that it inserts\n" +
+				`table u.plans: the database counted 3 updates in the transaction of the apply, which foreign key "plans_parent_code_fkey" (ON UPDATE CASCADE) can make, and the plan has 2` + "\n" +
+				`table u.spread: the database counted 1 update or move to another partition in the transaction of the apply, which foreign key "spread_plan_code_fkey" (ON UPDATE SET NULL) can make, ` +
+				"and the plan has 0, and naming the table in allow_unplanned_changes does not help, since an update can move its rows to another partition, " +
+				"which its counts cannot tell from a row that a trigger deletes and another that it inserts\n" +
+				countsBeyond + countsCauses + countsOnUpdate + findTables + countsKeyStep +
+				", or, if it changes them on purpose, name those that naming lets through in allow_unplanned_changes of " + filepath.Join(dir, "kortopi.toml") +
+				`, as allow_unplanned_changes = ["u.defaults", "u.nulls", "u.plans"]`
+			if r != nil || err == nil || err.Error() != wantErr {
+				t.Fatalf("apply = %+v, %v, want the error of the counts:\n%s", r, err, wantErr)
 			}
-			if !r.Committed {
-				t.Fatalf("the apply did not commit: %+v", r)
+			if p == nil {
+				t.Fatal("the apply gave no plan")
 			}
-			checkLines(t, "the names of the plan of the apply", r.Plan.TriggerLines(false), want)
+			checkLines(t, "the names of the plan of the apply", p.TriggerLines(false), want)
 			printed := printedNames(t, want)
 			fired := make(map[string][]string)
-			for _, row := range db.Query(t, "SELECT DISTINCT name, op FROM u.fired ORDER BY name, op") {
-				fired[row[0]] = append(fired[row[0]], row[1])
+			done := make(map[string]string)
+			for _, row := range s.rows {
+				if row[0] == "fired" {
+					fired[row[1]] = append(fired[row[1]], row[2])
+					continue
+				}
+				done[row[0]] = strings.TrimSpace(row[1] + " " + row[2])
 			}
 			for name, ops := range fired {
 				for _, op := range ops {
@@ -907,20 +951,18 @@ func TestTriggersOfActionsOnUpdate(t *testing.T) {
 			// What the actions did: the disabled one and the one NOT ENFORCED
 			// nothing.
 			rows := map[string]string{
-				"SELECT tableoid::regclass::text, plan_code FROM u.spread": "u.spread_odd NULL",
-				"SELECT tableoid::regclass::text, plan_code FROM u.parts":  "u.parts_rest TWO",
-				"SELECT plan_code FROM u.nulls":                            "NULL",
-				"SELECT plan_code FROM u.defaults":                         "one",
-				"SELECT plan_code FROM u.off":                              "two",
-				"SELECT parent_id, parent_code FROM u.plans WHERE id = 5":  "NULL TWO",
+				"spread":   "u.spread_odd NULL",
+				"parts":    "u.parts_rest TWO",
+				"nulls":    "NULL",
+				"defaults": "one",
+				"off":      "two",
+				"plans":    "NULL TWO",
 			}
 			if srv.Major >= enforcedSince {
-				rows["SELECT plan_code FROM u.loose"] = "two"
+				rows["loose"] = "two"
 			}
-			for query, want := range rows {
-				if got := strings.Join(db.Query(t, query)[0], " "); got != want {
-					t.Errorf("%s after the apply: %q, want %q", query, got, want)
-				}
+			if !maps.Equal(done, rows) {
+				t.Errorf("the rows that the actions wrote, before the rollback: %v, want %v", done, rows)
 			}
 
 			// A second key behind an action ON UPDATE: the names stop at the
@@ -967,7 +1009,7 @@ func TestTriggersOfActionsOnUpdate(t *testing.T) {
 			db.Exec(t, "TRUNCATE u.fired")
 			dir = writeFiles(t, files)
 			r, err = applyWith(t, db, &declaration.Declaration{Dir: dir, Tables: []declaration.Table{table}},
-				config.New(map[declaration.TableName]config.Table{table.Name: {Mode: config.ModeSync}}), apply.Options{})
+				config.New(map[declaration.TableName]config.Table{table.Name: {Mode: config.ModeSync}}, tn("k", "b"), tn("k", "c")), apply.Options{})
 			if err != nil {
 				t.Fatalf("apply: %v", err)
 			}

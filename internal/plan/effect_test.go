@@ -78,9 +78,10 @@ func TestBuildEffects(t *testing.T) {
 }
 
 // Build asks the database about the tables of allow_unplanned_changes once,
-// in the order of the settings, for a plan with rows to delete, and keeps
-// what it learns in the plan (ADR-0051). A plan without rows to delete asks
-// nothing: no check that the setting lifts runs then.
+// in the order of the settings, for a plan with a row to insert, to update,
+// or to delete, and keeps what it learns in the plan (ADR-0051, ADR-0084). A
+// plan without a row to write asks nothing: an apply of it writes nothing,
+// and no check that the setting lifts runs then.
 func TestBuildUnplanned(t *testing.T) {
 	t.Parallel()
 
@@ -108,12 +109,24 @@ func TestBuildUnplanned(t *testing.T) {
 		t.Errorf("UnplannedNames() = %v, want %s and %s", got, labels, totals)
 	}
 
-	// Without rows to delete, or without tables in the setting, Build does not
-	// ask.
+	// A plan with a row to insert or to update asks as well.
+	for _, diff := range []TableDiff{
+		{Inserts: []Row{{Key: []Value{{Text: "1"}}}}},
+		{Updates: []Update{{Key: []Value{{Text: "1"}}, Changes: []Change{{Column: "id"}}}}},
+	} {
+		db.unplannedCalls = nil
+		db.diffs = map[declaration.TableName]TableDiff{tableT: diff}
+		if p, err := Build(t.Context(), decl, settings, db, Options{}); err != nil || len(db.unplannedCalls) != 1 || !reflect.DeepEqual(p.Unplanned, want) {
+			t.Errorf("Build() with %+v: Unplanned calls %v, plan %+v, error %v", diff, db.unplannedCalls, p, err)
+		}
+	}
+
+	// Without a row to write, or without tables in the setting, Build does
+	// not ask.
 	db.unplannedCalls = nil
-	db.diffs = map[declaration.TableName]TableDiff{tableT: {Inserts: []Row{{Key: []Value{{Text: "1"}}}}}}
+	db.diffs = map[declaration.TableName]TableDiff{tableT: {}}
 	if p, err := Build(t.Context(), decl, settings, db, Options{}); err != nil || db.unplannedCalls != nil || p.Unplanned != nil {
-		t.Errorf("Build() without deletions: Unplanned calls %v, plan %+v, error %v", db.unplannedCalls, p, err)
+		t.Errorf("Build() without a row to write: Unplanned calls %v, plan %+v, error %v", db.unplannedCalls, p, err)
 	}
 	db.diffs = map[declaration.TableName]TableDiff{tableT: {Deletes: []Row{{Key: []Value{{Text: "9"}}}}}}
 	none := config.New(map[declaration.TableName]config.Table{tableT: {Mode: config.ModeSync}})
@@ -144,8 +157,8 @@ func TestBuildUnplanned(t *testing.T) {
 }
 
 // The lines of the tables of allow_unplanned_changes agree with the number
-// of the rows to delete and of the tables, and name the one partitioned
-// table to name instead (ADR-0051).
+// of the tables, say "The writes" in every plan with a row to write, and
+// name the one partitioned table to name instead (ADR-0051, ADR-0084).
 func TestUnplannedLines(t *testing.T) {
 	t.Parallel()
 
@@ -159,7 +172,7 @@ func TestUnplannedLines(t *testing.T) {
 		{
 			name:      "one table",
 			unplanned: []UnplannedTable{{Name: name("shop", "totals")}},
-			want:      []string{"The deletion may also delete, update, or insert rows of shop.totals beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows."},
+			want:      []string{"The writes may also delete, update, or insert rows of shop.totals beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows."},
 		},
 		{
 			name:      "one missing table",
@@ -179,7 +192,7 @@ func TestUnplannedLines(t *testing.T) {
 			unplanned: []UnplannedTable{
 				{Name: name("a", "t1")}, {Name: name("a", "t2")}, {Name: name("a", "t3")}, {Name: name("a", "t4")}, {Name: name("a", "t5")}, {Name: name("a", "t6")},
 			},
-			want: []string{"The deletion may also delete, update, or insert rows of a.t1, a.t2, a.t3, a.t4, a.t5, and 1 more table beyond what the plan shows, " +
+			want: []string{"The writes may also delete, update, or insert rows of a.t1, a.t2, a.t3, a.t4, a.t5, and 1 more table beyond what the plan shows, " +
 				"which allow_unplanned_changes in kortopi.toml allows."},
 		},
 		{
@@ -199,7 +212,7 @@ func TestUnplannedLines(t *testing.T) {
 		{
 			name:      "a partition of a named table",
 			unplanned: []UnplannedTable{{Name: name("audit", "log")}, {Name: name("audit", "log_1"), Top: name("audit", "log")}},
-			want:      []string{"The deletion may also delete, update, or insert rows of audit.log beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows."},
+			want:      []string{"The writes may also delete, update, or insert rows of audit.log beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows."},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

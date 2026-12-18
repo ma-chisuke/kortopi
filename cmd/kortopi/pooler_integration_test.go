@@ -64,6 +64,12 @@ const (
 	// silentCommit passes the commit to the server, drops its answer, and
 	// closes the connection of the client without a message.
 	silentCommit
+	// heldRefuseCommit closes committing, waits until the test releases the
+	// commit, and then does what refuseCommit does: a commit that the
+	// server takes long to refuse, which nothing on the server makes since
+	// an apply runs the constraints deferred to the commit before its checks
+	// (ADR-0084).
+	heldRefuseCommit
 )
 
 // poolerError is the error message that the proxy sends instead of the
@@ -81,9 +87,12 @@ type commitProxy struct {
 	hold    string
 	held    chan struct{}
 	holding atomic.Bool
-	// release, in mode leaveCommit, and for what the proxy holds, is closed
-	// by the test when the proxy may go on.
+	// release, in modes leaveCommit and heldRefuseCommit, and for what the
+	// proxy holds, is closed by the test when the proxy may go on.
 	release chan struct{}
+	// committing, in mode heldRefuseCommit, is closed when the proxy holds
+	// the commit.
+	committing chan struct{}
 	// stop is closed when the test ends.
 	stop chan struct{}
 	// answered is true once the proxy has answered a commit: it answers the
@@ -120,7 +129,7 @@ func startHoldingProxy(t *testing.T, db *pgtest.DB, answer commitAnswer, hold st
 	}
 	p := &commitProxy{
 		t: t, db: db, answer: answer, hold: hold, held: make(chan struct{}),
-		release: make(chan struct{}), stop: make(chan struct{}), cancelled: make(chan struct{}), ln: ln,
+		release: make(chan struct{}), committing: make(chan struct{}), stop: make(chan struct{}), cancelled: make(chan struct{}), ln: ln,
 	}
 	go p.accept()
 	t.Cleanup(func() {
@@ -516,7 +525,11 @@ func (s *proxySession) commit(q *pgproto3.Query) error {
 		}
 		s.answerError('I')
 		return nil
-	case refuseCommit:
+	case refuseCommit, heldRefuseCommit:
+		if s.p.answer == heldRefuseCommit {
+			close(s.p.committing)
+			<-s.p.release
+		}
 		s.mu.Lock()
 		s.swallow = true
 		s.mu.Unlock()
@@ -675,10 +688,14 @@ func TestCommitAnsweredByAPooler(t *testing.T) {
 					"",
 					"Plan: 1 to insert, 0 to update, 0 to delete in 1 table.",
 				)
+				// The key fails where the apply runs the constraints deferred
+				// to the commit, after its last write (ADR-0084).
 				wantStderr := lines(
-					`kortopi: commit: insert or update on table "child" violates foreign key constraint "child_parent_id_fkey" `+
+					`kortopi: run the constraints deferred to the commit: insert or update on table "child" violates foreign key constraint "child_parent_id_fkey" `+
 						`(detail: Key (parent_id)=(9) is not present in table "parent".) (constraint: child_parent_id_fkey): `+
-						"a deferred foreign key failed at the commit: a row refers to a row that does not exist, or a deleted row is still referenced",
+						"a foreign key deferred to the commit failed when the apply checked it after every write: "+
+						"a row refers to a row that does not exist, or a row that the apply deleted is still referenced: "+
+						"declare the referenced row, or keep in the declaration a row that other rows reference",
 					"kortopi: nothing was changed",
 				)
 				if code != exitError || stdout != wantStdout || stderr != wantStderr {

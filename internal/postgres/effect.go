@@ -59,7 +59,7 @@ const (
 // of it, or a partitioned table above it.
 //
 // An apply calls Effects again after its inserts and updates, and the rows
-// that the last call reached are those that CheckEffect checks.
+// that the last call reached are those that CheckCounts checks.
 func (s *Session) Effects(ctx context.Context, names []declaration.TableName) (_ plan.Effects, err error) {
 	defer s.explainWait(ctx, &err)
 	if s.export {
@@ -193,7 +193,7 @@ type walk struct {
 	// changed row can move to another partition.
 	moves map[uint32]bool
 	// gone holds the pairs of updates that PostgreSQL never makes when the
-	// rows go first, which CheckEffect takes off the most updates.
+	// rows go first, which CheckCounts takes off the most updates.
 	gone []goneFirst
 	// read holds the referencing relations whose rows the walk read, by
 	// OID, for the check that they are those of the snapshot (ADR-0047).

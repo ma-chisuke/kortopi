@@ -7,12 +7,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
+	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/dialect"
 	"github.com/ma-chisuke/kortopi/internal/plan"
@@ -21,12 +23,12 @@ import (
 // applyOnlyFlags is the help of the flags that only apply has (ADR-0018).
 var applyOnlyFlags = "  --allow-delete    delete the rows that the declaration lacks, in tables\n" +
 	"                    of mode sync\n" +
-	"  --max-delete <n>  with --allow-delete: change nothing when the deletions\n" +
-	"                    would delete or change more than n rows, counting the\n" +
-	"                    rows that foreign keys delete or change with them, at\n" +
-	"                    every depth, and the deletions beyond the plan that\n" +
-	"                    the database counts in the tables of\n" +
-	"                    allow_unplanned_changes (default: " + strconv.Itoa(apply.DefaultMaxDelete) + ")\n"
+	"  --max-delete <n>  change nothing when the deletions would delete or\n" +
+	"                    change more than n rows: with --allow-delete, the rows\n" +
+	"                    to delete, with the rows that foreign keys delete or\n" +
+	"                    change with them, at every depth; in every apply, the\n" +
+	"                    deletions beyond the plan that the database counts in\n" +
+	"                    the tables of allow_unplanned_changes (default: " + strconv.Itoa(apply.DefaultMaxDelete) + ")\n"
 
 // applyFlags lists the flags of apply, for its help.
 var applyFlags = sourceFlags("apply") + applyOnlyFlags + lockTimeoutFlag + connectionFlags
@@ -83,6 +85,9 @@ var (
 // runApply runs `kortopi apply`.
 func runApply(ctx context.Context, args []string, e env) int {
 	o, err := parseApply(args)
+	if err == nil {
+		err = checkMaxDelete(o)
+	}
 	if err != nil {
 		return flagError(e, err, applyHelp, applyUsage)
 	}
@@ -185,10 +190,32 @@ func parseApply(args []string) (applyOptions, error) {
 	if err := parse(applyFlagSet(&o), args, "give the data directory with --dir"); err != nil {
 		return applyOptions{}, err
 	}
-	if o.maxDeleteSet && !o.allowDelete {
-		return applyOptions{}, errors.New("flag --max-delete needs --allow-delete, without which an apply deletes no row: add --allow-delete, or remove --max-delete")
-	}
 	return o, nil
+}
+
+// checkMaxDelete returns an error of the flags for --max-delete without
+// --allow-delete when the settings name no table in allow_unplanned_changes:
+// the limit then has no effect, since such an apply deletes no row of its
+// plan, and only the deletions beyond the plan that the database counts in
+// the tables of the setting count against it (ADR-0027, ADR-0084). It reads
+// the settings file for it; a data directory or a settings file that cannot
+// be read is left to the apply, which reports it.
+func checkMaxDelete(o applyOptions) error {
+	if !o.maxDeleteSet || o.allowDelete || !readableSettings(o.dir) {
+		return nil
+	}
+	if settings, err := config.Load(o.dir); err == nil && len(settings.UnplannedChanges()) == 0 {
+		return fmt.Errorf("flag --max-delete needs --allow-delete, or a table that %s of %s names, without either of which the limit has no effect: "+
+			"an apply without --allow-delete deletes no row of its plan, and counts against the limit only the deletions beyond the plan in the tables of the setting: "+
+			"add --allow-delete, or remove --max-delete", config.UnplannedKey, filepath.Join(o.dir, config.FileName))
+	}
+	return nil
+}
+
+// readableSettings reports whether dir is a data directory whose settings an
+// apply reads.
+func readableSettings(dir string) bool {
+	return declaration.CheckDir(dir, false) == nil
 }
 
 // applyFlagSet returns the flags of apply, which parsing writes into o.

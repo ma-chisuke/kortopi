@@ -1,0 +1,1161 @@
+//go:build integration
+
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/ma-chisuke/kortopi/internal/apply"
+	"github.com/ma-chisuke/kortopi/internal/config"
+	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/plan"
+)
+
+// The parts of the errors of the check of the counts of an apply (ADR-0084),
+// which the tests of the applies that it stops compare whole: a line for
+// each table whose counts differ, and a last line with what the database
+// counted, the causes, and the step.
+const (
+	countsBeyond   = "the database deleted or updated rows beyond the plan, so the apply stops before its commit: "
+	countsFewer    = "the database counted fewer deletions or updates than the plan has, so the apply stops before its commit: "
+	countsOther    = "the database counted other deletions or updates than the plan has, so the apply stops before its commit: "
+	countsCauses   = "a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that"
+	countsOnUpdate = ", or an action ON UPDATE of a foreign key"
+	findTable      = ": find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it"
+	findTables     = ": find what changes these tables, among the triggers, the rules, and the event triggers that the plan names, and change it"
+	// countsKeyStep is the step of the last line where a line names a
+	// foreign key with an action ON UPDATE.
+	countsKeyStep = ", or, where an action ON UPDATE of a foreign key that a line names made the updates, " +
+		"change the referenced key with an UPDATE of your own before the apply, which the action follows"
+)
+
+// nameIt is the advice of the last line of an error of the counts to name
+// table, the one table of the error, in allow_unplanned_changes of the
+// settings file settings.
+func nameIt(settings, table string) string {
+	return ", or, if it changes the table on purpose, name it in allow_unplanned_changes of " + settings +
+		`, as allow_unplanned_changes = ["` + table + `"]`
+}
+
+// insertionsError is the error of the insertions that the database counted
+// since the first deletion in a tree that the deletions reach (ADR-0053):
+// what it counted, as "2 insertions in table shop.shelves for the
+// transaction, and the plan counted 1", the table, and what the error says
+// of the setting after the step.
+func insertionsError(what, table, after string) string {
+	return "after its first deletion, the database counted " + what + ": " +
+		"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger inserted rows into the table, which the deletions reach, " +
+		"or attempted to in a block that it rolled back, which the count holds too, so nothing was written: " +
+		"find what inserts rows into table " + table + ", among the triggers, the rules, and the event triggers that the plan names, and change it" + after
+}
+
+// readingSession is a session of an apply that reads the rows of query in
+// the transaction of the apply right after its check of the counts, which
+// runs the constraint triggers deferred to the commit first (ADR-0084): a
+// test of what the triggers of an apply wrote sees it so also when the
+// counts stop the apply, which rolls it back.
+type readingSession struct {
+	*Session
+	query string
+	rows  [][]string
+}
+
+func (s *readingSession) CheckCounts(ctx context.Context, tables []apply.TableWrites, unplanned []declaration.TableName) (apply.Counted, error) {
+	counted, err := s.Session.CheckCounts(ctx, tables, unplanned)
+	rows, qErr := s.tx.Query(ctx, s.query)
+	if qErr != nil {
+		return counted, errors.Join(err, qErr)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		values, vErr := rows.Values()
+		if vErr != nil {
+			return counted, errors.Join(err, vErr)
+		}
+		row := make([]string, len(values))
+		for i, v := range values {
+			row[i] = fmt.Sprint(v)
+		}
+		s.rows = append(s.rows, row)
+	}
+	return counted, errors.Join(err, rows.Err())
+}
+
+// applyReading runs an apply of decl through a readingSession of query, and
+// returns its plan, from Planned, its result, and its error.
+func applyReading(t *testing.T, db testDB, decl *declaration.Declaration, settings *config.Settings, opts apply.Options, query string) (*readingSession, *plan.Plan, *apply.Result, error) {
+	t.Helper()
+	s, err := ConnectConfig(t.Context(), db.Config, Options{Dir: decl.Dir, Apply: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := s.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
+	var p *plan.Plan
+	opts.Planned = func(planned *plan.Plan) error {
+		p = planned
+		return nil
+	}
+	reading := &readingSession{Session: s, query: query}
+	r, err := apply.Run(t.Context(), decl, settings, reading, opts)
+	return reading, p, r, err
+}
+
+// startCounts returns the counts that the session read at the beginning of
+// the transaction of its apply for relation name, as "upd=1 del=1".
+func startCounts(s *Session, name declaration.TableName) string {
+	for _, r := range s.writtenStart {
+		if r.name == name {
+			return fmt.Sprintf("upd=%d del=%d", r.updated, r.deleted)
+		}
+	}
+	return ""
+}
+
+// The counts that an apply reads at the beginning of its transaction hold
+// what its connection counted before it and has not reported to the server
+// yet, and the check of the counts takes them away (ADR-0084): a connection
+// that updated and deleted rows of a table that the plan does not write, in
+// a transaction that it rolled back right after it connected, has those
+// counts in the transaction of the apply, which updates a declared row and
+// commits all the same. A connection reports its counts at most once a
+// second, so the test tries again when the counts of the beginning lack
+// them, as after a report.
+//
+// A login event trigger, of PostgreSQL 17 and later, which updates and
+// deletes rows in a transaction of its own at every connection, before the
+// session of the apply runs a statement, does not stop the apply either.
+//
+// An event trigger on DDL commands that deletes and updates a row when the
+// apply creates its first temporary table writes in the transaction of the
+// apply: the counts of the beginning, which the apply reads before that
+// statement, hold it, and the apply stops on the table.
+func TestApplyTakesTheCountsFromTheBeginningOfItsTransaction(t *testing.T) {
+	const schema = `CREATE SCHEMA c;
+		CREATE TABLE c.t (id int PRIMARY KEY, v text);
+		CREATE TABLE c.other (id int PRIMARY KEY, n int NOT NULL);
+		INSERT INTO c.other VALUES (1, 0), (2, 0);`
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Run("writes of the connection before the transaction", func(t *testing.T) {
+				db := database(t, srv)
+				db.Exec(t, schema)
+				dir := writeFiles(t, map[string]string{"c/t.csv": "id,v\n1,b\n"})
+				decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{csvTable("c", "t", "id", "v")}}
+				cfg := db.Config.Copy()
+				cfg.AfterConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
+					return conn.Exec(ctx, "BEGIN; UPDATE c.other SET n = n + 1; DELETE FROM c.other WHERE id = 2; ROLLBACK").Close()
+				}
+				for attempt := 1; ; attempt++ {
+					db.Exec(t, "DELETE FROM c.t; INSERT INTO c.t VALUES (1, 'a')")
+					s, err := ConnectConfig(t.Context(), cfg, Options{Dir: dir, Apply: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					r, err := apply.Run(t.Context(), decl, nil, s, apply.Options{})
+					start := startCounts(s, tn("c", "other"))
+					if err := s.Close(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+					if err != nil || r.Updated != 1 || len(r.Unplanned) != 0 {
+						t.Fatalf("apply = %+v, %v, want 1 updated and nothing unplanned", r, err)
+					}
+					if start == "upd=2 del=1" {
+						break
+					}
+					if attempt == 3 {
+						t.Fatalf("the counts at the beginning of the transaction of each of %d applies lack what the connection counted before: %q, want upd=2 del=1", attempt, start)
+					}
+				}
+				if got := db.Query(t, "SELECT string_agg(id || '=' || v, ' ') FROM c.t UNION ALL SELECT string_agg(id || '=' || n, ' ' ORDER BY id) FROM c.other"); fmt.Sprint(got) != "[[1=b] [1=0 2=0]]" {
+					t.Errorf("rows after the apply: %v", got)
+				}
+			})
+			t.Run("a login event trigger", func(t *testing.T) {
+				if srv.Major < loginSince {
+					t.Skip("event triggers on login came in PostgreSQL 17")
+				}
+				db := database(t, srv)
+				db.Exec(t, schema+`
+					CREATE FUNCTION c.on_login() RETURNS event_trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						UPDATE c.other SET n = n + 1 WHERE id = 1;
+						DELETE FROM c.other WHERE id = 2;
+						INSERT INTO c.other VALUES (2, 0);
+					END $$;
+					CREATE EVENT TRIGGER on_login ON login EXECUTE FUNCTION c.on_login();`)
+				dir := writeFiles(t, map[string]string{"c/t.csv": "id,v\n1,b\n"})
+				decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{csvTable("c", "t", "id", "v")}}
+				db.Exec(t, "INSERT INTO c.t VALUES (1, 'a')")
+				r, err := applyWith(t, db, decl, nil, apply.Options{})
+				if err != nil || r.Updated != 1 || len(r.Unplanned) != 0 {
+					t.Fatalf("apply = %+v, %v, want 1 updated and nothing unplanned", r, err)
+				}
+				if got := db.Query(t, "SELECT string_agg(id || '=' || v, ' ') FROM c.t"); got[0][0] != "1=b" {
+					t.Errorf("rows after the apply: %v", got)
+				}
+			})
+			// The function writes once, whatever the number of the temporary
+			// tables of the apply.
+			t.Run("an event trigger on DDL commands", func(t *testing.T) {
+				db := database(t, srv)
+				db.Exec(t, schema+`
+					CREATE FUNCTION c.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						UPDATE c.other SET n = 1 WHERE id = 1 AND n = 0;
+						DELETE FROM c.other WHERE id = 2;
+					END $$;
+					CREATE EVENT TRIGGER on_ddl ON ddl_command_start WHEN TAG IN ('CREATE TABLE', 'CREATE TABLE AS') EXECUTE FUNCTION c.on_ddl();
+					INSERT INTO c.t VALUES (1, 'a');`)
+				dir := writeFiles(t, map[string]string{"c/t.csv": "id,v\n1,b\n"})
+				decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{csvTable("c", "t", "id", "v")}}
+				r, err := applyWith(t, db, decl, nil, apply.Options{})
+				want := "table c.other: the database counted 1 deletion and 1 update in the transaction of the apply, and the plan has 0 deletions and 0 updates\n" +
+					countsBeyond + countsCauses + countsOnUpdate + findTable + nameIt(filepath.Join(dir, config.FileName), "c.other")
+				if err == nil || err.Error() != want {
+					t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+				}
+				if got := db.Query(t, "SELECT string_agg(id || '=' || v, ' ') FROM c.t UNION ALL SELECT string_agg(id || '=' || n, ' ' ORDER BY id) FROM c.other"); fmt.Sprint(got) != "[[1=a] [1=0 2=0]]" {
+					t.Errorf("rows after the failed apply: %v", got)
+				}
+			})
+		})
+	}
+}
+
+// onUpdateError is the error of the counts of an apply that stops on the
+// updates of table, whose line is line, where an action ON UPDATE of a
+// foreign key can make them (ADR-0084), with the advice to name table in
+// the settings file {settings}.
+func onUpdateError(table, line string) string {
+	return "table " + table + ": the database counted " + line + "\n" + countsBeyond + countsCauses + countsOnUpdate + findTable + countsKeyStep + nameIt("{settings}", table)
+}
+
+// The check of the counts allows an action ON UPDATE of a foreign key that
+// references a column that an update of the plan changes the rows of the
+// referencing table that it reaches and that the plan writes: those that
+// reference, by the values that they hold before the apply, a row whose
+// referenced columns the plan changes, and that the plan updates, in
+// whatever column, where the action does not leave them as declared, or
+// deletes (ADR-0084).
+//
+// Two declared tables that change together commit: the cascade updates the
+// referencing row, and the update of the plan writes it again for its other
+// column, two updates where the plan shows one. So do keys of several
+// columns, keys whose columns have other types than the referenced columns,
+// and a chain of two keys whose middle rows the plan updates. A row that the
+// plan deletes, which the action updates first, commits too. A row that the
+// plan does not show, in a declared table and in one that is not declared,
+// stops the apply, and the line of the table names the key; so do rows that
+// the plan points at another referenced row beside rows that the action
+// changes, a row with NULL in a column of the key, which references no row,
+// and a row of a key of the table to itself, which one statement writes
+// before its action runs. Without --allow-delete, the row to delete that the
+// action updates is left in place and gives no room, and the apply stops.
+//
+// Two limits of the bounds hold as ADR-0084 states them. A row of a key of
+// the table to itself whose referenced row another action changes, in a
+// statement of its own, gives no room, so an apply that does what its plan
+// shows stops. A reached row that a trigger before the update of the
+// referenced table deletes still gives room, which a write beyond the plan
+// takes, and the apply commits.
+//
+// A reached row that the action leaves as declared gives no room either:
+// its one update, the action, stands for the update of the plan, which
+// finds the row so. A trigger that writes beyond the plan as many rows as
+// the action writes stops the apply, with CASCADE, with SET NULL where the
+// declaration holds NULL in the key, and with a key of two columns. Without
+// the trigger, the apply commits, and prints the updates that found their
+// rows written. A row that the action writes and the update of the plan
+// writes again for another column, or after SET NULL for a declared value,
+// gives room, and so does one whose column of the key the declaration does
+// not hold. SET DEFAULT gives room where it writes the declared value
+// too, as the apply does not read the default: the counts cannot tell the
+// trigger there.
+//
+// A key whose columns have different collations commits. Where one of them
+// is nondeterministic, which PostgreSQL 18 refuses, the read finds the rows
+// that the action reaches by the collation by which the action finds them:
+// that of the column of the key for CASCADE, and that of the referenced
+// column for SET NULL. A row that the cascade writes as declared in the
+// collation of the column of the key gives no room.
+func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
+	const currency = `CREATE SCHEMA m; CREATE SCHEMA sales;
+		CREATE TABLE m.currency (id int PRIMARY KEY, iso text NOT NULL UNIQUE);
+		CREATE TABLE sales.price (id int PRIMARY KEY, currency_iso text REFERENCES m.currency (iso) ON UPDATE {action}, amount int);
+		INSERT INTO m.currency VALUES (1, 'JPY'), (2, 'USD');`
+	const prices = `SELECT string_agg(iso, ' ' ORDER BY id) FROM m.currency
+		UNION ALL SELECT string_agg(id || '/' || COALESCE(currency_iso, 'NULL') || '/' || amount, ' ' ORDER BY id) FROM sales.price`
+	currencyTables := []declaration.Table{csvTable("m", "currency", "id", "iso"), csvTable("sales", "price", "id", "currency_iso", "amount")}
+	sync := map[declaration.TableName]config.Table{tn("sales", "price"): {Mode: config.ModeSync}}
+	type actionCase struct {
+		name, schema, rows string
+		files              map[string]string
+		tables             []declaration.Table
+		settings           map[declaration.TableName]config.Table
+		allowDelete        bool
+		// refusedSince is the first major version of PostgreSQL that refuses
+		// the schema, or 0.
+		refusedSince int
+		// wantErr is the error of an apply that stops, and wantRows the rows
+		// after an apply that commits, with wantUpdated rows updated and
+		// wantUneven the writes that found fewer rows, and wantPrinted, when
+		// it is set, what the apply prints after the commit.
+		wantErr, wantRows, wantUneven, wantPrinted string
+		wantUpdated                                int
+	}
+	cases := []actionCase{
+		{
+			name: "two declared tables that change together", schema: currency + "INSERT INTO sales.price VALUES (1, 'JPY', 100);", rows: prices,
+			files:  map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n1,JPN,200\n"},
+			tables: currencyTables, wantRows: "[[JPN USD] [1/JPN/200]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		{
+			name: "a row of a declared table that the plan does not show", rows: prices,
+			schema: currency + "INSERT INTO sales.price VALUES (1, 'JPY', 100), (2, 'JPY', 5);",
+			files:  map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n1,JPN,200\n"},
+			tables: currencyTables,
+			wantErr: onUpdateError("sales.price", `3 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 1 to 2"),
+		},
+		{
+			name: "a row of a table that is not declared", rows: prices,
+			schema: currency + `INSERT INTO sales.price VALUES (1, 'JPY', 100);
+				CREATE TABLE sales.note (id int PRIMARY KEY, currency_iso text REFERENCES m.currency (iso) ON UPDATE CASCADE);
+				INSERT INTO sales.note VALUES (1, 'JPY');`,
+			files:  map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n1,JPN,200\n"},
+			tables: currencyTables,
+			wantErr: onUpdateError("sales.note", `1 update in the transaction of the apply, which foreign key "note_currency_iso_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan has 0"),
+		},
+	}
+	for _, action := range []string{"CASCADE", "SET NULL"} {
+		// The plan points rows 1 to 3 at another currency, and the action
+		// changes rows 4 to 6, which it does not show: the rows that the plan
+		// updates reference no row that it changes.
+		cases = append(cases, actionCase{
+			name: "rows that the plan points at another referenced row, beside rows of " + action, rows: prices,
+			schema: strings.ReplaceAll(currency, "{action}", action) + `INSERT INTO m.currency VALUES (3, 'EUR');
+				INSERT INTO sales.price VALUES (1, 'EUR', 100), (2, 'EUR', 100), (3, 'EUR', 100), (4, 'JPY', 5), (5, 'JPY', 6), (6, 'JPY', 7);`,
+			files: map[string]string{
+				"m/currency.csv":  "id,iso\n1,JPN\n2,USD\n3,EUR\n",
+				"sales/price.csv": "id,currency_iso,amount\n1,USD,100\n2,USD,100\n3,USD,100\n",
+			},
+			tables: currencyTables,
+			wantErr: onUpdateError("sales.price", `6 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE `+action+`) can make, `+
+				"and the plan has 3"),
+		})
+	}
+	for _, amount := range []string{"200", "100"} {
+		// Row 2 is a row to delete that references the currency that the
+		// plan changes: the cascade updates it before the deletion.
+		schema := currency + "INSERT INTO sales.price VALUES (1, 'JPY', 100), (2, 'JPY', 5);"
+		files := map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n1,JPN," + amount + "\n"}
+		uneven, updated := "[]", 2
+		if amount == "100" {
+			uneven, updated = "[{sales.price update 0 1}]", 1
+		}
+		cases = append(cases, actionCase{
+			name: "a row that the plan deletes and the action updates first, with the amount " + amount, schema: schema, rows: prices,
+			files: files, tables: currencyTables, settings: sync, allowDelete: true,
+			wantRows: "[[JPN USD] [1/JPN/" + amount + "]]", wantUpdated: updated, wantUneven: uneven,
+		})
+		// Left in place, row 2 gives no room. With the amount 200, the
+		// cascade and the update of the plan write row 1, and the cascade
+		// writes row 2. With the amount 100, the cascade writes row 1 as
+		// declared, which gives no room either, and row 2.
+		line := `3 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, ` +
+			"and the plan allows from 1 to 2"
+		if amount == "100" {
+			line = `2 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, ` +
+				"and the plan allows from 0 to 1"
+		}
+		cases = append(cases, actionCase{
+			name: "a row to delete that the action updates, left in place, with the amount " + amount, schema: schema, rows: prices,
+			files: files, tables: currencyTables, settings: sync, wantErr: onUpdateError("sales.price", line),
+		})
+	}
+	// The collation k.ci takes A for a. The trigger cat_touch updates row 99
+	// of k.label, which the declaration does not hold, once, a write beyond
+	// the plan.
+	const nondeterministic = `CREATE SCHEMA k;
+		CREATE COLLATION k.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);`
+	const touchLabel = `CREATE FUNCTION k.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN UPDATE k.label SET label = label WHERE id = 99; RETURN NULL; END $$;
+		CREATE TRIGGER cat_touch AFTER UPDATE ON k.cat FOR EACH ROW EXECUTE FUNCTION k.touch();`
+	const labels = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM k.cat
+		UNION ALL SELECT string_agg(id || '/' || COALESCE(cat_code, 'NULL') || '/' || label, ' ' ORDER BY id) FROM k.label`
+	labelTables := []declaration.Table{csvTable("k", "cat", "id", "code"), csvTable("k", "label", "id", "cat_code", "label")}
+	cases = append(cases,
+		actionCase{
+			name: "a key of two columns",
+			schema: `CREATE SCHEMA m; CREATE SCHEMA sales;
+				CREATE TABLE m.region (id int PRIMARY KEY, country text NOT NULL, code text NOT NULL, UNIQUE (country, code));
+				CREATE TABLE sales.shop (id int PRIMARY KEY, country text, code text, name text,
+					FOREIGN KEY (country, code) REFERENCES m.region (country, code) ON UPDATE CASCADE);
+				INSERT INTO m.region VALUES (1, 'JP', 'K1'), (2, 'US', 'K1');
+				INSERT INTO sales.shop VALUES (1, 'JP', 'K1', 'a'), (2, 'US', 'K1', 'b');`,
+			rows: `SELECT string_agg(country || code, ' ' ORDER BY id) FROM m.region
+				UNION ALL SELECT string_agg(id || '/' || country || code || '/' || name, ' ' ORDER BY id) FROM sales.shop`,
+			files: map[string]string{
+				"m/region.csv":   "id,country,code\n1,JP,K2\n2,US,K1\n",
+				"sales/shop.csv": "id,country,code,name\n1,JP,K2,A\n2,US,K1,b\n",
+			},
+			tables:   []declaration.Table{csvTable("m", "region", "id", "country", "code"), csvTable("sales", "shop", "id", "country", "code", "name")},
+			wantRows: "[[JPK2 USK1] [1/JPK2/A 2/USK1/b]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// Row 2 holds NULL in a column of the key, so it references no
+			// row, and its update is no row that the action reaches.
+			name: "a row with NULL in a column of the key",
+			schema: `CREATE SCHEMA m; CREATE SCHEMA sales;
+				CREATE TABLE m.region (id int PRIMARY KEY, country text NOT NULL, code text NOT NULL, UNIQUE (country, code));
+				CREATE TABLE sales.shop (id int PRIMARY KEY, country text, code text,
+					FOREIGN KEY (country, code) REFERENCES m.region (country, code) ON UPDATE CASCADE);
+				INSERT INTO m.region VALUES (1, 'JP', 'K1');
+				INSERT INTO sales.shop VALUES (1, 'JP', 'K1'), (2, 'JP', NULL);`,
+			rows: `SELECT string_agg(country || code, ' ' ORDER BY id) FROM m.region
+				UNION ALL SELECT string_agg(id || '/' || country || COALESCE(code, 'NULL'), ' ' ORDER BY id) FROM sales.shop`,
+			files:  map[string]string{"m/region.csv": "id,country,code\n1,JP,K2\n", "sales/shop.csv": "id,country,code\n2,JP,K2\n"},
+			tables: []declaration.Table{csvTable("m", "region", "id", "country", "code"), csvTable("sales", "shop", "id", "country", "code")},
+			wantErr: onUpdateError("sales.shop", `2 updates in the transaction of the apply, which foreign key "shop_country_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan has 1"),
+		},
+		actionCase{
+			name: "keys whose columns have other types than the referenced columns",
+			schema: `CREATE SCHEMA m; CREATE SCHEMA sales;
+				CREATE TABLE m.category (id int PRIMARY KEY, no int NOT NULL UNIQUE, code text NOT NULL UNIQUE);
+				CREATE TABLE sales.item (id int PRIMARY KEY, category_no bigint REFERENCES m.category (no) ON UPDATE CASCADE,
+					category_code varchar(10) REFERENCES m.category (code) ON UPDATE CASCADE, name text);
+				INSERT INTO m.category VALUES (1, 1, 'a');
+				INSERT INTO sales.item VALUES (1, 1, 'a', 'x');`,
+			rows: `SELECT string_agg(no || '/' || code, ' ' ORDER BY id) FROM m.category
+				UNION ALL SELECT string_agg(id || '/' || category_no || '/' || category_code || '/' || name, ' ' ORDER BY id) FROM sales.item`,
+			files: map[string]string{"m/category.csv": "id,no,code\n1,10,b\n", "sales/item.csv": "id,category_no,category_code,name\n1,10,b,y\n"},
+			tables: []declaration.Table{
+				csvTable("m", "category", "id", "no", "code"), csvTable("sales", "item", "id", "category_no", "category_code", "name"),
+			},
+			wantRows: "[[10/b] [1/10/b/y]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// The middle rows of m.rate reference m.currency, and the rows of
+			// sales.quote reference them in turn: the plan updates each.
+			name: "a chain of two keys whose middle rows the plan updates",
+			schema: `CREATE SCHEMA m; CREATE SCHEMA sales;
+				CREATE TABLE m.currency (id int PRIMARY KEY, iso text NOT NULL UNIQUE);
+				CREATE TABLE m.rate (id int PRIMARY KEY, currency_iso text UNIQUE REFERENCES m.currency (iso) ON UPDATE CASCADE, rate int);
+				CREATE TABLE sales.quote (id int PRIMARY KEY, rate_iso text REFERENCES m.rate (currency_iso) ON UPDATE CASCADE, amount int);
+				INSERT INTO m.currency VALUES (1, 'JPY');
+				INSERT INTO m.rate VALUES (1, 'JPY', 1);
+				INSERT INTO sales.quote VALUES (1, 'JPY', 100);`,
+			rows: `SELECT string_agg(iso, ' ') FROM m.currency UNION ALL SELECT string_agg(currency_iso || '/' || rate, ' ') FROM m.rate
+				UNION ALL SELECT string_agg(rate_iso || '/' || amount, ' ') FROM sales.quote`,
+			files: map[string]string{
+				"m/currency.csv": "id,iso\n1,JPN\n", "m/rate.csv": "id,currency_iso,rate\n1,JPN,2\n", "sales/quote.csv": "id,rate_iso,amount\n1,JPN,200\n",
+			},
+			tables: []declaration.Table{
+				csvTable("m", "currency", "id", "iso"), csvTable("m", "rate", "id", "currency_iso", "rate"), csvTable("sales", "quote", "id", "rate_iso", "amount"),
+			},
+			wantRows: "[[JPN] [JPN/2] [JPN/200]]", wantUpdated: 3, wantUneven: "[]",
+		},
+		actionCase{
+			// One statement updates rows 1 and 2, and the cascade, which runs
+			// after it, finds row 2 holding its declared parent already: row 2
+			// gives no room for the cascade into row 3, which the plan does
+			// not show.
+			name: "a key of the table to itself",
+			schema: `CREATE SCHEMA m;
+				CREATE TABLE m.category (id int PRIMARY KEY, code text NOT NULL UNIQUE, parent_code text REFERENCES m.category (code) ON UPDATE CASCADE, label text);
+				INSERT INTO m.category VALUES (1, 'a', NULL, 'A'), (2, 'b', 'a', 'B'), (3, 'c', 'a', 'C');`,
+			rows:   `SELECT string_agg(id || '/' || code || '/' || COALESCE(parent_code, 'NULL') || '/' || label, ' ' ORDER BY id) FROM m.category`,
+			files:  map[string]string{"m/category.csv": "id,code,parent_code,label\n1,x,,A\n2,b,x,B2\n"},
+			tables: []declaration.Table{csvTable("m", "category", "id", "code", "parent_code", "label")},
+			wantErr: onUpdateError("m.category", `3 updates in the transaction of the apply, which foreign key "category_parent_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan has 2"),
+		},
+		actionCase{
+			// The cascade from e.p writes row 1 of e.r in a statement of its
+			// own, and the cascade of the key of e.r to itself then writes
+			// row 2, which the update of the plan writes again for its note.
+			// Row 2 references a row of its own table, so it gives no room:
+			// an apply that does what its plan shows stops.
+			name: "a key of the table to itself whose referenced row another action changes",
+			schema: `CREATE SCHEMA e;
+				CREATE TABLE e.p (id int PRIMARY KEY, x text NOT NULL UNIQUE);
+				CREATE TABLE e.r (id int PRIMARY KEY, code text UNIQUE REFERENCES e.p (x) ON UPDATE CASCADE,
+					parent_code text REFERENCES e.r (code) ON UPDATE CASCADE, note text);
+				INSERT INTO e.p VALUES (1, 'a');
+				INSERT INTO e.r VALUES (1, 'a', NULL, 'n'), (2, NULL, 'a', 'n');`,
+			rows: `SELECT string_agg(id || '/' || x, ' ' ORDER BY id) FROM e.p
+				UNION ALL SELECT string_agg(id || '/' || COALESCE(code, 'NULL') || '/' || COALESCE(parent_code, 'NULL') || '/' || note, ' ' ORDER BY id) FROM e.r`,
+			files:  map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,parent_code,note\n1,b,,n\n2,,b,m\n"},
+			tables: []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "parent_code", "note")},
+			wantErr: onUpdateError("e.r", `3 updates in the transaction of the apply, which foreign keys "r_code_fkey" (ON UPDATE CASCADE) and "r_parent_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 1 to 2"),
+		},
+		actionCase{
+			// A trigger before the update of m.currency deletes row 1, a row
+			// to delete that the action reaches, and updates row 3, which the
+			// plan does not show. The allowance counts row 1, which the action
+			// no longer finds, so it holds the update of row 3: the apply
+			// commits.
+			name: "a reached row that a trigger deletes before the action runs, beside a write beyond the plan",
+			schema: currency + `INSERT INTO sales.price VALUES (1, 'JPY', 100), (2, 'JPY', 5), (3, 'USD', 7);
+				CREATE FUNCTION m.drop_one() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN DELETE FROM sales.price WHERE id = 1; UPDATE sales.price SET amount = amount WHERE id = 3; RETURN NEW; END $$;
+				CREATE TRIGGER currency_drop_one BEFORE UPDATE ON m.currency FOR EACH ROW EXECUTE FUNCTION m.drop_one();`,
+			rows:     prices,
+			files:    map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n2,JPN,5\n3,USD,7\n"},
+			tables:   currencyTables,
+			settings: sync, allowDelete: true,
+			wantRows: "[[JPN USD] [2/JPN/5 3/USD/7]]", wantUpdated: 1, wantUneven: "[{sales.price update 0 1} {sales.price delete 0 1}]",
+		},
+		actionCase{
+			// The two collations take the same values for equal, and a
+			// comparison of a value of one column with a value of the other
+			// needs one of them.
+			name: "a key whose columns have different collations",
+			schema: `CREATE SCHEMA k;
+				CREATE TABLE k.cat (id int PRIMARY KEY, code text COLLATE "C" UNIQUE);
+				CREATE TABLE k.label (id int PRIMARY KEY, cat_code text COLLATE "POSIX" REFERENCES k.cat (code) ON UPDATE CASCADE, label text);
+				INSERT INTO k.cat VALUES (1, 'a');
+				INSERT INTO k.label VALUES (1, 'a', 'x');`,
+			rows:     labels,
+			files:    map[string]string{"k/cat.csv": "id,code\n1,b\n", "k/label.csv": "id,cat_code,label\n1,b,x\n"},
+			tables:   labelTables,
+			wantRows: "[[1/b] [1/b/x]]", wantUpdated: 1, wantUneven: "[{k.label update 0 1}]",
+		},
+		actionCase{
+			// PostgreSQL 15 to 17 take a key whose columns have different
+			// collations where one is nondeterministic, and 18 refuses it.
+			// CASCADE finds the referencing rows by the collation of the
+			// column of the key, which tells A from a: it does not write row
+			// 1, which the update of the plan writes, so the row gives no
+			// room, and the trigger, which writes row 99 beyond the plan,
+			// stops the apply.
+			name: "a key whose referenced column has a nondeterministic collation, beside a trigger",
+			schema: nondeterministic + `CREATE TABLE k.cat (id int PRIMARY KEY, code text COLLATE k.ci UNIQUE);
+				CREATE TABLE k.label (id int PRIMARY KEY, cat_code text COLLATE "C" REFERENCES k.cat (code) ON UPDATE CASCADE, label text);
+				INSERT INTO k.cat VALUES (1, 'a');
+				INSERT INTO k.label VALUES (1, 'A', 'x'), (2, 'a', 'x'), (99, NULL, 'z');` + touchLabel,
+			rows:         labels,
+			files:        map[string]string{"k/cat.csv": "id,code\n1,b\n", "k/label.csv": "id,cat_code,label\n1,b,y\n2,b,x\n"},
+			tables:       labelTables,
+			refusedSince: 18,
+			wantErr: onUpdateError("k.label", `3 updates in the transaction of the apply, which foreign key "label_cat_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 1 to 2"),
+		},
+		actionCase{
+			// SET NULL finds the referencing rows by the collation of the
+			// referenced column where that collation is nondeterministic, so
+			// it writes row 1, which holds A, and the update of the plan
+			// writes the row again for its label: the row gives room.
+			name: "a key whose referenced column has a nondeterministic collation, with SET NULL",
+			schema: nondeterministic + `CREATE TABLE k.cat (id int PRIMARY KEY, code text COLLATE k.ci UNIQUE);
+				CREATE TABLE k.label (id int PRIMARY KEY, cat_code text COLLATE "C" REFERENCES k.cat (code) ON UPDATE SET NULL, label text);
+				INSERT INTO k.cat VALUES (1, 'a');
+				INSERT INTO k.label VALUES (1, 'A', 'x'), (2, 'a', 'x');`,
+			rows:         labels,
+			files:        map[string]string{"k/cat.csv": "id,code\n1,b\n", "k/label.csv": "id,cat_code,label\n1,,y\n2,,x\n"},
+			tables:       labelTables,
+			refusedSince: 18,
+			wantRows:     "[[1/b] [1/NULL/y 2/NULL/x]]", wantUpdated: 2, wantUneven: "[{k.label update 1 2}]",
+		},
+		actionCase{
+			// CASCADE finds row 1, which holds A and references row 2 of
+			// k.cat, by the collation of the column of the key, which takes A
+			// for a, and writes b into it. The plan updates the row for its
+			// label, and the update writes A back with it: the row gives room.
+			name: "a key whose column has a nondeterministic collation",
+			schema: nondeterministic + `CREATE TABLE k.cat (id int PRIMARY KEY, code text COLLATE "C" UNIQUE);
+				CREATE TABLE k.label (id int PRIMARY KEY, cat_code text COLLATE k.ci REFERENCES k.cat (code) ON UPDATE CASCADE, label text);
+				INSERT INTO k.cat VALUES (1, 'a'), (2, 'A');
+				INSERT INTO k.label VALUES (1, 'A', 'x'), (2, 'a', 'x');`,
+			rows:         labels,
+			files:        map[string]string{"k/cat.csv": "id,code\n1,b\n2,A\n", "k/label.csv": "id,cat_code,label\n1,A,y\n2,b,x\n"},
+			tables:       labelTables,
+			refusedSince: 18,
+			wantRows:     "[[1/b 2/A] [1/A/y 2/b/x]]", wantUpdated: 2, wantUneven: "[{k.label update 1 2}]",
+		},
+		actionCase{
+			// The cascade writes b into row 1 of k.label, which the collation
+			// of k.label.cat_code takes for the declared B: the update of the
+			// plan finds the row as declared, so it gives no room, and the
+			// trigger stops the apply.
+			name: "a key whose column has a nondeterministic collation, beside a trigger",
+			schema: nondeterministic + `CREATE TABLE k.cat (id int PRIMARY KEY, code text COLLATE "C" UNIQUE);
+				CREATE TABLE k.label (id int PRIMARY KEY, cat_code text COLLATE k.ci REFERENCES k.cat (code) ON UPDATE CASCADE, label text);
+				INSERT INTO k.cat VALUES (1, 'a');
+				INSERT INTO k.label VALUES (1, 'a', 'x'), (99, NULL, 'z');` + touchLabel,
+			rows:         labels,
+			files:        map[string]string{"k/cat.csv": "id,code\n1,b\n", "k/label.csv": "id,cat_code,label\n1,B,x\n"},
+			tables:       labelTables,
+			refusedSince: 18,
+			wantErr: onUpdateError("k.label", `2 updates in the transaction of the apply, which foreign key "label_cat_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
+		},
+		actionCase{
+			// The declaration of f.label leaves out the column of the key: the
+			// cascade writes row 1, and the update of the plan writes it again
+			// for its label.
+			name: "a reached row whose column of the key the declaration does not hold",
+			schema: `CREATE SCHEMA f;
+				CREATE TABLE f.cat (id int PRIMARY KEY, code text UNIQUE);
+				CREATE TABLE f.label (id int PRIMARY KEY, cat_code text REFERENCES f.cat (code) ON UPDATE CASCADE, label text);
+				INSERT INTO f.cat VALUES (1, 'a');
+				INSERT INTO f.label VALUES (1, 'a', 'x');`,
+			rows: `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM f.cat
+				UNION ALL SELECT string_agg(id || '/' || cat_code || '/' || label, ' ' ORDER BY id) FROM f.label`,
+			files:    map[string]string{"f/cat.csv": "id,code\n1,b\n", "f/label.csv": "id,label\n1,y\n"},
+			tables:   []declaration.Table{csvTable("f", "cat", "id", "code"), csvTable("f", "label", "id", "label")},
+			wantRows: "[[1/b] [1/b/y]]", wantUpdated: 2, wantUneven: "[]",
+		},
+	)
+	// The declaration gives row 1 of app.a the code y, and rows 1 and 2 of
+	// app.b, which reference it, the code y too. The trigger b_touch updates
+	// row 99 of app.b, which the declaration does not hold, once for each
+	// update that leaves the note as it is, as each update of the action
+	// does: a write beyond the plan as large as the writes of the action.
+	const slack = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int PRIMARY KEY, a_code text DEFAULT 'z' REFERENCES app.a (code) ON UPDATE {action}, note text);
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'x', 'n'), (2, 'x', 'n'), (99, 'z', 'n');`
+	const touch = `CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN UPDATE app.b SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
+		CREATE TRIGGER b_touch AFTER UPDATE ON app.b FOR EACH ROW
+			WHEN (OLD.note IS NOT DISTINCT FROM NEW.note) EXECUTE FUNCTION app.touch();`
+	const slackRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(id || '/' || COALESCE(a_code, 'NULL') || '/' || note, ' ' ORDER BY id) FROM app.b`
+	slackTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "a_code", "note")}
+	slackFiles := func(b string) map[string]string {
+		return map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,a_code,note\n" + b}
+	}
+	const wroteAsDeclared = "\nApplied: 0 inserted, 1 updated, 0 deleted.\n" +
+		"Fewer than planned: 2 rows to update of app.b held their declared values already, after the other writes of the apply.\n"
+	cases = append(cases,
+		actionCase{
+			// The action writes rows 1 and 2 as declared, and the update of
+			// the plan finds them so: the 2 updates of the action stand for
+			// the 2 of the plan, and the 2 of the trigger are beyond it.
+			name: "rows that the action writes as declared, beside a trigger that writes as many", rows: slackRows,
+			schema: slack + touch, files: slackFiles("1,y,n\n2,y,n\n"), tables: slackTables,
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign key "b_a_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			name: "rows that the action writes as declared", rows: slackRows,
+			schema: slack, files: slackFiles("1,y,n\n2,y,n\n"), tables: slackTables,
+			wantRows: "[[1/y 2/z] [1/y/n 2/y/n 99/z/n]]", wantUpdated: 1, wantUneven: "[{app.b update 0 2}]", wantPrinted: wroteAsDeclared,
+		},
+		actionCase{
+			// The action writes rows 1 and 2, and the update of the plan
+			// writes them again for their note: 4 updates where the plan
+			// shows 2.
+			name: "rows that the action writes, and the update of the plan writes again", rows: slackRows,
+			schema: slack, files: slackFiles("1,y,m\n2,y,m\n"), tables: slackTables,
+			wantRows: "[[1/y 2/z] [1/y/m 2/y/m 99/z/n]]", wantUpdated: 3, wantUneven: "[]",
+		},
+		actionCase{
+			name: "rows that SET NULL writes as declared, beside a trigger that writes as many", rows: slackRows,
+			schema: strings.ReplaceAll(slack, "{action}", "SET NULL") + touch, files: slackFiles("1,,n\n2,,n\n"), tables: slackTables,
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign key "b_a_code_fkey" (ON UPDATE SET NULL) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			// SET NULL writes NULL, and the update of the plan writes the
+			// declared code: 4 updates where the plan shows 2.
+			name: "rows that SET NULL writes, and the update of the plan writes again", rows: slackRows,
+			schema: strings.ReplaceAll(slack, "{action}", "SET NULL"), files: slackFiles("1,y,n\n2,y,n\n"), tables: slackTables,
+			wantRows: "[[1/y 2/z] [1/y/n 2/y/n 99/z/n]]", wantUpdated: 3, wantUneven: "[]",
+		},
+		actionCase{
+			// The apply does not read the default, so the rows that SET
+			// DEFAULT writes as declared still give room: the 2 updates of
+			// the trigger stay within it, which the counts cannot tell.
+			name: "rows that SET DEFAULT writes as declared, beside a trigger that writes as many", rows: slackRows,
+			schema: strings.ReplaceAll(slack, "{action}", "SET DEFAULT") + touch, files: slackFiles("1,z,n\n2,z,n\n"), tables: slackTables,
+			wantRows: "[[1/y 2/z] [1/z/n 2/z/n 99/z/n++]]", wantUpdated: 1, wantUneven: "[{app.b update 0 2}]",
+		},
+		actionCase{
+			// The action converts the text of the referenced column to
+			// varchar.
+			name: "rows that the action writes as declared by a key of another type, beside a trigger that writes as many", rows: slackRows,
+			schema: strings.Replace(slack, "a_code text", "a_code varchar(10)", 1) + touch, files: slackFiles("1,y,n\n2,y,n\n"), tables: slackTables,
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign key "b_a_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			name: "rows that the action writes as declared by a key of bigint that references int, beside a trigger that writes as many",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.a (id int PRIMARY KEY, no int NOT NULL UNIQUE);
+				CREATE TABLE app.b (id int PRIMARY KEY, a_no bigint REFERENCES app.a (no) ON UPDATE CASCADE, note text);
+				INSERT INTO app.a VALUES (1, 1), (2, 3);
+				INSERT INTO app.b VALUES (1, 1, 'n'), (2, 1, 'n'), (99, 3, 'n');` + touch,
+			rows: `SELECT string_agg(id || '/' || no, ' ' ORDER BY id) FROM app.a
+				UNION ALL SELECT string_agg(id || '/' || a_no || '/' || note, ' ' ORDER BY id) FROM app.b`,
+			files:  map[string]string{"app/a.csv": "id,no\n1,2\n2,3\n", "app/b.csv": "id,a_no,note\n1,2,n\n2,2,n\n"},
+			tables: []declaration.Table{csvTable("app", "a", "id", "no"), csvTable("app", "b", "id", "a_no", "note")},
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign key "b_a_no_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			// The operator of the key takes 1 mon for 30 days, and the plan
+			// compares intervals by their text (ADR-0040): the cascade writes
+			// 1 mon, and the update of the plan writes 30 days after it, so
+			// the row gives room.
+			name: "a row that the action writes with an interval that the update of the plan writes again",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.a (id int PRIMARY KEY, span interval NOT NULL UNIQUE);
+				CREATE TABLE app.b (id int PRIMARY KEY, a_span interval REFERENCES app.a (span) ON UPDATE CASCADE);
+				INSERT INTO app.a VALUES (1, '2 mons');
+				INSERT INTO app.b VALUES (1, '2 mons');`,
+			rows: `SELECT string_agg(id || '/' || span, ' ' ORDER BY id) FROM app.a
+				UNION ALL SELECT string_agg(id || '/' || a_span, ' ' ORDER BY id) FROM app.b`,
+			files:    map[string]string{"app/a.csv": "id,span\n1,1 mon\n", "app/b.csv": "id,a_span\n1,30 days\n"},
+			tables:   []declaration.Table{csvTable("app", "a", "id", "span"), csvTable("app", "b", "id", "a_span")},
+			wantRows: "[[1/1 mon] [1/30 days]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// The declaration changes one of the two referenced columns.
+			name: "rows that the action writes as declared by a key of two columns, beside a trigger that writes as many",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.region (id int PRIMARY KEY, country text NOT NULL, code text NOT NULL, UNIQUE (country, code));
+				CREATE TABLE app.shop (id int PRIMARY KEY, country text, code text, note text,
+					FOREIGN KEY (country, code) REFERENCES app.region (country, code) ON UPDATE CASCADE);
+				INSERT INTO app.region VALUES (1, 'JP', 'K1'), (2, 'US', 'K1');
+				INSERT INTO app.shop VALUES (1, 'JP', 'K1', 'n'), (2, 'JP', 'K1', 'n'), (99, 'US', 'K1', 'n');
+				CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN UPDATE app.shop SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
+				CREATE TRIGGER shop_touch AFTER UPDATE OF code ON app.shop FOR EACH ROW
+					WHEN (OLD.code IS DISTINCT FROM NEW.code) EXECUTE FUNCTION app.touch();`,
+			rows: `SELECT string_agg(country || code, ' ' ORDER BY id) FROM app.region
+				UNION ALL SELECT string_agg(id || '/' || country || code || '/' || note, ' ' ORDER BY id) FROM app.shop`,
+			files: map[string]string{
+				"app/region.csv": "id,country,code\n1,JP,K2\n2,US,K1\n",
+				"app/shop.csv":   "id,country,code,note\n1,JP,K2,n\n2,JP,K2,n\n",
+			},
+			tables: []declaration.Table{csvTable("app", "region", "id", "country", "code"), csvTable("app", "shop", "id", "country", "code", "note")},
+			wantErr: onUpdateError("app.shop", `4 updates in the transaction of the apply, which foreign key "shop_country_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+	)
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, tt := range cases {
+				t.Run(tt.name, func(t *testing.T) {
+					if tt.refusedSince != 0 && srv.Major >= tt.refusedSince {
+						t.Skipf("PostgreSQL %d refuses the schema", srv.Major)
+					}
+					db := database(t, srv)
+					db.Exec(t, strings.ReplaceAll(tt.schema, "{action}", "CASCADE"))
+					dir := writeFiles(t, tt.files)
+					decl := &declaration.Declaration{Dir: dir, Tables: tt.tables}
+					var settings *config.Settings
+					if tt.settings != nil {
+						settings = config.New(tt.settings)
+					}
+					before := fmt.Sprint(db.Query(t, tt.rows))
+					r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: tt.allowDelete, MaxDelete: apply.DefaultMaxDelete})
+					if tt.wantErr == "" {
+						if err != nil || r.Updated != tt.wantUpdated || len(r.Unplanned) != 0 || fmt.Sprint(r.Uneven) != tt.wantUneven {
+							t.Fatalf("apply = %+v, %v, want %d updated, nothing unplanned, and uneven %s", r, err, tt.wantUpdated, tt.wantUneven)
+						}
+						if got := fmt.Sprint(db.Query(t, tt.rows)); got != tt.wantRows {
+							t.Errorf("rows after the apply: %s, want %s", got, tt.wantRows)
+						}
+						if got := printed(t, r); tt.wantPrinted != "" && got != tt.wantPrinted {
+							t.Errorf("the apply printed:\n%s\nwant:\n%s", got, tt.wantPrinted)
+						}
+						return
+					}
+					want := strings.ReplaceAll(tt.wantErr, "{settings}", filepath.Join(dir, config.FileName))
+					if err == nil || err.Error() != want {
+						t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+					}
+					if got := fmt.Sprint(db.Query(t, tt.rows)); got != before {
+						t.Errorf("rows after the failed apply: %s, want %s", got, before)
+					}
+				})
+			}
+		})
+	}
+}
+
+// A write of an apply that finds its rows written already by a trigger goes
+// on, whatever the names of the tables, where the counts and the comparison
+// before the commit hold the result (ADR-0084), as the two cases of issue
+// 145 have it: a trigger of the deletion of a.cat that deletes the label
+// that the plan deletes, with the label table named so that its deletion
+// comes after the one of a.cat or before it, and a trigger of the insert of
+// m.plans that inserts the declared row of m.plan_features. An insert into
+// a table of mode insert still stops, since the comparison does not read
+// the values beyond its key, and so does one with values of on_insert, which
+// the comparison does not read either, and a deletion in a declared
+// partition whose row a trigger moved to another partition. The line
+// "Fewer than planned" names the writes that found their rows written. The
+// cascade of an update into a column of the match key holds the same in
+// each mode.
+func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, label := range []string{"aa_label", "zz_label"} {
+				t.Run("a deletion, with table a."+label, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, strings.ReplaceAll(`CREATE SCHEMA a;
+						CREATE TABLE a.cat (code text PRIMARY KEY);
+						CREATE TABLE a.{label} (cat_code text, lang text, label text NOT NULL, PRIMARY KEY (cat_code, lang));
+						INSERT INTO a.cat VALUES ('x'), ('y');
+						INSERT INTO a.{label} VALUES ('x', 'ja', 'X ja'), ('y', 'ja', 'Y ja');
+						CREATE FUNCTION a.cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN DELETE FROM a.{label} WHERE cat_code = OLD.code; RETURN OLD; END $$;
+						CREATE TRIGGER cat_cleanup AFTER DELETE ON a.cat FOR EACH ROW EXECUTE FUNCTION a.cleanup();`, "{label}", label))
+					dir := writeFiles(t, map[string]string{"a/cat.csv": "code\nx\n", "a/" + label + ".csv": "cat_code,lang,label\nx,ja,X ja\n"})
+					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+						csvTable("a", "cat", "code"), csvTable("a", label, "cat_code", "lang", "label"),
+					}}
+					settings := config.New(map[declaration.TableName]config.Table{
+						tn("a", "cat"): {Mode: config.ModeSync}, tn("a", label): {Mode: config.ModeSync},
+					})
+					r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: true, MaxDelete: apply.DefaultMaxDelete})
+					// The deletions run in the reverse order of the names: the
+					// one of a.cat comes first, and its trigger deletes the
+					// label first, unless the label table sorts after a.cat.
+					wantDeleted, wantUneven := 1, []apply.Uneven{{Table: tn("a", label), Kind: apply.KindDelete, Wrote: 0, Planned: 1}}
+					wantPrinted := "\nApplied: 0 inserted, 0 updated, 1 deleted.\n" +
+						"Fewer than planned: 1 row to delete from a.aa_label was gone already, after the other writes of the apply.\n"
+					if label == "zz_label" {
+						wantDeleted, wantUneven = 2, nil
+						wantPrinted = "\nApplied: 0 inserted, 0 updated, 2 deleted.\n"
+					}
+					if err != nil || r.Deleted != wantDeleted || len(r.Unplanned) != 0 || fmt.Sprint(r.Uneven) != fmt.Sprint(wantUneven) {
+						t.Fatalf("apply = %+v, %v, want %d deleted, and uneven %v", r, err, wantDeleted, wantUneven)
+					}
+					if got := printed(t, r); got != wantPrinted {
+						t.Errorf("apply printed:\n%q\nwant:\n%q", got, wantPrinted)
+					}
+					if got := fmt.Sprint(db.Query(t, "SELECT string_agg(code, ' ') FROM a.cat UNION ALL SELECT string_agg(cat_code, ' ') FROM a."+label)); got != "[[x] [x]]" {
+						t.Errorf("rows after the apply: %s", got)
+					}
+				})
+			}
+			// A trigger of the insert into app.x moves the row that the plan
+			// deletes from the partition app.t_eu to app.t_us: the tree counts
+			// one deletion, as the plan has, and one insertion. A deletion in a
+			// declared partition keeps its strict count, and stops the apply;
+			// with the partitioned table declared, the moved row is one to
+			// delete that the comparison before the commit finds.
+			for _, declared := range []string{"t_eu", "t"} {
+				t.Run("a deletion in a partition, with table app."+declared+" declared", func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, `CREATE SCHEMA app;
+						CREATE TABLE app.t (id int, region text, v text, PRIMARY KEY (id, region)) PARTITION BY LIST (region);
+						CREATE TABLE app.t_eu PARTITION OF app.t FOR VALUES IN ('eu');
+						CREATE TABLE app.t_us PARTITION OF app.t FOR VALUES IN ('us');
+						INSERT INTO app.t VALUES (1, 'eu', 'a'), (9, 'eu', 'old');
+						CREATE TABLE app.x (id int PRIMARY KEY);
+						CREATE FUNCTION app.move_old() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN UPDATE app.t SET region = 'us' WHERE id = 9; RETURN NEW; END $$;
+						CREATE TRIGGER x_insert AFTER INSERT ON app.x FOR EACH ROW EXECUTE FUNCTION app.move_old();`)
+					dir := writeFiles(t, map[string]string{"app/x.csv": "id\n1\n", "app/" + declared + ".csv": "id,region,v\n1,eu,a\n"})
+					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+						csvTable("app", declared, "id", "region", "v"), csvTable("app", "x", "id"),
+					}}
+					settings := config.New(map[declaration.TableName]config.Table{tn("app", declared): {Mode: config.ModeSync}})
+					r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: true, MaxDelete: apply.DefaultMaxDelete})
+					want := "the deletion from table app.t_eu found 0 rows to delete, but the plan has 1: " +
+						"another write of the apply had deleted rows that the plan deletes before the deletion, or moved them to another partition, " +
+						"through a trigger, a rule, an event trigger, or an action of a foreign key, " +
+						"and the table is a partition, whose counts cannot tell a row that another write deleted from one that an update moved to another partition, " +
+						"so the apply stops: delete those rows first, in an apply with --allow-delete whose declaration changes nothing else, " +
+						"or find what deletes or moves them, among the triggers, the rules, and the event triggers that the plan names, and change it"
+					if declared == "t" {
+						// The deletion of app.t picks the moved row, which no
+						// declared row matches, so the tree counts two deletions.
+						want = "table app.t: the database counted 2 deletions in the transaction of the apply, and the plan has 1, " +
+							"and naming the table does not help, since the row is declared: " +
+							"remove from the declaration the rows that the trigger deletes, or change the trigger\n" + countsBeyond + countsCauses + findTable
+					}
+					if err == nil || err.Error() != want {
+						t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+					}
+					rows := "SELECT string_agg(tableoid::regclass || ':' || id || '/' || region || '/' || v, ' ' ORDER BY id) FROM app.t UNION ALL SELECT count(*)::text FROM app.x"
+					if got := fmt.Sprint(db.Query(t, rows)); got != "[[app.t_eu:1/eu/a app.t_eu:9/eu/old] [0]]" {
+						t.Errorf("rows after the failed apply: %s", got)
+					}
+				})
+			}
+			// The cascade of the update of m.currency into a column of the
+			// match key of sales.price (issue 26), which the plan shows as a
+			// row to insert and a row to delete: in mode sync or upsert, the
+			// insert finds the row there and goes on, and the counts find the
+			// cascade as the update that it is, which the plan does not show.
+			// In mode insert, and with values of on_insert, the insert stops.
+			priceTables := []declaration.Table{csvTable("m", "currency", "id", "iso", "name"), csvTable("sales", "price", "currency_iso", "product", "amount")}
+			for _, tt := range []struct {
+				name     string
+				table    config.Table
+				price    declaration.Table
+				priceCSV string
+				delete   bool
+				wantErr  string
+			}{
+				{
+					name: "mode upsert", table: config.Table{Mode: config.ModeUpsert}, price: priceTables[1], priceCSV: "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
+					wantErr: keyCascadeCounts(`1 update in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 0`) +
+						nameIt("{settings}", "sales.price"),
+				},
+				{
+					// The cascade updates the row to delete, which the action
+					// reaches, so its update is within the bound, and the
+					// deletion misses the row, whose key it changed: the line
+					// names the key, and the last line its step.
+					name: "mode sync, with --allow-delete", table: config.Table{Mode: config.ModeSync}, price: priceTables[1], delete: true,
+					priceCSV: "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
+					wantErr: "table sales.price: the database counted 0 deletions in the transaction of the apply, " +
+						"fewer than the plan has, as when an update changes the key of a row that the plan deletes, or a TRUNCATE takes it, which the database does not count, " +
+						`and foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make such an update, and the plan has 1` + "\n" +
+						countsFewer + countsCauses + countsOnUpdate + findTable + countsKeyStep,
+				},
+				{
+					name: "mode sync, without --allow-delete", table: config.Table{Mode: config.ModeSync}, price: priceTables[1],
+					priceCSV: "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
+					wantErr: keyCascadeCounts(`1 update in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 0`) +
+						nameIt("{settings}", "sales.price"),
+				},
+				{
+					name: "mode insert", table: config.Table{Mode: config.ModeInsert}, price: priceTables[1], priceCSV: "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
+					wantErr: writtenBefore("sales.price", "the table has mode insert, whose values beyond the key the comparison does not read"),
+				},
+				{
+					name:  "values of on_insert",
+					table: config.Table{Mode: config.ModeUpsert, OnInsert: []config.InsertValue{{Column: "amount", Value: "0"}}},
+					price: csvTable("sales", "price", "currency_iso", "product"), priceCSV: "currency_iso,product\nJPN,p1\nUSD,p2\n",
+					wantErr: writtenBefore("sales.price", "the insert gives its rows values of on_insert, which the comparison does not read"),
+				},
+			} {
+				t.Run("a cascade into a column of the match key, in "+tt.name, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, keyCascade+`INSERT INTO sales.price VALUES ('USD', 'p2', 1.50), ('JPY', 'p1', 100);`)
+					dir := writeFiles(t, map[string]string{"m/currency.csv": "id,iso,name\n1,JPN,Yen\n2,USD,Dollar\n", "sales/price.csv": tt.priceCSV})
+					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{priceTables[0], tt.price}}
+					settings := config.New(map[declaration.TableName]config.Table{tn("sales", "price"): tt.table})
+					before := fmt.Sprint(db.Query(t, keyCascadeRows))
+					r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: tt.delete, MaxDelete: apply.DefaultMaxDelete})
+					want := strings.ReplaceAll(tt.wantErr, "{settings}", filepath.Join(dir, config.FileName))
+					if err == nil || err.Error() != want {
+						t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+					}
+					if got := fmt.Sprint(db.Query(t, keyCascadeRows)); got != before {
+						t.Errorf("rows after the failed apply: %s, want %s", got, before)
+					}
+				})
+			}
+			for _, tt := range []struct {
+				name  string
+				table config.Table
+				// stops is the cause of the insert that stops, or "".
+				stops string
+			}{
+				{name: "in mode sync", table: config.Table{Mode: config.ModeSync}},
+				{name: "in mode insert", table: config.Table{Mode: config.ModeInsert}, stops: "the table has mode insert, whose values beyond the key the comparison does not read"},
+				{
+					name:  "with values of on_insert",
+					table: config.Table{Mode: config.ModeUpsert, OnInsert: []config.InsertValue{{Column: "note", Value: "from on_insert"}}},
+					stops: "the insert gives its rows values of on_insert, which the comparison does not read",
+				},
+			} {
+				t.Run("an insert, "+tt.name, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, `CREATE SCHEMA m;
+						CREATE TABLE m.plans (code text PRIMARY KEY);
+						CREATE TABLE m.plan_features (plan_code text REFERENCES m.plans (code), feature text, note text, PRIMARY KEY (plan_code, feature));
+						CREATE FUNCTION m.add_basic() RETURNS trigger LANGUAGE plpgsql AS $$
+						BEGIN INSERT INTO m.plan_features VALUES (NEW.code, 'basic'); RETURN NEW; END $$;
+						CREATE TRIGGER plans_basic AFTER INSERT ON m.plans FOR EACH ROW EXECUTE FUNCTION m.add_basic();`)
+					dir := writeFiles(t, map[string]string{"m/plans.csv": "code\npro\n", "m/plan_features.csv": "plan_code,feature\npro,basic\n"})
+					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+						csvTable("m", "plans", "code"), csvTable("m", "plan_features", "plan_code", "feature"),
+					}}
+					settings := config.New(map[declaration.TableName]config.Table{
+						tn("m", "plans"): {Mode: config.ModeSync}, tn("m", "plan_features"): tt.table,
+					})
+					r, err := applyWith(t, db, decl, settings, apply.Options{})
+					rows := fmt.Sprint(db.Query(t, "SELECT string_agg(code, ' ') FROM m.plans UNION ALL SELECT string_agg(plan_code || '/' || feature, ' ') FROM m.plan_features"))
+					if tt.stops != "" {
+						want := writtenBefore("m.plan_features", tt.stops)
+						if err == nil || err.Error() != want {
+							t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+						}
+						if rows != "[[NULL] [NULL]]" {
+							t.Errorf("rows after the failed apply: %s", rows)
+						}
+						return
+					}
+					wantUneven := []apply.Uneven{{Table: tn("m", "plan_features"), Kind: apply.KindInsert, Wrote: 0, Planned: 1}}
+					if err != nil || r.Inserted != 1 || len(r.Unplanned) != 0 || fmt.Sprint(r.Uneven) != fmt.Sprint(wantUneven) {
+						t.Fatalf("apply = %+v, %v, want 1 inserted, and uneven %v", r, err, wantUneven)
+					}
+					if rows != "[[pro] [pro/basic]]" {
+						t.Errorf("rows after the apply: %s", rows)
+					}
+					want := "\nApplied: 1 inserted, 0 updated, 0 deleted.\n" +
+						"Fewer than planned: 1 row to insert into m.plan_features was there already, after the other writes of the apply.\n"
+					if got := printed(t, r); got != want {
+						t.Errorf("apply printed:\n%q\nwant:\n%q", got, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// A trigger of each kind of write of an apply, an insert, an update, and a
+// deletion, with and without --allow-delete, that deletes or updates a row
+// of another table, a row of its own table that the declaration lacks, or
+// a row that the declaration lacks in another declared table of mode
+// upsert, stops the apply with one error that names the table (ADR-0084).
+// With the table named in allow_unplanned_changes, the apply commits, and
+// reports what the database counted there. A deletion, which runs only
+// with --allow-delete, writes a table of mode sync, whose rows that the
+// declaration lacks the plan deletes, so its trigger has no row of its own
+// table to change beyond the plan.
+func TestApplyStopsOnRowsThatATriggerOfAWriteChanges(t *testing.T) {
+	const schema = `CREATE SCHEMA app;
+		CREATE TABLE app.t (id int PRIMARY KEY, v text);
+		CREATE TABLE app.d (id int PRIMARY KEY, v text);
+		CREATE TABLE app.other (id int PRIMARY KEY, v text);
+		CREATE TABLE app.u (id int PRIMARY KEY, v text);
+		INSERT INTO app.t VALUES (2, 'old'), (9, 'lacked');
+		INSERT INTO app.d VALUES (1, 'a'), (8, 'gone');
+		INSERT INTO app.other VALUES (1, 'a');
+		INSERT INTO app.u VALUES (1, 'a'), (9, 'lacked');
+		CREATE FUNCTION app.act() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF pg_catalog.pg_trigger_depth() > 1 THEN RETURN NULL; END IF;
+			{action};
+			RETURN NULL;
+		END $$;
+		CREATE TRIGGER act AFTER {event} ON app.{table} FOR EACH ROW EXECUTE FUNCTION app.act();`
+	type write struct {
+		name, event, table string
+		files              map[string]string
+		tables             []declaration.Table
+		modes              map[declaration.TableName]config.Table
+		allowDelete        bool
+		// applied is the line of what the statements of the apply wrote.
+		applied string
+		// own is the table of the trigger, whose row that the declaration
+		// lacks the trigger can change, or "" for a table of mode sync.
+		own string
+		// updates is the number of updates of the plan in own.
+		updates int
+	}
+	u := csvTable("app", "u", "id", "v")
+	var writes []write
+	for _, allowDelete := range []bool{false, true} {
+		writes = append(writes,
+			write{
+				name: fmt.Sprint("an insert, allow delete ", allowDelete), event: "INSERT", table: "t", allowDelete: allowDelete,
+				files:  map[string]string{"app/t.csv": "id,v\n1,new\n2,old\n", "app/u.csv": "id,v\n1,a\n"},
+				tables: []declaration.Table{csvTable("app", "t", "id", "v"), u}, applied: "Applied: 1 inserted, 0 updated, 0 deleted.", own: "app.t",
+			},
+			write{
+				name: fmt.Sprint("an update, allow delete ", allowDelete), event: "UPDATE", table: "t", allowDelete: allowDelete,
+				files:  map[string]string{"app/t.csv": "id,v\n2,new\n", "app/u.csv": "id,v\n1,a\n"},
+				tables: []declaration.Table{csvTable("app", "t", "id", "v"), u}, applied: "Applied: 0 inserted, 1 updated, 0 deleted.", own: "app.t", updates: 1,
+			})
+	}
+	writes = append(writes, write{
+		name: "a deletion", event: "DELETE", table: "d", allowDelete: true,
+		files:   map[string]string{"app/d.csv": "id,v\n1,a\n", "app/u.csv": "id,v\n1,a\n"},
+		tables:  []declaration.Table{csvTable("app", "d", "id", "v"), u},
+		modes:   map[declaration.TableName]config.Table{tn("app", "d"): {Mode: config.ModeSync}},
+		applied: "Applied: 0 inserted, 0 updated, 1 deleted.",
+	})
+	type target struct {
+		name, table string
+		id          int
+	}
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, w := range writes {
+				targets := []target{{"a row of another table", "app.other", 1}, {"a row that the declaration lacks in a table of mode upsert", "app.u", 9}}
+				if w.own != "" {
+					targets = append(targets, target{"a row of its own table that the declaration lacks", w.own, 9})
+				}
+				for _, tg := range targets {
+					for _, deletes := range []bool{true, false} {
+						action, verb := fmt.Sprintf("UPDATE %s SET v = 'changed' WHERE id = %d", tg.table, tg.id), "updates"
+						if deletes {
+							action, verb = fmt.Sprintf("DELETE FROM %s WHERE id = %d", tg.table, tg.id), "deletes"
+						}
+						for _, named := range []bool{false, true} {
+							t.Run(fmt.Sprintf("%s, a trigger that %s %s, named %v", w.name, verb, tg.name, named), func(t *testing.T) {
+								db := database(t, srv)
+								db.Exec(t, strings.NewReplacer("{action}", action, "{event}", w.event, "{table}", w.table).Replace(schema))
+								dir := writeFiles(t, w.files)
+								decl := &declaration.Declaration{Dir: dir, Tables: w.tables}
+								name := declaration.TableName{Schema: "app", Name: strings.TrimPrefix(tg.table, "app.")}
+								var unplanned []declaration.TableName
+								if named {
+									unplanned = append(unplanned, name)
+								}
+								settings := config.New(w.modes, unplanned...)
+								target := fmt.Sprintf("SELECT coalesce((SELECT v FROM %s WHERE id = %d), 'gone')", tg.table, tg.id)
+								r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: w.allowDelete, MaxDelete: apply.DefaultMaxDelete})
+								// The counts of the table: the change of the
+								// trigger, beside the updates of the plan in
+								// its own table.
+								counted, beyond, line := "1 update", countsOnUpdate, "1 update"
+								if deletes {
+									counted, beyond, line = "1 deletion", "", "1 deletion"
+								}
+								has := "0"
+								if !deletes && tg.table == w.own && w.updates > 0 {
+									counted, has = "2 updates", "1"
+									line = "2 updates, at most 1 of them by the plan"
+								}
+								if !named {
+									want := "table " + tg.table + ": the database counted " + counted + " in the transaction of the apply, and the plan has " + has + "\n" +
+										countsBeyond + countsCauses + beyond + findTable + nameIt(filepath.Join(dir, config.FileName), tg.table)
+									if err == nil || err.Error() != want {
+										t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+									}
+									if got := db.Query(t, target)[0][0]; got != "lacked" && got != "a" {
+										t.Errorf("the row of %s after the failed apply: %s", tg.table, got)
+									}
+									return
+								}
+								if err != nil {
+									t.Fatalf("apply error = %v", err)
+								}
+								want := "\n" + w.applied + "\nUnplanned changes in " + tg.table + ", by the counts of the database: " + line + ".\n"
+								if got := printed(t, r); got != want {
+									t.Errorf("apply printed:\n%q\nwant:\n%q", got, want)
+								}
+								wantRow := "changed"
+								if deletes {
+									wantRow = "gone"
+								}
+								if got := db.Query(t, target)[0][0]; got != wantRow {
+									t.Errorf("the row of %s after the apply: %s, want %s", tg.table, got, wantRow)
+								}
+							})
+						}
+					}
+				}
+			}
+		})
+	}
+}

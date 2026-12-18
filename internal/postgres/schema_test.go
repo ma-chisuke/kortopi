@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -484,10 +485,11 @@ func TestJoinNotEnded(t *testing.T) {
 	}
 }
 
-// A constraint that fails when the check after the deletions runs the
-// constraints deferred to the commit gets advice that is true at that
-// point, where every write of the apply has run, its deletions among them,
-// for each kind of constraint that can fail there (ADR-0048).
+// A constraint that fails when the check of the counts runs the constraints
+// deferred to the commit gets advice that is true at that point, where every
+// write of the apply has run, its deletions among them in an apply that
+// deletes, for each kind of constraint that can fail there (ADR-0048,
+// ADR-0084).
 func TestDeferredError(t *testing.T) {
 	after := "deferred to the commit failed when the apply checked it after every write, its deletions among them: "
 	for _, tt := range []struct {
@@ -527,9 +529,14 @@ func TestDeferredError(t *testing.T) {
 	} {
 		t.Run(tt.code, func(t *testing.T) {
 			pgErr := &pgconn.PgError{Routine: serverRoutine, Code: tt.code, Message: "m"}
-			err := deferredError(deferredWhat, pgErr)
+			err := deferredError(deferredWhat, pgErr, true)
 			if want := deferredWhat + ": m: " + tt.want; err.Error() != want {
 				t.Errorf("error:\n%s\nwant:\n%s", err, want)
+			}
+			// An apply that deleted nothing says so.
+			err = deferredError(deferredWhat, pgErr, false)
+			if want := deferredWhat + ": m: " + strings.ReplaceAll(tt.want, "after every write, its deletions among them: ", "after every write: "); err.Error() != want {
+				t.Errorf("error without deletions:\n%s\nwant:\n%s", err, want)
 			}
 			var got *pgconn.PgError
 			if !errors.As(err, &got) || got != pgErr {
@@ -540,7 +547,14 @@ func TestDeferredError(t *testing.T) {
 	// A statement of the batch other than SET CONSTRAINTS gets no advice of
 	// a constraint.
 	other := "set the settings of the session to " + deferredWhat
-	if err := deferredError(other, &pgconn.PgError{Routine: serverRoutine, Code: "23505", Message: "m"}); err.Error() != other+": m" {
+	if err := deferredError(other, &pgconn.PgError{Routine: serverRoutine, Code: "23505", Message: "m"}, true); err.Error() != other+": m" {
 		t.Errorf("error of another statement = %s", err)
+	}
+	// A lock timeout, a statement timeout, and a cancel get the advice of a
+	// wait, as in every statement of an apply, which explainWait adds.
+	for _, code := range []string{lockNotAvailable, queryCanceled} {
+		if err := deferredError(deferredWhat, &pgconn.PgError{Routine: serverRoutine, Code: code, Message: "m"}, true); err.Error() != deferredWhat+": m" {
+			t.Errorf("error of SQLSTATE %s = %s, want no advice of a constraint", code, err)
+		}
 	}
 }

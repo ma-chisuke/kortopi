@@ -1,7 +1,9 @@
 # kortopi のメッセージを書く
 
 kortopi は、エラーを `kortopi: <message>`、注記を `note: <message>` として、標準エラー出力に1行ずつ出す。
-接続の失敗だけは、複数の行からなる1つのエラーである。データベースとユーザーを挙げる行と、接続の試みごとに字下げした行からなり、どの行にも `kortopi:` が付く。
+ただし、いくつかのエラーは複数の行からなり、どの行にも `kortopi:` が付く。
+接続の失敗は、データベースとユーザーを挙げる行と、接続の試みごとに字下げした行からなる。
+apply の数の検査のエラーとコミット前の検査のエラーは、テーブルごとの行と、原因と手順を述べる最後の行からなる。
 このガイドは、そうしたメッセージの形を定める。どのコマンドのメッセージも同じように読めるようにするためである。
 対象はエラーと注記であり、計画の行ではない。計画の行の形は [kortopi plan](../reference/plan.ja.md#出力の読み方) が示す。
 メッセージは英語だけで書く（ADR-0003）。
@@ -25,7 +27,7 @@ kortopi: <where>: <what is wrong>: <why, when it helps>: <what to do>
 
 ```text
 kortopi: data/seed.sql:2: the table name room_types has no schema: write it with its schema, as <schema>.room_types
-kortopi: flag --max-delete needs --allow-delete, without which an apply deletes no row: add --allow-delete, or remove --max-delete
+kortopi: flag --max-delete needs --allow-delete, or a table that allow_unplanned_changes of data/kortopi.toml names, without either of which the limit has no effect: an apply without --allow-delete deletes no row of its plan, and counts against the limit only the deletions beyond the plan in the tables of the setting: add --allow-delete, or remove --max-delete
 ```
 
 順に試す2つの手順の助言だけは、セミコロンを使う。2つ目の手順が1つ目で解決しないときのものなら、それを1つ目のあとに `; if it stops again,` で続け、最後の部分の中に置く（ADR-0083）。
@@ -42,4 +44,4 @@ kortopi: update table app.categories: null value in column "parent_code" of rela
 - PostgreSQL のエラーは、そのメッセージ・詳細・ヒントを `(detail: ...)` と `(hint: ...)` の形で保ち、kortopi は自分の部分をそのあとに足す。PostgreSQL のヒントを kortopi が自分のヒントに代えるのは、別の `DateStyle` のように、kortopi が拒む手順をそのヒントが挙げるときだけである（ADR-0083）。apply の文のように kortopi が原因を知っているときは、その部分を `: <what to do>` とする。原因を確かには言えない PostgreSQL のエラーに足すときは、`(hint: ...)` とする。見出しの行より多くのフィールドを持つ CSV ファイルの行や、まだない型へのキャストがその例である。
 - テストが固定しているメッセージを変えるときは、そのテストと、それを引用する `docs/reference/` の説明も一緒に変える。
 
-<!-- i18n-source: messages.md sha256:86598dd4ff73a5a539b8096c2bc8c685e2dec153d2709d661a4d1043a6e02242 -->
+<!-- i18n-source: messages.md sha256:f6e2757c7fe67b1f6b84b15686d3f78d02aa635cf9aea92e3d61ffcf0aeeda3e -->

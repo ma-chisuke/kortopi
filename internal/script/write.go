@@ -236,9 +236,10 @@ const onInsertNote = "The database reads the values of on_insert when the script
 	"a value such as now is the time of the transaction that runs the script."
 
 // unplannedNote follows the lines of the tables of allow_unplanned_changes in
-// the header of a script (ADR-0051). The script runs in a transaction that
-// kortopi does not hold, so nothing checks what its deletions change.
-const unplannedNote = "The script does not check or report what the deletions change beyond the plan; " +
+// the header of a script (ADR-0051, ADR-0084). The script runs in a
+// transaction that kortopi does not hold, so nothing checks what its writes
+// change.
+const unplannedNote = "The script does not check or report what its writes change beyond the plan; " +
 	"an apply reports it, and counts its deletions against --max-delete."
 
 // replicationRoleNote follows the lines of the names of the triggers and the

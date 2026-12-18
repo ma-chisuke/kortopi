@@ -65,7 +65,7 @@ func TestWriteThatAForeignKeyRefusesAfterARewrite(t *testing.T) {
 				{
 					name: "a key deferred to the commit", options: "DEFERRABLE INITIALLY DEFERRED", cities: "id,country\n1,JP\n2,FR\n",
 					change: "ALTER TABLE m.country ALTER COLUMN name TYPE varchar(100)",
-					want:   rewritten + "commit: " + refused,
+					want:   rewritten + "run the constraints deferred to the commit: " + refused,
 				},
 				{
 					name: "a reference to a row that the table lacks", cities: "id,country\n1,JP\n2,XX\n",

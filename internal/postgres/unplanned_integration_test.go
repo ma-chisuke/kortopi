@@ -42,9 +42,9 @@ const unplannedTrigger = `CREATE TRIGGER forget_category AFTER DELETE ON shop.ca
 
 // An apply that deletes stops on rows of a table that a trigger deletes or
 // changes beyond the plan, unless allow_unplanned_changes names the table
-// (ADR-0051). The counts of a named table may go beyond the plan, and the
-// apply returns them; a counted row that is still there unchanged, and
-// counts below the plan, stop it, as a table that the setting does not
+// (ADR-0051, ADR-0084). The counts of a named table may go beyond the plan,
+// and the apply returns them; a counted row that is still there unchanged,
+// and counts below the plan, stop it, as a table that the setting does not
 // name, or a partition whose partitioned table it does not name, does. The
 // deletions that the database counts beyond the plan count against
 // --max-delete, after the deletions. The comparison before the commit still
@@ -55,23 +55,9 @@ const unplannedTrigger = `CREATE TRIGGER forget_category AFTER DELETE ON shop.ca
 func TestApplyUnplannedChanges(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
-			beyond := ": a trigger or a rule of a table that the deletions reach, or a constraint trigger deferred to the commit, " +
-				"which the apply runs before this check, did other than the plan shows, so nothing was written: check the triggers and the rules of the tables " +
-				"that the deletions reach, and the constraint triggers of the tables that the apply writes, for one that changes table "
-			// counts is the error of the counts of table: what the database
-			// counted, and what follows the advice to look for a trigger.
-			counts := func(what, table, after string) string {
-				return "after its first deletion, the database counted " + what + beyond + table + after
-			}
-			// naming is the advice to name table, and named what the error says
-			// of a table of the setting whose counts are below the plan.
-			naming := func(table string) string {
-				return ", or, if it changes table " + table + " on purpose, name the table in allow_unplanned_changes of {settings}"
-			}
-			named := func(table string) string {
-				return ": allow_unplanned_changes of {settings} names table " + table +
-					", which lets the database count more deletions, updates, and insertions in it than the plan counted, but not fewer"
-			}
+			// named is what the line of a table of the setting whose counts
+			// are below the plan says of the setting.
+			named := ", and allow_unplanned_changes of {settings} names the table, which allows more deletions and updates than the plan has, not fewer"
 			keepItem := `CREATE TABLE shop.items (id int PRIMARY KEY, category text REFERENCES shop.categories ON DELETE CASCADE, note text);
 				INSERT INTO shop.items VALUES (1, 'games', NULL);
 				CREATE FUNCTION shop.keep_item() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -85,8 +71,9 @@ func TestApplyUnplannedChanges(t *testing.T) {
 				CREATE FUNCTION shop.open_shelf() RETURNS trigger LANGUAGE plpgsql AS $$
 				BEGIN INSERT INTO shop.shelves VALUES (99, 'books'); RETURN OLD; END $$;
 				CREATE TRIGGER open_shelf AFTER DELETE ON shop.categories FOR EACH ROW EXECUTE FUNCTION shop.open_shelf();`
-			shelvesCounted := "1 deletion and 2 insertions in table shop.shelves for the transaction, and the plan counted 0 deletions, " +
-				"and one more deletion and one insertion for each row that SET NULL or SET DEFAULT moves to another partition"
+			// The row that SET NULL moves counts as an update, and the row
+			// that the trigger inserts beyond it as an insertion.
+			shelvesCounted := "2 insertions in table shop.shelves for the transaction, and the plan counted 1"
 			names := `CREATE MATERIALIZED VIEW shop.category_names AS SELECT code, name FROM shop.categories;
 				CREATE UNIQUE INDEX ON shop.category_names (code);
 				CREATE FUNCTION shop.refresh_names() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -116,16 +103,19 @@ func TestApplyUnplannedChanges(t *testing.T) {
 				rows []string
 			}{
 				{
-					name:    "the trigger of issue 51, without the setting",
-					setUp:   unplannedTrigger,
-					wantErr: counts("2 deletions in table shop.category_labels for the transaction, and the plan counted 0", "shop.category_labels", naming("shop.category_labels")),
+					name:  "the trigger of issue 51, without the setting",
+					setUp: unplannedTrigger,
+					wantErr: "table shop.category_labels: the database counted 2 deletions in the transaction of the apply, and the plan has 0\n" +
+						"table shop.totals: the database counted 1 update in the transaction of the apply, and the plan has 0\n" +
+						countsBeyond + countsCauses + countsOnUpdate + findTables +
+						`, or, if it changes them on purpose, name them in allow_unplanned_changes of {settings}, as allow_unplanned_changes = ["shop.category_labels", "shop.totals"]`,
 				},
 				{
 					name:      "the trigger of issue 51, with the setting",
 					setUp:     unplannedTrigger,
 					unplanned: []string{"shop.category_labels", "shop.totals", "shop.nothing"},
 					wantLines: []string{
-						"The deletion may also delete, update, or insert rows of shop.category_labels and shop.totals beyond what the plan shows, " +
+						"The writes may also delete, update, or insert rows of shop.category_labels and shop.totals beyond what the plan shows, " +
 							"which allow_unplanned_changes in kortopi.toml allows.",
 						"The database has no table shop.nothing, which allow_unplanned_changes in kortopi.toml names.",
 					},
@@ -136,7 +126,8 @@ func TestApplyUnplannedChanges(t *testing.T) {
 					name:      "a table that the setting does not name",
 					setUp:     unplannedTrigger,
 					unplanned: []string{"shop.category_labels"},
-					wantErr:   counts("1 update in table shop.totals for the transaction, which the plan did not count", "shop.totals", naming("shop.totals")),
+					wantErr: "table shop.totals: the database counted 1 update in the transaction of the apply, and the plan has 0\n" +
+						countsBeyond + countsCauses + countsOnUpdate + findTable + nameIt("{settings}", "shop.totals"),
 				},
 				{
 					// The plan counts 1 row, within the limit, and the database
@@ -166,7 +157,8 @@ func TestApplyUnplannedChanges(t *testing.T) {
 					setUp: `CREATE CONSTRAINT TRIGGER forget_category AFTER DELETE ON shop.categories
 						DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION shop.forget_category();`,
 					unplanned: []string{"shop.totals"},
-					wantErr:   counts("2 deletions in table shop.category_labels for the transaction, and the plan counted 0", "shop.category_labels", naming("shop.category_labels")),
+					wantErr: "table shop.category_labels: the database counted 2 deletions in the transaction of the apply, and the plan has 0\n" +
+						countsBeyond + countsCauses + findTable + nameIt("{settings}", "shop.category_labels"),
 				},
 				{
 					// A trigger that inserts rows, and a named partitioned table
@@ -201,7 +193,8 @@ func TestApplyUnplannedChanges(t *testing.T) {
 					unplanned: []string{"shop.log_1"},
 					wantLines: []string{"A partition is checked with the partitioned table at the top of its tree, " +
 						"so allow_unplanned_changes in kortopi.toml does not cover partition shop.log_1 of shop.log: name shop.log instead."},
-					wantErr: counts("2 deletions in table shop.log for the transaction, and the plan counted 0", "shop.log", naming("shop.log")),
+					wantErr: "table shop.log: the database counted 2 deletions in the transaction of the apply, and the plan has 0\n" +
+						countsBeyond + countsCauses + findTable + nameIt("{settings}", "shop.log"),
 				},
 				{
 					// SET NULL of the partition key moves a row to another
@@ -211,8 +204,8 @@ func TestApplyUnplannedChanges(t *testing.T) {
 					name:      "a named table whose rows SET NULL moves between partitions",
 					setUp:     shelves,
 					unplanned: []string{"shop.shelves"},
-					wantErr: counts(shelvesCounted, "shop.shelves", ": allow_unplanned_changes of {settings} names table shop.shelves, "+
-						"but SET NULL or SET DEFAULT of the deletions can move its rows to another partition, "+
+					wantErr: insertionsError(shelvesCounted, "shop.shelves", ": allow_unplanned_changes of {settings} names table shop.shelves, "+
+						"but an update can move its rows to another partition, "+
 						"which its counts cannot tell from a row that a trigger deletes and another that it inserts, so the apply holds it to the plan"),
 				},
 				{
@@ -220,7 +213,7 @@ func TestApplyUnplannedChanges(t *testing.T) {
 					// the error does not advise it.
 					name:    "rows that SET NULL moves between partitions, without the setting",
 					setUp:   shelves,
-					wantErr: counts(shelvesCounted, "shop.shelves", ""),
+					wantErr: insertionsError(shelvesCounted, "shop.shelves", ""),
 				},
 				{
 					// Rows that the plan counted, and that a trigger keeps
@@ -245,12 +238,17 @@ func TestApplyUnplannedChanges(t *testing.T) {
 					name:      "a counted row that a trigger keeps with an update",
 					setUp:     keepItem,
 					unplanned: []string{"shop.items"},
-					wantErr:   counts("0 deletions in table shop.items for the transaction, and the plan counted 1", "shop.items", named("shop.items")),
+					wantErr: "table shop.items: the database counted 0 deletions in the transaction of the apply, " +
+						"fewer than the plan has, as when an update changes the key of a row that the plan deletes, or a TRUNCATE takes it, which the database does not count, and the plan has 1" + named + "\n" +
+						countsFewer + countsCauses + findTable,
 				},
 				{
-					name:    "a counted row that a trigger keeps with an update, without the setting",
-					setUp:   keepItem,
-					wantErr: counts("0 deletions in table shop.items for the transaction, and the plan counted 1", "shop.items", ""),
+					name:  "a counted row that a trigger keeps with an update, without the setting",
+					setUp: keepItem,
+					wantErr: "table shop.items: the database counted 0 deletions in the transaction of the apply, " +
+						"fewer than the plan has, as when an update changes the key of a row that the plan deletes, or a TRUNCATE takes it, which the database does not count, " +
+						"and 1 update, and the plan has 1 deletion and 0 updates\n" +
+						countsOther + countsCauses + countsOnUpdate + findTable,
 				},
 				{
 					// A trigger that deletes a row that SET NULL changes, before
@@ -264,20 +262,23 @@ func TestApplyUnplannedChanges(t *testing.T) {
 						BEGIN DELETE FROM shop.reviews WHERE category = OLD.code; RETURN OLD; END $$;
 						CREATE TRIGGER "A_drop_reviews" AFTER DELETE ON shop.categories FOR EACH ROW EXECUTE FUNCTION shop.drop_reviews();`,
 					unplanned: []string{"shop.reviews"},
-					wantErr:   counts("0 updates in table shop.reviews for the transaction, and the plan allows 1", "shop.reviews", named("shop.reviews")),
+					wantErr: "table shop.reviews: the database counted 0 updates in the transaction of the apply, " +
+						"fewer than the plan has, as when a TRUNCATE takes rows that the plan updates, which the database does not count, and the plan has 1" + named + "\n" +
+						countsFewer + countsCauses + findTable,
 				},
 				{
 					// A trigger that refreshes a materialized view changes its
 					// rows, which the counts cover, and the setting can name it.
-					name:    "a materialized view that a trigger refreshes, without the setting",
-					setUp:   names,
-					wantErr: counts("1 deletion in table shop.category_names for the transaction, and the plan counted 0", "shop.category_names", naming("shop.category_names")),
+					name:  "a materialized view that a trigger refreshes, without the setting",
+					setUp: names,
+					wantErr: "table shop.category_names: the database counted 1 deletion in the transaction of the apply, and the plan has 0\n" +
+						countsBeyond + countsCauses + findTable + nameIt("{settings}", "shop.category_names"),
 				},
 				{
 					name:      "a materialized view that a trigger refreshes",
 					setUp:     names,
 					unplanned: []string{"shop.category_names"},
-					wantLines: []string{"The deletion may also delete, update, or insert rows of shop.category_names beyond what the plan shows, " +
+					wantLines: []string{"The writes may also delete, update, or insert rows of shop.category_names beyond what the plan shows, " +
 						"which allow_unplanned_changes in kortopi.toml allows."},
 					want: []apply.Unplanned{{Table: tn("shop", "category_names"), Deleted: 1}},
 					rows: unchanged,
@@ -291,8 +292,9 @@ func TestApplyUnplannedChanges(t *testing.T) {
 						CREATE FUNCTION shop.forget_log() RETURNS trigger LANGUAGE plpgsql AS $$
 						BEGIN DELETE FROM shop."my.log" WHERE code = OLD.code; RETURN OLD; END $$;
 						CREATE TRIGGER forget_log AFTER DELETE ON shop.categories FOR EACH ROW EXECUTE FUNCTION shop.forget_log();`,
-					wantErr: counts("1 deletion in table shop.my.log for the transaction, and the plan counted 0", "shop.my.log",
-						", which allow_unplanned_changes of {settings} cannot name, since its name holds a dot"),
+					wantErr: "table shop.my.log: the database counted 1 deletion in the transaction of the apply, and the plan has 0, " +
+						"and allow_unplanned_changes cannot name the table, since its name holds a dot\n" +
+						countsBeyond + countsCauses + findTable,
 				},
 				{
 					// A named table that is declared is compared again before

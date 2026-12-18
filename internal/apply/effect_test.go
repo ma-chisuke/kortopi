@@ -31,7 +31,7 @@ func TestRunEffectAgain(t *testing.T) {
 	diffs := map[declaration.TableName]plan.TableDiff{parent: {Inserts: rowsOf(1), Deletes: deletesOf(1)}, child: {Inserts: rowsOf(1)}}
 	planned := map[declaration.TableName]plan.Effect{parent: {Steps: []plan.Step{cascadeStep("b.orders", "orders_parent", 2)}}}
 	before := []string{
-		"Describe a.child z.parent", "Diff a.child", "Diff z.parent", "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert a.child", "Insert z.parent",
+		"Describe a.child z.parent", "Diff a.child", "Diff z.parent", "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert a.child", "Insert z.parent",
 	}
 	all := Options{AllowDelete: true, MaxDelete: DefaultMaxDelete}
 	tests := []struct {
@@ -44,7 +44,7 @@ func TestRunEffectAgain(t *testing.T) {
 		{
 			name:  "the same effect",
 			again: planned,
-			want:  append(slices.Clone(before), "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			want:  append(slices.Clone(before), "Delete z.parent", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 		},
 		{
 			name:  "another count",
@@ -104,19 +104,20 @@ func TestRunEffectAgain(t *testing.T) {
 	}
 
 	// Without --allow-delete, nothing is deleted, and the effect is not
-	// asked for again.
+	// asked for again. The counts are checked all the same.
 	db := &fakeDB{diffs: diffs, effects: planned, again: map[declaration.TableName]plan.Effect{parent: {}}}
 	decl := &declaration.Declaration{Tables: []declaration.Table{csv("a.child"), csv("z.parent")}}
-	if _, err := Run(t.Context(), decl, sync, db, Options{}); err != nil || db.effectsCalls != 1 || slices.Contains(db.calls, "CheckEffect") {
+	if _, err := Run(t.Context(), decl, sync, db, Options{}); err != nil || db.effectsCalls != 1 || !slices.Contains(db.calls, "CheckCounts") ||
+		slices.Contains(db.calls, "PrepareWrites deletes") {
 		t.Errorf("Run() without --allow-delete: %v, %d calls of Effects, calls %v", err, db.effectsCalls, db.calls)
 	}
 }
 
-// The check after the deletions gets the tables of allow_unplanned_changes
-// that the plan found as tables of their own, and the apply keeps what the
-// deletions did beyond the plan there. The rows that they deleted beyond the
+// The check of the counts gets the tables of allow_unplanned_changes that
+// the plan found as tables of their own, and the apply keeps what the
+// transaction did beyond the plan there. The rows that it deleted beyond the
 // plan count against --max-delete, which the apply checks again before its
-// commit (ADR-0051).
+// commit (ADR-0051, ADR-0084).
 func TestRunUnplannedChanges(t *testing.T) {
 	t.Parallel()
 
@@ -156,7 +157,7 @@ func TestRunUnplannedChanges(t *testing.T) {
 			}
 			r, err := Run(t.Context(), decl, sync, db, Options{AllowDelete: true, MaxDelete: tt.maxDelete})
 			if want := []declaration.TableName{labels, totals}; !reflect.DeepEqual(db.checkedUnplanned, want) {
-				t.Errorf("CheckEffect got %v, want %v", db.checkedUnplanned, want)
+				t.Errorf("CheckCounts got %v, want %v", db.checkedUnplanned, want)
 			}
 			if tt.wantErr == "" {
 				if err != nil || !reflect.DeepEqual(r.Unplanned, beyond) || !slices.Contains(db.calls, "Commit") {
@@ -167,8 +168,8 @@ func TestRunUnplannedChanges(t *testing.T) {
 			if err == nil || err.Error() != tt.wantErr {
 				t.Errorf("Run() error =\n%v\nwant\n%s", err, tt.wantErr)
 			}
-			if i := slices.Index(db.calls, "CheckEffect"); i < 0 || i != len(db.calls)-1 {
-				t.Errorf("calls = %v, want CheckEffect last, and no comparison or commit after it", db.calls)
+			if i := slices.Index(db.calls, "CheckCounts"); i < 0 || i != len(db.calls)-1 {
+				t.Errorf("calls = %v, want CheckCounts last, and no comparison or commit after it", db.calls)
 			}
 		})
 	}
@@ -178,15 +179,64 @@ func TestRunUnplannedChanges(t *testing.T) {
 	if _, err := Run(t.Context(), decl, sync, db, Options{AllowDelete: true, MaxDelete: 4}); err != nil {
 		t.Errorf("Run() with updates beyond the plan alone: %v", err)
 	}
-	// Without --allow-delete, nothing is checked after the deletions.
+	// Without --allow-delete, an apply whose plan only deletes writes
+	// nothing, and checks nothing.
 	db = &fakeDB{diffs: diffs, effects: planned, beyond: beyond}
-	if r, err := Run(t.Context(), decl, sync, db, Options{}); err != nil || r.Unplanned != nil || slices.Contains(db.calls, "CheckEffect") {
+	if r, err := Run(t.Context(), decl, sync, db, Options{}); err != nil || r.Unplanned != nil || slices.Contains(db.calls, "CheckCounts") {
 		t.Errorf("Run() without --allow-delete = %+v, %v, calls %v", r, err, db.calls)
+	}
+
+	// An apply that writes checks the counts with or without
+	// --allow-delete, and the deletions beyond the plan count against the
+	// limit; the rows of the plan count only with --allow-delete (ADR-0084).
+	inserting := map[declaration.TableName]plan.TableDiff{parent: {Inserts: rowsOf(1), Deletes: deletesOf(1)}}
+	for _, tt := range []struct {
+		name    string
+		diffs   map[declaration.TableName]plan.TableDiff
+		opts    Options
+		wantErr string
+	}{
+		{
+			name: "without --allow-delete", diffs: inserting, opts: Options{MaxDelete: 1},
+			wantErr: "the deletions of the apply come to 2, more than the limit of 1: " +
+				"2 deletions beyond the plan in tables that allow_unplanned_changes names, by the counts of the database (2 in shop.labels), " +
+				"so the apply stops before its commit: a count of the database can exceed the rows that are gone, " +
+				"since it holds what a block of a trigger rolled back and both halves of a move between partitions: " +
+				"check the triggers and the rules that delete rows of these tables, and if the deletions are right, raise the limit with --max-delete 2",
+		},
+		{name: "without --allow-delete, within the limit", diffs: inserting, opts: Options{MaxDelete: 2}},
+		{
+			name: "with --allow-delete, whose plan deletes nothing", diffs: map[declaration.TableName]plan.TableDiff{parent: {Inserts: rowsOf(1)}},
+			opts: Options{AllowDelete: true, MaxDelete: 1},
+			wantErr: "the deletions of the apply come to 2, more than the limit of 1: " +
+				"2 deletions beyond the plan in tables that allow_unplanned_changes names, by the counts of the database (2 in shop.labels), " +
+				"so the apply stops before its commit: ",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			db := &fakeDB{diffs: tt.diffs, effects: planned, beyond: beyond}
+			r, err := Run(t.Context(), decl, sync, db, tt.opts)
+			if tt.wantErr == "" {
+				if err != nil || !reflect.DeepEqual(r.Unplanned, beyond) {
+					t.Errorf("Run() = %+v, %v, want a commit and %+v", r, err, beyond)
+				}
+				return
+			}
+			if err == nil || !strings.HasPrefix(err.Error(), tt.wantErr) {
+				t.Errorf("Run() error =\n%v\nwant\n%s", err, tt.wantErr)
+			}
+			if i := slices.Index(db.calls, "CheckCounts"); i < 0 || i != len(db.calls)-1 {
+				t.Errorf("calls = %v, want CheckCounts last, and no comparison or commit after it", db.calls)
+			}
+		})
 	}
 }
 
-// The check after the deletions gets a context that an interrupt cancels,
-// and an interrupt during it rolls back: only the commit runs to its end.
+// The check of the counts gets a context that an interrupt cancels, and an
+// interrupt during it rolls back: only the commit runs to its end. An
+// interrupt during the writes stops the apply before the check.
 func TestRunInterruptedDuringTheCheck(t *testing.T) {
 	t.Parallel()
 
@@ -194,7 +244,7 @@ func TestRunInterruptedDuringTheCheck(t *testing.T) {
 	diffs := map[declaration.TableName]plan.TableDiff{parent: {Deletes: deletesOf(1)}}
 	decl := &declaration.Declaration{Tables: []declaration.Table{csv("z.parent")}}
 	ctx, cancel := context.WithCancel(t.Context())
-	db := &fakeDB{diffs: diffs, cancel: cancel, cancelCall: "CheckEffect"}
+	db := &fakeDB{diffs: diffs, cancel: cancel, cancelCall: "CheckCounts"}
 	r, err := Run(ctx, decl, sync, db, Options{AllowDelete: true, MaxDelete: DefaultMaxDelete})
 	if !errors.Is(err, context.Canceled) || r != nil {
 		t.Errorf("Run() = %+v, %v, want %v", r, err, context.Canceled)
@@ -208,8 +258,19 @@ func TestRunInterruptedDuringTheCheck(t *testing.T) {
 	if _, err := Run(ctx, decl, sync, db, Options{AllowDelete: true, MaxDelete: DefaultMaxDelete}); !errors.Is(err, context.Canceled) {
 		t.Errorf("Run() error = %v, want %v", err, context.Canceled)
 	}
-	if !errors.Is(db.checkErr, context.Canceled) {
-		t.Errorf("CheckEffect got a context with the error %v, want one that an interrupt cancels", db.checkErr)
+	if slices.Contains(db.calls, "CheckCounts") {
+		t.Errorf("calls = %v, want no check after an interrupt during the writes", db.calls)
+	}
+
+	// The check gets the context of the run, which an interrupt cancels.
+	db = &fakeDB{diffs: diffs}
+	ctx, cancel = context.WithCancel(t.Context())
+	if _, err := Run(ctx, decl, sync, db, Options{AllowDelete: true, MaxDelete: DefaultMaxDelete}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	cancel()
+	if db.checkCtx == nil || !errors.Is(db.checkCtx.Err(), context.Canceled) {
+		t.Error("CheckCounts got a context that an interrupt does not cancel")
 	}
 }
 
@@ -322,8 +383,8 @@ func TestRunDeletesReachedTablesFirst(t *testing.T) {
 	if _, err := Run(t.Context(), decl, sync, db, Options{AllowDelete: true, MaxDelete: DefaultMaxDelete}); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"Describe m.order_tag m.plan", "Diff m.order_tag", "Diff m.plan", "PrepareDeletes", "ForeignKeys m.order_tag m.plan",
-		"Delete m.order_tag", "Delete m.plan", "CheckEffect", "DiffAgain m.order_tag", "DiffAgain m.plan", "PrepareCommit", "Commit"}
+	want := []string{"Describe m.order_tag m.plan", "Diff m.order_tag", "Diff m.plan", "PrepareWrites deletes", "ForeignKeys m.order_tag m.plan",
+		"Delete m.order_tag", "Delete m.plan", "CheckCounts", "DiffAgain m.order_tag", "DiffAgain m.plan", "PrepareCommit", "Commit"}
 	if !reflect.DeepEqual(db.calls, want) {
 		t.Errorf("calls = %v, want %v", db.calls, want)
 	}

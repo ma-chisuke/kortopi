@@ -31,7 +31,7 @@ import (
 // (ADR-0039) does not see it, nor a partition that DETACH PARTITION ...
 // CONCURRENTLY begins to detach, which the checks of foreign keys leave out
 // at once. After the deletions, and after the constraints deferred to the
-// commit have run (CheckEffect), no check of a foreign key and no write of
+// commit have run (CheckCounts), no check of a foreign key and no write of
 // the apply is left, and the transaction holds ROW EXCLUSIVE on every table
 // whose rows it deleted or changed, which keeps out every change of these
 // objects that could act on its rows until the commit. So one comparison at

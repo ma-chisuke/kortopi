@@ -41,8 +41,7 @@ func TestParseApply(t *testing.T) {
 		},
 		{name: "deletions without a limit of their own", args: []string{"--allow-delete"}, want: applyOptions{common: common{dir: "."}, allowDelete: true, maxDelete: apply.DefaultMaxDelete}},
 		{name: "a limit of 0", args: []string{"--max-delete=0", "--allow-delete"}, want: applyOptions{common: common{dir: "."}, allowDelete: true, maxDelete: 0, maxDeleteSet: true}},
-		{name: "a limit without deletions", args: []string{"--max-delete", "5"},
-			wantErr: "flag --max-delete needs --allow-delete, without which an apply deletes no row: add --allow-delete, or remove --max-delete"},
+		{name: "a limit without deletions", args: []string{"--max-delete", "5"}, want: applyOptions{common: common{dir: "."}, maxDelete: 5, maxDeleteSet: true}},
 		{name: "a limit below 0", args: []string{"--allow-delete", "--max-delete", "-1"},
 			wantErr: "invalid value for flag --max-delete: give the largest number of rows to delete, a whole number from 0"},
 		{name: "a limit that is not a number", args: []string{"--allow-delete", "--max-delete", "all"},
@@ -118,7 +117,7 @@ const planOfGoldAndOldWithUnplanned = "app.plans (sync, key: id)\n" +
 	"  1 to insert, 0 to update, 1 to delete\n" +
 	"\n" +
 	"Plan: 1 to insert, 0 to update, 1 to delete in 2 tables.\n" +
-	"The deletion may also delete, update, or insert rows of shop.labels and shop.totals beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.\n" +
+	"The writes may also delete, update, or insert rows of shop.labels and shop.totals beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.\n" +
 	"The database has no table shop.archive, which allow_unplanned_changes in kortopi.toml names.\n" +
 	"1 table without changes is not shown.\n"
 
@@ -192,7 +191,7 @@ func TestRunApply(t *testing.T) {
 			session:    &fakeSession{diffs: newPlan},
 			wantCode:   exitOK,
 			wantStdout: planOfGold + "\nApplied: 1 inserted, 0 updated, 0 deleted.\n",
-			wantCalls:  append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
+			wantCalls:  append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
 		},
 		{
 			// The plan that the apply prints names the triggers and the event
@@ -202,7 +201,7 @@ func TestRunApply(t *testing.T) {
 			session:    &fakeSession{diffs: newPlan, triggers: plansTriggers},
 			wantCode:   exitOK,
 			wantStdout: strings.Replace(planOfGold, "1 table without", plansTriggerLines+"1 table without", 1) + "\nApplied: 1 inserted, 0 updated, 0 deleted.\n",
-			wantCalls:  append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
+			wantCalls:  append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
 		},
 		{
 			name:     "deletions left out",
@@ -213,7 +212,7 @@ func TestRunApply(t *testing.T) {
 				"\n" +
 				"Applied: 1 inserted, 0 updated, 0 deleted.\n" +
 				"Not deleted: 1 row of 1 table. Run apply with --allow-delete to delete it.\n",
-			wantCalls: append(diffs, "PrepareLeftOut", "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "CountLeftOut", "PrepareCommit", "Commit"),
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
 		},
 		{
 			// A trigger deleted the row that the declaration lacks and added
@@ -224,13 +223,14 @@ func TestRunApply(t *testing.T) {
 			wantCode:   exitError,
 			wantStdout: planOfGoldAndOld,
 			wantStderr: "kortopi: {dir}/app/plans.csv: after the writes of the apply, table app.plans holds as many rows that the declaration lacks as the plan shows, " +
-				"but the writes deleted 1 row of the table and inserted 2 rows into it, by the counts of the database, of which the insert of the apply wrote 1: " +
-				"an apply without --allow-delete deletes no row of a table of mode sync and inserts into it only the rows of its insert, " +
-				"so a trigger or a rule of a write deleted or inserted rows of the table, and the apply stops before its commit: " +
-				"change the trigger or the rule that deletes or inserts rows of table app.plans while the apply writes, " +
+				"but the transaction deleted 1 row of the table and inserted 2 rows into it, by the counts of the database, and the plan inserts 1: " +
+				"an apply without --allow-delete deletes no row of a table of mode sync and inserts into it only the rows that its plan shows, " +
+				"so a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger deleted or inserted rows of the table, " +
+				"and the apply stops before its commit: find what deletes or inserts rows of table app.plans, " +
+				"among the triggers, the rules, and the event triggers that the plan names, and change it, " +
 				`or give the table mode upsert in [tables."app.plans"] of {dir}/kortopi.toml, which leaves the rows that the declaration lacks to other writes` + "\n" +
 				nothingChanged,
-			wantCalls: append(diffs, "PrepareLeftOut", "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "CountLeftOut"),
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries"),
 		},
 		{
 			name:     "only deletions, left out",
@@ -254,7 +254,7 @@ func TestRunApply(t *testing.T) {
 			session:    &fakeSession{diffs: goldAndOld},
 			wantCode:   exitOK,
 			wantStdout: planOfGoldAndOld + "\nApplied: 1 inserted, 0 updated, 1 deleted.\n",
-			wantCalls:  append(diffs, "PrepareDeletes", "ForeignKeys", "Insert app.plans", "Delete app.plans", "CheckEffect", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
+			wantCalls:  append(diffs, "PrepareWrites deletes", "ForeignKeys", "Insert app.plans", "Delete app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
 		},
 		{
 			// The plan names the tables of allow_unplanned_changes, and the
@@ -269,7 +269,7 @@ func TestRunApply(t *testing.T) {
 				"\nApplied: 1 inserted, 0 updated, 1 deleted.\n" +
 				"Unplanned changes in shop.labels, by the counts of the database: 2 deletions.\n" +
 				"Unplanned changes in shop.totals, by the counts of the database: 1 update.\n",
-			wantCalls: append(diffs, "PrepareDeletes", "ForeignKeys", "Insert app.plans", "Delete app.plans", "CheckEffect", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
+			wantCalls: append(diffs, "PrepareWrites deletes", "ForeignKeys", "Insert app.plans", "Delete app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
 		},
 		{
 			// The rows that the deletions deleted beyond the plan pass the
@@ -285,11 +285,11 @@ func TestRunApply(t *testing.T) {
 				"so the apply stops before its commit: a count of the database can exceed the rows that are gone, " +
 				"since it holds what a block of a trigger rolled back and both halves of a move between partitions: " +
 				"check the triggers and the rules that delete rows of these tables, and if the deletions are right, raise the limit with --max-delete 3\n" + nothingChanged,
-			wantCalls: append(diffs, "PrepareDeletes", "ForeignKeys", "Insert app.plans", "Delete app.plans", "CheckEffect"),
+			wantCalls: append(diffs, "PrepareWrites deletes", "ForeignKeys", "Insert app.plans", "Delete app.plans", "CheckCounts"),
 		},
 		{
-			// Without --allow-delete, the plan says the same, and nothing
-			// checks the counts.
+			// Without --allow-delete, the plan says the same, and the apply
+			// checks the counts of its writes all the same (ADR-0084).
 			name:     "deletions left out with unplanned changes",
 			files:    with(twoTables, unplannedPlans),
 			session:  &fakeSession{diffs: goldAndOld, missing: noArchive, beyond: []apply.Unplanned{{Table: labels, Deleted: 2}}},
@@ -297,8 +297,26 @@ func TestRunApply(t *testing.T) {
 			wantStdout: planOfGoldAndOldWithUnplanned +
 				"\n" +
 				"Applied: 1 inserted, 0 updated, 0 deleted.\n" +
+				"Unplanned changes in shop.labels, by the counts of the database: 2 deletions.\n" +
 				"Not deleted: 1 row of 1 table. Run apply with --allow-delete to delete it.\n",
-			wantCalls: append(diffs, "PrepareLeftOut", "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "CountLeftOut", "PrepareCommit", "Commit"),
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
+		},
+		{
+			// --max-delete without --allow-delete is valid where the settings
+			// name a table, whose deletions beyond the plan count against it
+			// (ADR-0084). The rows of the plan do not.
+			name:       "unplanned deletions over the limit, without --allow-delete",
+			files:      with(twoTables, unplannedPlans),
+			args:       []string{"--max-delete", "1"},
+			session:    &fakeSession{diffs: goldAndOld, missing: noArchive, beyond: []apply.Unplanned{{Table: labels, Deleted: 2}}},
+			wantCode:   exitError,
+			wantStdout: planOfGoldAndOldWithUnplanned,
+			wantStderr: "kortopi: the deletions of the apply come to 2, more than the limit of 1: " +
+				"2 deletions beyond the plan in tables that allow_unplanned_changes names, by the counts of the database (2 in shop.labels), " +
+				"so the apply stops before its commit: a count of the database can exceed the rows that are gone, " +
+				"since it holds what a block of a trigger rolled back and both halves of a move between partitions: " +
+				"check the triggers and the rules that delete rows of these tables, and if the deletions are right, raise the limit with --max-delete 2\n" + nothingChanged,
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts"),
 		},
 		{
 			name:       "deletions over the limit",
@@ -339,7 +357,7 @@ func TestRunApply(t *testing.T) {
 			wantCode:   exitError,
 			wantStdout: planOfGold,
 			wantStderr: "kortopi: connection reset\n" + nothingChanged,
-			wantCalls:  append(diffs, "ForeignKeys", "Insert app.plans"),
+			wantCalls:  append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans"),
 		},
 		{
 			name:       "the commit fails",
@@ -348,7 +366,7 @@ func TestRunApply(t *testing.T) {
 			wantCode:   exitError,
 			wantStdout: planOfGold,
 			wantStderr: "kortopi: connection reset\n" + nothingChanged,
-			wantCalls:  append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
+			wantCalls:  append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
 		},
 		{
 			// The sequence of a column that the apply writes values into
@@ -362,7 +380,7 @@ func TestRunApply(t *testing.T) {
 			wantStdout: strings.Replace(planOfGold, "  1 to insert, 0 to update\n", "  1 to insert, 0 to update\n  sequence app.plans_id_seq of column id: next value 2 -> 3\n", 1) +
 				"\nApplied: 1 inserted, 0 updated, 0 deleted.\n" +
 				"Sequence app.plans_id_seq of app.plans (id): next value 2 -> 3.\n",
-			wantCalls: append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"),
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"),
 		},
 		{
 			// A rollback does not move a sequence back, so the last line
@@ -381,7 +399,7 @@ func TestRunApply(t *testing.T) {
 			wantStderr: "kortopi: connection reset\n" +
 				"kortopi: nothing was changed but the sequences that the apply had moved before its commit, which a rollback does not move back, " +
 				"so they only skip values: app.plans_id_seq to next value 3\n",
-			wantCalls: append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"),
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"),
 		},
 		{
 			// A move that an interrupt stopped before the apply could read
@@ -404,7 +422,7 @@ func TestRunApply(t *testing.T) {
 			wantStderr: "kortopi: connection reset\n" +
 				"kortopi: nothing was changed but the sequences that the apply had moved before its commit, which a rollback does not move back, " +
 				"so they only skip values: app.plans_id_seq, which may have moved forward\n",
-			wantCalls: append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans"),
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans"),
 		},
 		{
 			// A sequence that the role may not move stays, and a note on
@@ -423,7 +441,7 @@ func TestRunApply(t *testing.T) {
 				"Sequence app.plans_id_seq of app.plans (id): next value 2, not moved to 3: the role may not take values from the sequence.\n",
 			wantStderr: "note: sequence app.plans_id_seq of column id of table app.plans: next value 2, not moved to 3: " +
 				"the role may not take values from the sequence: grant the role USAGE on sequence app.plans_id_seq\n",
-			wantCalls: append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"),
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"),
 		},
 		{
 			// Whether or not the commit was made, the sequences that moved
@@ -442,7 +460,7 @@ func TestRunApply(t *testing.T) {
 			wantStderr: "kortopi: commit the apply: " + apply.ErrUnknownOutcome.Error() + "\n" +
 				"kortopi: whether or not the commit was made, the sequences that the apply had moved before it stay moved, " +
 				"which only skips values: app.plans_id_seq to next value 3\n",
-			wantCalls:      append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"),
+			wantCalls:      append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"),
 			outcomeUnknown: true,
 		},
 		{
@@ -466,7 +484,7 @@ func TestRunApply(t *testing.T) {
 			wantStderr: "kortopi: commit the apply: " + apply.ErrUnknownOutcome.Error() + "\n" +
 				"note: if the commit was made, sequence app.plans_id_seq of column id of table app.plans: next value 2, not moved to 3: " +
 				"the statement that moves it failed: lock timeout: take 1 value from it, with SELECT 1\n",
-			wantCalls:      append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"),
+			wantCalls:      append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"),
 			outcomeUnknown: true,
 		},
 		{
@@ -478,7 +496,7 @@ func TestRunApply(t *testing.T) {
 			wantCode:       exitError,
 			wantStdout:     planOfGold,
 			wantStderr:     "kortopi: commit the apply: " + apply.ErrUnknownOutcome.Error() + "\n",
-			wantCalls:      append(diffs, "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
+			wantCalls:      append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
 			outcomeUnknown: true,
 		},
 		{
@@ -499,7 +517,7 @@ func TestRunApply(t *testing.T) {
 			wantCode: exitOK,
 			wantStdout: planOfRenamed + "\nApplied: 0 inserted, 0 updated, 0 deleted.\n" +
 				"Fewer than planned: 1 row to update of app.plans held its declared values already, after the other writes of the apply.\n",
-			wantCalls: append(diffs, "ForeignKeys", "Update app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Update app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
 		},
 		{
 			// A commit whose statements wrote no row is a commit all the
@@ -513,20 +531,35 @@ func TestRunApply(t *testing.T) {
 			wantStderr: "kortopi: the apply committed its changes, but closing the connection failed: connection reset\n",
 		},
 		{
-			// An insert keeps its strict count (ADR-0042).
-			name:       "an insert that found fewer rows to insert than the plan shows",
-			files:      twoTables,
+			// In a table of mode upsert without values of on_insert, the
+			// comparison before the commit reads every declared value of the
+			// row that another write inserted first, and the apply goes on
+			// (ADR-0084).
+			name:     "an insert that found fewer rows to insert than the plan shows",
+			files:    twoTables,
+			session:  &fakeSession{diffs: newPlan, written: map[string]int{"Insert app.plans": 0}},
+			wantCode: exitOK,
+			wantStdout: planOfGold + "\nApplied: 0 inserted, 0 updated, 0 deleted.\n" +
+				"Fewer than planned: 1 row to insert into app.plans was there already, after the other writes of the apply.\n",
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"),
+		},
+		{
+			// In a table of mode insert, the comparison does not read the
+			// stored rows, and the insert keeps its strict count.
+			name:       "an insert into a table of mode insert that found fewer rows to insert than the plan shows",
+			files:      with(twoTables, map[string]string{"kortopi.toml": "[tables.\"app.plans\"]\nmode = \"insert\"\n"}),
 			session:    &fakeSession{diffs: newPlan, written: map[string]int{"Insert app.plans": 0}},
 			wantCode:   exitError,
-			wantStdout: planOfGold,
+			wantStdout: strings.Replace(strings.Replace(planOfGold, "(upsert, key: id)", "(insert, key: id)", 1), "1 to insert, 0 to update\n", "1 to insert\n", 1),
 			wantStderr: "kortopi: the insert into table app.plans found 0 rows to insert, but the plan has 1: " +
 				"another write of the apply had written declared rows of the table before the insert, " +
-				"and an apply writes only the rows that its plan shows, the way that it shows them, so it stops: " +
-				"if the cascade of a foreign key into a column of the match key wrote them, change the referenced key first, and then apply: " +
-				"with an apply of the schema of the referenced table alone, through --schema, when the referencing table is in another schema, " +
-				"or else with an UPDATE of your own on the referenced row, which the cascade follows; " +
-				"if a trigger or a rule wrote them, change it so that it does not write rows of table app.plans, or leave the table out of the declaration\n" + nothingChanged,
-			wantCalls: append(diffs, "ForeignKeys", "Insert app.plans"),
+				"and the comparison before the commit cannot tell whether they hold the values that the insert would give, " +
+				"since the table has mode insert, whose values beyond the key the comparison does not read, so the apply stops: " +
+				"change the trigger or the rule that writes rows of table app.plans while the apply writes, " +
+				"or, where an action ON UPDATE of a foreign key wrote them by changing a column of the match key, " +
+				"change the referenced key with an UPDATE of your own before the apply, which the action follows, " +
+				"or leave the table out of the declaration\n" + nothingChanged,
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Insert app.plans"),
 		},
 		{
 			// An apply writes only the rows that its plan shows (ADR-0042).
@@ -539,7 +572,7 @@ func TestRunApply(t *testing.T) {
 				"another write of the apply changed declared rows of the table after the plan, through a trigger of this table or of another, " +
 				"or a cascade or another action of a foreign key, and an apply writes only the rows that its plan shows, so it stops: " +
 				"declare the values that those writes give, or change the trigger or the foreign key\n" + nothingChanged,
-			wantCalls: append(diffs, "ForeignKeys", "Update app.plans"),
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Update app.plans"),
 		},
 		{
 			name:  "a difference that is left after the writes",
@@ -555,9 +588,9 @@ func TestRunApply(t *testing.T) {
 				"kortopi: the database did something else with the writes of the apply than the declaration says, so the apply stops before its commit: " +
 				"a trigger that changes the values that a write gives, skips a row, or writes rows of a declared table, " +
 				"the cascade or another action of a foreign key, or a rule created after the plan can do that, " +
-				"and the updates that found fewer rows to update than the plan shows are the place to look first: " +
+				"and the writes that found fewer rows than the plan shows are the place to look first: " +
 				"the update of table app.plans wrote 0 rows, and the plan has 1\n" + nothingChanged,
-			wantCalls: append(diffs, "ForeignKeys", "Update app.plans", "DiffAgain app.plans", "DiffAgain geo.countries"),
+			wantCalls: append(diffs, "PrepareWrites", "ForeignKeys", "Update app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries"),
 		},
 		{
 			name:       "closing fails without a commit",
@@ -662,7 +695,7 @@ func TestRunApplyInterrupted(t *testing.T) {
 	if stdout.String() != planOfGold {
 		t.Errorf("kortopi apply stdout = %q, want the plan", stdout.String())
 	}
-	if want := []string{"Diff app.plans", "Diff geo.countries", "ForeignKeys", "Insert app.plans"}; !reflect.DeepEqual(s.calls, want) {
+	if want := []string{"Diff app.plans", "Diff geo.countries", "PrepareWrites", "ForeignKeys", "Insert app.plans"}; !reflect.DeepEqual(s.calls, want) {
 		t.Errorf("calls = %v, want %v", s.calls, want)
 	}
 	if !s.closed {
@@ -741,7 +774,7 @@ func TestRunApplyWriteError(t *testing.T) {
 			session:    &fakeSession{diffs: newPlan},
 			wantCode:   exitOK,
 			wantStderr: "kortopi: the apply committed its changes, but its result could not be written: broken pipe\n",
-			wantCalls:  []string{"Diff app.plans", "Diff geo.countries", "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"},
+			wantCalls:  []string{"Diff app.plans", "Diff geo.countries", "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "PrepareCommit", "Commit"},
 		},
 		{
 			name:   "the summary, without a commit",
@@ -801,7 +834,7 @@ func TestRunApplyWhoseNotesFail(t *testing.T) {
 	if stdout.String() != wantStdout {
 		t.Errorf("kortopi apply stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
 	}
-	wantCalls := []string{"Diff app.plans", "Diff geo.countries", "ForeignKeys", "Insert app.plans", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"}
+	wantCalls := []string{"Diff app.plans", "Diff geo.countries", "PrepareWrites", "ForeignKeys", "Insert app.plans", "CheckCounts", "DiffAgain app.plans", "DiffAgain geo.countries", "MoveSequences app.plans", "PrepareCommit", "Commit"}
 	if !reflect.DeepEqual(s.calls, wantCalls) || !s.closed {
 		t.Errorf("calls = %v, closed %t, want %v, and the session closed", s.calls, s.closed, wantCalls)
 	}

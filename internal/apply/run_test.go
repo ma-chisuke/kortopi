@@ -44,14 +44,13 @@ type fakeDB struct {
 	// the plan shows: the rows to delete of a table that Delete did not
 	// write.
 	left map[declaration.TableName]plan.TableDiff
-	// counted holds what CountLeftOut returns. Without it, CountLeftOut
-	// returns what a database counts that did what the plan shows: for each
-	// table that PrepareLeftOut named, the rows that its insert wrote.
+	// counted holds what CheckCounts returns in Counted.LeftOut. Without
+	// it, CheckCounts returns what a database counts that did what the plan
+	// shows: for each table whose rows to delete the apply leaves in place,
+	// the rows to insert of its plan.
 	counted map[declaration.TableName]Written
-	// leftOut and inserted hold the tables that PrepareLeftOut named, and
-	// the rows that the insert of each table wrote.
-	leftOut  []declaration.TableName
-	inserted map[declaration.TableName]int
+	// checked holds the tables that CheckCounts got.
+	checked []TableWrites
 	// sequences holds what Sequences returns for the tables that it names,
 	// whose column id then owns a sequence. moved holds what MoveSequences
 	// returns for the tables that it names; without it, MoveSequences moves
@@ -59,7 +58,7 @@ type fakeDB struct {
 	sequences map[declaration.TableName][]plan.Sequence
 	moved     map[declaration.TableName][]plan.Sequence
 	// partitionOf holds the partitioned table at the top of the tree of each
-	// partition that it names, for Unplanned. beyond holds what CheckEffect
+	// partition that it names, for Unplanned. beyond holds what CheckCounts
 	// returns for the tables of allow_unplanned_changes that it gets, and
 	// checkedUnplanned the tables that it got.
 	partitionOf      map[declaration.TableName]declaration.TableName
@@ -77,12 +76,12 @@ type fakeDB struct {
 	requests map[declaration.TableName]plan.DiffRequest
 	// mismatch records a write whose request differs from that of Diff.
 	mismatch []string
-	// commitErr, checkErr, and againErr are the errors of the contexts of
-	// Commit, CheckEffect, and the last DiffAgain, and prepareCtx is the
-	// context of PrepareCommit.
+	// commitErr and againErr are the errors of the contexts of Commit and
+	// the last DiffAgain, and prepareCtx and checkCtx the contexts of
+	// PrepareCommit and CheckCounts.
 	commitErr  error
 	prepareCtx context.Context
-	checkErr   error
+	checkCtx   context.Context
 	againErr   error
 }
 
@@ -195,38 +194,16 @@ func (f *fakeDB) write(kind string, req plan.DiffRequest, n int) (Count, error) 
 	if p, ok := f.picked[call]; ok {
 		c.Picked = p
 	}
-	if kind == "Insert" {
-		if f.inserted == nil {
-			f.inserted = make(map[declaration.TableName]int)
-		}
-		f.inserted[req.Table.Name] = c.Wrote
-	}
 	return c, nil
 }
 
-func (f *fakeDB) PrepareDeletes(context.Context) error {
-	return f.record("PrepareDeletes")
-}
-
-func (f *fakeDB) PrepareLeftOut(_ context.Context, names []declaration.TableName) error {
-	f.leftOut = names
-	return f.record("PrepareLeftOut " + namesOf(names))
-}
-
-// CountLeftOut returns what counted holds, or the rows that the insert of
-// each table that PrepareLeftOut named wrote.
-func (f *fakeDB) CountLeftOut(context.Context) (map[declaration.TableName]Written, error) {
-	if err := f.record("CountLeftOut"); err != nil {
-		return nil, err
+// PrepareWrites records "PrepareWrites", or "PrepareWrites deletes" for an
+// apply that deletes rows.
+func (f *fakeDB) PrepareWrites(_ context.Context, deletes bool) error {
+	if deletes {
+		return f.record("PrepareWrites deletes")
 	}
-	if f.counted != nil {
-		return f.counted, nil
-	}
-	counts := make(map[declaration.TableName]Written, len(f.leftOut))
-	for _, name := range f.leftOut {
-		counts[name] = Written{Inserted: f.inserted[name]}
-	}
-	return counts, nil
+	return f.record("PrepareWrites")
 }
 
 func (f *fakeDB) Insert(_ context.Context, req plan.DiffRequest) (Count, error) {
@@ -241,19 +218,30 @@ func (f *fakeDB) Delete(_ context.Context, req plan.DiffRequest) (Count, error) 
 	return f.write("Delete", req, len(f.diffs[req.Table.Name].Deletes))
 }
 
-// CheckEffect records the call, with the error of its context and the tables
-// of allow_unplanned_changes that it got, and returns what beyond holds for
-// those tables.
-func (f *fakeDB) CheckEffect(ctx context.Context, unplanned []declaration.TableName) ([]Unplanned, error) {
-	f.checkErr = ctx.Err()
+// CheckCounts records the call, with the error of its context, the tables
+// that it got, and the tables of allow_unplanned_changes, and returns what
+// beyond holds for those tables, and what counted holds, or what a database
+// counts that did what the plan shows.
+func (f *fakeDB) CheckCounts(ctx context.Context, tables []TableWrites, unplanned []declaration.TableName) (Counted, error) {
+	f.checkCtx = ctx
+	f.checked = slices.Clone(tables)
 	f.checkedUnplanned = slices.Clone(unplanned)
-	if err := f.record("CheckEffect"); err != nil {
-		return nil, err
+	if err := f.record("CheckCounts"); err != nil {
+		return Counted{}, err
 	}
-	var out []Unplanned
+	var out Counted
 	for _, u := range f.beyond {
 		if slices.Contains(unplanned, u.Table) {
-			out = append(out, u)
+			out.Unplanned = append(out.Unplanned, u)
+		}
+	}
+	out.LeftOut = f.counted
+	if out.LeftOut == nil {
+		out.LeftOut = make(map[declaration.TableName]Written)
+		for _, t := range tables {
+			if !t.Deletes && len(t.Plan.Diff.Deletes) > 0 {
+				out.LeftOut[t.Plan.Name] = Written{Inserted: len(t.Plan.Diff.Inserts)}
+			}
 		}
 	}
 	return out, nil
@@ -454,11 +442,12 @@ func TestRun(t *testing.T) {
 			want:     diffs,
 		},
 		{
-			name:       "inserts and updates from the referenced table to the referencing one",
-			settings:   nil,
-			db:         &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}},
-			opts:       all,
-			want:       append(diffs, "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			name:     "inserts and updates from the referenced table to the referencing one",
+			settings: nil,
+			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}},
+			opts:     all,
+			want: append(diffs, "PrepareWrites", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child",
+				"CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1},
 		},
 		{
@@ -466,7 +455,7 @@ func TestRun(t *testing.T) {
 			settings:   sync,
 			db:         &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}},
 			opts:       all,
-			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			want:       append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, Deleted: 3},
 		},
 		{
@@ -474,8 +463,8 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}},
 			opts:     Options{MaxDelete: 1},
-			want: append(diffs, "PrepareLeftOut a.child z.parent", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child",
-				"DiffAgain a.child", "DiffAgain z.parent", "CountLeftOut", "PrepareCommit", "Commit"),
+			want: append(diffs, "PrepareWrites", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child",
+				"CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, SkippedDeletes: 3},
 		},
 		{
@@ -491,7 +480,7 @@ func TestRun(t *testing.T) {
 			settings:   sync,
 			db:         &fakeDB{diffs: full},
 			opts:       Options{AllowDelete: true, MaxDelete: 3},
-			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert a.child", "Insert z.parent", "Update z.parent", "Delete z.parent", "Delete a.child", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			want:       append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert a.child", "Insert z.parent", "Update z.parent", "Delete z.parent", "Delete a.child", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, Deleted: 3},
 		},
 		{
@@ -530,7 +519,7 @@ func TestRun(t *testing.T) {
 			settings:   sync,
 			db:         &fakeDB{diffs: cascading, effects: cascadingEffects},
 			opts:       Options{AllowDelete: true, MaxDelete: 25},
-			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Delete z.parent", "Delete a.child", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			want:       append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Delete z.parent", "Delete a.child", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Deleted: 3},
 		},
 		{
@@ -604,7 +593,7 @@ func TestRun(t *testing.T) {
 				parent: {Steps: []plan.Step{unknownStep(1, "b.orders", "orders_parent", "CASCADE", plan.NoTableSelect)}},
 			}},
 			opts:       Options{MaxDelete: 0},
-			want:       append(diffs, "PrepareLeftOut z.parent", "ForeignKeys a.child z.parent", "Insert z.parent", "DiffAgain a.child", "DiffAgain z.parent", "CountLeftOut", "PrepareCommit", "Commit"),
+			want:       append(diffs, "PrepareWrites", "ForeignKeys a.child z.parent", "Insert z.parent", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 1, SkippedDeletes: 1},
 		},
 		{
@@ -612,7 +601,7 @@ func TestRun(t *testing.T) {
 			settings:   sync,
 			db:         &fakeDB{diffs: full, keys: []ForeignKey{deferrable(fk("self", "a.child", "a.child")), childOfParent}},
 			opts:       all,
-			want:       append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			want:       append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, Deleted: 3},
 		},
 		{
@@ -665,8 +654,8 @@ func TestRun(t *testing.T) {
 				deferrable(childOfParent), fk("parent_child", "z.parent", "a.child"),
 			}},
 			opts: all,
-			want: append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Defer child_parent",
-				"Insert a.child", "Insert z.parent", "Update z.parent", "Delete z.parent", "Delete a.child", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			want: append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Defer child_parent",
+				"Insert a.child", "Insert z.parent", "Update z.parent", "Delete z.parent", "Delete a.child", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, Deleted: 3},
 		},
 		{
@@ -674,7 +663,7 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent, fk("parent_child", "z.parent", "a.child")}},
 			opts:     all,
-			want:     append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent"),
+			want:     append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent"),
 			wantErr:  `tables a.child and z.parent reference each other through foreign keys that are not deferrable`,
 		},
 		{
@@ -684,8 +673,8 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent, notEnforced(deferrable(fk("parent_child", "z.parent", "a.child")))}},
 			opts:     all,
-			want: append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent",
-				"Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			want: append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent",
+				"Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child", "Delete z.parent", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantResult: Result{Inserted: 3, Updated: 1, Deleted: 3},
 		},
 		{
@@ -693,7 +682,7 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: full, fail: map[string]error{"ForeignKeys a.child z.parent": errDB}},
 			opts:     all,
-			want:     append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent"),
+			want:     append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent"),
 			wantErr:  errDB.Error(),
 		},
 		{
@@ -701,9 +690,9 @@ func TestRun(t *testing.T) {
 			// stops the apply before its first write.
 			name:     "the session cannot check the deletions",
 			settings: sync,
-			db:       &fakeDB{diffs: full, fail: map[string]error{"PrepareDeletes": errDB}},
+			db:       &fakeDB{diffs: full, fail: map[string]error{"PrepareWrites deletes": errDB}},
 			opts:     all,
-			want:     append(diffs, "PrepareDeletes"),
+			want:     append(diffs, "PrepareWrites deletes"),
 			wantErr:  errDB.Error(),
 		},
 		{
@@ -713,7 +702,7 @@ func TestRun(t *testing.T) {
 				deferrable(childOfParent), fk("parent_child", "z.parent", "a.child"),
 			}, fail: map[string]error{"Defer child_parent": errDB}},
 			opts:    all,
-			want:    append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Defer child_parent"),
+			want:    append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Defer child_parent"),
 			wantErr: errDB.Error(),
 		},
 		{
@@ -721,7 +710,7 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, fail: map[string]error{"Insert z.parent": errDB}},
 			opts:     all,
-			want:     append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent"),
+			want:     append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent"),
 			wantErr:  errDB.Error(),
 		},
 		{
@@ -729,7 +718,7 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, fail: map[string]error{"Update z.parent": errDB}},
 			opts:     all,
-			want:     append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent"),
+			want:     append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent"),
 			wantErr:  errDB.Error(),
 		},
 		{
@@ -737,7 +726,7 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, fail: map[string]error{"Delete a.child": errDB}},
 			opts:     all,
-			want:     append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child"),
+			want:     append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child"),
 			wantErr:  errDB.Error(),
 		},
 		{
@@ -748,31 +737,58 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Update z.parent": 0}},
 			opts:     all,
-			want: append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child",
-				"Delete a.child", "Delete z.parent", "CheckEffect", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
-			wantResult: Result{Inserted: 3, Updated: 0, Deleted: 3, Uneven: []Uneven{{Table: parent, Wrote: 0, Planned: 1}}},
+			want: append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child",
+				"Delete a.child", "Delete z.parent", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			wantResult: Result{Inserted: 3, Updated: 0, Deleted: 3, Uneven: []Uneven{{Table: parent, Kind: KindUpdate, Wrote: 0, Planned: 1}}},
 		},
 		{
-			// An apply writes only the rows that its plan shows, the way
-			// that it shows them: an insert keeps its strict count.
+			// In a table of mode sync without values of on_insert, the
+			// comparison before the commit reads every declared value of the
+			// rows that another write inserted first, and the check of the
+			// counts holds what that write did (ADR-0084).
 			name:     "an insert that finds fewer rows to insert than the plan shows",
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Insert z.parent": 1}},
 			opts:     all,
-			want:     append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent"),
+			want: append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child",
+				"Delete a.child", "Delete z.parent", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			wantResult: Result{Inserted: 2, Updated: 1, Deleted: 3, Uneven: []Uneven{{Table: parent, Kind: KindInsert, Wrote: 1, Planned: 2}}},
+		},
+		{
+			// The comparison does not read the rows of a table of mode
+			// insert, so its insert keeps its strict count.
+			name:     "an insert into a table of mode insert that finds fewer rows to insert than the plan shows",
+			settings: config.New(map[declaration.TableName]config.Table{parent: {Mode: config.ModeInsert}, child: {Mode: config.ModeSync}}),
+			db: &fakeDB{diffs: map[declaration.TableName]plan.TableDiff{parent: {Inserts: rowsOf(2)}}, keys: []ForeignKey{childOfParent},
+				changed: map[string]int{"Insert z.parent": 1}},
+			opts: all,
+			want: append(diffs, "PrepareWrites", "ForeignKeys a.child z.parent", "Insert z.parent"),
 			wantErr: "the insert into table z.parent found 1 row to insert, but the plan has 2: another write of the apply had written declared rows of the table before the insert, " +
-				"and an apply writes only the rows that its plan shows, the way that it shows them, so it stops: " +
-				"if the cascade of a foreign key into a column of the match key wrote them, change the referenced key first, and then apply: " +
-				"with an apply of the schema of the referenced table alone, through --schema, when the referencing table is in another schema, " +
-				"or else with an UPDATE of your own on the referenced row, which the cascade follows; " +
-				"if a trigger or a rule wrote them, change it so that it does not write rows of table z.parent, or leave the table out of the declaration",
+				"and the comparison before the commit cannot tell whether they hold the values that the insert would give, " +
+				"since the table has mode insert, whose values beyond the key the comparison does not read, so the apply stops: " +
+				"change the trigger or the rule that writes rows of table z.parent while the apply writes, " + keyStep + "or leave the table out of the declaration",
+		},
+		{
+			// Nor does it read the values of on_insert.
+			name: "an insert with values of on_insert that finds fewer rows to insert than the plan shows",
+			settings: config.New(map[declaration.TableName]config.Table{
+				parent: {Mode: config.ModeSync, OnInsert: []config.InsertValue{{Column: "floor", Value: "1"}}}, child: {Mode: config.ModeSync},
+			}),
+			db: &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Insert z.parent": 1},
+				extra: map[declaration.TableName][]plan.ColumnInfo{parent: {{Name: "floor"}}}},
+			opts: all,
+			want: []string{describe, "CheckValues z.parent", "Diff a.child", "Diff z.parent", "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent"},
+			wantErr: "the insert into table z.parent found 1 row to insert, but the plan has 2: another write of the apply had written declared rows of the table before the insert, " +
+				"and the comparison before the commit cannot tell whether they hold the values that the insert would give, " +
+				"since the insert gives its rows values of on_insert, which the comparison does not read, so the apply stops: " +
+				"change the trigger or the rule that writes rows of table z.parent while the apply writes, " + keyStep + "or leave the table out of the declaration",
 		},
 		{
 			name:     "an insert that finds more rows to insert than the plan shows",
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Insert z.parent": 3}},
 			opts:     all,
-			want:     append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent"),
+			want:     append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent"),
 			wantErr: "the insert into table z.parent found 3 rows to insert, but the plan has 2: another write of the apply deleted declared rows of the table after the plan, " +
 				"through a trigger or a rule, and an apply writes only the rows that its plan shows, so it stops: " +
 				"change the trigger or the rule that deletes rows of table z.parent while the apply writes other tables",
@@ -782,7 +798,7 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Update z.parent": 2}},
 			opts:     all,
-			want:     append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent"),
+			want:     append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent"),
 			wantErr: "the update of table z.parent found 2 rows that differ from the declaration, but the plan has 1: " +
 				"another write of the apply changed declared rows of the table after the plan, through a trigger of this table or of another, " +
 				"or a cascade or another action of a foreign key, and an apply writes only the rows that its plan shows, so it stops: " +
@@ -796,7 +812,7 @@ func TestRun(t *testing.T) {
 			db: &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Insert z.parent": 1},
 				picked: map[string]int{"Insert z.parent": 2}},
 			opts: all,
-			want: append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent"),
+			want: append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent"),
 			wantErr: "the insert into table z.parent inserted 1 row, but its pick took 2 rows: a trigger BEFORE INSERT that returns NULL, " +
 				"a policy of row-level security, or a rule created after the plan changed what the statement did, " +
 				"and an apply writes exactly the rows that it picks, so it stops: change the trigger, the policy, or the rule of table z.parent, " +
@@ -810,21 +826,19 @@ func TestRun(t *testing.T) {
 			db: &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Update z.parent": 0},
 				picked: map[string]int{"Update z.parent": 1}},
 			opts:    all,
-			want:    append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent"),
+			want:    append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent"),
 			wantErr: "the update of table z.parent updated 0 rows, but its pick took 1 row: a trigger BEFORE UPDATE that returns NULL, ",
 		},
 		{
-			// Another write of the apply deleted a row to delete first.
+			// Another write of the apply deleted a row to delete first, which
+			// the check of the counts holds (ADR-0084).
 			name:     "a deletion whose pick takes fewer rows than the plan shows",
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Delete a.child": 1}},
 			opts:     all,
-			want:     append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child"),
-			wantErr: "the deletion from table a.child found 1 row to delete, but the plan has 2: " +
-				"another write of the apply had deleted rows that the plan deletes before the deletion, through a trigger, a rule, or the action of a foreign key, " +
-				"and an apply deletes exactly the rows that its plan shows, so it stops: " +
-				"delete those rows first, in an apply with --allow-delete whose declaration changes nothing else, " +
-				"or change the trigger, the rule, or the foreign key that deletes them while the apply writes",
+			want: append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child",
+				"Delete z.parent", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			wantResult: Result{Inserted: 3, Updated: 1, Deleted: 2, Uneven: []Uneven{{Table: child, Kind: KindDelete, Wrote: 1, Planned: 2}}},
 		},
 		{
 			// Another write of the apply added a row that the declaration
@@ -833,7 +847,7 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Delete z.parent": 2}},
 			opts:     all,
-			want: append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child",
+			want: append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child",
 				"Delete a.child", "Delete z.parent"),
 			wantErr: "the deletion from table z.parent found 2 rows to delete, but the plan has 1: " +
 				"another write of the apply added rows that the declaration lacks to the table after the plan, through a trigger, a rule, or the action of a foreign key, " +
@@ -847,7 +861,7 @@ func TestRun(t *testing.T) {
 			db: &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Delete a.child": 1},
 				picked: map[string]int{"Delete a.child": 2}},
 			opts: all,
-			want: append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child"),
+			want: append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child"),
 			wantErr: "the deletion from table a.child deleted 1 row, but its pick took 2 rows: a trigger BEFORE DELETE that returns NULL, " +
 				"a policy of row-level security, or a rule created after the plan changed what the statement did, " +
 				"and an apply writes exactly the rows that it picks, so it stops: change the trigger, the policy, or the rule of table a.child, " +
@@ -861,7 +875,7 @@ func TestRun(t *testing.T) {
 			db: &fakeDB{diffs: full, keys: []ForeignKey{childOfParent}, changed: map[string]int{"Delete a.child": 3},
 				picked: map[string]int{"Delete a.child": 3}},
 			opts:    all,
-			want:    append(diffs, "PrepareDeletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child"),
+			want:    append(diffs, "PrepareWrites deletes", "ForeignKeys a.child z.parent", "Insert z.parent", "Update z.parent", "Insert a.child", "Delete a.child"),
 			wantErr: "the deletion from table a.child found 3 rows to delete, but the plan has 2: ",
 		},
 		{
@@ -869,7 +883,7 @@ func TestRun(t *testing.T) {
 			settings: sync,
 			db:       &fakeDB{diffs: map[declaration.TableName]plan.TableDiff{child: {Inserts: rowsOf(1)}}, fail: map[string]error{"Commit": errDB}},
 			opts:     all,
-			want:     append(diffs, "ForeignKeys a.child z.parent", "Insert a.child", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
+			want:     append(diffs, "PrepareWrites", "ForeignKeys a.child z.parent", "Insert a.child", "CheckCounts", "DiffAgain a.child", "DiffAgain z.parent", "PrepareCommit", "Commit"),
 			wantErr:  errDB.Error(),
 		},
 		{
@@ -955,7 +969,7 @@ func TestRunPlanned(t *testing.T) {
 			name:   "before the first write",
 			tables: []string{"a.child"},
 			opts:   Options{AllowDelete: true, MaxDelete: 2},
-			want: []string{"Describe a.child", "Diff a.child", "Planned", "PrepareDeletes", "ForeignKeys a.child", "Insert a.child", "Delete a.child", "CheckEffect",
+			want: []string{"Describe a.child", "Diff a.child", "Planned", "PrepareWrites deletes", "ForeignKeys a.child", "Insert a.child", "Delete a.child", "CheckCounts",
 				"DiffAgain a.child", "PrepareCommit", "Commit"},
 		},
 		{
@@ -1081,7 +1095,7 @@ func TestRunInterrupted(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || r != nil {
 		t.Errorf("Run() = %+v, %v, want %v", r, err, context.Canceled)
 	}
-	want := []string{"Describe a.child", "Diff a.child", "ForeignKeys a.child", "Insert a.child"}
+	want := []string{"Describe a.child", "Diff a.child", "PrepareWrites", "ForeignKeys a.child", "Insert a.child"}
 	if !reflect.DeepEqual(db.calls, want) {
 		t.Errorf("calls = %v, want %v", db.calls, want)
 	}
@@ -1105,7 +1119,7 @@ func TestRunPrepareCommit(t *testing.T) {
 
 	diffs := map[declaration.TableName]plan.TableDiff{child: {Inserts: rowsOf(1)}}
 	decl := &declaration.Declaration{Tables: []declaration.Table{csv("a.child")}}
-	before := []string{"Describe a.child", "Diff a.child", "ForeignKeys a.child", "Insert a.child", "DiffAgain a.child", "PrepareCommit"}
+	before := []string{"Describe a.child", "Diff a.child", "PrepareWrites", "ForeignKeys a.child", "Insert a.child", "CheckCounts", "DiffAgain a.child", "PrepareCommit"}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	db := &fakeDB{diffs: diffs, cancel: cancel, cancelCall: "PrepareCommit"}
@@ -1126,5 +1140,97 @@ func TestRunPrepareCommit(t *testing.T) {
 	}
 	if !reflect.DeepEqual(db.calls, before) {
 		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(db.calls, "\n"), strings.Join(before, "\n"))
+	}
+}
+
+// The check of the counts gets every table of the plan, with whether the
+// apply deletes its rows to delete and the rows that its update wrote, which
+// the bounds of the updates start from (ADR-0084).
+func TestRunGivesTheCheckWhatItWrote(t *testing.T) {
+	t.Parallel()
+
+	sync := config.New(map[declaration.TableName]config.Table{parent: {Mode: config.ModeSync}, child: {Mode: config.ModeSync}})
+	full := map[declaration.TableName]plan.TableDiff{
+		parent: {Inserts: rowsOf(2), Updates: updatesOf(2), Deletes: deletesOf(1)},
+		child:  {Inserts: rowsOf(1), Deletes: deletesOf(2)},
+	}
+	decl := &declaration.Declaration{Tables: []declaration.Table{csv("a.child"), csv("z.parent")}}
+	for _, allow := range []bool{true, false} {
+		db := &fakeDB{diffs: full, changed: map[string]int{"Update z.parent": 1}}
+		r, err := Run(t.Context(), decl, sync, db, Options{AllowDelete: allow, MaxDelete: DefaultMaxDelete})
+		if err != nil {
+			t.Fatalf("Run(AllowDelete: %t) error = %v", allow, err)
+		}
+		want := []TableWrites{{Plan: &r.Plan.Tables[0], Deletes: allow}, {Plan: &r.Plan.Tables[1], Deletes: allow, Updated: 1}}
+		if !reflect.DeepEqual(db.checked, want) || db.checked[0].Plan != &r.Plan.Tables[0] {
+			t.Errorf("Run(AllowDelete: %t): CheckCounts got %+v, want %+v", allow, db.checked, want)
+		}
+	}
+}
+
+// keyStep is the step of the error of an insert that finds fewer rows to
+// insert, for an action ON UPDATE that changed a column of the match key
+// (ADR-0084).
+const keyStep = "or, where an action ON UPDATE of a foreign key wrote them by changing a column of the match key, " +
+	"change the referenced key with an UPDATE of your own before the apply, which the action follows, "
+
+// A write must write the rows that its pick took, and pick no more than the
+// plan shows. It may pick fewer, but an insert that the comparison before
+// the commit cannot hold: one into a table of mode insert, or with values of
+// on_insert, and a deletion in a declared partition (ADR-0084). No error
+// holds a semicolon (ADR-0083).
+func TestCheckCount(t *testing.T) {
+	t.Parallel()
+
+	name := tn("m.plan_features")
+	diff := plan.TableDiff{Inserts: rowsOf(2), Updates: updatesOf(2), Deletes: deletesOf(2)}
+	sync := &plan.Table{Name: name, Mode: config.ModeSync, Diff: diff}
+	partition := &plan.Table{Name: name, Mode: config.ModeSync, Diff: diff, Partition: true}
+	upsert := &plan.Table{Name: name, Mode: config.ModeUpsert, Diff: diff}
+	insert := &plan.Table{Name: name, Mode: config.ModeInsert, Diff: diff}
+	onInsert := &plan.Table{Name: name, Mode: config.ModeUpsert, Diff: diff, OnInsert: []config.InsertValue{{Column: "floor", Value: "1"}}}
+	for _, tt := range []struct {
+		table   *plan.Table
+		kind    string
+		count   Count
+		wantErr string
+	}{
+		{sync, KindInsert, Count{Picked: 2, Wrote: 2}, ""},
+		{sync, KindInsert, Count{Picked: 1, Wrote: 1}, ""},
+		{upsert, KindInsert, Count{Picked: 0, Wrote: 0}, ""},
+		{sync, KindDelete, Count{Picked: 1, Wrote: 1}, ""},
+		{sync, KindUpdate, Count{Picked: 0, Wrote: 0}, ""},
+		{insert, KindInsert, Count{Picked: 1, Wrote: 1}, "the insert into table m.plan_features found 1 row to insert, but the plan has 2: " +
+			"another write of the apply had written declared rows of the table before the insert, " +
+			"and the comparison before the commit cannot tell whether they hold the values that the insert would give, " +
+			"since the table has mode insert, whose values beyond the key the comparison does not read, so the apply stops: " +
+			"change the trigger or the rule that writes rows of table m.plan_features while the apply writes, " + keyStep + "or leave the table out of the declaration"},
+		{onInsert, KindInsert, Count{Picked: 0, Wrote: 0}, "the insert into table m.plan_features found 0 rows to insert, but the plan has 2: " +
+			"another write of the apply had written declared rows of the table before the insert, " +
+			"and the comparison before the commit cannot tell whether they hold the values that the insert would give, " +
+			"since the insert gives its rows values of on_insert, which the comparison does not read, so the apply stops: " +
+			"change the trigger or the rule that writes rows of table m.plan_features while the apply writes, " + keyStep + "or leave the table out of the declaration"},
+		{partition, KindInsert, Count{Picked: 1, Wrote: 1}, ""},
+		{partition, KindUpdate, Count{Picked: 1, Wrote: 1}, ""},
+		{partition, KindDelete, Count{Picked: 1, Wrote: 1}, "the deletion from table m.plan_features found 1 row to delete, but the plan has 2: " +
+			"another write of the apply had deleted rows that the plan deletes before the deletion, or moved them to another partition, " +
+			"through a trigger, a rule, an event trigger, or an action of a foreign key, " +
+			"and the table is a partition, whose counts cannot tell a row that another write deleted from one that an update moved to another partition, " +
+			"so the apply stops: delete those rows first, in an apply with --allow-delete whose declaration changes nothing else, " +
+			"or find what deletes or moves them, among the triggers, the rules, and the event triggers that the plan names, and change it"},
+		{sync, KindDelete, Count{Picked: 3, Wrote: 3}, "the deletion from table m.plan_features found 3 rows to delete, but the plan has 2: "},
+		{sync, KindInsert, Count{Picked: 3, Wrote: 3}, "the insert into table m.plan_features found 3 rows to insert, but the plan has 2: "},
+		{sync, KindUpdate, Count{Picked: 3, Wrote: 3}, "the update of table m.plan_features found 3 rows that differ from the declaration, but the plan has 2: "},
+		{sync, KindDelete, Count{Picked: 1, Wrote: 0}, "the deletion from table m.plan_features deleted 0 rows, but its pick took 1 row: "},
+	} {
+		err := CheckCount(tt.table, tt.kind, tt.count)
+		switch {
+		case tt.wantErr == "" && err != nil:
+			t.Errorf("CheckCount(%s, %s, %+v) error = %v", tt.table.Mode, tt.kind, tt.count, err)
+		case tt.wantErr != "" && (err == nil || !strings.HasPrefix(err.Error(), tt.wantErr)):
+			t.Errorf("CheckCount(%s, %s, %+v) error =\n%v\nwant\n%s", tt.table.Mode, tt.kind, tt.count, err, tt.wantErr)
+		case err != nil && strings.Contains(err.Error(), ";"):
+			t.Errorf("CheckCount(%s, %s, %+v) error = %v, which holds a semicolon", tt.table.Mode, tt.kind, tt.count, err)
+		}
 	}
 }

@@ -862,20 +862,20 @@ What the deletions do through 6 foreign keys is not known.
 ```
 
 計画は外部キーをたどるが、ほかのテーブルの行を消す、変える、または挿入するトリガー・ルール・コミットまで遅らせた制約トリガーはたどれない。その実行が発火させうるものは、名前を挙げる（[実行が発火させうるトリガー](#実行が発火させうるトリガー)）。
-`kortopi.toml` の `allow_unplanned_changes` が、計画の示すものを超えて削除が行を変えてよいテーブルを挙げるとき（[宣言のファイル](declaration.ja.md#計画を超えて変わってよいテーブル)）、外部キーの行のあとの多くとも3行が、次のようにそれを伝える。
+`kortopi.toml` の `allow_unplanned_changes` が、計画を超えて apply の書き込みが行を変えてよいテーブルを挙げるとき（[宣言のファイル](declaration.ja.md#計画を超えて変わってよいテーブル)）、外部キーの行のあとの多くとも3行が、次のようにそれを伝える。
 
 ```text
 Plan: 0 to insert, 0 to update, 1 to delete in 1 table.
-The deletion may also delete, update, or insert rows of shop.category_labels and shop.totals beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.
+The writes may also delete, update, or insert rows of shop.category_labels and shop.totals beyond what the plan shows, which allow_unplanned_changes in kortopi.toml allows.
 The database has no table shop.archive, which allow_unplanned_changes in kortopi.toml names.
 A partition is checked with the partitioned table at the top of its tree, so allow_unplanned_changes in kortopi.toml does not cover partition audit.log_1 of audit.log: name audit.log instead.
 ```
 
-- 1行目は、`--allow-delete` 付きの apply が計画を超えて変わることを許し、コミットのあとに報告するテーブルを挙げる（[kortopi apply](apply.ja.md#計画を超えて変わってよいテーブル)）。
+- 1行目は、apply が計画を超えて変わることを許し、コミットのあとに報告するテーブルを挙げる。`--allow-delete` の有無は問わない（[kortopi apply](apply.ja.md#計画を超えて変わってよいテーブル)）。
 - 2行目は、設定のテーブルのうちデータベースにないものを挙げる。これは誤りではない。スキーマの変更がそれを足すかもしれないからである。
 - 3行目は、ツリーの最上位のパーティションテーブルを挙げずに設定が挙げたパーティションを挙げる。apply はその行を最上位のパーティションテーブルと一緒に数えるので、設定はそれを含まない。
 - 各行はテーブルを多くとも5つ挙げ、ほかは `and 3 more tables` のように数える。
-- 削除する行のない計画は、これらの行をどれも出さず、これらの行は終了コードを変えない。
+- 挿入・更新・削除する行のない計画は、これらの行をどれも出さず、これらの行は終了コードを変えない。
 - この設定のテーブルについて、まとまりと外部キーの行が伝えるのは、外部キーだけがするはずのことである。それらが数える行を、トリガーが先に削除することがある。削除を失敗させると数えた行も同じであり、そのとき apply はコミットする。
 
 削除が消す宣言した行や、削除が宣言した列を設定する宣言した行は、まとまりの行ではなく誤りである。計画は失敗し、その行と、それを宣言したファイルを挙げる（[kortopi apply](apply.ja.md#削除とぶつかる宣言した行)）。
@@ -1048,7 +1048,7 @@ INSERT INTO "facility"."rooms" ("id", "room_type", "note") VALUES
 - 冒頭のコメントは、スクリプトの出どころを示す。データのディレクトリと、名前だけのデータベースである。ホスト・ユーザー・パスワードは決して示さない。スクリプトは計画した時点の差分であり、その件数は計画の件数である。削除が外部キーを通じてほかにすることをまとめた行、`allow_unplanned_changes` の行（[削除がほかの行にすること](#削除がほかの行にすること)）、宣言にない保存された行をまとめた行も添える。設定がテーブルを含むときは、さらに次の1行が続く。
 
   ```text
-  The script does not check or report what the deletions change beyond the plan; an apply reports it, and counts its deletions against --max-delete.
+  The script does not check or report what its writes change beyond the plan; an apply reports it, and counts its deletions against --max-delete.
   ```
 
   次に、スクリプトの文が発火させうるトリガーとルールを挙げる行と、名前がどこで止まるかを伝える行が、宣言にない保存された行をまとめた行の前に続く。`UPDATE OF` のトリガーは、スクリプトの更新が設定する列のものを挙げる（[実行が発火させうるトリガー](#実行が発火させうるトリガー)）。これらの行は、削除のトリガーと、削除が外部キーを通じてほかにすることのトリガーも挙げる。スクリプトは削除をコメントとして持つが、人が削除の文を実行すれば、それらのトリガーは発火する。名前を挙げる行のあとには、`The names are those of a session whose session_replication_role is origin.` の1行が続く。ヘッダーはイベントトリガーを挙げない。スクリプトの文は DDL のコマンドではないので、DDL のイベントを起こさない。ログインのトリガーは、スクリプトを実行するセッションが接続するときに発火し、そのセッションが何を実行するかによらない。
@@ -1188,7 +1188,7 @@ kortopi: write the plan as SQL: table s.t: column "v" holds a value that is not 
 
 - ロックを取らない。そのため、同時に動く適用を待たない。
 - 各文が書く行の数を計画と照らし合わせず、適用のようにコミットの前に宣言したテーブルをもう一度比べることもしない（[kortopi apply](apply.ja.md#書き込みの行数)）。トランザクションは実行する側のものであり、kortopi は文とそのコミットの間に手順を挟めないからである。行が計画と違うデータベースでは、行の見つからない更新や削除は、エラーなしに何も変えない。挿入がキーで失敗することもある。文のすることを変えるトリガーや、計画のあとに作られたルール、たとえば宣言した値を書き換えるトリガーにも、次の計画まで気づかない。計画のときにあるルールは、計画を止める（[宣言のファイル](declaration.ja.md#ルールを持つテーブル)）。
-- `--max-delete` を当てはめず、挿入と更新のあとで削除の外部キーをもう一度たどることも、削除がしたことを確かめることもしない。`allow_unplanned_changes` のテーブルで削除が計画を超えて変えたものも報告しない。
+- `--max-delete` を当てはめず、挿入と更新のあとで削除の外部キーをもう一度たどることも、削除がしたことを確かめることもしない。書き込みが計画を超えて変えたものも確かめず、`allow_unplanned_changes` のテーブルでそれを報告もしない。
 - 更新は値の違う列だけを設定する。そのため、要るのはそれらの列に対する `UPDATE` だけであり、`UPDATE OF` のトリガーもそれらの列でしか発火しない。
 - apply と違い、スクリプトを実行するセッションの `session_replication_role` を確かめない。冒頭のコメントの名前は、`origin` のセッションに当てはまる。`replica` のセッションは、`ENABLE REPLICA` か `ENABLE ALWAYS` で有効にしたトリガーとルールだけを発火させ、外部キーの動作を働かせない。
 - 1つの文で1行を更新する。適用は、テーブルの行を1つの文で更新する。PostgreSQL は、遅らせていない外部キーと、遅らせていなくても `DEFERRABLE` な一意制約を、各文の終わりに検査する。そのため、テーブルのすべての行が変わって初めて成り立つ変更は、適用では動き、スクリプトでは失敗する。そうした一意制約の値を2つの行で入れ替える変更や、同じテーブルのほかの行が参照する値（親カテゴリのコードなど）をその参照と一緒に変える変更である。1つのトランザクションで実行すれば、スクリプトは失敗し、何も変えない。対処は2つある。apply を実行するか、制約を `DEFERRABLE` と宣言し、更新より前の `SET CONSTRAINTS ... DEFERRED` によって、スクリプトのトランザクションの中で遅らせるかである。遅らせられない一意制約は行ごとに検査される。そのため、その値の入れ替えは適用でもできない。
@@ -1290,4 +1290,4 @@ esac
 
 この振る舞いの理由は、[ADR-0016](../adr/ADR-0016-plan-by-reading-the-target-database.ja.md)・[ADR-0020](../adr/ADR-0020-runnable-sql-instead-of-generated-migrations.ja.md)・[ADR-0021](../adr/ADR-0021-cli-with-subcommands.ja.md)・[ADR-0024](../adr/ADR-0024-plan-in-one-rolled-back-transaction-and-print-what-differs.ja.md)・[ADR-0029](../adr/ADR-0029-print-the-plan-as-sql-in-the-order-of-an-apply.ja.md)・[ADR-0031](../adr/ADR-0031-stop-on-rows-declared-twice-and-near-names-and-claim-only-what-was-compared.ja.md)・[ADR-0034](../adr/ADR-0034-let-a-plan-stop-on-every-name-that-the-database-lacks.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0046](../adr/ADR-0046-count-the-stored-rows-that-the-declaration-lacks-in-modes-that-delete-no-row.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0057](../adr/ADR-0057-pin-in-the-plan-as-sql-every-setting-that-no-literal-can-carry.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md) にある。
 
-<!-- i18n-source: plan.md sha256:ca9f0bbb4a209ab8b1854b5bfc7b0c510d6daf2b196837a37e5f9c6232fbed41 -->
+<!-- i18n-source: plan.md sha256:4d00c1b972d66d571ca99c0f29eeb9b8945916f49b8f295d7e5d5c7e1d82e6a3 -->

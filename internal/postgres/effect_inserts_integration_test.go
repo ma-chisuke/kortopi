@@ -52,16 +52,17 @@ INSERT INTO app.codes VALUES ('a', 'x'), ('a', 'y'), ('b', 'z');
 // constraint trigger deferred to the commit; triggers of tables that SET
 // NULL and SET DEFAULT change; and a trigger that inserts into another
 // partition of a tree that the deletions reach. A table that they reach and
-// that a TRUNCATE locks, which would hide a row put back (ADR-0063), and a
-// materialized view or a table of allow_unplanned_changes whose counts go
-// back stop the apply too, and so does a table that they reach and that a
-// trigger drops, or a table of the setting or a partition of either that the
-// transaction wrote. A table that the deletions do not reach may gain rows, and be
-// emptied or dropped after it was written, the inserts of the apply come
-// before its first deletion, a row that SET NULL moves to another partition
-// is one insertion that the plan explains, a table that inherits from a
-// reached table is not reached (Known limits), and a table of
-// allow_unplanned_changes may gain rows, which the apply returns. Every error
+// that a TRUNCATE locks, which would hide a row put back (ADR-0063), whose
+// counts go back, named or not, stops the apply too, and so does a table
+// that they reach and that a trigger drops, or a table of the setting or a
+// partition of either that the transaction wrote. A table that the
+// deletions do not reach may gain rows, and be emptied or dropped after it
+// was written, the inserts of the apply come before its first deletion, a
+// row that SET NULL moves to another partition is one insertion that the
+// plan explains, a table that inherits from a reached table is not reached
+// (Known limits), and a table or a materialized view of
+// allow_unplanned_changes may gain rows, and have its counts set back where
+// the deletions do not reach it, which the apply returns (ADR-0084). Every error
 // is compared whole, so that the advice to name a table shows only where
 // naming it helps, and the cases where it does not, with the table named,
 // show that the apply still stops.
@@ -72,9 +73,9 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 			// follows the advice to change the trigger.
 			inserted := func(what, table, after string) string {
 				return "after its first deletion, the database counted " + what + " in table " + table + " for the transaction, and the plan counted 0: " +
-					"a trigger, a rule, or a constraint trigger deferred to the commit inserted rows into the table, which the deletions reach, " +
+					"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger inserted rows into the table, which the deletions reach, " +
 					"or attempted to in a block that it rolled back, which the count holds too, so nothing was written: " +
-					"find the trigger, the rule, or the constraint trigger that inserts rows into table " + table + ", on that table or on another, and change it" + after
+					"find what inserts rows into table " + table + ", among the triggers, the rules, and the event triggers that the plan names, and change it" + after
 			}
 			naming := func(table string) string {
 				return ", or, if it inserts rows into table " + table + " on purpose, name the table in allow_unplanned_changes of {settings}"
@@ -87,11 +88,14 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 					"name the table in allow_unplanned_changes of {settings}: a row that stays in a declared table or partition of mode sync " +
 					"is one that the declaration lacks, which the comparison before the commit stops on, named or not"
 			}
-			// wentBack is the error of a table whose counts went back.
+			// wentBack is the error of a table that the deletions reach and
+			// the setting names, whose counts went back.
 			wentBack := func(table string) string {
 				return "after its first deletion, the database counted fewer deletions, updates, or insertions in table " + table + " for the transaction than before it, " +
-					"which a TRUNCATE of the table in the transaction does, so the apply cannot check what its deletions did there, and nothing was written: " +
-					"find the trigger, the rule, or the constraint trigger that empties table " + table + ", on that table or on another, and change it"
+					"which a TRUNCATE of the table in the transaction does, run by a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger, " +
+					"so the apply cannot check what its deletions did there, and nothing was written: " +
+					"allow_unplanned_changes of {settings} names the table, which lets it change beyond the plan but leaves the counts that the check needs, " +
+					"so have the trigger delete the rows, which the database counts, rather than truncate the table, or write and delete in two applies, first without --allow-delete"
 			}
 			// welcome inserts orders when a plan is inserted, before the first
 			// deletion, so that the orders have counts then.
@@ -381,13 +385,15 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 				},
 				{
 					// The setting asks for the counts of the log, which the
-					// TRUNCATE sets back.
+					// TRUNCATE sets back: the deletions do not reach it, so the
+					// apply commits and says so (ADR-0084).
 					name:      "a TRUNCATE of a table that the setting names, after it was written",
 					setUp:     insertLogged + afterDelete("TRUNCATE app.log;"),
 					files:     withPro,
 					unplanned: []string{"app.log"},
 					tables:    []string{"app.log"},
-					wantErr:   wentBack("app.log"),
+					want:      []apply.Unplanned{{Table: tn("app", "log"), SetBack: true}},
+					rows:      []string{"app.plans (basic)", "app.plans (pro)", `app.orders (1,basic,"")`},
 				},
 				{
 					// The snapshot no longer resolves the name of the log, but
@@ -450,17 +456,15 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 				},
 				{
 					// The setting asks for the counts of the view, which the
-					// refresh sets back.
+					// refresh sets back: the apply commits and says so, with the
+					// rows that the last refresh inserted (ADR-0084).
 					name:      "a materialized view that a trigger refreshes, which the setting names",
 					setUp:     planList("REFRESH MATERIALIZED VIEW"),
 					files:     withPro,
 					unplanned: []string{"app.plan_list"},
 					tables:    []string{"app.plan_list"},
-					wantErr: "after its first deletion, the database counted fewer deletions, updates, or insertions in materialized view app.plan_list for the transaction than before it, " +
-						"which a REFRESH MATERIALIZED VIEW without CONCURRENTLY in the transaction does, so the apply cannot return what the transaction did there, " +
-						"as allow_unplanned_changes of {settings} asks by naming the view, and nothing was written: take the view out of allow_unplanned_changes, " +
-						"which a refresh without CONCURRENTLY does not need, since the deletions do not reach a view and the database counts only insertions for such a refresh, " +
-						"or refresh the view with CONCURRENTLY, whose counts the apply reads",
+					want:      []apply.Unplanned{{Table: tn("app", "plan_list"), Inserted: 2, SetBack: true}},
+					rows:      []string{"app.plans (basic)", "app.plans (pro)", `app.orders (1,basic,"")`, "app.plan_list (basic)", "app.plan_list (pro)"},
 				},
 				{
 					name:      "a materialized view that a trigger refreshes with CONCURRENTLY, which the setting names",
@@ -468,8 +472,10 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 					files:     withPro,
 					unplanned: []string{"app.plan_list"},
 					tables:    []string{"app.plan_list"},
-					want:      []apply.Unplanned{{Table: tn("app", "plan_list"), Deleted: 1}},
-					rows:      []string{"app.plans (basic)", "app.plans (pro)", `app.orders (1,basic,"")`, "app.plan_list (basic)", "app.plan_list (pro)"},
+					// The counts run from the beginning of the transaction, so
+					// they hold the refresh after the insert too (ADR-0084).
+					want: []apply.Unplanned{{Table: tn("app", "plan_list"), Deleted: 1, Inserted: 1}},
+					rows: []string{"app.plans (basic)", "app.plans (pro)", `app.orders (1,basic,"")`, "app.plan_list (basic)", "app.plan_list (pro)"},
 				},
 				{
 					// A table that inherits from the orders is no partition: the
@@ -572,12 +578,8 @@ func TestApplyEffectOfInsertionsWhereTheDeletionsReach(t *testing.T) {
 					setUp: shelves + `CREATE FUNCTION app.open_shelf() RETURNS trigger LANGUAGE plpgsql AS $$
 						BEGIN INSERT INTO app.shelves VALUES (99, 'basic'); RETURN OLD; END $$;
 						CREATE TRIGGER open_shelf AFTER DELETE ON app.plans FOR EACH ROW EXECUTE FUNCTION app.open_shelf();`,
-					tables: []string{"app.shelves"},
-					wantErr: "after its first deletion, the database counted 1 deletion and 2 insertions in table app.shelves for the transaction, " +
-						"and the plan counted 0 deletions, and one more deletion and one insertion for each row that SET NULL or SET DEFAULT moves to another partition: " +
-						"a trigger or a rule of a table that the deletions reach, or a constraint trigger deferred to the commit, which the apply runs before this check, " +
-						"did other than the plan shows, so nothing was written: check the triggers and the rules of the tables that the deletions reach, " +
-						"and the constraint triggers of the tables that the apply writes, for one that changes table app.shelves",
+					tables:  []string{"app.shelves"},
+					wantErr: insertionsError("2 insertions in table app.shelves for the transaction, and the plan counted 1", "app.shelves", ""),
 				},
 				{
 					// The settings file cannot name a table whose name holds a
