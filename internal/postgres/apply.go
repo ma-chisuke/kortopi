@@ -373,7 +373,10 @@ func (s *Session) checkConstraintNames(ctx context.Context, keys []apply.Foreign
 
 // Insert picks the declared rows that the table lacks when it runs, from the
 // rows that Diff loaded, inserts them, and returns both numbers, which the
-// apply holds to the plan (ADR-0042).
+// apply holds to the plan (ADR-0042). Right before the insert, it checks
+// that the table still has a unique index for its match key, which refuses
+// a row whose key another transaction added after the snapshot (keyCheck,
+// ADR-0086).
 func (s *Session) Insert(ctx context.Context, req plan.DiffRequest) (_ apply.Count, err error) {
 	defer s.explainWait(ctx, &err)
 	lt, err := s.loadedFor(req)
@@ -398,7 +401,13 @@ func (s *Session) Insert(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 			},
 			batchStatement{what: "read the values of on_insert of table " + table.String(), sql: lt.c.insertValuesSQL(values)})
 	}
-	return s.write(ctx, lt, "insert into", prepare, lt.c.insertSQL(picked, values))
+	var probe *batchStatement
+	if a, ok := lt.keyArbiter(); ok {
+		var read batchStatement
+		read, probe = lt.keyCheck(a, picked, values)
+		prepare = append(prepare, read)
+	}
+	return s.write(ctx, lt, "insert into", prepare, lt.c.insertSQL(picked, values), probe)
 }
 
 // Update picks the rows whose compared columns differ when it runs, sets
@@ -411,7 +420,7 @@ func (s *Session) Update(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 	}
 	picked := s.nextTemp()
 	pick := batchStatement{what: "pick the rows to update in table " + lt.meta.name.String(), sql: lt.c.pickUpdatesSQL(picked), command: createTableAs}
-	return s.write(ctx, lt, "update", []batchStatement{pick}, lt.c.updateSQL(picked))
+	return s.write(ctx, lt, "update", []batchStatement{pick}, lt.c.updateSQL(picked), nil)
 }
 
 // Delete picks the rows that the declaration lacks, removes them, and
@@ -444,7 +453,7 @@ func (s *Session) Delete(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 		pick.explain = check.explain(s.reachableLocks)
 	}
 	s.deleted[lt.meta.name] = len(s.deleted)
-	return s.write(ctx, lt, "delete from", append(prepare, pick), lt.c.deleteSQL(picked))
+	return s.write(ctx, lt, "delete from", append(prepare, pick), lt.c.deleteSQL(picked), nil)
 }
 
 // checkDeletes returns an error when the role may not delete from a loaded
@@ -759,11 +768,17 @@ func (lt *loadedTable) matchKeyIndex(index string) bool {
 // Before the first write, it reads the tables that the foreign keys of the
 // loaded tables reference, for the error of a write that a foreign key
 // refuses after another session changed such a table (referencedChange).
-func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepare []batchStatement, sql string) (apply.Count, error) {
+//
+// probe, when it is not nil, runs right before the statement, and plans it
+// (keyCheck). An error of the probe that its explain does not explain is one
+// that the statement would meet too, so it is the error of the statement,
+// with its advice.
+func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepare []batchStatement, sql string, probe *batchStatement) (apply.Count, error) {
 	if err := s.readReferences(ctx); err != nil {
 		return apply.Count{}, err
 	}
-	pick, wrote, failed, isWrite, err := s.execWrite(ctx, prepare, batchStatement{what: verb + " table " + lt.meta.name.String(), sql: sql})
+	what := verb + " table " + lt.meta.name.String()
+	pick, wrote, failed, isWrite, err := s.execWrite(ctx, prepare, batchStatement{what: what, sql: sql, probe: probe})
 	if err != nil {
 		// The reads that tell the cause of the error, and the read of the
 		// table that a foreign key that refused the write references, run
@@ -775,6 +790,12 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 		first := ctx.Err() == nil
 		if s.afterFailedWrite != nil {
 			s.afterFailedWrite()
+		}
+		if probe != nil && failed == probe.what {
+			if explained := explainFailed([]batchStatement{*probe}, failed, err); explained != nil {
+				return apply.Count{}, failedBefore(ctx, first, explained)
+			}
+			failed, isWrite = what, true
 		}
 		if explained := explainFailed(prepare, failed, err); explained != nil {
 			return apply.Count{}, failedBefore(ctx, first, explained)

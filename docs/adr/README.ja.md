@@ -91,5 +91,6 @@
 | [ADR-0083](ADR-0083-name-in-the-advice-of-an-error-every-cause-that-is-left-and-no-step-that-kortopi-refuses-or-that-cannot-help.ja.md) | エラーの助言には、残るすべての原因を挙げ、kortopi が拒む手順や解決にならない手順は挙げない | accepted | 2026-12-17 |
 | [ADR-0084](ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.ja.md) | 書き込みをするどの apply でも削除と更新の数を検査し、書き込みがその行をすでに書かれたものとして見つけたときは先へ進む | accepted | 2026-12-17 |
 | [ADR-0085](ADR-0085-refuse-a-primary-key-whose-index-is-not-valid-as-a-match-key.ja.md) | インデックスが有効でない主キーを照合キーにしない | accepted | 2026-12-18 |
+| [ADR-0086](ADR-0086-check-the-match-key-of-a-table-right-before-the-insert-of-an-apply.ja.md) | apply の挿入の直前に、テーブルの照合キーを確かめる | accepted | 2026-12-19 |
 
-<!-- i18n-source: README.md sha256:162a4c52bed7053ea63d040cd086efc7ea100894ff26875632fe674cd04b7b2b -->
+<!-- i18n-source: README.md sha256:8e3889d6770306051807eaadddc6fbf1fe88ac5da94cf65d9c9907ed97705636 -->

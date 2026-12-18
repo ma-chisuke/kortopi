@@ -489,6 +489,18 @@ func (c *comparison) insertSQL(picked, values string) string {
 	return "INSERT INTO " + c.table + " (" + quoteColumns("", names) + ")" + overriding + " SELECT " + selected + " FROM " + from
 }
 
+// keyProbeSQL returns the statement that plans the insert of insertSQL,
+// and runs none of it: EXPLAIN of the same statement, with a conflict on
+// arbiter as its arbiter, the columns of the match key, each with its
+// collation and operator class (keyArbiter). PostgreSQL plans it only when
+// the table has, in its newest catalogs, a unique index that is valid, not
+// partial, and on exactly those columns, with that collation and an
+// operator class of that family (keyCheck, ADR-0086). The clause goes at
+// the end, where the grammar puts it: the insert has no RETURNING.
+func (c *comparison) keyProbeSQL(picked, values string, arbiter []string) string {
+	return "EXPLAIN " + c.insertSQL(picked, values) + " ON CONFLICT (" + strings.Join(arbiter, ", ") + ") DO NOTHING"
+}
+
 // insertValuesSQL returns the statement that inserts the values of
 // on_insert into the temporary table temp, which has the columns of
 // on_insert with the types of the columns of the table (createDeclaredSQL).

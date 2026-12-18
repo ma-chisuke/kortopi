@@ -117,7 +117,7 @@ An apply that writes nothing passes with any setting.
 4. A table or a column that the database does not have yet is an error: apply the schema change first, or remove from the declaration a column that the schema dropped. So is a `NOT NULL` column without a default that neither the declaration nor `on_insert` names, in a table with rows to insert: those rows would get no value for it. So is a declared row that the deletions would delete, or whose declared column they would set, also without `--allow-delete` ([Declared rows in the way](#declared-rows-in-the-way)).
 5. It prints the plan on standard output.
 6. It checks the guards on deletions and the cycles of the foreign keys, and, when the plan has a row to write, that the session has `track_counts` on.
-7. From referenced tables to referencing ones, it inserts the missing rows of each table and then updates the rows that differ.
+7. From referenced tables to referencing ones, it inserts the missing rows of each table and then updates the rows that differ. Right before each insert, it checks that the table still has a unique index on the columns of the match key, which keeps the insert from writing a row with the key of a row that the table holds, but on the few tables and keys where PostgreSQL refuses the check ([A match key that another session dropped or replaced](#a-match-key-that-another-session-dropped-or-replaced)).
 8. With `--allow-delete`, it follows the foreign keys of the deletions again, after its inserts and updates, and stops when they reach other rows than the plan counted. It then deletes the rows that the declaration lacks, from referencing tables to referenced ones, and a table whose rows to delete a cascade from another table reaches before that table.
 9. It runs the constraints and the constraint triggers that wait for the commit, as the commit would, and stops when one fails. After deletions, it checks what they did ([The guards on deletions](#the-guards-on-deletions)).
 10. It checks the counts of the rows that its transaction deleted and updated against the plan, but beyond the plan in the tables that `allow_unplanned_changes` names, and checks `--max-delete` again with the deletions beyond the plan that the database counted there ([The counts of the transaction](#the-counts-of-the-transaction)).
@@ -871,7 +871,7 @@ the wait for the lock of kortopi, which the other apply held, was cancelled, by 
 Apply the schema first, with the tool that changes your schema, and the rows second.
 
 - A table or a column that the declaration names and the database lacks is an error of an apply, so an apply never runs ahead of its schema change.
-- Start the apply once the schema change has committed, not while it runs. A change that rewrites or replaces a declared table, or a table that the deletions reach, after the apply began, stops the apply before it writes anything, with an error that says so. A rewrite of a table that a foreign key of a declared table references makes the key refuse the writes that reference its rows, and the error then names the rewrite too. Either way, the apply changes nothing ([A schema change during a run](plan.md#a-schema-change-during-a-run)).
+- Start the apply once the schema change has committed, not while it runs. A change that rewrites or replaces a declared table, or a table that the deletions reach, after the apply began, stops the apply before it writes anything, with an error that says so. A drop or a replacement of the match key of a table with rows to insert stops the apply before the insert of that table ([A match key that another session dropped or replaced](#a-match-key-that-another-session-dropped-or-replaced)). A rewrite of a table that a foreign key of a declared table references makes the key refuse the writes that reference its rows, and the error then names the rewrite too. In each case, the apply changes nothing ([A schema change during a run](plan.md#a-schema-change-during-a-run)).
 - A change that needs both, such as a new `NOT NULL` column with a value for every row, takes two deployments, as the [README](../../README.md#use-it-with-a-schema-tool) describes: first add the column as nullable and let kortopi fill it, then make it `NOT NULL`.
 - Run `kortopi plan` in the pull request, and `kortopi apply` after the merge, against the same declaration.
 - Pass `--allow-delete` only to the runs that should delete, and keep `--max-delete` as low as your deletions allow.
@@ -957,6 +957,7 @@ Some of these limits are ways that the guarantee leaves out ([What an apply guar
 - The check before the commit reads every declared table of the run a second time, also the tables without changes. It costs less than the comparison of the plan, which loads and checks the declared rows too; [ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.md) records a measurement.
 - The count of an update sees only the number of rows. When an update writes as many rows as the plan shows, but one planned row no longer needed the write and one other declared row did, because another write of the apply changed it, kortopi writes that other row back to its declared values, although the plan did not show it. The write that changed the other row is an update that the database counts, and the apply stops where the updates then exceed their bound; within it, as for an action `ON UPDATE`, the check before the commit still makes sure that the database is as declared.
 - An insert into a table of mode `insert`, or with values of `on_insert`, must pick as many rows as the plan shows: a trigger or a rule that inserts a declared row there before the insert of the apply stops the apply, also with the values that the declaration holds, since the check before the commit does not read every value that the insert would give ([An insert that finds other rows to insert than the plan shows](#an-insert-that-finds-other-rows-to-insert-than-the-plan-shows)). The apply inserts into referenced tables before referencing ones, and between tables that neither orders, in the order of their schemas and names, so whether a trigger writes before such an insert can depend on the names of the tables.
+- The check of the match key before an insert skips a table that has a rule `ON UPDATE`, in any state, or that `user_catalog_table` marks as a catalog table of logical decoding, since PostgreSQL refuses its statement there. It skips too a match key whose index is an exclusion index, as a key `WITHOUT OVERLAPS`, which PostgreSQL does not take as the arbiter. There, a key that another session drops or replaces after the apply began still lets the insert write a row with the key of a row that the table holds ([A match key that another session dropped or replaced](#a-match-key-that-another-session-dropped-or-replaced)). The check also stops an insert where a unique index that PostgreSQL does not take as the arbiter would still keep the keys apart: an index on fewer columns than the key, one of another collation that compares as the collation of the column does, or the index of the key while `DROP INDEX CONCURRENTLY` waits for the apply.
 - An apply moves the sequence of a column only when it writes explicit values into the column in that run, and only a sequence that the column owns ([Sequences](#sequences)). A sequence that an earlier apply left behind, a sequence that several tables share, and the sequences of tables that the declaration does not hold stay where they are.
 - A move is not rolled back: an apply whose commit fails after it leaves the sequences moved, and their values skipped. So does a move that PostgreSQL ends part way, as `statement_timeout` can end a walk.
 - A move of more than 100,000 values sets the sequence with `setval`, which moves it back if other sessions take more than 100,000 values from it within that one statement. Values that another session took between the writes and the move, or holds in its cache of a sequence with `CACHE` above 1, can still be values that the apply wrote. The walk of a sequence with `CACHE` above 1 skips up to a block of values more than the goal.
@@ -1334,8 +1335,47 @@ kortopi: insert into table app.t: duplicate key value violates unique constraint
 ```
 
 A row of another transaction is in the snapshot of the next apply, which then finds nothing to insert.
+The insert fails so on the unique index of the match key, which the apply checks right before the insert: when another session dropped or replaced it, the apply stops at the check instead ([A match key that another session dropped or replaced](#a-match-key-that-another-session-dropped-or-replaced)).
 A trigger comes back every time: above, a trigger `BEFORE INSERT` writes the code `abc` in capitals, so the insert of the declared `abc` meets the stored `ABC`.
 Declare the key as the table stores it, `ABC`.
+
+### A match key that another session dropped or replaced
+
+```text
+kortopi: insert into table app.labels: the table has no valid unique index on the columns of its match key ("code") any more: another session dropped or replaced its primary key after the apply began, which the catalogs that the apply read still show, so nothing would keep the insert from writing a row with the key of a row that the table holds: run the apply again, and make schema changes before a run of kortopi, not during one
+kortopi: nothing was changed
+```
+
+The apply reads the keys of each table from its snapshot, and holds no lock on the table until it reads its rows.
+Another session dropped the primary key in between, or replaced it, and committed, while the snapshot still shows the key.
+Without a unique index on the columns of the match key, nothing would keep the insert from writing a declared row beside a row with the same key that the other session wrote after the snapshot, and the apply would commit two rows with one key.
+
+So right before each insert, the apply has PostgreSQL plan the insert with the match key as the arbiter of a conflict: `EXPLAIN` of the insert with `ON CONFLICT` on the columns of the key.
+PostgreSQL plans it from the newest catalogs, and only when the table has a unique index that is valid, not partial, holds no expression, and has exactly the columns of the key.
+Each column of the conflict names the collation and the operator class of the index of the key, as the snapshot shows it, so the index must compare the column in the same way: a unique index of `"C"` on a column of a nondeterministic collation keeps `b` and `B` apart, which the plan matches as one key, and does not pass.
+`EXPLAIN` runs nothing: it writes no row and fires no trigger.
+It needs the privileges of the insert, and `SELECT` on the columns of the key, which the plan read already.
+
+The apply stops when the key is gone, when another session replaced it with a partial unique index, with a unique index on other columns, or with one of another collation or operator class, and when its index is not valid.
+`DROP INDEX CONCURRENTLY` makes the index not valid before it waits for the apply, which stops then although the index still refuses a row with a key that the table holds.
+A unique index on the same columns, with the same collations and operator classes, passes, whatever its name, and the insert then fails on a row with a key that the table holds.
+The apply looks the name of that index up among the keys of its snapshot: under the name of the key, the error is the one of another transaction in [A concurrent change](#a-concurrent-change), and under another name, the apply takes the index for a unique key other than the match key, and the error is the one of [A value of another unique key](#a-value-of-another-unique-key).
+The error says `unique key` for a match key that `key` names, and the apply changes nothing: run it again, and it plans with the keys that the table has then.
+
+A key that the transaction of the apply dropped or replaced itself is missing from what the transaction reads too, and the error names the transaction: a trigger or a rule of an earlier write of the apply, or an event trigger on DDL commands, which the temporary tables of the apply fire:
+
+```text
+kortopi: insert into table app.labels: the table has no valid unique index on the columns of its match key ("code") any more: a trigger, a rule, or an event trigger dropped or replaced its primary key while the apply ran, so nothing would keep the insert from writing a row with the key of a row that the table holds: find what drops or replaces the primary key of table app.labels, among the triggers, the rules, and the constraint triggers of that table and of others, and the event triggers on DDL commands, which the temporary tables of the apply fire, and change it
+kortopi: nothing was changed
+```
+
+Such a change comes back in every apply. Find it, and make the schema change in a statement of its own.
+
+Any other error of the check is the error of the insert, which meets it too, such as a wait for a lock that ends at `--lock-timeout`.
+The check is part of the insert of an apply alone: updates and deletions act on rows that the snapshot shows, a plan writes nothing, and the plan as SQL checks nothing ([kortopi plan](plan.md#what-the-script-does-not-do)).
+PostgreSQL refuses `ON CONFLICT` on a table with a rule `ON UPDATE`, in any state, and on a table that `user_catalog_table` marks, so the apply checks no key there ([Known limits](#known-limits)).
+Nor does it check a match key whose index is an exclusion index too, as that of a key `WITHOUT OVERLAPS` of PostgreSQL 18, which PostgreSQL does not take as the arbiter: the insert then runs as it did before the check.
+On a table with such a key and another key that `key` names, the insert by the other key is checked.
 
 ### A difference that is left after the writes
 

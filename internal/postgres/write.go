@@ -118,13 +118,17 @@ func commitSQL(values [][2]string) (string, error) {
 // of it says that the statement did, as in "pick the rows to insert into
 // table app.t".
 //
-// A statement of prepare that reads, before the pick, has params, its
+// A statement of prepare that reads the catalogs has params, its
 // parameters as text, and read, which gets its result where the statement
 // ran, also when a later statement failed. explain can give the error of
 // the apply when the statement fails with err, in place of the error of the
 // statement, or return nil. command is the command tag of a statement that
 // is a DDL command, the creation of a temporary table, which fires the
 // event triggers on DDL commands (ddlError).
+//
+// probe, of the statement that writes, is a statement that runs right
+// before it, with the same settings, and changes nothing: it checks what
+// the write relies on in the newest catalogs, as keyCheck does (ADR-0086).
 type batchStatement struct {
 	what    string
 	sql     string
@@ -132,6 +136,7 @@ type batchStatement struct {
 	read    func(*pgconn.Result)
 	explain func(err *pgconn.PgError) error
 	command string
+	probe   *batchStatement
 }
 
 // execWrite runs write, a statement of an apply that writes rows of a
@@ -143,6 +148,9 @@ type batchStatement struct {
 // plan, so that every value is compared as the plan compared it. The settings are pinned again after write, for what the apply
 // reads next. All of it goes to the server in one round trip, and every
 // setting is local to the transaction.
+//
+// The probe of write, when it has one, runs right before it, with the
+// settings of write, so that it plans what write runs.
 //
 // The statements of after run last, in the pinned settings, each with its
 // read, which gets its result when the whole batch ran: the check of the
@@ -169,10 +177,15 @@ func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write
 		}
 	}
 	queueSettings(b, s.sessionSettings)
+	whats = append(whats, "set the settings of the session to "+write.what)
+	if write.probe != nil {
+		b.ExecParams(write.probe.sql, write.probe.params, nil, nil, nil)
+		whats = append(whats, write.probe.what)
+	}
+	written := len(whats)
 	b.ExecParams(write.sql, nil, nil, nil, nil)
 	queueSettings(b, pinnedForWrites())
-	whats = append(whats, "set the settings of the session to "+write.what, write.what,
-		"pin the settings of the session again after the statement to "+write.what)
+	whats = append(whats, write.what, "pin the settings of the session again after the statement to "+write.what)
 	for _, a := range after {
 		b.ExecParams(a.sql, a.params, nil, nil, nil)
 		whats = append(whats, a.what)
@@ -183,7 +196,6 @@ func (s *Session) execWrite(ctx context.Context, prepare []batchStatement, write
 			prepare[i].read(r)
 		}
 	}
-	written := len(prepare) + 1
 	if err == nil {
 		for i, a := range after {
 			if a.read != nil {

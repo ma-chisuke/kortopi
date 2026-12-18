@@ -57,6 +57,16 @@ type tableMeta struct {
 	// apply.
 	hasRules bool
 	rules    []plan.Rule
+	// noKeyCheck is true for a table on which PostgreSQL refuses INSERT ...
+	// ON CONFLICT, so that an apply cannot check its match key before its
+	// insert (keyCheck, ADR-0086): one with a rule ON UPDATE, whatever its
+	// state, or one marked as a catalog table of logical decoding
+	// (user_catalog_table).
+	noKeyCheck bool
+	// arbiters holds the index of each key that can match rows, the primary
+	// key first, as the check of the match key before an insert names it
+	// (keyCheck, ADR-0086).
+	arbiters []keyArbiter
 }
 
 // columnMeta is what a session knows about a column from the catalogs.
@@ -299,6 +309,9 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 				WHERE c.relkind = 'p' AND pt.relid <> c.oid
 				ORDER BY pt.level, partns.nspname COLLATE pg_catalog."C", pc.relname COLLATE pg_catalog."C"),
 			c.relhasrules,
+			c.relhasrules AND EXISTS (SELECT FROM pg_catalog.pg_rewrite AS rw WHERE rw.ev_class = c.oid AND rw.ev_type = '2')
+				OR c.relkind = 'r' AND EXISTS (SELECT FROM pg_catalog.pg_options_to_table(c.reloptions) AS o
+					WHERE o.option_name = 'user_catalog_table' AND o.option_value::pg_catalog.bool),
 			c.relkind = 'p' AND `+holdsForeignSQL("c.oid")+`,
 			CASE WHEN c.relkind = 'p' AND `+holdsForeignSQL("c.oid")+` THEN EXISTS (SELECT FROM pg_catalog.pg_partition_tree(c.oid::pg_catalog.regclass) AS lt
 				JOIN pg_catalog.pg_class AS lc ON lc.oid = lt.relid
@@ -320,7 +333,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 	for rows.Next() {
 		var schema, table, kind string
 		var oid uint32
-		var rowSecurity, hasRules, foreignTree, localPartitions bool
+		var rowSecurity, hasRules, noKeyCheck, foreignTree, localPartitions bool
 		// The functions of the privileges read the newest catalogs, and give
 		// NULL for a table of the snapshot that is gone.
 		var schemaUsage, selectable, insertable, updatable, deletable *bool
@@ -332,7 +345,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 		var partitionOf, partitions [][]string
 		var sequence []string
 		if err := rows.Scan(&schema, &table, &oid, &kind, &rowSecurity, &schemaUsage, &column, &notNull, &generated, &identityAlways, &typ, &hasDefault, &typeName, &collatable,
-			&selectable, &insertable, &updatable, &deletable, &partitionOf, &partitions, &hasRules, &foreignTree, &localPartitions, &sequence); err != nil {
+			&selectable, &insertable, &updatable, &deletable, &partitionOf, &partitions, &hasRules, &noKeyCheck, &foreignTree, &localPartitions, &sequence); err != nil {
 			return nil, fmt.Errorf("read the columns of the tables: %w", err)
 		}
 		m := metas[declaration.TableName{Schema: schema, Name: table}]
@@ -361,6 +374,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 		m.schemaUsage = *schemaUsage
 		m.deletable = *deletable
 		m.hasRules = hasRules
+		m.noKeyCheck = noKeyCheck
 		m.oid = oid
 		m.partitionOf, m.partitions = tableNames(partitionOf), tableNames(partitions)
 		if foreignTree {
@@ -612,7 +626,20 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 				ELSE '' END,
 			CASE WHEN i.indexprs IS NOT NULL THEN pg_catalog.array_to_string(ARRAY(
 				SELECT pg_catalog.pg_get_indexdef(i.indexrelid, k.n, true)
-				FROM pg_catalog.generate_series(1, i.indnkeyatts::pg_catalog.int4) AS k(n) ORDER BY k.n), ', ') ELSE '' END
+				FROM pg_catalog.generate_series(1, i.indnkeyatts::pg_catalog.int4) AS k(n) ORDER BY k.n), ', ') ELSE '' END,
+			i.indisexclusion,
+			ARRAY(SELECT ARRAY[a.attname::pg_catalog.text, COALESCE(cn.nspname::pg_catalog.text, ''), COALESCE(co.collname::pg_catalog.text, ''),
+					ocn.nspname::pg_catalog.text, oc.opcname::pg_catalog.text, k.coll::pg_catalog.text, k.opclass::pg_catalog.text]
+				FROM ROWS FROM (pg_catalog.unnest(i.indkey::pg_catalog.int2[]),
+					pg_catalog.unnest(i.indcollation::pg_catalog.oid[]),
+					pg_catalog.unnest(i.indclass::pg_catalog.oid[])) WITH ORDINALITY AS k(attnum, coll, opclass, n)
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+				LEFT JOIN pg_catalog.pg_collation AS co ON co.oid = k.coll
+				LEFT JOIN pg_catalog.pg_namespace AS cn ON cn.oid = co.collnamespace
+				JOIN pg_catalog.pg_opclass AS oc ON oc.oid = k.opclass
+				JOIN pg_catalog.pg_namespace AS ocn ON ocn.oid = oc.opcnamespace
+				WHERE k.n <= i.indnkeyatts
+				ORDER BY k.n)
 		FROM pg_catalog.pg_index AS i
 		JOIN pg_catalog.pg_class AS ic ON ic.oid = i.indexrelid
 		WHERE i.indrelid = ANY ($1::pg_catalog.oid[]) AND i.indisunique
@@ -627,7 +654,9 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 		var index string
 		var partitions, columns, setAside []string
 		var kind, expression string
-		if err := rows.Scan(&oid, &primary, &index, &partitions, &columns, &setAside, &kind, &expression); err != nil {
+		var exclusion bool
+		var arbiter [][]string
+		if err := rows.Scan(&oid, &primary, &index, &partitions, &columns, &setAside, &kind, &expression, &exclusion, &arbiter); err != nil {
 			return fmt.Errorf("read the keys of the tables: %w", err)
 		}
 		m := byOID[oid]
@@ -655,8 +684,10 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 			m.setAsideKeys = append(m.setAsideKeys, plan.SetAsideKey{Columns: columns, Reason: reason})
 		case primary:
 			m.primaryKey = columns
+			m.arbiters = append(m.arbiters, newKeyArbiter(columns, exclusion, arbiter))
 		default:
 			m.uniqueKeys = append(m.uniqueKeys, columns)
+			m.arbiters = append(m.arbiters, newKeyArbiter(columns, exclusion, arbiter))
 		}
 		if len(setAside) != 2 {
 			// The index of a partition names an error on a row of that
