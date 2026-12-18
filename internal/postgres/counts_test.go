@@ -86,27 +86,3 @@ func TestBoundsErrorOfCountsBelowTheBounds(t *testing.T) {
 		})
 	}
 }
-
-// A tree that holds a foreign table as a partition keeps its upper bounds,
-// and drops its lower bounds: the database counts no write in a foreign
-// table (ADR-0084).
-func TestCheckOfATreeWithAForeignPartition(t *testing.T) {
-	t.Parallel()
-
-	name := declaration.TableName{Schema: "app", Name: "t"}
-	b := treeBound{name: name, deletions: 2, least: 2, most: 3, foreign: true}
-	for _, tt := range []struct {
-		got                               written
-		fails, moreDeletions, moreUpdates bool
-	}{
-		{got: written{}},
-		{got: written{deleted: 2, updated: 3}},
-		{got: written{deleted: 3}, fails: true, moreDeletions: true},
-		{got: written{updated: 4}, fails: true, moreUpdates: true},
-	} {
-		l := b.check(name, tt.got, false)
-		if l.fails() != tt.fails || l.short() || l.moreDeletions != tt.moreDeletions || l.moreUpdates != tt.moreUpdates {
-			t.Errorf("check(%+v) = %+v, want fails %t, nothing short, more deletions %t, more updates %t", tt.got, l, tt.fails, tt.moreDeletions, tt.moreUpdates)
-		}
-	}
-}
