@@ -63,6 +63,10 @@ type tableMeta struct {
 	// state, or one marked as a catalog table of logical decoding
 	// (user_catalog_table).
 	noKeyCheck bool
+	// arbiters holds the index of each key that can match rows, the primary
+	// key first, as the check of the match key before an insert needs it
+	// (keyCheck, ADR-0086).
+	arbiters []keyArbiter
 }
 
 // columnMeta is what a session knows about a column from the catalogs.
@@ -622,7 +626,8 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 				ELSE '' END,
 			CASE WHEN i.indexprs IS NOT NULL THEN pg_catalog.array_to_string(ARRAY(
 				SELECT pg_catalog.pg_get_indexdef(i.indexrelid, k.n, true)
-				FROM pg_catalog.generate_series(1, i.indnkeyatts::pg_catalog.int4) AS k(n) ORDER BY k.n), ', ') ELSE '' END
+				FROM pg_catalog.generate_series(1, i.indnkeyatts::pg_catalog.int4) AS k(n) ORDER BY k.n), ', ') ELSE '' END,
+			i.indisexclusion
 		FROM pg_catalog.pg_index AS i
 		JOIN pg_catalog.pg_class AS ic ON ic.oid = i.indexrelid
 		WHERE i.indrelid = ANY ($1::pg_catalog.oid[]) AND i.indisunique
@@ -637,7 +642,8 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 		var index string
 		var partitions, columns, setAside []string
 		var kind, expression string
-		if err := rows.Scan(&oid, &primary, &index, &partitions, &columns, &setAside, &kind, &expression); err != nil {
+		var exclusion bool
+		if err := rows.Scan(&oid, &primary, &index, &partitions, &columns, &setAside, &kind, &expression, &exclusion); err != nil {
 			return fmt.Errorf("read the keys of the tables: %w", err)
 		}
 		m := byOID[oid]
@@ -665,8 +671,10 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 			m.setAsideKeys = append(m.setAsideKeys, plan.SetAsideKey{Columns: columns, Reason: reason})
 		case primary:
 			m.primaryKey = columns
+			m.arbiters = append(m.arbiters, keyArbiter{columns: columns, exclusion: exclusion})
 		default:
 			m.uniqueKeys = append(m.uniqueKeys, columns)
+			m.arbiters = append(m.arbiters, keyArbiter{columns: columns, exclusion: exclusion})
 		}
 		if len(setAside) != 2 {
 			// The index of a partition names an error on a row of that

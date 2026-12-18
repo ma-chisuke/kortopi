@@ -15,6 +15,7 @@ import (
 
 	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
 
 // labelsSchema is the reproduction of issue 226: a table whose only key is
@@ -49,11 +50,16 @@ type keyCase struct {
 	gone    bool
 	dump    []string
 	rows    []string
+	// since is the first major version of PostgreSQL that runs the case.
+	since int
 }
 
-// run runs the case against db.
-func (tt keyCase) run(t *testing.T, db testDB) {
+// run runs the case against db, a database of srv.
+func (tt keyCase) run(t *testing.T, srv *pgtest.Server, db testDB) {
 	t.Helper()
+	if srv.Major < tt.since {
+		t.Skipf("PostgreSQL %d has no such schema", srv.Major)
+	}
 	if tt.schema != "" {
 		db.Exec(t, tt.schema)
 	}
@@ -224,6 +230,34 @@ func TestInsertAfterTheMatchKeyChanged(t *testing.T) {
 			gone: true, dump: []string{"app.labels", "app.log"},
 			rows: []string{"app.labels (1,a,Alpha)", "app.labels (2,b,Other)", "app.log (1,INSERT)"},
 		},
+		{
+			// PostgreSQL 18 does not take the index of a key WITHOUT
+			// OVERLAPS, which is an exclusion index too, as an arbiter by
+			// its columns, so the apply does not check such a key, and
+			// inserts as before the check.
+			name: "key without overlaps", since: 18, schema: `CREATE SCHEMA app; CREATE EXTENSION btree_gist SCHEMA app;
+				CREATE TABLE app.labels (code text, during daterange, name text, PRIMARY KEY (code, during WITHOUT OVERLAPS));
+				INSERT INTO app.labels VALUES ('a', '[2026-01-01,2026-02-01)', 'Alpha');`,
+			files: map[string]string{"app/labels.csv": "code,during,name\na,\"[2026-01-01,2026-02-01)\",Alpha\nb,\"[2026-01-01,2026-02-01)\",Beta\n"},
+			table: csvTable("app", "labels", "code", "during", "name"), dump: []string{"app.labels"},
+			rows: []string{`app.labels (a,"[2026-01-01,2026-02-01)",Alpha)`, `app.labels (b,"[2026-01-01,2026-02-01)",Beta)`},
+		},
+		{
+			// The exemption goes by the match key: a unique key that key
+			// names beside a key WITHOUT OVERLAPS is checked.
+			name: "unique key beside a key without overlaps dropped", since: 18, schema: `CREATE SCHEMA app; CREATE EXTENSION btree_gist SCHEMA app;
+				CREATE TABLE app.labels (code text NOT NULL UNIQUE, during daterange, name text, PRIMARY KEY (name, during WITHOUT OVERLAPS));
+				INSERT INTO app.labels VALUES ('a', '[2026-01-01,2026-02-01)', 'Alpha');`,
+			files: map[string]string{"app/labels.csv": "code,during,name\na,\"[2026-01-01,2026-02-01)\",Alpha\nb,\"[2026-03-01,2026-04-01)\",Beta\n"},
+			table: csvTable("app", "labels", "code", "during", "name"), key: []string{"code"},
+			between: `ALTER TABLE app.labels DROP CONSTRAINT labels_code_key; INSERT INTO app.labels VALUES ('b', '[2026-05-01,2026-06-01)', 'Other');`,
+			want: `insert into table app.labels: the table has no valid unique index on the columns of its match key ("code") any more: ` +
+				"another session dropped or replaced its unique key after the apply began, which the catalogs that the apply read still show, " +
+				"so nothing would keep the insert from writing a row with the key of a row that the table holds: " +
+				"run the apply again, and make schema changes before a run of kortopi, not during one",
+			gone: true, dump: []string{"app.labels"},
+			rows: []string{`app.labels (a,"[2026-01-01,2026-02-01)",Alpha)`, `app.labels (b,"[2026-05-01,2026-06-01)",Other)`},
+		},
 		{name: "partitioned table", schema: partitioned, files: labelsFiles, table: labels, dump: []string{"app.labels"}, rows: added},
 		{
 			name: "declared partition", schema: partitioned, files: map[string]string{"app/labels_1.csv": "code,name\na,Alpha\nb,Beta\n"},
@@ -277,7 +311,7 @@ func TestInsertAfterTheMatchKeyChanged(t *testing.T) {
 	for _, srv := range eachServer(t) {
 		for _, tt := range cases {
 			t.Run(srv.Name+"/"+tt.name, func(t *testing.T) {
-				tt.run(t, database(t, srv))
+				tt.run(t, srv, database(t, srv))
 			})
 		}
 	}
@@ -307,7 +341,7 @@ func TestInsertAfterTheTransactionChangedTheMatchKey(t *testing.T) {
 					"and the event triggers on DDL commands, which the temporary tables of the apply fire, and change it",
 				gone: true, dump: []string{"app.labels"}, rows: []string{"app.labels (a,Alpha)"},
 			}
-			tt.run(t, db)
+			tt.run(t, srv, db)
 			if got := db.Query(t, `SELECT conname FROM pg_constraint WHERE conrelid = 'app.labels'::regclass AND contype = 'p'`); len(got) != 1 {
 				t.Errorf("constraints after the apply: %v, want the primary key, which the rollback keeps", got)
 			}

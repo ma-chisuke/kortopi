@@ -119,7 +119,7 @@ PostgreSQL がその数を数えるのは、既定のとおり `track_counts` �
 4. データベースにまだないテーブルや列はエラーである。先にスキーマの変更を適用するか、スキーマが `DROP` した列を宣言から除く。挿入する行のあるテーブルで、`NOT NULL` で既定値がなく、宣言も `on_insert` も挙げない列もエラーである。その行は、その列の値を得られないからである。削除が消す宣言した行と、削除が宣言した列を設定する宣言した行も、`--allow-delete` がなくてもエラーである（[削除とぶつかる宣言した行](#削除とぶつかる宣言した行)）。
 5. 計画を標準出力に出す。
 6. 削除の安全策と、外部キーの循環を検査する。計画に書く行があるときは、セッションの `track_counts` が on であることも検査する。
-7. 参照されるテーブルから参照するテーブルへの順に、各テーブルの足りない行を挿入し、それから違う行を更新する。各挿入の直前には、照合キーの列の一意インデックスをテーブルがまだ持つことを確かめる。これで、テーブルが持つキーの行を挿入が書くことを防ぐ。ただし、PostgreSQL がその確認を拒む一部のテーブルは除く（[ほかのセッションが削除するか置き換えた照合キー](#ほかのセッションが削除するか置き換えた照合キー)）。
+7. 参照されるテーブルから参照するテーブルへの順に、各テーブルの足りない行を挿入し、それから違う行を更新する。各挿入の直前には、照合キーの列の一意インデックスをテーブルがまだ持つことを確かめる。これで、テーブルが持つキーの行を挿入が書くことを防ぐ。ただし、PostgreSQL がその確認を拒む一部のテーブルとキーは除く（[ほかのセッションが削除するか置き換えた照合キー](#ほかのセッションが削除するか置き換えた照合キー)）。
 8. `--allow-delete` があれば、挿入と更新のあとで削除の外部キーをもう一度たどり、計画が数えたのと違う行に着けば止まる。それから、宣言にない行を削除する。順番は、参照するテーブルから参照されるテーブルへであり、削除する行に別のテーブルからのカスケードが着くテーブルは、そのテーブルより先にする。
 9. コミットを待つ制約と制約トリガーをコミットと同じく実行し、失敗すれば止まる。削除したときは、削除がしたことを確かめる（[削除の安全策](#削除の安全策)）。
 10. トランザクションが削除し更新した行の数を計画と照らし合わせる。ただし、`allow_unplanned_changes` が挙げるテーブルでは計画を超えてよい。そこでデータベースが数えた計画を超える削除を含めて、`--max-delete` をもう一度確かめる（[トランザクションの数](#トランザクションの数)）。
@@ -1042,7 +1042,7 @@ apply はこれらを終了コード 0 でコミットしうる。
 - コミット前の比較は、実行の宣言したすべてのテーブルを、変更のないテーブルも含めてもう一度読む。宣言した行を読み込んで確かめる手間がない分、計画の比較より費用は小さい。[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md) に測った値がある。
 - 更新の行数の確認が見るのは、行の数だけである。計画どおりの数の行を書く更新でも、計画した1行には書き込みが要らなくなり、別の宣言した1行には要るようになっていることがある。apply のほかの書き込みがその行を変えたときである。そのとき kortopi は、計画が示していなくても、その別の行を宣言した値に書き戻す。その別の行を変えた書き込みはデータベースが数える更新であり、更新がそれで範囲を超えれば apply は止まる。`ON UPDATE` の動作のように範囲の内なら、データベースが宣言のとおりであることは、それでもコミット前の比較が確かめる。
 - モード `insert` のテーブルへの挿入と、`on_insert` の値を持つ挿入は、計画が示す数だけ行を選ばなければならない。apply の挿入の前に、トリガーやルールがそこに宣言した行を挿入すると、宣言が持つ値と同じであっても apply は止まる。挿入が与える値のすべてを、コミット前の比較は読まないからである（[計画と違う行を見つける挿入](#計画と違う行を見つける挿入)）。
-- 挿入の前の照合キーの確認は、状態を問わず `ON UPDATE` のルールを持つテーブルを飛ばす。`user_catalog_table` がロジカルデコーディングのカタログテーブルとするテーブルも飛ばす。PostgreSQL がそこでは確認の文を拒むからである。そうしたテーブルでは、apply が始まったあとにほかのセッションがキーを削除するか置き換えると、テーブルが持つキーの行を挿入がまだ書きうる（[ほかのセッションが削除するか置き換えた照合キー](#ほかのセッションが削除するか置き換えた照合キー)）。確認は、PostgreSQL が競合の判定に使わない一意インデックスがキーを区別して保つ場合にも、挿入を止める。キーより列の少ないインデックスや、`DROP INDEX CONCURRENTLY` が apply を待つあいだのキーのインデックスがその例である。
+- 挿入の前の照合キーの確認は、状態を問わず `ON UPDATE` のルールを持つテーブルを飛ばす。`user_catalog_table` がロジカルデコーディングのカタログテーブルとするテーブルも飛ばす。PostgreSQL がそこでは確認の文を拒むからである。`WITHOUT OVERLAPS` のキーのように、インデックスが排他制約のインデックスである照合キーも飛ばす。PostgreSQL がそれを競合の判定に使わないからである。そこでは、apply が始まったあとにほかのセッションがキーを削除するか置き換えると、テーブルが持つキーの行を挿入がまだ書きうる（[ほかのセッションが削除するか置き換えた照合キー](#ほかのセッションが削除するか置き換えた照合キー)）。確認は、PostgreSQL が競合の判定に使わない一意インデックスがキーを区別して保つ場合にも、挿入を止める。キーより列の少ないインデックスや、`DROP INDEX CONCURRENTLY` が apply を待つあいだのキーのインデックスがその例である。
   apply は、参照されるテーブルから参照するテーブルへの順に挿入し、そのどちらでも順番の決まらないテーブルの間では、スキーマと名前の順に従う。そのため、トリガーがそうした挿入より先に書くかどうかは、テーブルの名前によることがある。
 - apply が列のシーケンスを進めるのは、その実行で列に明示的な値を書くときだけであり、列が所有するシーケンスだけである（[シーケンス](#シーケンス)）。以前の apply が遅れたままにしたシーケンス、複数のテーブルが共有するシーケンス、宣言が持たないテーブルのシーケンスは、そのままである。
 - 進めたことはロールバックされない。進めたあとでコミットが失敗した apply は、シーケンスを進めたまま残し、その値は飛ぶ。値を順に取る作業を `statement_timeout` が終えた場合のように、PostgreSQL が途中で終えた進め方も同じである。
@@ -1460,6 +1460,8 @@ kortopi: nothing was changed
 確認のほかのエラーは挿入のエラーであり、挿入もそれに出会う。`--lock-timeout` で終わるロックの待ちがその例である。
 この確認は、apply の挿入だけのものである。更新と削除はスナップショットが示す行に働き、計画は何も書かず、SQL としての計画は何も確かめない（[kortopi plan](plan.ja.md#スクリプトがしないこと)）。
 PostgreSQL は、状態を問わず `ON UPDATE` のルールを持つテーブルと、`user_catalog_table` が印を付けたテーブルでは、`ON CONFLICT` を拒む。そのため apply は、そこではキーを確かめない（[分かっている制限](#分かっている制限)）。
+インデックスが排他制約のインデックスでもある照合キーも確かめない。PostgreSQL 18 の `WITHOUT OVERLAPS` のキーのインデックスがその例であり、PostgreSQL はそれを競合の判定に使わない。そのとき挿入は、確認がなかったときと同じく動く。
+そうしたキーと、`key` で挙げるほかのキーとを持つテーブルでは、ほかのキーによる挿入は確かめる。
 
 ### 書き込みのあとに残った違い
 
@@ -1897,4 +1899,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。[ADR-0084](../adr/ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.ja.md) もそのあとの決定である。
 
-<!-- i18n-source: apply.md sha256:3da557946054f6624e833d06340147b6a14986f8a2f3ba492e08f6e7af1959ad -->
+<!-- i18n-source: apply.md sha256:99d50f0b4edd0963c3f946178cc1ba311b0ccc07a985350ba7d61fe83a3b3d95 -->

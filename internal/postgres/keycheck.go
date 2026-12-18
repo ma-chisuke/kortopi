@@ -42,11 +42,44 @@ import (
 //
 // PostgreSQL refuses ON CONFLICT on a table with a rule ON UPDATE, in any
 // state, and on a catalog table of logical decoding, so the apply checks no
-// key of such a table, as its snapshot shows it (tableMeta.noKeyCheck).
+// key of such a table, as its snapshot shows it (tableMeta.noKeyCheck). Nor
+// does it check a match key whose index is an exclusion index too, as that
+// of a key WITHOUT OVERLAPS of PostgreSQL 18, which PostgreSQL does not take
+// as an arbiter by its columns (keyArbiter.exclusion).
 
 // invalidColumnReference is the SQLSTATE of PostgreSQL for an arbiter of a
 // conflict that no unique index of the table matches.
 const invalidColumnReference = "42P10"
+
+// keyArbiter is the index of a key that can match rows, as the snapshot of
+// the apply shows it, and as the check of the match key needs it.
+type keyArbiter struct {
+	// columns are the key columns, in the order of the index.
+	columns []string
+	// exclusion is true for an index that is an exclusion index too, as that
+	// of a key WITHOUT OVERLAPS, which the apply does not check.
+	exclusion bool
+}
+
+// keyArbiter returns the index of the match key of the table, as the
+// snapshot shows it, and false when the apply does not check the key: for a
+// table on which PostgreSQL refuses ON CONFLICT, and for a key whose index
+// is an exclusion index too. A plan matches rows only by a key that readKeys
+// reads, so the snapshot shows the index of every match key.
+func (lt *loadedTable) keyArbiter() (keyArbiter, bool) {
+	if lt.meta.noKeyCheck {
+		return keyArbiter{}, false
+	}
+	key := lt.c.keyNames()
+	for _, a := range lt.meta.arbiters {
+		if len(a.columns) == len(key) && !slices.ContainsFunc(key, func(name string) bool {
+			return !slices.Contains(a.columns, name)
+		}) {
+			return a, !a.exclusion
+		}
+	}
+	return keyArbiter{}, false
+}
 
 // keyHeldSQL reports whether the transaction of the apply, which sees its
 // snapshot and what it changed itself, shows the table $1 with a unique

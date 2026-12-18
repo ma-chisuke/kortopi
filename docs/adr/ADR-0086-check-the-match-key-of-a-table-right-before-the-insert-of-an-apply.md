@@ -42,6 +42,7 @@ PostgreSQL 15 to 18 do the following, as the tests of this record find:
 - `INSERT ... ON CONFLICT (<columns>) DO NOTHING` takes as its arbiter only a unique index that is valid, not partial, holds no expression, and has exactly these columns as its key columns, in any order. Without one, it fails with `there is no unique or exclusion constraint matching the ON CONFLICT specification` (SQLSTATE `42P10`). An index whose `INCLUDE` holds more columns, one with `NULLS NOT DISTINCT`, and one that is `DEFERRABLE` serve.
 - The planner reads the newest catalogs once the statement holds its lock on the table: a key that another session dropped after the snapshot is gone for the statement, while a query of the catalogs in the transaction still shows it.
 - `EXPLAIN` without `ANALYZE` plans the statement, checks its privileges, and takes its locks, and runs nothing: it writes no row and fires no trigger. For an insert, the lock is `ROW EXCLUSIVE`, the lock of the insert. The arbiter needs `SELECT` on its columns.
+- In PostgreSQL 18, the index of a key `WITHOUT OVERLAPS` is unique and an exclusion index too (`pg_index.indisexclusion`), and `ON CONFLICT (<its columns>)` fails with `42P10` on it.
 - `ON CONFLICT` is refused on a table with a rule `ON UPDATE`, in any state, with `INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules`, and on a table that `user_catalog_table` marks as a catalog table of logical decoding, with `ON CONFLICT is not supported on table ... used as a catalog table` (both `0A000`). A rule `ON INSERT` that is disabled, or that fires only on a replica, does not refuse it.
 
 How does an apply keep its insert from writing a second row with a key that the table holds, when the key changed after the snapshot?
@@ -75,12 +76,13 @@ What the apply runs:
 - A failure with `42P10` stops the apply before the insert, with an error that names the table, the columns of the key, and what happened.
 - Any other error of the check is one that the insert would meet too, as a wait for a lock that ends with `lock_timeout`, a cancel, or a missing privilege, and is reported as the error of the insert, with the advice that the insert gets today.
 - No check runs for a table on which PostgreSQL refuses `ON CONFLICT`, as the snapshot shows it: a table with a rule `ON UPDATE`, in any state, which ADR-0038 lets through when the rule is disabled, fires only on a replica, or belongs to a table of mode `insert`; and a table with `user_catalog_table`. Its insert runs as before.
+- No check runs either for a match key whose index, as the snapshot shows it, is an exclusion index too, as that of a key `WITHOUT OVERLAPS`: PostgreSQL does not take such an index as the arbiter, so the check would stop every insert into the table. Whether the check runs depends on the key that the comparison uses, the primary key or the one that `key` names, not on the table alone. The insert runs as before.
 
 What stops the apply, and what does not:
 
 - A key that is gone; a key that another session replaced with a partial unique index, with a unique index on more columns, or with no index; and an index that is not valid, as one that `DROP INDEX CONCURRENTLY` began to drop, stop the apply.
 - A unique index on the same columns, of another name, or a primary key or a `UNIQUE` constraint in place of the other, does not stop it: the insert then fails as before on a row with a key that the table holds, and names that index.
-- A key that is as the snapshot shows it passes, also a `DEFERRABLE` primary key, a key of several columns, a unique key that `key` names, a partitioned table, and a declared partition.
+- A key that the check covers and that is as the snapshot shows it passes, also a `DEFERRABLE` primary key, a key of several columns, a unique key that `key` names, a partitioned table, and a declared partition.
 
 The error:
 
@@ -110,7 +112,7 @@ What it costs:
 
 What it does not cover:
 
-- The insert of a table that the check skips, as above: there a key that another session drops or replaces after the apply began still lets the insert write a row with a key that the table holds.
+- The insert of a table that the check skips, and an insert by a match key whose index is an exclusion index, as above: there a key that another session drops or replaces after the apply began still lets the insert write a row with a key that the table holds.
 - A change of the key after the check. The insert runs right after it in the same batch, and the lock that the check takes, which the apply holds until it ends, keeps out every change of the key but `DROP INDEX CONCURRENTLY`, which then waits for the apply while the index still refuses a row with a key that the table holds.
 - Updates and deletions, which need no such check: they act on rows that the snapshot shows, which are unique by the key, and do not see a row that another session adds after it.
 - A plan, which writes nothing, and the plan as SQL, which checks nothing (ADR-0029).
@@ -121,7 +123,7 @@ What it does not cover:
 This stays within ADR-0080.
 The check is added for a change that another session makes, which no trigger of the apply makes.
 Where the transaction of the apply dropped or replaced the key itself, the check stops the apply as well, and names the transaction, as the checks of ADR-0048 stop some of what ADR-0080 leaves outside its guarantee: that stop is no part of the guarantee.
-A change of a definition by a trigger stays outside the guarantee, also a change of the match key of a table that the check skips, or one after an insert.
+A change of a definition by a trigger stays outside the guarantee, also a change of a match key that the check skips, or one after an insert.
 
 This refines ADR-0047:
 
@@ -134,13 +136,14 @@ This refines ADR-0047:
 - Good, because the check needs no privilege, no lock, and no round trip beyond those of the insert, and an apply without rows to insert pays nothing.
 - Good, because a change of the key by the transaction of the apply is named as such, with advice that finds it.
 - Bad, because a table with a rule `ON UPDATE` or with `user_catalog_table` is not checked, and keeps the defect.
+- Bad, because a match key whose index is an exclusion index, as a key `WITHOUT OVERLAPS`, is not checked, and keeps the defect.
 - Bad, because the check stops an apply where a unique index that PostgreSQL does not take as an arbiter would still have kept the keys apart.
 - Bad, because where another session adds a rule `ON UPDATE` or `user_catalog_table` while the apply runs, the error of the insert carries the message of PostgreSQL about `ON CONFLICT`, which the insert does not hold.
 
 ### Confirmation
 
 - Integration tests against PostgreSQL 15 to 18 in `make check-all`, in `internal/postgres`:
-  - `TestInsertAfterTheMatchKeyChanged` changes the key from another connection between the read of the keys and the first read of the table: a primary key dropped, replaced by a partial unique index, by a unique index on more columns, and by a unique index on the same column, an index made not valid, a key of several columns dropped, a unique key that `key` names dropped, the primary key of a partitioned table above a declared partition dropped, and a table with a disabled rule `ON INSERT`. Each stops with the error, and the table keeps what the other session left, but the unique index on the same column, where the insert fails on the duplicate key as before. It holds too the cases that pass: the unchanged key, a `DEFERRABLE` primary key, a primary key with `INCLUDE`, a key of several columns, a unique key that `key` names, whose trigger of each statement fires once, a unique key with `NULLS NOT DISTINCT`, a partitioned table, a declared partition, and the tables that the check skips, with a disabled rule `ON UPDATE`, a rule `ON UPDATE` in mode `insert`, and `user_catalog_table`.
+  - `TestInsertAfterTheMatchKeyChanged` changes the key from another connection between the read of the keys and the first read of the table: a primary key dropped, replaced by a partial unique index, by a unique index on more columns, and by a unique index on the same column, an index made not valid, a key of several columns dropped, a unique key that `key` names dropped, the primary key of a partitioned table above a declared partition dropped, and a table with a disabled rule `ON INSERT`. Each stops with the error, and the table keeps what the other session left, but the unique index on the same column, where the insert fails on the duplicate key as before. It holds too the cases that pass: the unchanged key, a `DEFERRABLE` primary key, a primary key with `INCLUDE`, a key of several columns, a unique key that `key` names, whose trigger of each statement fires once, a unique key with `NULLS NOT DISTINCT`, a partitioned table, a declared partition, and the tables that the check skips, with a disabled rule `ON UPDATE`, a rule `ON UPDATE` in mode `insert`, and `user_catalog_table`. On PostgreSQL 18, a key `WITHOUT OVERLAPS`, which the check skips, inserts a row and commits.
   - `TestInsertAfterTheTransactionChangedTheMatchKey` drops the primary key in the transaction of the apply, by an event trigger that its temporary table fires, and holds the error that names the transaction.
   - `TestInsertAfterTheIndexOfTheMatchKeyBeganToDrop` begins `DROP INDEX CONCURRENTLY` of the unique index of the key after the first read of the table, and holds the error. It checks too that the index still refuses a row with a key that the table holds while the drop waits.
   - `TestInsertWaitsAtTheCheckOfTheMatchKey` holds a lock that the insert needs, and holds the error of the insert at the end of `--lock-timeout`, the same as without the check.
@@ -152,7 +155,7 @@ This refines ADR-0047:
 
 - Good, because the answer comes from the catalogs and the rules with which the insert runs, for every kind of table and index, with no reading of the catalogs by kortopi that could differ from PostgreSQL.
 - Good, because it costs no round trip, no lock, and no privilege beyond those of the insert.
-- Bad, because PostgreSQL refuses it on some tables, which then go unchecked.
+- Bad, because PostgreSQL refuses it on some tables and does not take some keys as the arbiter, which then go unchecked.
 - Bad, because it stops on an index that is still there and not valid, and on a narrower unique index, which would still keep the keys apart.
 
 ### Lock the declared tables before the snapshot
