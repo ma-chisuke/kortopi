@@ -1,6 +1,6 @@
 ---
-status: proposed
-date: 2026-12-16
+status: accepted
+date: 2026-12-18
 ---
 
 # ADR-0080: Guarantee the rows that an apply deletes and updates, in every apply, and name the triggers that can act beyond them
@@ -86,12 +86,13 @@ What does an apply guarantee about the rows and the tables that its plan does no
 ## Decision Outcome
 
 Chosen option: "Guarantee the deletions and the updates that the database counts for the transaction, check them in every apply that writes, leave what a trigger does in any other way outside the guarantee, and name the triggers that can fire", because the counts of the transaction are the one signal that holds for every table and every write, so a guarantee drawn along them can be held in every apply, and the names of the triggers tell a team where to look for what no check can see.
-It bounds the sentence of ADR-0039, and refines ADR-0027, ADR-0039, ADR-0042, ADR-0045, ADR-0046, ADR-0051, and ADR-0063, as the last rules say. The checks of ADR-0048, ADR-0053, and ADR-0063 stay as they are.
+It bounds the sentence of ADR-0039, and refines ADR-0027, ADR-0039, ADR-0042, ADR-0045, ADR-0046, ADR-0051, and ADR-0063, as the last rules say. The checks of ADR-0048, ADR-0053, and ADR-0063 stay, with the changes that ADR-0084 lists.
+ADR-0081 carries out the names of the triggers, and ADR-0084 the check of the counts.
 
 What an apply guarantees, at its commit:
 
 1. Every declared table of the run holds the rows of the declaration, as the comparison before the commit reads them, but for the deletions that the apply left out (ADR-0042).
-2. In every table, declared or not, the database counted for the transaction no deletion and no update beyond what the output announced: the writes of the plan, and what the foreign keys do with them, within the bounds of ADR-0039 and ADR-0042. The tables that `allow_unplanned_changes` names are the exception (ADR-0051): they may change beyond the plan, and the output gives their counts after the commit.
+2. In every table, declared or not, the database counted for the transaction no deletion and no update beyond what the output announced: the writes of the plan, and what the foreign keys do with them, within the bounds of ADR-0039, ADR-0042, and ADR-0084. The tables that `allow_unplanned_changes` names are the exception (ADR-0051): they may change beyond the plan, and the output gives their counts after the commit.
 3. An apply that fails changes no row (ADR-0026). The sequences that it moved stay moved (ADR-0045), and an apply that cannot learn what became of its commit says so (ADR-0069).
 
 The words "never commits a state that its output did not announce", in ADR-0039, ADR-0040, ADR-0042, ADR-0048, ADR-0053, and ADR-0063, mean these three sentences, and nothing wider.
@@ -103,21 +104,22 @@ The second sentence holds in every apply:
 - Every apply that writes a row checks the counts before its commit: with or without `--allow-delete`, and with or without rows to delete.
 - It reads the counts once at the beginning of its transaction, before its first statement that can fire a trigger or an event trigger, and takes them from the counts at the check, as the checks of ADR-0039 and ADR-0042 take theirs. It never reads the counts as they stand, so nothing that the connection counted before the transaction enters the check.
 - Before the check, the apply runs the constraints and the constraint triggers that wait for the commit, with `SET CONSTRAINTS ALL IMMEDIATE`, as an apply that deletes does today (ADR-0048). What they delete or update is counted, and the comparison before the commit comes after them.
-- A table that the plan does not write, and that the foreign keys of its writes do not reach, must show no deletion and no update. A trigger of an insert or an update of the apply that deletes or updates a row of another table therefore stops the apply before its commit, as a trigger of a deletion does today, and the error ends with the same advice: change the trigger, or name the table in `allow_unplanned_changes`.
+- A table that the plan does not write, and that the foreign keys of its writes do not reach, must show no deletion and no update. A trigger of an insert or an update of the apply that deletes or updates a row of another table therefore stops the apply before its commit, as a trigger of a deletion does today, and the error ends with the advice to change the trigger, or to name the table in `allow_unplanned_changes` where naming it lets the apply through (ADR-0084).
 - A table that the plan writes, or that the foreign keys of its writes reach, must show no deletion and no update beyond those of the plan and of those foreign keys. So a trigger that deletes or updates a stored row that the plan does not show stops the apply, also a row of the table of the trigger itself, and also a row that the declaration lacks in a table of mode `upsert` or `insert`.
-- An update of the apply to a column that other tables reference fires the action `ON UPDATE` of their foreign keys, which a plan does not show (ADR-0027). Where the action makes an update that the plan shows, as between two declared tables that change together (ADR-0042), it is within the plan. Where it updates or deletes a row that the plan does not show, the row is beyond the plan, and stops the apply. The error says that such a foreign key can be the cause. A plan that follows the actions `ON UPDATE` would be a record of its own.
-- The lower bounds stay as they are: the deletions and the updates that the foreign keys of the deletions must make (ADR-0039), and a write of the apply that finds its rows written already (ADR-0042).
+- An update of the apply to a column that other tables reference fires the action `ON UPDATE` of their foreign keys, which a plan does not show (ADR-0027). Where the action makes an update that the plan shows, as between two declared tables that change together (ADR-0042), it is within the plan. Where it updates or deletes a row that the plan does not show, the row is beyond the plan, and stops the apply. The error says that such a foreign key can be the cause. ADR-0084 gives the bounds: the rows that an action reaches and that the apply deletes, or writes again after it. A plan that follows the actions `ON UPDATE` would be a record of its own.
+- The lower bounds of the deletions and the updates that the foreign keys of the deletions must make stay as they are (ADR-0039), but in a tree that holds a foreign table as a partition, where no lower bound holds (ADR-0084). A write of the apply that finds its rows written already goes on where the counts and the comparison before the commit hold the result, and stops elsewhere, as ADR-0084 decides.
 - In every apply, a table that `allow_unplanned_changes` names may change beyond the plan, also in an apply without `--allow-delete`. Naming the table is the permission for that table, and `--allow-delete` stays the permission for the rows of the plan. The deletions beyond the plan that the database counts there count against `--max-delete` in every apply. The check of the declared tables whose rows to delete an apply leaves in place stays strict for a named table too (ADR-0042, ADR-0051).
-- Insertions are checked as before, each check from its own start: in the tables whose rows the deletions delete or change, from the first deletion (ADR-0053); in a declared table whose rows to delete the apply leaves in place, from the first write (ADR-0042); and, in a declared table of mode `sync`, by the comparison before the commit. A row that a trigger inserts into any other table, such as a row of a log, does not stop the apply.
+- Insertions are checked as before, each check from its own start: in the tables whose rows the deletions delete or change, from the first deletion (ADR-0053); in a declared table whose rows to delete the apply leaves in place, from the beginning of the transaction (ADR-0084); and, in a declared table of mode `sync`, by the comparison before the commit. A row that a trigger inserts into any other table, such as a row of a log, does not stop the apply.
 - The counts need `track_counts` on. An apply that would write a row refuses a session whose `track_counts` is off, before any write, as an apply that deletes, and one that leaves rows to delete in place, do today.
 - An apply that writes nothing checks nothing, as before.
-- What the counts cannot tell stays as ADR-0039 and ADR-0051 say: an update within the bounds, the values that an update writes in a table that is not declared, and a deletion or an update that a block of a trigger rolled back, which the database counts all the same.
+- What the counts cannot tell stays as ADR-0039 and ADR-0051 say: an update within the bounds, the values that an update writes in a table that is not declared, and a deletion or an update that a block of a trigger rolled back, which the database counts all the same. ADR-0084 names the cases in which the bounds of the updates stay loose.
 
 What is outside the guarantee:
 
 - What a trigger, a rule, an event trigger, or any other code that the database runs for a statement of an apply does in another way than by a deletion or an update that the database counts for the transaction. That is, among others:
   - a change of a definition: a drop, a rename, a move to another schema, a change of a column, a detach or an attach of a partition, or a rename of the label of an enum;
   - a `TRUNCATE`, or a refresh of a materialized view;
+  - a write in a foreign table, of which the database counts none, also where the foreign table is a partition of a declared table;
   - a lock;
   - an insertion into a table that the deletions do not reach;
   - a move of a sequence;
@@ -125,17 +127,17 @@ What is outside the guarantee:
   - work that is left to the commit, after the checks, as by a constraint trigger that defers another one;
   - anything outside the database.
 - Of these, kortopi guarantees nothing. An apply can commit them with exit status 0, and its output then holds no more about them than the names of the triggers, below.
-- The checks of ADR-0048, ADR-0053, and ADR-0063 stay, in an apply that deletes, as they are, from the first deletion. They stop some of what this list holds, where it touches a relation that the deletions can reach or a declared table, and they stop what they find. They are no part of the guarantee: what gets through them is a known limit of the reference, not a defect, and no check is added for a way that this list holds. So a `TRUNCATE` in a trigger of a deletion can stop an apply where the same `TRUNCATE` in a trigger of an insert commits.
+- The checks of ADR-0048, ADR-0053, and ADR-0063 stay, in an apply that deletes, from the first deletion, as ADR-0084 carries them: a relation that `allow_unplanned_changes` names, and whose tree the deletions do not reach, no longer stops the apply. They stop some of what this list holds, where it touches a relation that the deletions can reach or a declared table, and they stop what they find. They are no part of the guarantee: what gets through them is a known limit of the reference, not a defect, and no check is added for a way that this list holds. So a `TRUNCATE` in a trigger of a deletion can stop an apply where the same `TRUNCATE` in a trigger of an insert commits.
 - A check that stops an apply in vain, or an error that names the wrong cause, stays a defect of that check. This record decides nothing about them.
 
 The names of the triggers:
 
-- A plan, and the plan that an apply prints before its writes, name the triggers and the event triggers that the run can fire, and say in a line that what these do beyond the deletions and the updates that the apply checks is not in the plan.
+- A plan, and the plan that an apply prints before its writes, name the triggers and the event triggers that the run can fire, and say in a line that the plan does not show what they do. The plan as SQL names no event trigger, and a plan without a row to write names none (ADR-0081).
 - A trigger is named when the database can fire it directly for a write that the plan shows, or for an action of a foreign key that such a write fires. That is a trigger that is not internal and that fires in a session whose `session_replication_role` is `origin`, which an apply requires:
   - of a table with rows to insert, to update, or to delete, a trigger of that kind of write, and, where an update can move a row to another partition, the triggers of the deletion and the insertion that PostgreSQL makes of it;
-  - of a table that the foreign keys of the deletions reach, a trigger of `DELETE` where they delete rows, and a trigger of `UPDATE` where `SET NULL` or `SET DEFAULT` changes them;
-  - of the referencing table of a foreign key with an action `ON UPDATE` on a column that the plan updates, a trigger of the write that the action makes;
-  - for a partitioned table, also the triggers of the partitions that hold these rows.
+  - of a table that the foreign keys of the deletions reach, a trigger of `DELETE` where they delete rows, and a trigger of `UPDATE` where `SET NULL` or `SET DEFAULT` changes them: a statement trigger also where the key has no referencing row, since PostgreSQL runs the statement of the action all the same, and a row trigger also where the walk cannot count the rows;
+  - of the referencing table of a foreign key with an action `ON UPDATE` on a column whose value an update of the plan changes, a trigger of the write that the action makes;
+  - for a partitioned table, also the row triggers of every partition, since a plan does not know which partitions hold the rows, and no statement trigger of a partition, since PostgreSQL fires none.
 - A rule of a table that the foreign keys reach is named with its triggers. A rule of a declared table that a write of the plan would fire stops the plan already (ADR-0038).
 - A trigger with a condition is named: it can fire. A trigger of an update of certain columns is named when the statement sets one of them.
 - Where a plan cannot tell what a foreign key reaches, the line says that the names stop there.
@@ -156,6 +158,9 @@ This record leaves to the records that carry it out:
 - the lines that name the triggers: their words, their place in the plan, how a long list is cut, the queries that read them, and what the plan as SQL says;
 - the check of the counts in every apply: the bounds where an update of the apply moves a row to another partition and where an action `ON UPDATE` changes a row that the plan updates too, the errors, whether one read of the counts serves this check and those of ADR-0039, ADR-0042, and ADR-0053, and how the error of `--max-delete` reads in an apply whose plan deletes nothing;
 - one section of the reference that states the three sentences and the list of what is outside the guarantee, which the known limits of the pages then refer to.
+
+ADR-0081 carries out the first, and ADR-0084 the second. The third is the section "What an apply guarantees" of the reference of `kortopi apply`.
+Both records list the sentences of this record that their tests and their writing changed, and this record holds them as changed.
 
 This refines ADR-0027:
 
@@ -184,7 +189,7 @@ This refines ADR-0051:
 
 - "An apply without deletions runs no check of the counts, so the setting has nothing to lift there, and its plan prints no line about it." The check runs in every apply that writes, the setting lifts it there for the tables that it names, and the record that carries the check out decides when a plan prints the lines.
 - "a plan without rows to delete, or whose settings name no table, reads nothing more": a plan that writes, and whose settings name tables, reads them.
-- "An apply without `--allow-delete` deletes no row": it deletes no row of the plan. A trigger of its writes may delete rows of a table that the setting names. The rest of that rule stays: the rows that the run leaves in place are held as before.
+- "An apply without `--allow-delete` deletes no row": it deletes no row of the plan. A trigger of its writes may delete rows of a table that the setting names, and may empty such a table with `TRUNCATE`, which the apply reports where it can see it (ADR-0084). The rest of that rule stays: the rows that the run leaves in place are held as before.
 
 This refines ADR-0063:
 
@@ -192,7 +197,7 @@ This refines ADR-0063:
 - "What a trigger of an insert or an update of the apply, not deferred to the commit, does before the first deletion": the rows that it deletes or updates are counted. What it does in another way is outside the guarantee.
 - The other entries of its list "What still gets through" are no longer limits to close: they are outside the guarantee.
 
-ADR-0053 stays as it is: its rules count from the first deletion, as before.
+ADR-0053 stays: its rules count from the first deletion, as before. A relation that the setting names, and whose tree the deletions do not reach, no longer stops the apply, and its errors name the causes and the advice as ADR-0084 says.
 
 ### Consequences
 
@@ -213,16 +218,14 @@ ADR-0053 stays as it is: its rules count from the first deletion, as before.
 ### Confirmation
 
 - No check can enforce where a guarantee ends. Review enforces it: of the records that follow, and of the triage of the reports, by the four rules above.
-- The check of the counts in every apply gets its tests with the record that carries it out, against PostgreSQL 15 to 18 in `make check-all`: `TestApplyStopsOnRowsThatATriggerOfAWriteChanges`, in `internal/postgres` and as a test of the command in `cmd/kortopi`. It compares the whole error and the rows after it in each of these cases:
-  - the three applies of the context, which must stop before their commit with the rows of `shop.notes` in place;
-  - the same applies with `shop.notes` named in `allow_unplanned_changes`, which must commit and report the counts;
-  - a trigger that deletes a row that the declaration lacks from a table of mode `upsert`;
-  - two declared tables that change together through `ON UPDATE CASCADE`, which must commit, and an action `ON UPDATE` that changes a row that the plan does not show, which must stop;
-  - a constraint trigger deferred to the commit, in an apply without deletions;
-  - an event trigger that deletes rows when a temporary table is created;
-  - a connection that wrote rows in an earlier transaction, whose counts must not enter the check.
-- The names get `TestPlanNamesTheTriggersThatCanFire`, with the record that carries them out: a trigger of each kind of write, a trigger of a table that the foreign keys of the deletions reach, a trigger of a partition and of a row that moves between partitions, a rule, a disabled trigger and one that fires only in a session of `replica`, which are not named, and an event trigger.
-- Until those records are accepted, this record stays `proposed`, and the reference describes what kortopi does today.
+- The check of the counts in every apply has the tests that ADR-0084 names, against PostgreSQL 15 to 18 in `make check-all`. They compare the whole error, or the commit and the lines after it, and the rows, in each of these cases:
+  - the three applies of the context, which stop before their commit with the rows of `shop.notes` in place, in `TestApplyCountsTheReportedCasesCommand` of `cmd/kortopi`;
+  - a trigger of each kind of write that deletes or updates a row of another table, of its own table, and a row that the declaration lacks in a table of mode `upsert`, and the same applies with the table named in `allow_unplanned_changes`, which commit and report the counts, in `TestApplyStopsOnRowsThatATriggerOfAWriteChanges`;
+  - two declared tables that change together through `ON UPDATE CASCADE`, which commit, and an action `ON UPDATE` that changes a row that the plan does not show, which stops, in `TestApplyCountsTheActionsOnUpdate`;
+  - a constraint trigger deferred to the commit, in an apply without deletions, in `TestDeferredConstraintsRunBeforeTheChecks`;
+  - an event trigger that deletes rows when a temporary table is created, and a connection that wrote rows in an earlier transaction, whose counts do not enter the check, in `TestApplyTakesTheCountsFromTheBeginningOfItsTransaction`.
+- The names have `TestPlanNamesTheTriggersThatCanFire` in `cmd/kortopi`, which compares the whole output of `plan`, `plan --format sql`, and `apply`, and the tests of `internal/postgres` that ADR-0081 names, which hold a trigger of each kind of write, a trigger of a table that the foreign keys of the deletions reach, a trigger of a partition and of a row that moves between partitions, a rule, a disabled trigger and one that fires only in a session of `replica`, which are not named, and an event trigger.
+- ADR-0081 and ADR-0084 are accepted and carried out, and the reference states the guarantee in the section "What an apply guarantees", so this record is accepted.
 
 ## Pros and Cons of the Options
 
