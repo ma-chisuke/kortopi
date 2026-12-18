@@ -44,7 +44,7 @@ PostgreSQL 15 から 18 は、このようなツリーについて次のよう�
 - 有効な主キーか一意インデックスを持つテーブルは、外部テーブルをパーティションにしない。`CREATE FOREIGN TABLE ... PARTITION OF` は `cannot create foreign partition of partitioned table` で失敗する。`ATTACH PARTITION` は `cannot attach foreign table ... as partition of partitioned table` で失敗する。
 - 外部テーブルに着く外部キーはない。外部キーは、外部テーブルにも、外部テーブルを持つテーブルにも作れない。外部キーを持つテーブルのパーティションに、外部テーブルを加えることもできない。どれも `foreign key constraints are not supported on foreign tables` で失敗する。
 - 外部テーブルでなく、外部テーブルを持ちもしないパーティションは、有効なキーを持てる。パーティションテーブルでないテーブルと、そうしたパーティションだけを持つパーティションテーブルである。
-- デタッチ待ちの外部テーブルのパーティションは、インデックスを妨げない。外部テーブルがあったときに `ALTER TABLE ONLY` が加えた主キーのインデックスも、`ALTER INDEX ... ATTACH PARTITION` で有効になる。`pg_partition_tree` も、そうしたパーティションを除く。
+- デタッチ待ちの外部テーブルのパーティションは、数えない。外部テーブルがあったときに `ALTER TABLE ONLY` が加えた主キーのインデックスは、`ALTER INDEX ... ATTACH PARTITION` で有効になる。`pg_partition_tree` も、そうしたパーティションを除く。
 
 インデックスが有効でない主キーで、行を照合してよいのか。
 
