@@ -900,7 +900,40 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
   Apply such a change in one run without `--schema`, as a role that may write both schemas, or in two deployments: the first adds the tax rate, and the second the room type and the rate plan, with the run of `inv` before the run of `bill`.
 - Deletions run in the reverse order: delete the referencing rows in the run of their schema before the run that deletes the rows that they reference.
 
+## What an apply guarantees
+
+At its commit, an apply guarantees three things (ADR-0080):
+
+1. Every declared table of the run holds the rows of the declaration, as the check before the commit reads them, but for the deletions that the apply left out ([The check before the commit](#the-check-before-the-commit)).
+2. In every table, declared or not, the database counted for the transaction no deletion and no update beyond what the output announced: the writes of the plan, and what the foreign keys do with them, within the bounds of the counts ([The counts of the transaction](#the-counts-of-the-transaction)). The tables that `allow_unplanned_changes` names are the exception: they may change beyond the plan, and the output gives their counts after the commit ([Tables that may change beyond the plan](#tables-that-may-change-beyond-the-plan)).
+3. An apply that fails changes no row. The sequences that it moved stay moved ([Sequences](#sequences)), and an apply that cannot learn what became of its commit says so ([Read the output](#read-the-output)).
+
+The second holds in every apply that writes a row, with or without `--allow-delete`.
+The plan as SQL carries none of the three, since a script checks nothing ([kortopi plan](plan.md#what-the-script-does-not-do)).
+
+A trigger, a rule, an event trigger, or any other code that the database runs for a statement of an apply can act in another way than by a deletion or an update that the database counts.
+What it does so is outside the guarantee:
+
+- a change of a definition: a drop, a rename, a move to another schema, a change of a column, a detach or an attach of a partition, or a rename of the label of an enum;
+- a `TRUNCATE`, or a refresh of a materialized view;
+- a write in a foreign table, of which the database counts none, also where the foreign table is a partition of a declared table;
+- a lock;
+- an insertion into a table that the deletions do not reach;
+- a move of a sequence;
+- work in another session, such as a statement on a foreign table that points back to the same database;
+- work that is left to the commit, after the checks, as by a constraint trigger that defers another one;
+- anything outside the database.
+
+An apply can commit these with exit status 0.
+The checks after the deletions stop some of them, where they touch a relation that the deletions can reach or a declared table ([The guards on deletions](#the-guards-on-deletions)). They are no part of the guarantee: what gets through them is a known limit, below, and not a defect.
+So a `TRUNCATE` in a trigger of a deletion can stop an apply where the same `TRUNCATE` in a trigger of an insert commits.
+
+A plan, and the plan that an apply prints before its writes, name the triggers, the rules, and the event triggers that the run can fire ([kortopi plan](plan.md#the-triggers-that-a-run-can-fire)).
+The plan does not show what they do. Read the functions of the triggers that it names: they are where to look for what no check sees.
+
 ## Known limits
+
+Some of these limits are ways that the guarantee leaves out ([What an apply guarantees](#what-an-apply-guarantees)), and some are bounds of the checks that hold it.
 
 - A changed value of the match key is a deletion and an insertion (ADR-0012): the row gets a new ID, a row that holds the old ID without a foreign key is left pointing at nothing, and in mode `upsert` the old row stays next to the new one ([kortopi export](export.md#a-natural-key-in-place-of-a-generated-id)). Inserts run before deletions. When the old row holds a value of another unique key that the new row also has, the insert fails on that key. Delete the old row in an earlier apply: remove it from the declaration and apply with `--allow-delete`, then declare the new row. Or match the rows by that other key.
 - An update of a declared column that other tables reference fires those foreign keys' `ON UPDATE` actions. A plan shows what foreign keys do only for deletions, and does not follow an action `ON UPDATE` that a `SET NULL` or `SET DEFAULT` of a deletion fires: an apply with `--allow-delete` stops on it. The check of the counts allows an action `ON UPDATE` of an update of the plan the rows that it reaches and that the plan deletes, or updates where the action does not leave them as declared, and nothing else ([The counts of the transaction](#the-counts-of-the-transaction)). So an update of a referenced column stops the apply where the action changes rows of a table that the plan does not update, or rows that the plan does not show, and the error names the foreign key, until `allow_unplanned_changes` names that table. A key of a table to itself whose referenced row another action changes, in a statement of its own, writes a row that the allowance does not count, so an apply that did what its plan shows stops there too, until the setting names the table. The other way is an `UPDATE` of the referenced key of your own before the apply, which the action follows: the apply then finds the referencing rows as declared.

@@ -85,10 +85,10 @@
 | [ADR-0077](ADR-0077-leave-out-a-statement-not-sent-after-an-interrupt-and-end-an-interrupted-export-with-its-outcome.ja.md) | 割り込みのあと kortopi が送らなかった文のエラーを省き、割り込まれた書き出しを結果の行で終える | accepted | 2026-12-10 |
 | [ADR-0078](ADR-0078-ignore-sigpipe-and-report-a-write-to-a-pipe-whose-reader-has-gone-as-any-other-failed-write.ja.md) | SIGPIPE を無視し、読み手がいなくなったパイプへの書き込みをほかの失敗した書き込みと同じく報告する | accepted | 2026-12-10 |
 | [ADR-0079](ADR-0079-fail-a-run-on-a-failed-write-to-standard-output-and-never-on-one-to-standard-error.ja.md) | 標準出力への書き込みの失敗では実行を失敗させ、標準エラー出力への書き込みの失敗では決して失敗させない | accepted | 2026-12-10 |
-| [ADR-0080](ADR-0080-guarantee-the-rows-that-an-apply-deletes-and-updates-in-every-apply-and-name-the-triggers-that-can-act-beyond-them.ja.md) | apply が削除し更新する行をどの apply でも保証し、その外で働きうるトリガーの名前を挙げる | proposed | 2026-12-16 |
+| [ADR-0080](ADR-0080-guarantee-the-rows-that-an-apply-deletes-and-updates-in-every-apply-and-name-the-triggers-that-can-act-beyond-them.ja.md) | apply が削除し更新する行をどの apply でも保証し、その外で働きうるトリガーの名前を挙げる | accepted | 2026-12-18 |
 | [ADR-0081](ADR-0081-name-in-a-plan-the-triggers-the-rules-and-the-event-triggers-that-the-run-can-fire.ja.md) | 実行が発火させうるトリガー・ルール・イベントトリガーの名前を、計画の中で挙げる | accepted | 2026-12-16 |
 | [ADR-0082](ADR-0082-name-the-cause-in-the-errors-where-the-transaction-of-an-apply-or-an-event-trigger-acts.ja.md) | apply のトランザクションやイベントトリガーが動いたところで、エラーに原因を挙げる | accepted | 2026-12-17 |
 | [ADR-0083](ADR-0083-name-in-the-advice-of-an-error-every-cause-that-is-left-and-no-step-that-kortopi-refuses-or-that-cannot-help.ja.md) | エラーの助言には、残るすべての原因を挙げ、kortopi が拒む手順や解決にならない手順は挙げない | accepted | 2026-12-17 |
 | [ADR-0084](ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.ja.md) | 書き込みをするどの apply でも削除と更新の数を検査し、書き込みがその行をすでに書かれたものとして見つけたときは先へ進む | accepted | 2026-12-17 |
 
-<!-- i18n-source: README.md sha256:263cbc89f8133227b9afea3ba97a6084ef0e65465f23981a32de457061e7c3d4 -->
+<!-- i18n-source: README.md sha256:b4df9c967ca20af2eff6336d4cf0cf5a792c41d2f9303265c5512ea69b724641 -->

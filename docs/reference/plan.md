@@ -878,6 +878,7 @@ A table of mode `insert` compares a stored row by its key alone, so there a stor
 ### The triggers that a run can fire
 
 A plan cannot follow a trigger, a rule, or an event trigger: their functions are code.
+An apply stops on the rows that they delete or update beyond the plan, and answers for nothing else that they do ([kortopi apply](apply.md#what-an-apply-guarantees)).
 A plan that writes names the ones that its run can fire, after the lines that sum up the plan, what the deletions also do, and the tables of `allow_unplanned_changes`, and before the line of the stored rows that the declaration lacks ([Stored rows that the declaration lacks](#stored-rows-that-the-declaration-lacks)):
 
 ```text

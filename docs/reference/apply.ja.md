@@ -958,7 +958,40 @@ PGUSER=notification_owner PGPASSWORD="$NOTIFICATION_OWNER_PASSWORD" kortopi appl
   そうした変更は、両方のスキーマに書けるロールで `--schema` なしの1回の実行で適用するか、2回のデプロイに分ける。1回目は税率を足し、2回目は部屋の種類と料金プランを足す。2回目では、`inv` の実行を `bill` の実行より先にする。
 - 削除は逆の順番になる。参照する行をそのスキーマの実行で削除してから、参照される行を削除する実行に移る。
 
+## apply が保証すること
+
+apply がコミットの時点で保証することは3つある（ADR-0080）。
+
+1. 実行が扱う宣言したテーブルはどれも、コミット前の比較が読むとおりに、宣言の行を持つ。ただし、apply が残した削除を除く（[コミット前の比較](#コミット前の比較)）。
+2. 宣言したかどうかによらず、どのテーブルでも、データベースがトランザクションについて数えた削除と更新は、出力が告げたものを超えない。出力が告げたものとは、計画の書き込みと、それに伴って外部キーがすることである。その範囲は、数の検査が定める（[トランザクションの数](#トランザクションの数)）。`allow_unplanned_changes` が挙げるテーブルは例外である。それらは計画を超えて変わってよく、出力はコミットのあとにその数を伝える（[計画を超えて変わってよいテーブル](#計画を超えて変わってよいテーブル)）。
+3. 失敗した apply は行を変えない。進めたシーケンスは進んだままであり（[シーケンス](#シーケンス)）、コミットがどうなったかを知れない apply は、そう伝える（[出力の読み方](#出力の読み方)）。
+
+2つ目は、行を書くどの apply でも成り立つ。`--allow-delete` の有無にはよらない。
+SQL として出す計画には、3つのどれも当てはまらない。スクリプトは何も検査しないからである（[kortopi plan](plan.ja.md#スクリプトがしないこと)）。
+
+トリガー・ルール・イベントトリガーなど、apply の文に対してデータベースが動かすコードは、データベースが数える削除や更新とは別のやり方でも働きうる。
+そのやり方での処理は、保証の外にある。
+
+- 定義の変更。`DROP`・名前の変更・ほかのスキーマへの移動・列の変更・パーティションのデタッチやアタッチ・enum のラベルの名前の変更である。
+- `TRUNCATE` と、マテリアライズドビューのリフレッシュ。
+- 外部テーブルへの書き込み。データベースはそれを数えない。外部テーブルが宣言したテーブルのパーティションであるときも同じである。
+- ロック。
+- 削除が着かないテーブルへの挿入。
+- シーケンスを進めること。
+- ほかのセッションでの処理。同じデータベースを指す外部テーブルへの文がその例である。
+- 検査のあと、コミットに残された処理。別の制約トリガーを遅らせる制約トリガーによるものがその例である。
+- データベースの外でのすべてのこと。
+
+apply はこれらを終了コード 0 でコミットしうる。
+削除のあとの検査は、これらのうち、削除が着きうるリレーションか宣言したテーブルに触れるものの一部を止める（[削除の安全策](#削除の安全策)）。ただし、これらは保証の一部ではない。これらの検査を通るものは、下の分かっている制限であって、不具合ではない。
+そのため、削除のトリガーの `TRUNCATE` は apply を止めうるが、挿入のトリガーの同じ `TRUNCATE` はコミットされる。
+
+計画と、apply が書き込みの前に出す計画は、実行が発火させうるトリガー・ルール・イベントトリガーを名前で挙げる（[kortopi plan](plan.ja.md#実行が発火させうるトリガー)）。
+計画は、それらがすることを示さない。計画が挙げるトリガーの関数を読む。どの検査にも見えないことは、そこで探す。
+
 ## 分かっている制限
+
+これらの制限の一部は、保証が外に置くやり方であり（[apply が保証すること](#apply-が保証すること)）、一部は、それを支える検査の限界である。
 
 - 照合キーの値の変更は、削除と挿入になる（ADR-0012）。行は新しい ID を得て、外部キーなしで古い ID を持つ行は何も指さないまま残り、モード `upsert` では古い行が新しい行と並んで残る（[kortopi export](export.ja.md#生成される-id-の代わりの自然キー)）。そして、挿入は削除より先に動く。古い行が持つ別の一意キーの値を新しい行も持つと、挿入はそのキーで失敗する。古い行を前の apply で削除する。古い行を宣言から外して `--allow-delete` 付きで適用し、それから新しい行を宣言すればよい。または、行をその別のキーで照合する。
 - ほかのテーブルが参照する宣言した列を更新すると、それらの外部キーの `ON UPDATE` の動作が働く。計画が外部キーのすることを示すのは、削除についてだけである。削除の `SET NULL` や `SET DEFAULT` が働かせる `ON UPDATE` の動作もたどらず、`--allow-delete` 付きの apply はそこで止まる。
@@ -1827,4 +1860,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。[ADR-0084](../adr/ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.ja.md) もそのあとの決定である。
 
-<!-- i18n-source: apply.md sha256:d9bea2e5901ae2b3d6b564246c6ea2195e23cade6b44e18d5220674e4a62802d -->
+<!-- i18n-source: apply.md sha256:8cdb7d256cfb51c34eb6d21cf1883196cad75be08b4e84d7347e2b3420ef4d19 -->
