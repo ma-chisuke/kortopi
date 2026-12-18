@@ -148,6 +148,7 @@ apply のトランザクション自身がキーを削除するか置き換え�
 - `make check-all` の、PostgreSQL 15 から 18 に対する `internal/postgres` の結合テスト：
   - `TestInsertAfterTheMatchKeyChanged` は、キーを読んでからテーブルを最初に読むまでのあいだに、ほかの接続からキーを変える。対象は、削除した主キーと、部分一意インデックス・列の多い一意インデックス・同じ列の一意インデックスに置き換えた主キーである。`"C"` の一意インデックスに置き換えた非決定的な照合順序の主キーと、`text_ops` の一意インデックスに置き換えた `citext` の主キーも対象にする。有効でなくしたインデックスと、削除した複数の列のキーも対象にする。`key` で挙げて削除した一意キーと、宣言したパーティションの上のパーティションテーブルの削除した主キーも対象にする。無効な `ON INSERT` のルールを持つテーブルも対象にする。どれもエラーで止まり、テーブルはほかのセッションが残したものを保つ。ただし、同じ列の一意インデックスでは、挿入が重複したキーで失敗する。主キーの名前なら、エラーはほかのトランザクションのものになる。ほかの名前なら、ほかの一意キーのものになる。通る場合も固定する。変わらないキー・`DEFERRABLE` の主キー・`INCLUDE` のある主キー・複数の列のキーである。`key` で挙げた一意キーと、`NULLS NOT DISTINCT` の一意キーも通る。前者のテーブルでは、文ごとのトリガーが1回だけ発火する。非決定的な照合順序のキー・`citext` のキー・`citext` の列での `text_ops` のキーも通る。`text` の上のドメインのキーと `integer` のキーも通る。パーティションテーブルと宣言したパーティションも通る。確認しないテーブルも通り、それは無効な `ON UPDATE` のルール、モード `insert` での `ON UPDATE` のルール、`user_catalog_table` を持つものである。PostgreSQL 18 では、確認しない `WITHOUT OVERLAPS` のキーで、行を挿入してコミットする。
   - `TestInsertAfterTheTransactionChangedTheMatchKey` は、apply のトランザクションの中で主キーを削除する。削除するのは、apply の一時テーブルが発火させるイベントトリガーである。そこで、非決定的な照合順序の主キーを `"C"` の一意インデックスに置き換えもする。どちらでも、トランザクションを挙げるエラーを固定する。
+  - `TestInsertAfterARowTriggerChangedTheMatchKey` は、apply のトランザクションの中で主キーを削除する。削除するのは、apply がそれより前にほかのテーブルへする挿入の、行ごとのトリガーである。同じエラーと、ロールバックが保つ行とキーを固定する。
   - `TestInsertAfterTheIndexOfTheMatchKeyBeganToDrop` は、テーブルを最初に読んだあとで、キーの一意インデックスの `DROP INDEX CONCURRENTLY` を始め、エラーを固定する。削除が待つあいだも、テーブルが持つキーの行をインデックスが拒むことを確かめる。
   - `TestInsertWaitsAtTheCheckOfTheMatchKey` は、挿入が要るロックを持ち、`--lock-timeout` で終わる挿入のエラーを固定する。確認がないときと同じエラーである。
 - `cmd/kortopi` の `TestMatchKeyDroppedDuringAnApplyCommand` は、issue 226 の再現を各バージョンで動かす。ほかのセッションがテーブルをロックし、apply は最初の読み込みで待つ。そのセッションは主キーを削除し、宣言した行のキーの行を挿入してコミットする。apply は計画を出し、終了コード 1 とエラーで終わる。テーブルはそのセッションの行を保ち、次の apply は主キーのないテーブルで止まる。キーの代わりにほかの名前の一意インデックスをそのセッションが置くと、apply は終了コード 1 と、ほかの一意キーのエラーで終わる。確認がなければ、同じテストは issue のとおりに終わる。`TestMatchKeyDroppedByTheTransactionOfAnApplyCommand` は、トランザクションを挙げるエラーの全体と、ロールバックが保つ行とキーを固定する。
@@ -194,4 +195,4 @@ apply のトランザクション自身がキーを削除するか置き換え�
 - [DROP INDEX](https://www.postgresql.org/docs/current/sql-dropindex.html)：`CONCURRENTLY` について
 - 利用者のためのリファレンス：[docs/reference/apply.ja.md](../reference/apply.ja.md#ほかのセッションが削除するか置き換えた照合キー)
 
-<!-- i18n-source: ADR-0086-check-the-match-key-of-a-table-right-before-the-insert-of-an-apply.md sha256:90395bb1314b76ef4f96a0263a64078aefd13deb03e9e8f7135ab68b0fd6b90c -->
+<!-- i18n-source: ADR-0086-check-the-match-key-of-a-table-right-before-the-insert-of-an-apply.md sha256:3d4eb78c802d090e0b8b30df8093cbbdfaa21d3ccbc33e4e897a91849d17691f -->

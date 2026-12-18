@@ -15,6 +15,7 @@ import (
 
 	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/plan"
 	"github.com/ma-chisuke/kortopi/internal/postgres/pgtest"
 )
 
@@ -434,6 +435,57 @@ func TestInsertAfterTheTransactionChangedTheMatchKey(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestInsertAfterARowTriggerChangedTheMatchKey runs an apply whose own
+// transaction drops the primary key of a table before its insert, through
+// a trigger of each row of an earlier insert of the apply, into another
+// table. The error names the transaction, as for an event trigger, and the
+// rollback keeps the rows and the key (ADR-0082, ADR-0086).
+func TestInsertAfterARowTriggerChangedTheMatchKey(t *testing.T) {
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, labelsSchema+`
+				CREATE TABLE app.first (id integer PRIMARY KEY);
+				CREATE FUNCTION app.drop_key() RETURNS trigger LANGUAGE plpgsql AS
+					$$BEGIN ALTER TABLE app.labels DROP CONSTRAINT IF EXISTS labels_pkey; RETURN NULL; END$$;
+				CREATE TRIGGER drop_key AFTER INSERT ON app.first FOR EACH ROW EXECUTE FUNCTION app.drop_key();`)
+			s := db.applySession(t, db.Config, writeFiles(t, map[string]string{
+				"app/first.csv":  "id\n1\n",
+				"app/labels.csv": "code,name\na,Alpha\nb,Beta\n",
+			}))
+			first := request(t, s, csvTable("app", "first", "id"), nil, config.ModeUpsert)
+			labels := request(t, s, csvTable("app", "labels", "code", "name"), nil, config.ModeUpsert)
+			for _, req := range []plan.DiffRequest{first, labels} {
+				if _, err := s.Diff(t.Context(), req); err != nil {
+					t.Fatalf("Diff: %v", err)
+				}
+			}
+			if _, err := s.Insert(t.Context(), first); err != nil {
+				t.Fatalf("Insert into app.first: %v", err)
+			}
+			_, err := s.Insert(t.Context(), labels)
+			want := `insert into table app.labels: the table has no valid unique index on the columns of its match key ("code") any more: ` +
+				"a trigger, a rule, or an event trigger dropped or replaced its primary key while the apply ran, " +
+				"so nothing would keep the insert from writing a row with the key of a row that the table holds: " +
+				"find what drops or replaces the primary key of table app.labels, among the triggers, the rules, and the constraint triggers of that table and of others, " +
+				"and the event triggers on DDL commands, which the temporary tables of the apply fire, and change it"
+			var gone *keyGoneError
+			if !errors.As(err, &gone) || err.Error() != want {
+				t.Errorf("Insert into app.labels:\n%v\nwant the error of the check of the match key:\n%s", err, want)
+			}
+			if err := s.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := dump(t, db, "app.first", "app.labels"); !slices.Equal(got, []string{"app.labels (a,Alpha)"}) {
+				t.Errorf("rows after the apply: %v", got)
+			}
+			if got := db.Query(t, `SELECT conname FROM pg_constraint WHERE conrelid = 'app.labels'::regclass AND contype = 'p'`); len(got) != 1 {
+				t.Errorf("primary keys after the apply: %v, want the one that the rollback keeps", got)
+			}
+		})
 	}
 }
 
