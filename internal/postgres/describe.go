@@ -57,6 +57,12 @@ type tableMeta struct {
 	// apply.
 	hasRules bool
 	rules    []plan.Rule
+	// noKeyCheck is true for a table on which PostgreSQL refuses INSERT ...
+	// ON CONFLICT, so that an apply cannot check its match key before its
+	// insert (keyCheck, ADR-0086): one with a rule ON UPDATE, whatever its
+	// state, or one marked as a catalog table of logical decoding
+	// (user_catalog_table).
+	noKeyCheck bool
 }
 
 // columnMeta is what a session knows about a column from the catalogs.
@@ -299,6 +305,9 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 				WHERE c.relkind = 'p' AND pt.relid <> c.oid
 				ORDER BY pt.level, partns.nspname COLLATE pg_catalog."C", pc.relname COLLATE pg_catalog."C"),
 			c.relhasrules,
+			c.relhasrules AND EXISTS (SELECT FROM pg_catalog.pg_rewrite AS rw WHERE rw.ev_class = c.oid AND rw.ev_type = '2')
+				OR c.relkind = 'r' AND EXISTS (SELECT FROM pg_catalog.pg_options_to_table(c.reloptions) AS o
+					WHERE o.option_name = 'user_catalog_table' AND o.option_value::pg_catalog.bool),
 			c.relkind = 'p' AND `+holdsForeignSQL("c.oid")+`,
 			CASE WHEN c.relkind = 'p' AND `+holdsForeignSQL("c.oid")+` THEN EXISTS (SELECT FROM pg_catalog.pg_partition_tree(c.oid::pg_catalog.regclass) AS lt
 				JOIN pg_catalog.pg_class AS lc ON lc.oid = lt.relid
@@ -320,7 +329,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 	for rows.Next() {
 		var schema, table, kind string
 		var oid uint32
-		var rowSecurity, hasRules, foreignTree, localPartitions bool
+		var rowSecurity, hasRules, noKeyCheck, foreignTree, localPartitions bool
 		// The functions of the privileges read the newest catalogs, and give
 		// NULL for a table of the snapshot that is gone.
 		var schemaUsage, selectable, insertable, updatable, deletable *bool
@@ -332,7 +341,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 		var partitionOf, partitions [][]string
 		var sequence []string
 		if err := rows.Scan(&schema, &table, &oid, &kind, &rowSecurity, &schemaUsage, &column, &notNull, &generated, &identityAlways, &typ, &hasDefault, &typeName, &collatable,
-			&selectable, &insertable, &updatable, &deletable, &partitionOf, &partitions, &hasRules, &foreignTree, &localPartitions, &sequence); err != nil {
+			&selectable, &insertable, &updatable, &deletable, &partitionOf, &partitions, &hasRules, &noKeyCheck, &foreignTree, &localPartitions, &sequence); err != nil {
 			return nil, fmt.Errorf("read the columns of the tables: %w", err)
 		}
 		m := metas[declaration.TableName{Schema: schema, Name: table}]
@@ -361,6 +370,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 		m.schemaUsage = *schemaUsage
 		m.deletable = *deletable
 		m.hasRules = hasRules
+		m.noKeyCheck = noKeyCheck
 		m.oid = oid
 		m.partitionOf, m.partitions = tableNames(partitionOf), tableNames(partitions)
 		if foreignTree {
