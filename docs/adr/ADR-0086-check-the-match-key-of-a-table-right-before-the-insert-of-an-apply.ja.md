@@ -118,6 +118,11 @@ apply が実行するもの：
 - スナップショットのあとで、ほかのセッションが `ON UPDATE` のルールか `user_catalog_table` を足すと、確認は `0A000` で失敗する。それは挿入のエラーとして伝わり、`ON CONFLICT` についての PostgreSQL のメッセージを含む。挿入は `ON CONFLICT` を持たない。
 - 計画が読んだあとで、ほかのセッションがキーの列への権限を取り消すと、確認は `42501` で失敗する。それは挿入のエラーとして伝わる。
 
+この記録は、ADR-0080 の範囲を変えない。
+確認は、apply のトリガーではなく、ほかのセッションがする変更のために加える。
+apply のトランザクション自身がキーを削除するか置き換えたときも、確認は apply を止め、トランザクションを挙げる。これは、ADR-0080 が保証の外に置くものの一部を ADR-0048 の確認が止めるのと同じであり、保証の一部ではない。
+トリガーによる定義の変更は、保証の外のままである。確認しないテーブルの照合キーの変更と、挿入のあとのキーの変更も同じである。
+
 この記録は ADR-0047 を次のように詳しくする。
 
 - 「ストレージを変えない変更は、確認には見えない。」ADR-0047 の確認については、今もそのとおりである。挿入する行のあるテーブルの照合キーの削除や置き換えは、ストレージをそのまま残す。それをこの記録の確認が、そのテーブルの挿入の前に見る。以前は、挿入がキーの同じ2つ目の行をコミットしていた。
@@ -182,4 +187,4 @@ apply が実行するもの：
 - [DROP INDEX](https://www.postgresql.org/docs/current/sql-dropindex.html)：`CONCURRENTLY` について
 - 利用者のためのリファレンス：[docs/reference/apply.ja.md](../reference/apply.ja.md#ほかのセッションが削除するか置き換えた照合キー)
 
-<!-- i18n-source: ADR-0086-check-the-match-key-of-a-table-right-before-the-insert-of-an-apply.md sha256:87cf0847445c82241199a835451c75a9aa6640fe8130b4946d24ff74100c2e73 -->
+<!-- i18n-source: ADR-0086-check-the-match-key-of-a-table-right-before-the-insert-of-an-apply.md sha256:90f9d4a78a15015c11fa677f2bea95ea92e7d0e429fe1cc7954ce44faf3769bb -->

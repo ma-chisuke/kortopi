@@ -118,6 +118,11 @@ What it does not cover:
 - A rule `ON UPDATE` or `user_catalog_table` that another session adds after the snapshot makes the check fail with `0A000`, which is reported as the error of the insert, with the message of PostgreSQL about `ON CONFLICT`, although the insert has none.
 - A privilege on the columns of the key that another session revokes after the plan read them makes the check fail with `42501`, which is reported as the error of the insert.
 
+This stays within ADR-0080.
+The check is added for a change that another session makes, which no trigger of the apply makes.
+Where the transaction of the apply dropped or replaced the key itself, the check stops the apply as well, and names the transaction, as the checks of ADR-0048 stop some of what ADR-0080 leaves outside its guarantee: that stop is no part of the guarantee.
+A change of a definition by a trigger stays outside the guarantee, also a change of the match key of a table that the check skips, or one after an insert.
+
 This refines ADR-0047:
 
 - "A change that leaves the storage as it is changes nothing that the check sees." That still holds for the check of ADR-0047. A drop or a replacement of the match key of a table with rows to insert, which leaves the storage as it is, is now seen by the check of this record, before the insert of that table, where the insert used to commit a second row with one key.
