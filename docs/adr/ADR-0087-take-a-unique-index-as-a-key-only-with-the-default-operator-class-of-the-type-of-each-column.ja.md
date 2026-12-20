@@ -31,7 +31,7 @@ INSERT INTO app.labels VALUES ('a', 'lower'), ('A', 'upper');
 インデックスは `a` と `A` を区別して保つので、テーブルは両方を持つ。
 計画は `citext` の等価性で行を照合し、その等価性は2つを1つのキーとみなす。
 `kortopi.toml` に `key = ["code"]` を書いて行 `a,x` を宣言すると、計画はその行を保存されている2つの行の両方と照合し、2つの更新を示した。apply はその行を両方に書き、終了コード 0 でコミットした。
-`bpchar` の既定のクラスである `bpchar_ops` は、その逆である。`text` と `varchar` は `bpchar` へバイナリ変換できるので、どちらの列にも `bpchar_ops` のインデックスを作れる。そのインデックスは `a` と `a` を1つのキーとみなし、計画はこの2つを区別する。
+`bpchar` の既定のクラスである `bpchar_ops` は、その逆である。`text` と `varchar` は `bpchar` へバイナリ変換できるので、どちらの列にも `bpchar_ops` のインデックスを作れる。そのインデックスは `'a'` と末尾に空白のある `'a '` を1つのキーとみなし、計画はこの2つを区別する。
 
 PostgreSQL 15 から 18 は、インデックスがクラスを指定しないとき、アクセスメソッドについての型の既定のクラスを同じ手順で見つける。その手順は `src/backend/commands/indexcmds.c` の `GetDefaultOpClass` にある。
 
@@ -169,4 +169,4 @@ ADR-0054 は今のままにする。
 - [pg_opclass](https://www.postgresql.org/docs/current/catalog-pg-opclass.html)（`opcdefault`）
 - 利用者向けの参照：[docs/reference/declaration.ja.md](../reference/declaration.ja.md#行を照合できないキー)
 
-<!-- i18n-source: ADR-0087-take-a-unique-index-as-a-key-only-with-the-default-operator-class-of-the-type-of-each-column.md sha256:08643467d9433570bd25c2ef8976aa5615ee48c0407b27cc15086f9f8c9c9dd5 -->
+<!-- i18n-source: ADR-0087-take-a-unique-index-as-a-key-only-with-the-default-operator-class-of-the-type-of-each-column.md sha256:1d26fd5913500f7ce32c49752a6dc3344ddf10c97af8b39fa4f73bcba093301f -->

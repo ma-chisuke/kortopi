@@ -31,7 +31,7 @@ INSERT INTO app.labels VALUES ('a', 'lower'), ('A', 'upper');
 The index keeps `a` and `A` apart, so the table holds both.
 A plan matches rows by the equality of `citext`, which takes them for one key.
 With `key = ["code"]` in `kortopi.toml` and the declared row `a,x`, the plan matched that row with both stored rows and showed two updates. The apply wrote it into both, and committed with exit status 0.
-`bpchar_ops`, the default class of `bpchar`, is the other way round: `text` and `varchar` are binary-coercible to `bpchar`, so an index of `bpchar_ops` can be made on a column of either, and it takes `a` and `a` for one key, which the plan tells apart.
+`bpchar_ops`, the default class of `bpchar`, is the other way round: `text` and `varchar` are binary-coercible to `bpchar`, so an index of `bpchar_ops` can be made on a column of either, and it takes `'a'` and `'a '`, with a space at its end, for one key, which the plan tells apart.
 
 PostgreSQL 15 to 18 find the default class of a type for an access method in the same way, when an index names no class (`GetDefaultOpClass` in `src/backend/commands/indexcmds.c`):
 
