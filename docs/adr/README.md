@@ -92,3 +92,4 @@ Each record states one decision and the reason for it. A later record replaces a
 | [ADR-0084](ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.md) | Check the counts of the deletions and the updates in every apply that writes, and go on where a write finds its rows written already | accepted | 2026-12-17 |
 | [ADR-0085](ADR-0085-refuse-a-primary-key-whose-index-is-not-valid-as-a-match-key.md) | Refuse a primary key whose index is not valid as a match key | accepted | 2026-12-18 |
 | [ADR-0086](ADR-0086-check-the-match-key-of-a-table-right-before-the-insert-of-an-apply.md) | Check the match key of a table right before the insert of an apply | accepted | 2026-12-19 |
+| [ADR-0087](ADR-0087-take-a-unique-index-as-a-key-only-with-the-default-operator-class-of-the-type-of-each-column.md) | Take a unique index as a key only with the default operator class of the type of each column | accepted | 2026-12-20 |
