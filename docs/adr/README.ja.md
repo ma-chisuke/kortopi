@@ -92,5 +92,6 @@
 | [ADR-0084](ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.ja.md) | 書き込みをするどの apply でも削除と更新の数を検査し、書き込みがその行をすでに書かれたものとして見つけたときは先へ進む | accepted | 2026-12-17 |
 | [ADR-0085](ADR-0085-refuse-a-primary-key-whose-index-is-not-valid-as-a-match-key.ja.md) | インデックスが有効でない主キーを照合キーにしない | accepted | 2026-12-18 |
 | [ADR-0086](ADR-0086-check-the-match-key-of-a-table-right-before-the-insert-of-an-apply.ja.md) | apply の挿入の直前に、テーブルの照合キーを確かめる | accepted | 2026-12-19 |
+| [ADR-0087](ADR-0087-take-a-unique-index-as-a-key-only-with-the-default-operator-class-of-the-type-of-each-column.ja.md) | 一意インデックスは、各列の型の既定の演算子クラスを使うときだけキーとみなす | accepted | 2026-12-20 |
 
-<!-- i18n-source: README.md sha256:8e3889d6770306051807eaadddc6fbf1fe88ac5da94cf65d9c9907ed97705636 -->
+<!-- i18n-source: README.md sha256:fa85586b789d534ac642d73b04795f8ee4835d594ad284ee8d8f43da74ffdbd2 -->

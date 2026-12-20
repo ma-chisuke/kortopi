@@ -559,6 +559,74 @@ func holdsForeignSQL(rel string) string {
 				JOIN pg_catalog.pg_class AS fc ON fc.oid = ft.relid WHERE fc.relkind = 'f')`
 }
 
+// defaultClassSQL is a scalar subquery that gives the default operator class
+// of the type typ for the access method am, both expressions of type oid,
+// as PostgreSQL 15 to 18 find it for an index that names no class
+// (GetDefaultOpClass), or NULL when the type has none (ADR-0087).
+//
+// PostgreSQL takes the base type of a domain, at any depth. Among the
+// classes of the access method that are marked default, the one for that
+// type wins. Otherwise it looks at the classes for a type that the base type
+// is binary-coercible to (IsBinaryCoercible): a polymorphic type that covers
+// it, as anyarray covers an array and record a composite type, or a type to
+// which it has an implicit cast WITHOUT FUNCTION. Of those, exactly one for
+// a preferred type of the category of the base type wins, else exactly one
+// at all: varchar, which is binary-coercible to both text and bpchar, takes
+// text_ops, since text is preferred among the strings. Two or more leave the
+// type without a default class.
+//
+// pg_opclass.opcdefault alone says only that a class is the default of its
+// own input type. text_ops is that of text, and an index on a column of
+// citext can use it, through the cast of citext to text, where the default
+// class of citext is citext_ops.
+func defaultClassSQL(typ, am string) string {
+	return `(WITH RECURSIVE chain(oid) AS (
+				SELECT ` + typ + `
+				UNION ALL
+				SELECT ty.typbasetype FROM chain JOIN pg_catalog.pg_type AS ty ON ty.oid = chain.oid WHERE ty.typtype = 'd'
+			), base AS (
+				SELECT ty.oid, ty.typtype, ty.typrelid, ty.typcategory,
+					CASE WHEN ty.typelem <> 0 AND ty.typsubscript = 'pg_catalog.array_subscript_handler'::pg_catalog.regproc
+						THEN ty.typelem ELSE 0 END AS elem
+				FROM chain JOIN pg_catalog.pg_type AS ty ON ty.oid = chain.oid
+				WHERE ty.typtype <> 'd'
+			), elems(oid) AS (
+				SELECT elem FROM base WHERE elem <> 0
+				UNION ALL
+				SELECT ty.typbasetype FROM elems JOIN pg_catalog.pg_type AS ty ON ty.oid = elems.oid WHERE ty.typtype = 'd'
+			), classes AS (
+				SELECT oc.oid, oc.opcintype = b.oid AS exact, it.typcategory = b.typcategory AND it.typispreferred AS preferred
+				FROM base AS b
+				JOIN pg_catalog.pg_opclass AS oc ON oc.opcmethod = ` + am + ` AND oc.opcdefault
+				JOIN pg_catalog.pg_type AS it ON it.oid = oc.opcintype
+				WHERE oc.opcintype = b.oid
+					OR oc.opcintype IN ('pg_catalog."any"'::pg_catalog.regtype, 'pg_catalog.anyelement'::pg_catalog.regtype,
+						'pg_catalog.anycompatible'::pg_catalog.regtype)
+					OR (b.elem <> 0 AND oc.opcintype IN ('pg_catalog.anyarray'::pg_catalog.regtype,
+						'pg_catalog.anycompatiblearray'::pg_catalog.regtype))
+					OR (b.elem = 0 AND oc.opcintype IN ('pg_catalog.anynonarray'::pg_catalog.regtype,
+						'pg_catalog.anycompatiblenonarray'::pg_catalog.regtype))
+					OR (b.typtype = 'e' AND oc.opcintype = 'pg_catalog.anyenum'::pg_catalog.regtype)
+					OR (b.typtype = 'r' AND oc.opcintype IN ('pg_catalog.anyrange'::pg_catalog.regtype,
+						'pg_catalog.anycompatiblerange'::pg_catalog.regtype))
+					OR (b.typtype = 'm' AND oc.opcintype IN ('pg_catalog.anymultirange'::pg_catalog.regtype,
+						'pg_catalog.anycompatiblemultirange'::pg_catalog.regtype))
+					OR (b.typrelid <> 0 AND oc.opcintype = 'pg_catalog.record'::pg_catalog.regtype)
+					OR (oc.opcintype = 'pg_catalog.record[]'::pg_catalog.regtype
+						AND EXISTS (SELECT FROM elems JOIN pg_catalog.pg_type AS ty ON ty.oid = elems.oid WHERE ty.typrelid <> 0))
+					OR EXISTS (SELECT FROM pg_catalog.pg_cast AS ca
+						WHERE ca.castsource = b.oid AND ca.casttarget = oc.opcintype AND ca.castmethod = 'b' AND ca.castcontext = 'i')
+			)
+			SELECT CASE
+				WHEN pg_catalog.count(*) FILTER (WHERE exact) > 0 THEN
+					CASE WHEN pg_catalog.count(*) FILTER (WHERE exact) = 1 THEN pg_catalog.min(oid) FILTER (WHERE exact) END
+				WHEN pg_catalog.count(*) FILTER (WHERE preferred) > 0 THEN
+					CASE WHEN pg_catalog.count(*) FILTER (WHERE preferred) = 1 THEN pg_catalog.min(oid) FILTER (WHERE preferred) END
+				WHEN pg_catalog.count(*) = 1 THEN pg_catalog.min(oid)
+				END
+			FROM classes)`
+}
+
 // keylessTree says why a partitioned table that holds a foreign table in its
 // tree of partitions, at any depth, can have no key that matches rows, and
 // what works in its place (ADR-0085). PostgreSQL 15 to 18 make no index on a
@@ -593,15 +661,30 @@ func keylessTree(local bool) *plan.Keyless {
 // A plan matches rows with the collation of each column and the default
 // equality of its type. A key is kept only when its index agrees: for every
 // key column, the collation of the index is that of the column, and the
-// operator class is a default one. Otherwise the index could hold two rows
-// that a plan takes for one, or tell apart two rows that a plan matches; such
-// a key is set aside, with the reason, so that an error can name it.
+// operator class is the default class of the type of the column, as
+// PostgreSQL finds it for an index that names none (defaultClassSQL,
+// ADR-0087), for the access method of the index. A class that is the default
+// of another type, as text_ops on a column of citext, does not agree.
+// Otherwise the index could hold two rows that a plan takes for one, or tell
+// apart two rows that a plan matches; such a key is set aside, with the
+// reason, so that an error can name it.
 func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) error {
 	oids := make([]uint32, 0, len(byOID))
 	for oid := range byOID {
 		oids = append(oids, oid)
 	}
-	rows, err := s.tx.Query(ctx, `SELECT i.indrelid, i.indisprimary, ic.relname::pg_catalog.text,
+	// defaults holds the default class of each type of a key column, for
+	// each access method of the indexes, read once for each pair.
+	rows, err := s.tx.Query(ctx, `WITH defaults AS MATERIALIZED (
+			SELECT d.typ, d.am, `+defaultClassSQL("d.typ", "d.am")+` AS class
+			FROM (SELECT DISTINCT a.atttypid, ic.relam
+				FROM pg_catalog.pg_index AS i
+				JOIN pg_catalog.pg_class AS ic ON ic.oid = i.indexrelid
+				CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::pg_catalog.int2[]) WITH ORDINALITY AS k(attnum, n)
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+				WHERE i.indrelid = ANY ($1::pg_catalog.oid[]) AND i.indisunique AND k.n <= i.indnkeyatts) AS d(typ, am)
+		)
+		SELECT i.indrelid, i.indisprimary, ic.relname::pg_catalog.text,
 			ARRAY(SELECT pc.relname::pg_catalog.text FROM pg_catalog.pg_partition_tree(i.indexrelid::pg_catalog.regclass) AS pt
 				JOIN pg_catalog.pg_class AS pc ON pc.oid = pt.relid),
 			ARRAY(SELECT a.attname::pg_catalog.text
@@ -615,8 +698,8 @@ func (s *Session) readKeys(ctx context.Context, byOID map[uint32]*tableMeta) err
 					pg_catalog.unnest(i.indcollation::pg_catalog.oid[]),
 					pg_catalog.unnest(i.indclass::pg_catalog.oid[])) WITH ORDINALITY AS k(attnum, coll, opclass, n)
 				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
-				JOIN pg_catalog.pg_opclass AS oc ON oc.oid = k.opclass
-				WHERE k.n <= i.indnkeyatts AND (k.coll IS DISTINCT FROM a.attcollation OR NOT oc.opcdefault)
+				WHERE k.n <= i.indnkeyatts AND (k.coll IS DISTINCT FROM a.attcollation
+					OR k.opclass IS DISTINCT FROM (SELECT d.class FROM defaults AS d WHERE d.typ = a.atttypid AND d.am = ic.relam))
 				ORDER BY k.n LIMIT 1),
 			CASE WHEN NOT i.indisvalid THEN 'invalid'
 				WHEN i.indisprimary THEN ''

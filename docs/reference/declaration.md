@@ -380,7 +380,7 @@ A table that the file does not name uses mode `upsert` and matches rows by its p
   - are all named by the file of the table;
   - have types with an equality and a B-tree ordering, so that the plan can match and sort the rows by them.
 
-  A unique index, the one of the primary key included, counts as a key only when it uses, for every key column, the collation of the column and the default operator class of its type. An index on `code COLLATE "C"` for a column with another collation, or on `slug text_pattern_ops`, is not a key, because it could tell apart two values that the plan takes for one, or the other way round.
+  A unique index, the one of the primary key included, counts as a key only when it uses, for every key column, the collation of the column and the default operator class of the type of the column: the class that PostgreSQL gives the column when an index names none. An index on `code COLLATE "C"` for a column with another collation, on `slug text_pattern_ops`, or on `code text_ops` for a column of `citext` is not a key, because it could tell apart two values that the plan takes for one, or the other way round. `text_ops` is the default class of `text`, not of `citext`, and keeps apart `a` and `A`, which `citext` takes for one value.
 
   The primary key counts only when its index is valid too. `ALTER TABLE ONLY` adds to a partitioned table with partitions a primary key whose index is not valid, and the table can then hold two rows with one value of the key ([A key that cannot match rows](#a-key-that-cannot-match-rows)). A table that holds a foreign table as a partition, at any depth, can have no key at all.
 
@@ -663,7 +663,13 @@ kortopi: table facility.room_types has no key that can match rows: the unique ke
 kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code": name the columns of one of its keys, ("id")
 ```
 
-A unique index that uses another collation than its column, or an operator class that is not the default, cannot match rows as a plan compares them. Create a unique index on the column itself, or name another key.
+A unique index that uses another collation than its column, or an operator class that is not the default class of the type of the column, cannot match rows as a plan compares them. The default class of another type is no exception: a unique index on `code text_ops` for a column of `citext` keeps apart `a` and `A`, which a plan takes for one key, so the table can hold both. A plan and an apply of such a table stop before any write, also with `key`:
+
+```text
+kortopi: data/kortopi.toml: key ("code") of table app.labels is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code", and the table has no other key: give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class, and name it with key in [tables."app.labels"] of data/kortopi.toml if it is a unique key
+```
+
+Create a unique index on the column itself, which names no collation and no operator class, or name another key. While the table holds two rows that the default class takes for one, as `a` and `A` in a column of `citext`, that index cannot be created, so make the rows unique first.
 
 A unique index that is partial, holds an expression, or is not valid, and a `UNIQUE` constraint that is `DEFERRABLE`, are no key either, and the error says which one the table has, and why:
 
