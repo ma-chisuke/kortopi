@@ -301,6 +301,193 @@ func TestDescribeKeysThatMatchAsAPlanDoes(t *testing.T) {
 	}
 }
 
+// TestDescribeKeysOfTheDefaultClassOfTheirType holds the rule of ADR-0087: a
+// unique index counts as a key only when the operator class of each key
+// column is the default class of the type of the column, as PostgreSQL finds
+// it for an index that names no class. For each type, the test pins the
+// class that PostgreSQL gives such an index, and that defaultClassSQL names
+// the same one, and Describe keeps the index as a key: types with a class of
+// their own, types that take one through a cast WITHOUT FUNCTION or a
+// polymorphic class, domains, citext in a schema other than public, and a
+// column of a nondeterministic collation. varchar is binary-coercible to text
+// and to bpchar, and takes text_ops, the class of the preferred type of its
+// category; a type of another category with the same casts has no default
+// class, and neither does xid, for which PostgreSQL makes no index that names
+// no class. PostgreSQL takes each index that counts, and none of the others,
+// for a UNIQUE constraint with USING INDEX.
+//
+// An index of the default class of another type is set aside, with the
+// reason of a class that is not the default: text_ops on a column of citext,
+// as in issue 229, where the index keeps apart a and A, which the plan takes
+// for one key, and bpchar_ops on a column of text or varchar, which takes a
+// and "a " for one key, where the plan keeps them apart; and oid_ops on a
+// column of integer, which has a class of its own. So is one of a class that
+// is the default of no type, text_pattern_ops, as before.
+func TestDescribeKeysOfTheDefaultClassOfTheirType(t *testing.T) {
+	// counted are the columns whose unique index names no class, each with
+	// its type and the class that PostgreSQL gives the index. No name is the
+	// start of another, so the indexes sort as their columns do.
+	counted := []struct{ column, typ, class string }{
+		{"c_array_int", "integer[]", "array_ops"},
+		{"c_array_text", "text[]", "array_ops"},
+		{"c_bigint", "bigint", "int8_ops"},
+		{"c_bool", "boolean", "bool_ops"},
+		{"c_char", "character(3)", "bpchar_ops"},
+		{"c_cidr", "cidr", "inet_ops"},
+		{"c_citext", "ext.citext", "citext_ops"},
+		{"c_composite", "s.pair", "record_ops"},
+		{"c_date", "date", "date_ops"},
+		{"c_domain_domain", "s.short_code", "text_ops"},
+		{"c_domain_int", "s.num", "int4_ops"},
+		{"c_domain_text", "s.code", "text_ops"},
+		{"c_enum", "s.mood", "enum_ops"},
+		{"c_integer", "integer", "int4_ops"},
+		{"c_multirange", "int4multirange", "multirange_ops"},
+		{"c_name", "name", "name_ops"},
+		{"c_nondeterministic", "text COLLATE s.ci", "text_ops"},
+		{"c_numeric", "numeric", "numeric_ops"},
+		{"c_range", "int4range", "range_ops"},
+		{"c_regclass", "regclass", "oid_ops"},
+		{"c_smallint", "smallint", "int2_ops"},
+		{"c_string", "s.string", "text_ops"},
+		{"c_text", "text", "text_ops"},
+		{"c_timestamptz", "timestamptz", "timestamptz_ops"},
+		{"c_uuid", "uuid", "uuid_ops"},
+		{"c_varchar", "character varying(10)", "text_ops"},
+	}
+	// setAside are the columns whose unique index names a class that is not
+	// the default of the type of the column, each with that default, or "-"
+	// for none.
+	setAside := []struct{ column, typ, class, def string }{
+		{"x_citext", "ext.citext", "text_ops", "citext_ops"},
+		{"x_int_oid", "integer", "oid_ops", "int4_ops"},
+		{"x_label", "s.label", "text_ops", "-"},
+		{"x_pattern", "text", "text_pattern_ops", "text_ops"},
+		{"x_text_bpchar", "text", "bpchar_ops", "text_ops"},
+		{"x_varchar_bpchar", "character varying(10)", "bpchar_ops", "text_ops"},
+	}
+	// s.string and s.label are text, collatable as text is, with casts
+	// WITHOUT FUNCTION to text and to bpchar. s.string is of the category of the strings, whose preferred
+	// type is text; s.label is of the category of the types of users, which
+	// has none, so it has no default class.
+	schema := `CREATE SCHEMA s; CREATE SCHEMA ext; CREATE EXTENSION citext SCHEMA ext;
+		CREATE COLLATION s.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+		CREATE TYPE s.pair AS (a integer, b text);
+		CREATE TYPE s.mood AS ENUM ('sad', 'ok');
+		CREATE DOMAIN s.code AS text;
+		CREATE DOMAIN s.short_code AS s.code CHECK (length(VALUE) < 10);
+		CREATE DOMAIN s.num AS integer;
+		CREATE TYPE s.string; CREATE TYPE s.label;
+		CREATE FUNCTION s.string_in(cstring) RETURNS s.string LANGUAGE internal IMMUTABLE STRICT AS 'textin';
+		CREATE FUNCTION s.string_out(s.string) RETURNS cstring LANGUAGE internal IMMUTABLE STRICT AS 'textout';
+		CREATE TYPE s.string (INPUT = s.string_in, OUTPUT = s.string_out, LIKE = text, CATEGORY = 'S', COLLATABLE = true);
+		CREATE FUNCTION s.label_in(cstring) RETURNS s.label LANGUAGE internal IMMUTABLE STRICT AS 'textin';
+		CREATE FUNCTION s.label_out(s.label) RETURNS cstring LANGUAGE internal IMMUTABLE STRICT AS 'textout';
+		CREATE TYPE s.label (INPUT = s.label_in, OUTPUT = s.label_out, LIKE = text, COLLATABLE = true);
+		CREATE CAST (s.string AS text) WITHOUT FUNCTION AS IMPLICIT;
+		CREATE CAST (s.string AS bpchar) WITHOUT FUNCTION AS IMPLICIT;
+		CREATE CAST (s.label AS text) WITHOUT FUNCTION AS IMPLICIT;
+		CREATE CAST (s.label AS bpchar) WITHOUT FUNCTION AS IMPLICIT;
+		CREATE TABLE s.t (id integer PRIMARY KEY`
+	for _, c := range counted {
+		schema += ", " + c.column + " " + c.typ + " NOT NULL"
+	}
+	for _, c := range setAside {
+		schema += ", " + c.column + " " + c.typ + " NOT NULL"
+	}
+	schema += ");\n"
+	for _, c := range counted {
+		schema += fmt.Sprintf("CREATE UNIQUE INDEX %[1]s_key ON s.t (%[1]s);\n", c.column)
+	}
+	for _, c := range setAside {
+		schema += fmt.Sprintf("CREATE UNIQUE INDEX %[1]s_key ON s.t (%[1]s %[2]s);\n", c.column, c.class)
+	}
+	// PostgreSQL makes a UNIQUE constraint of exactly the indexes that
+	// count: it requires of such an index the default class of the type of
+	// each column.
+	for _, c := range counted {
+		schema += fmt.Sprintf("ALTER TABLE s.t ADD CONSTRAINT %[1]s_key UNIQUE USING INDEX %[1]s_key;\n", c.column)
+	}
+	for _, c := range setAside {
+		schema += fmt.Sprintf(`DO $$ BEGIN
+				ALTER TABLE s.t ADD CONSTRAINT %[1]s_key UNIQUE USING INDEX %[1]s_key;
+				RAISE 'a UNIQUE constraint took the index of %[2]s on column %[1]s';
+			EXCEPTION WHEN wrong_object_type THEN NULL;
+			END $$;
+			`, c.column, c.class)
+	}
+	// PostgreSQL makes no index that names no class on a column of a type
+	// without a default class.
+	schema += `CREATE TABLE s.none (label s.label, x xid);
+		DO $$ BEGIN
+			CREATE UNIQUE INDEX ON s.none (label);
+			RAISE 'an index on s.label that names no class was made';
+		EXCEPTION WHEN undefined_object THEN NULL;
+		END $$;
+		DO $$ BEGIN
+			CREATE UNIQUE INDEX ON s.none (x);
+			RAISE 'an index on xid that names no class was made';
+		EXCEPTION WHEN undefined_object THEN NULL;
+		END $$;`
+	defaultClass := `COALESCE((SELECT oc.opcname::pg_catalog.text FROM pg_catalog.pg_opclass AS oc WHERE oc.oid = ` +
+		defaultClassSQL("a.atttypid", "(SELECT am.oid FROM pg_catalog.pg_am AS am WHERE am.amname = 'btree')") + `), '-')`
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, schema)
+			// For each column: the class of its index, and the class that
+			// defaultClassSQL names for its type, for B-tree.
+			got := db.Query(t, `SELECT a.attname::pg_catalog.text, ioc.opcname::pg_catalog.text, `+defaultClass+`
+				FROM pg_catalog.pg_index AS i
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+				JOIN pg_catalog.pg_opclass AS ioc ON ioc.oid = i.indclass[0]
+				WHERE i.indrelid = 's.t'::pg_catalog.regclass AND NOT i.indisprimary
+				ORDER BY a.attname`)
+			var want [][]string
+			for _, c := range counted {
+				want = append(want, []string{c.column, c.class, c.class})
+			}
+			for _, c := range setAside {
+				want = append(want, []string{c.column, c.class, c.def})
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("the class of each index and the default class of its column:\n%v\nwant\n%v", got, want)
+			}
+			got = db.Query(t, `SELECT a.attname::pg_catalog.text, `+defaultClass+`
+				FROM pg_catalog.pg_attribute AS a WHERE a.attrelid = 's.none'::pg_catalog.regclass AND a.attnum > 0 ORDER BY a.attnum`)
+			if want := [][]string{{"label", "-"}, {"x", "-"}}; !reflect.DeepEqual(got, want) {
+				t.Errorf("the default class of the types without one = %v, want %v", got, want)
+			}
+
+			name := declaration.TableName{Schema: "s", Name: "t"}
+			infos, err := db.session(t, t.TempDir()).Describe(t.Context(), []declaration.TableName{name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			info := infos[name]
+			if want := []string{"id"}; !slices.Equal(info.PrimaryKey, want) {
+				t.Errorf("PrimaryKey = %v, want %v", info.PrimaryKey, want)
+			}
+			var wantKeys [][]string
+			for _, c := range counted {
+				wantKeys = append(wantKeys, []string{c.column})
+			}
+			if !reflect.DeepEqual(info.UniqueKeys, wantKeys) {
+				t.Errorf("UniqueKeys = %v, want %v", info.UniqueKeys, wantKeys)
+			}
+			var wantAside []plan.SetAsideKey
+			for _, c := range setAside {
+				wantAside = append(wantAside, plan.SetAsideKey{
+					Columns: []string{c.column}, Reason: fmt.Sprintf("its index uses an operator class that is not the default for column %q", c.column),
+				})
+			}
+			if !reflect.DeepEqual(info.SetAsideKeys, wantAside) {
+				t.Errorf("SetAsideKeys = %+v, want %+v", info.SetAsideKeys, wantAside)
+			}
+		})
+	}
+}
+
 // A primary key whose index is not valid is no match key: the index could
 // hold two rows that the plan takes for one. It is set aside as a unique
 // index that is not valid is, with the reason and the step that makes it

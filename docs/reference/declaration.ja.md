@@ -381,7 +381,7 @@ mode = "insert"
   - どの列も、そのテーブルのファイルが挙げている。
   - どの列の型も、等価性と B-tree の順序を持つ。計画は、それらで行を照合し、並べるからである。
 
-  一意インデックスは、主キーのものも含め、キーのどの列についても列の照合順序と型の既定の演算子クラスを使うときだけ、キーとみなす。ほかの照合順序を持つ列に対する `code COLLATE "C"` のインデックスや、`slug text_pattern_ops` のインデックスはキーではない。計画が1つとみなす2つの値をインデックスが区別したり、その逆が起きたりしうるからである。
+  一意インデックスは、主キーのものも含め、キーのどの列についても列の照合順序と列の型の既定の演算子クラスを使うときだけ、キーとみなす。そのクラスは、インデックスがクラスを指定しないとき、PostgreSQL がその列に与えるものである。ほかの照合順序を持つ列に対する `code COLLATE "C"` のインデックスや、`slug text_pattern_ops` のインデックスはキーではない。`citext` の列に対する `code text_ops` のインデックスも同じである。どれも、計画が1つとみなす2つの値をインデックスが区別したり、その逆が起きたりしうるからである。`text_ops` は `citext` ではなく `text` の既定のクラスであり、`citext` が1つの値とみなす `a` と `A` を区別する。
 
   主キーも、インデックスが有効なときに限ってキーとみなす。`ALTER TABLE ONLY` がパーティションを持つパーティションテーブルに加える主キーは、インデックスが有効でない。そのテーブルは、キーの値が同じ2つの行を持ちうる（[行を照合できないキー](#行を照合できないキー)）。外部テーブルをどこかの深さでパーティションに持つテーブルは、キーを1つも持てない。
 
@@ -666,7 +666,13 @@ kortopi: table facility.room_types has no key that can match rows: the unique ke
 kortopi: data/kortopi.toml: key ("code") of table facility.rooms is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code": name the columns of one of its keys, ("id")
 ```
 
-列とは違う照合順序や、既定でない演算子クラスを使う一意インデックスは、計画が比べるとおりには行を照合できない。列そのものに一意インデックスを作るか、別のキーを指定する。
+列とは違う照合順序や、列の型の既定でない演算子クラスを使う一意インデックスは、計画が比べるとおりには行を照合できない。ほかの型の既定のクラスも、例外ではない。`citext` の列に対する `code text_ops` の一意インデックスは、計画が1つのキーとみなす `a` と `A` を区別するので、テーブルは両方を持てる。そのようなテーブルの計画と適用は、`key` があっても、どの書き込みよりも前に止まる。
+
+```text
+kortopi: data/kortopi.toml: key ("code") of table app.labels is a unique key that cannot match rows, because its index uses an operator class that is not the default for column "code", and the table has no other key: give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class, and name it with key in [tables."app.labels"] of data/kortopi.toml if it is a unique key
+```
+
+照合順序も演算子クラスも指定しない一意インデックスを列そのものに作るか、別のキーを指定する。既定のクラスが同じとみなす2つの行をテーブルが持つ間は、そのインデックスを作れない。`citext` の列の `a` と `A` がその例であり、先に行を一意にする。
 
 部分的な一意インデックス、式を持つ一意インデックス、有効でない一意インデックス、`DEFERRABLE` の `UNIQUE` 制約も、キーにならない。エラーは、テーブルの持つものがどれかと、その理由を伝える。
 
@@ -825,4 +831,4 @@ kortopi: data/facility/room_types.csv:3: the line \. ends the data of COPY on Po
 - 2つの行が持つキー・NOT NULL の列の NULL・現在の時刻を表す語・`\.` の行は、列の受け付けない値と同じく、それを含む最初のテーブルで計画を止める。
 - 挿入する行が値を得られない列と、削除が消すか変える宣言した行は、テーブルを比べたあとに、すべてのテーブルについてまとめて報告する。
 
-<!-- i18n-source: declaration.md sha256:059709bc0feeaa617118b3a9a42651c05ef0b91b2e5122a84f572a720d9fe913 -->
+<!-- i18n-source: declaration.md sha256:9451e138830cd4aa9995634f17abeae52a78da6753a57108358e2605d5654fb5 -->

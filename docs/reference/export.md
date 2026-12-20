@@ -232,6 +232,12 @@ When the table has neither, no setting helps: a plan of the table fails until th
 note: table misc.tags has neither a primary key nor a unique key, so its rows are sorted by all their columns, and a plan of it fails: a match key must be a primary key or a unique key of the table, so give the table one in the schema
 ```
 
+A table whose unique keys cannot match rows, because an index uses another collation than its column or another operator class than the default class of the type of the column ([Declaration files](declaration.md#a-key-that-cannot-match-rows)), is exported as a table without a key, sorted by all its columns, and the note names the keys and why. Here the only key is a unique index on `code text_ops` for a column of `citext`:
+
+```text
+note: table app.labels has no key that can match rows, so its rows are sorted by all their columns, and a plan of it fails: the unique key ("code") cannot, because its index uses an operator class that is not the default for column "code": give the table a primary key or a unique key whose columns are NOT NULL and whose index uses the collation of each column and its default operator class
+```
+
 A table whose primary key cannot match rows, because its index is not valid ([Declaration files](declaration.md#a-key-that-cannot-match-rows)), is exported as a table without a key, sorted by all its columns, and the note says why a plan does not use its primary key:
 
 ```text
