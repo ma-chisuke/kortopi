@@ -224,6 +224,19 @@ type Session struct {
 	// action can run in turn, as Triggers read them last, for the bounds of
 	// CheckCounts (ADR-0084).
 	updateKeys []updateKey
+	// reach holds the temporary tables in which the first write of an apply
+	// recorded the rows that the actions of updateKeys reach and that the
+	// plan updates or deletes, and reachRecorded is true once that write
+	// has queued them (recordReach, ADR-0088).
+	reach         []reachRecord
+	reachRecorded bool
+	// updated holds the order of the tables whose rows Update updated, and
+	// updatePicks and deletePicks the temporary tables in which the pick of
+	// the update and of the deletion of each table recorded the rows that its
+	// statement wrote, which the allowance of the actions ON UPDATE reads
+	// (ADR-0088).
+	updated                  map[declaration.TableName]int
+	updatePicks, deletePicks map[declaration.TableName]string
 	// effect is the temporary table of the rows that the deletions reach,
 	// which Effects made last (ADR-0039), and effectUpdates the most updates
 	// that the deletions may make in each partitioned table at the top of a

@@ -71,8 +71,9 @@ func (s *Session) PrepareWrites(ctx context.Context, deletes bool) (err error) {
 // and the effect of the deletions counted, and its updates to the rows that
 // the updates of the apply wrote and the effect counted at least, and to the
 // rows to update of the plan, the effect, and the actions ON UPDATE of its
-// foreign keys at most. A table that no write reaches has no deletion and
-// no update. One error names every table whose counts differ.
+// foreign keys at most, by what the writes of the apply did to the rows that
+// the actions reach (allowanceSQL). A table that no write reaches has no
+// deletion and no update. One error names every table whose counts differ.
 //
 // A table of unplanned, which the settings name in allow_unplanned_changes,
 // may show more deletions and updates than the plan, and any insertions,
@@ -98,8 +99,9 @@ func (s *Session) CheckCounts(ctx context.Context, tables []apply.TableWrites, u
 	deleted := s.effect != "" && s.deletesChecked
 	var now relationCounts
 	var effect map[uint32]effectCount
+	var allowed map[declaration.TableName]actionAllowance
 	if deleted {
-		if _, err := s.runDeferred(ctx, false); err != nil {
+		if _, allowed, err = s.runDeferred(ctx, false); err != nil {
 			return apply.Counted{}, err
 		}
 		if err := s.checkReachable(ctx); err != nil {
@@ -114,7 +116,7 @@ func (s *Session) CheckCounts(ctx context.Context, tables []apply.TableWrites, u
 		if now, effect, err = s.readCountsAndEffect(ctx); err != nil {
 			return apply.Counted{}, err
 		}
-	} else if now, err = s.runDeferred(ctx, true); err != nil {
+	} else if now, allowed, err = s.runDeferred(ctx, true); err != nil {
 		return apply.Counted{}, err
 	}
 	named := make(map[uint32]declaration.TableName, len(unplanned))
@@ -123,7 +125,7 @@ func (s *Session) CheckCounts(ctx context.Context, tables []apply.TableWrites, u
 			named[oid] = name
 		}
 	}
-	bounds := countBounds(s.countedTables(tables), effect, s.updateKeys)
+	bounds := countBounds(s.countedTables(tables), effect, s.updateKeys, allowed)
 	c := countCheck{s: s, now: now, bounds: bounds, named: named, unplanned: unplanned, deleted: deleted}
 	return c.run(ctx, tables)
 }
@@ -293,16 +295,16 @@ type treeBound struct {
 // top (ADR-0084). It is the one place that computes the bounds: of an apply
 // with or without deletions, whose effect enters as numbers, by tree.
 //
-// The allowance of the actions ON UPDATE: for each foreign key with an
-// action ON UPDATE CASCADE, SET NULL, or SET DEFAULT whose referencing table
-// lies in the tree, the rows of the declared tables of the tree that the
-// action reaches and that the plan writes, as the apply read them before its
-// first write (reachedReads): the rows that the plan updates and that the
-// action does not leave as declared, and, where the apply deletes, the rows
-// that it deletes. An action that updates a row that the plan deletes, or
-// that the plan updates again after it, is so within the plan, and an
-// action on any other row has no room of its own.
-func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []updateKey) map[uint32]*treeBound {
+// The allowance of the actions ON UPDATE: for each declared table of the
+// tree, what allowed holds for it, by the rows that the actions of foreign
+// keys ON UPDATE CASCADE, SET NULL, or SET DEFAULT reach and what the writes
+// of the apply did to them (allowanceSQL, ADR-0088): the updates that the
+// actions make beyond the rows to update of the plan, and, where the apply
+// deletes, the updates that they make in rows that its deletion deleted. An
+// action that updates a row that the deletion of the apply deletes, or that
+// the update of the apply writes again after it, is so within the plan, and
+// an action on any other row has no room of its own.
+func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []updateKey, allowed map[declaration.TableName]actionAllowance) map[uint32]*treeBound {
 	bounds := make(map[uint32]*treeBound)
 	bound := func(top uint32, name declaration.TableName) *treeBound {
 		b := bounds[top]
@@ -326,6 +328,11 @@ func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []up
 		b.inserts += int64(len(d.Inserts))
 		b.moves = b.moves || t.moves && len(d.Updates) > 0
 		b.sync = b.sync || t.sync
+		a := allowed[t.Plan.Name]
+		b.most += a.updates
+		if t.Deletes {
+			b.most += a.deletes
+		}
 	}
 	for top, e := range effect {
 		b := bound(top, e.name)
@@ -335,261 +342,20 @@ func countBounds(tables []countedTable, effect map[uint32]effectCount, keys []up
 		b.moves = b.moves || e.moves
 		b.reached = b.reached || e.deleted > 0 || e.changed > 0
 	}
-	for _, k := range keys {
+	for i, k := range keys {
 		b := bound(k.top, k.topName)
 		b.keys = append(b.keys, k)
 		b.moves = b.moves || k.moves
-		for _, t := range tables {
-			r, ok := k.reached[t.Plan.Name]
-			if t.top != k.top || !ok {
-				continue
-			}
-			b.most += r.updated
-			if t.Deletes && r.deleted > 0 {
-				b.most += r.deleted
-				if !slices.ContainsFunc(b.deleteKeys, func(d updateKey) bool { return d.name == k.name && d.relName == k.relName }) {
-					b.deleteKeys = append(b.deleteKeys, k)
-				}
-			}
+		// The key reaches rows that the apply deletes: its update can change
+		// the key of such a row, which the deletion then misses.
+		deletes := slices.ContainsFunc(tables, func(t countedTable) bool {
+			return t.top == k.top && t.Deletes && slices.Contains(allowed[t.Plan.Name].deleteKeys, i)
+		})
+		if deletes && !slices.ContainsFunc(b.deleteKeys, func(d updateKey) bool { return d.name == k.name && d.relName == k.relName }) {
+			b.deleteKeys = append(b.deleteKeys, k)
 		}
 	}
 	return bounds
-}
-
-// reachedReads returns the reads, before the first write of an apply, of the
-// rows that the action of each key of keys reaches and that the plan writes
-// (ADR-0084), which set reached of the key: for each declared table whose
-// rows are rows of the referencing relation of the key, the stored rows that
-// the plan updates, in whatever column, and those that it deletes, that
-// reference, by the values that they hold, a stored row of a declared table
-// of the referenced relation whose referenced columns the plan changes. A
-// row references a row by the operators of the key, and by the collation by
-// which the action finds the rows (actionCollation), as the action finds
-// it, so a row with NULL in a column of the key references none. The check of
-// the counts takes the rows to delete only where the apply deletes them.
-// A row to update of a key of the table to itself counts only where it
-// references a row of another declared table: one statement writes the
-// referenced row and the referencing row, and its action, which runs after
-// the statement, finds the row holding its declared value already.
-//
-// A row to update counts only where the action does not leave it as its
-// declared row has it (keptCondition). A row that the action leaves so
-// shows one update, the action, which stands for the update that the plan
-// shows: the update of the plan then finds the row holding its declared
-// values, and writes nothing. A row that the action does not leave so shows
-// two, the action and the update of the plan, and the allowance holds the
-// second. A row that the apply deletes counts either way.
-//
-// Where the read cannot establish that a row is reached, the row does not
-// count, and the check errs on the side of stopping: a column of the key
-// that the role may not read, an operator that cannot be named, a declared
-// table above the relation of the key, whose other rows the key does not
-// hold, and a referenced row whose referenced columns only an action
-// changes. Where it cannot establish that the action leaves a reached row
-// as declared, the row counts.
-func (s *Session) reachedReads(keys []updateKey) []batchRead {
-	names := sortedNames(s.loaded)
-	var out []batchRead
-	for i := range keys {
-		k := &keys[i]
-		if len(k.ops) == 0 {
-			continue
-		}
-		var parts []string
-		var tables []declaration.TableName
-		for _, name := range names {
-			lt := s.loaded[name]
-			if !lt.within(k.relName) || !lt.meta.readable(k.columns) {
-				continue
-			}
-			var differs []string
-			if lt.updates > 0 {
-				for _, col := range lt.c.compare {
-					differs = append(differs, lt.c.differs(col))
-				}
-			}
-			updated, deleted := "false", "false"
-			if reach := s.reachCondition(names, k, name, nil); len(differs) > 0 && reach != "" {
-				cond := lt.c.match() + " AND (" + strings.Join(differs, " OR ") + ")"
-				if kept := s.keptCondition(names, k, name, lt); kept != "" {
-					cond += " AND NOT (" + kept + ")"
-				}
-				updated = "EXISTS (SELECT FROM " + lt.c.declared + " AS " + declaredAlias + " WHERE " + cond + ") AND (" + reach + ")"
-			}
-			if reach := s.reachCondition(names, k, declaration.TableName{}, nil); lt.sync && lt.deletes > 0 && reach != "" {
-				deleted = lt.c.unmatched() + " AND (" + reach + ")"
-			}
-			if updated == "false" && deleted == "false" {
-				continue
-			}
-			parts = append(parts, "SELECT "+strconv.Itoa(len(tables))+", pg_catalog.count(*) FILTER (WHERE "+updated+"), pg_catalog.count(*) FILTER (WHERE "+deleted+")"+
-				" FROM "+lt.c.stored+" AS "+storedAlias+" WHERE ("+updated+") OR ("+deleted+")")
-			tables = append(tables, name)
-		}
-		if len(parts) == 0 {
-			continue
-		}
-		out = append(out, batchRead{
-			what: fmt.Sprintf("read the rows that foreign key %q (ON UPDATE %s) reaches", k.name, k.action),
-			sql:  strings.Join(parts, " UNION ALL "),
-			scan: func(rows pgx.Rows) error {
-				k.reached = make(map[declaration.TableName]reachedRows, len(tables))
-				for rows.Next() {
-					var i int
-					var r reachedRows
-					if err := rows.Scan(&i, &r.updated, &r.deleted); err != nil {
-						return err
-					}
-					if i < 0 || i >= len(tables) {
-						return fmt.Errorf("the read returned the table number %d of %d", i, len(tables))
-					}
-					k.reached[tables[i]] = r
-				}
-				return rows.Err()
-			},
-		})
-	}
-	return out
-}
-
-// Aliases of a referenced row in the reads of reachedReads: p is the stored
-// row, and q its declared row.
-const (
-	referencedAlias         = "p"
-	referencedDeclaredAlias = "q"
-)
-
-// reachCondition returns the condition that the stored row s of the
-// referencing relation of k references, by the operators of the key, a
-// stored row p of a declared table of the referenced relation whose
-// referenced columns the plan changes, or "" when no declared table of
-// names but skip holds such a row. With more, p and its declared row q must
-// also meet the condition that more returns for their declared table, which
-// leaves the table out where it returns "". The condition of more is read
-// only for a row p that s references and whose referenced columns the plan
-// changes, so that a cast in it converts only values that the action writes.
-func (s *Session) reachCondition(names []declaration.TableName, k *updateKey, skip declaration.TableName, more func(rt *loadedTable) string) string {
-	var parts []string
-	for _, name := range names {
-		rt := s.loaded[name]
-		if name == skip || !rt.within(k.refName) || rt.updates == 0 || !rt.meta.readable(k.refColumns) {
-			continue
-		}
-		var differs []string
-		for _, col := range rt.c.compare {
-			if slices.Contains(k.refColumns, col.name) {
-				differs = append(differs, differsExpr(col.eq, referencedAlias+"."+quoteIdent(col.name), referencedDeclaredAlias+"."+quoteIdent(col.name)))
-			}
-		}
-		if len(differs) == 0 {
-			continue
-		}
-		// The comparison takes the collation by which the action finds the
-		// referencing rows.
-		refs := make([]string, len(k.columns))
-		for j, column := range k.columns {
-			refs[j] = equalExpr(k.ops[j], referencedAlias+"."+quoteIdent(k.refColumns[j]), collated(storedAlias+"."+quoteIdent(column), k.reachCollations[j]))
-		}
-		where := "(" + strings.Join(differs, " OR ") + ") AND " + strings.Join(refs, " AND ")
-		if more != nil {
-			m := more(rt)
-			if m == "" {
-				continue
-			}
-			where += " AND CASE WHEN " + where + " THEN " + m + " END"
-		}
-		parts = append(parts, "EXISTS (SELECT FROM "+rt.c.stored+" AS "+referencedAlias+" JOIN "+rt.c.declared+" AS "+referencedDeclaredAlias+
-			" ON "+rt.c.matchWith(referencedDeclaredAlias, referencedAlias)+" WHERE "+where+")")
-	}
-	return strings.Join(parts, " OR ")
-}
-
-// keptCondition returns the condition that the action of k leaves the
-// stored row s of the declared table lt, a row that the action reaches, as
-// its declared row d has it, so that the update of the plan finds the row
-// holding its declared values and writes nothing, or "" where the read
-// cannot establish it. Each compared column beyond the key must hold its
-// declared value already. SET NULL leaves the row so where d holds NULL in
-// each compared column of the key, and CASCADE where it writes the declared
-// value into each (cascadeKept). SET DEFAULT writes the default of each
-// column of the key, which the apply does not read, so its rows count.
-// skip is the declared table that reachCondition leaves out for the rows to
-// update.
-func (s *Session) keptCondition(names []declaration.TableName, k *updateKey, skip declaration.TableName, lt *loadedTable) string {
-	var others, nulls []string
-	for _, col := range lt.c.compare {
-		if slices.Contains(k.columns, col.name) {
-			nulls = append(nulls, declaredAlias+"."+quoteIdent(col.name)+" IS NULL")
-		} else {
-			others = append(others, lt.c.differs(col))
-		}
-	}
-	var kept string
-	switch k.action {
-	case "SET NULL":
-		kept = strings.Join(nulls, " AND ")
-	case "CASCADE":
-		if c := s.reachCondition(names, k, skip, func(rt *loadedTable) string { return cascadeKept(k, lt, rt) }); c != "" {
-			kept = "(" + c + ")"
-		}
-	}
-	if kept == "" || len(others) == 0 {
-		return kept
-	}
-	return "NOT (" + strings.Join(others, " OR ") + ") AND " + kept
-}
-
-// cascadeKept returns the condition that CASCADE of k writes, into each
-// compared column of the key of the stored row s of lt, the value of its
-// declared row d, from the stored row p of rt that s references and its
-// declared row q, or "" where it cannot tell.
-//
-// The action writes the value that p holds after the update of the plan:
-// the declared value of a referenced column whose value the update changes,
-// as differsExpr decides, and the stored value otherwise. An assignment
-// converts the value to the type of the column of the key, which stores it
-// with its own collation. The condition casts the value to that type where
-// the types differ, gives it the collation of the column of the key where
-// the collations differ, and compares it with the declared value by the
-// equality of the column of the key, with differsExpr, as the update of the
-// plan does after the action when it picks the rows to write. It does not
-// compare by the operator of the key: the operator finds the referencing
-// rows, and can take two values for equal that the update tells apart, as
-// the equality of interval does, which a plan compares by the text of the
-// values (ADR-0040).
-//
-// The cast names the type without its modifier, so it does not round or
-// cut the value as the assignment can. A declared value already fits the
-// modifier, so a value that equals it is the one that the assignment
-// stores; a value that the assignment would round to it differs from it,
-// and the row counts.
-func cascadeKept(k *updateKey, lt, rt *loadedTable) string {
-	var parts []string
-	for j, name := range k.columns {
-		i := slices.IndexFunc(lt.c.compare, func(c column) bool { return c.name == name })
-		if i < 0 {
-			continue
-		}
-		ref := k.refColumns[j]
-		fkMeta, ok := lt.meta.column(name)
-		refMeta, refOK := rt.meta.column(ref)
-		if !ok || !refOK {
-			return ""
-		}
-		value := referencedAlias + "." + quoteIdent(ref)
-		if r := slices.IndexFunc(rt.c.compare, func(c column) bool { return c.name == ref }); r >= 0 {
-			declared := referencedDeclaredAlias + "." + quoteIdent(ref)
-			value = "CASE WHEN " + differsExpr(rt.c.compare[r].eq, value, declared) + " THEN " + declared + " ELSE " + value + " END"
-		}
-		if fkMeta.typ != refMeta.typ {
-			value = "CAST(" + value + " AS " + fkMeta.typeName + ")"
-		}
-		// The column of the key stores the value with its own collation, by
-		// which the update of the plan compares it.
-		value = collated(value, k.collations[j])
-		parts = append(parts, "NOT ("+differsExpr(lt.c.compare[i].eq, value, declaredAlias+"."+quoteIdent(name))+")")
-	}
-	return strings.Join(parts, " AND ")
 }
 
 // countCheck is one check of the counts of CheckCounts.

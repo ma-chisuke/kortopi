@@ -243,49 +243,63 @@ func onUpdateError(table, line string) string {
 
 // The check of the counts allows an action ON UPDATE of a foreign key that
 // references a column that an update of the plan changes the rows of the
-// referencing table that it reaches and that the plan writes: those that
-// reference, by the values that they hold before the apply, a row whose
-// referenced columns the plan changes, and that the plan updates, in
-// whatever column, where the action does not leave them as declared, or
-// deletes (ADR-0084).
+// referencing table that it reaches and that the plan writes, by what the
+// writes of the apply did to them (ADR-0084, ADR-0088): a row to update
+// gives each key whose action writes it, less 1, plus 1 where the update of
+// the apply wrote it, and a row to delete gives each key that reaches it,
+// where the deletion of the apply deleted it.
 //
 // Two declared tables that change together commit: the cascade updates the
 // referencing row, and the update of the plan writes it again for its other
 // column, two updates where the plan shows one. So do keys of several
 // columns, keys whose columns have other types than the referenced columns,
-// and a chain of two keys whose middle rows the plan updates. A row that the
-// plan deletes, which the action updates first, commits too. A row that the
-// plan does not show, in a declared table and in one that is not declared,
-// stops the apply, and the line of the table names the key; so do rows that
-// the plan points at another referenced row beside rows that the action
-// changes, a row with NULL in a column of the key, which references no row,
-// and a row of a key of the table to itself, which one statement writes
-// before its action runs. Without --allow-delete, the row to delete that the
-// action updates is left in place and gives no room, and the apply stops.
+// a chain of two keys whose middle rows the plan updates, a row that two
+// keys reach, partitioned tables and declared partitions on both sides of
+// the key, and a cycle of deferrable keys whose tables the apply changes as
+// declared. A row that the plan deletes, which the action updates first,
+// commits too. A row that the plan does not show, in a declared table and in
+// one that is not declared, stops the apply, and the line of the table names
+// the key; so do rows that the plan points at another referenced row beside
+// rows that the action changes, a row with NULL in a column of the key,
+// which references no row, and a row of a key of the table to itself, which
+// one statement writes before its action runs. Such a row whose column of
+// the key the declaration does not hold commits, since the action finds it
+// after that statement still. Without --allow-delete, the row to delete that
+// the action updates is left in place and gives no room, and the apply
+// stops.
 //
-// Two limits of the bounds hold as ADR-0084 states them. A row of a key of
-// the table to itself whose referenced row another action changes, in a
-// statement of its own, gives no room, so an apply that does what its plan
-// shows stops. A reached row that a trigger before the update of the
-// referenced table deletes still gives room, which a write beyond the plan
-// takes, and the apply commits. So do the other cases of issue 220: a row
-// that two keys reach, a column of the key that rounds the new value to the
-// declared one, and a row that the update of the plan writes before the
-// action, in a cycle of deferrable keys, each beside a trigger that writes
-// a row beyond the plan once.
+// The cases of issue 220 stop, each beside a write beyond the plan, and
+// leave the rows as they were: rows that SET DEFAULT writes as declared, a
+// reached row that a trigger before the update of the referenced table
+// deletes, a row that two keys reach, a column of the key that rounds the
+// new value to the declared one, and a row that the update of the plan
+// writes before the action, in a cycle of deferrable keys. Without the
+// column of the key in the declaration, the update of the plan leaves the
+// key as it is in that cycle, and the cascade writes the row again after it:
+// the apply commits. A reached row to delete that a trigger deletes after
+// the action updates it gives no room, as the deletion of the apply does not
+// delete it, so the apply stops, beside nothing beyond the plan.
+//
+// Three limits of the bounds hold. A row of a key of the table to itself
+// whose referenced row another action changes, in a statement of its own,
+// gives no room, so an apply that does what its plan shows stops, as
+// ADR-0084 states. A row that two keys reach, whose column of the second
+// key a trigger before the update of the first action writes, has 1
+// update, and the allowance counts 2 keys: a write beyond the plan takes
+// the room, and the apply commits. So does a write beyond the plan beside a
+// reached row whose update of the action a trigger before it skips.
 //
 // A reached row that the action leaves as declared gives no room either:
 // its one update, the action, stands for the update of the plan, which
 // finds the row so. A trigger that writes beyond the plan as many rows as
 // the action writes stops the apply, with CASCADE, with SET NULL where the
-// declaration holds NULL in the key, and with a key of two columns. Without
-// the trigger, the apply commits, and prints the updates that found their
-// rows written. A row that the action writes and the update of the plan
-// writes again for another column, or after SET NULL for a declared value,
-// gives room, and so does one whose column of the key the declaration does
-// not hold. SET DEFAULT gives room where it writes the declared value
-// too, as the apply does not read the default: the counts cannot tell the
-// trigger there.
+// declaration holds NULL in the key, with SET DEFAULT where it holds the
+// default, and with a key of two columns. Without the trigger, the apply
+// commits, and prints the updates that found their rows written. A row that
+// the action writes and the update of the plan writes again for another
+// column, or after SET NULL or SET DEFAULT for a declared value, gives
+// room, and so does one whose column of the key the declaration does not
+// hold.
 //
 // A key whose columns have different collations commits. Where one of them
 // is nondeterministic, which PostgreSQL 18 refuses, the read finds the rows
@@ -510,9 +524,9 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		actionCase{
 			// A trigger before the update of m.currency deletes row 1, a row
 			// to delete that the action reaches, and updates row 3, which the
-			// plan does not show. The allowance counts row 1, which the action
-			// no longer finds, so it holds the update of row 3: the apply
-			// commits.
+			// plan does not show. The deletion of the apply does not delete
+			// row 1, so the row gives no room, and the update of row 3 stops
+			// the apply.
 			name: "a reached row that a trigger deletes before the action runs, beside a write beyond the plan",
 			schema: currency + `INSERT INTO sales.price VALUES (1, 'JPY', 100), (2, 'JPY', 5), (3, 'USD', 7);
 				CREATE FUNCTION m.drop_one() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -522,7 +536,8 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			files:    map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n2,JPN,5\n3,USD,7\n"},
 			tables:   currencyTables,
 			settings: sync, allowDelete: true,
-			wantRows: "[[JPN USD] [2/JPN/5 3/USD/7]]", wantUpdated: 1, wantUneven: "[{sales.price update 0 1} {sales.price delete 0 1}]",
+			wantErr: onUpdateError("sales.price", `2 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
 		},
 		actionCase{
 			// The two collations take the same values for equal, and a
@@ -647,6 +662,54 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 	}
 	const wroteAsDeclared = "\nApplied: 0 inserted, 1 updated, 0 deleted.\n" +
 		"Fewer than planned: 2 rows to update of app.b held their declared values already, after the other writes of the apply.\n"
+	// Row 1 of app.b references row 1 of app.a through two keys, and the
+	// declaration gives row 1 of app.a the code y. The trigger b_touch,
+	// which the action of the first key fires, updates row 99 once.
+	const twoKeys = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int PRIMARY KEY, first text REFERENCES app.a (code) ON UPDATE CASCADE,
+			second text REFERENCES app.a (code) ON UPDATE CASCADE, note text);
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'x', 'x', 'n'), (99, 'z', 'z', 'n');`
+	const twoKeysTouch = `CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN UPDATE app.b SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
+		CREATE TRIGGER b_touch AFTER UPDATE OF first ON app.b FOR EACH ROW
+			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`
+	const twoKeysRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(id || '/' || first || '/' || second || '/' || note, ' ' ORDER BY id) FROM app.b`
+	twoKeysTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "first", "second", "note")}
+	twoKeysFiles := func(note string) map[string]string {
+		return map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,first,second,note\n1,y,y," + note + "\n"}
+	}
+	// app.a and app.b reference each other through deferrable keys, and the
+	// declaration gives row 1 of each the code y, and row 1 of app.a the
+	// note m.
+	const cycle = `CREATE SCHEMA app;
+		CREATE TABLE app.b (id int PRIMARY KEY, code text NOT NULL UNIQUE, a_id int);
+		CREATE TABLE app.a (id int PRIMARY KEY, b_code text REFERENCES app.b (code) ON UPDATE CASCADE DEFERRABLE, note text, v text);
+		ALTER TABLE app.b ADD FOREIGN KEY (a_id) REFERENCES app.a (id) DEFERRABLE;
+		INSERT INTO app.b VALUES (1, 'x', NULL), (2, 'z', NULL);
+		INSERT INTO app.a VALUES (1, 'x', 'n', ''), (99, 'z', 'n', '');`
+	const cycleRows = `SELECT string_agg(id || '/' || COALESCE(b_code, 'NULL') || '/' || note || '/' || v, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.b`
+	cycleFiles := map[string]string{"app/a.csv": "id,b_code,note\n1,y,m\n", "app/b.csv": "id,code\n1,y\n2,z\n"}
+	cycleTables := []declaration.Table{csvTable("app", "a", "id", "b_code", "note"), csvTable("app", "b", "id", "code")}
+	// m.cat and s.item are partitioned, and the key references a unique key
+	// of m.cat that holds the column by which it is partitioned. The
+	// declaration gives row 1 of m.cat the code y, and leaves out row 4 of
+	// s.item.
+	const partitioned = `CREATE SCHEMA m; CREATE SCHEMA s;
+		CREATE TABLE m.cat (id int, grp text, code text NOT NULL, PRIMARY KEY (id, grp), UNIQUE (grp, code)) PARTITION BY LIST (grp);
+		CREATE TABLE m.cat_a PARTITION OF m.cat FOR VALUES IN ('a');
+		CREATE TABLE m.cat_b PARTITION OF m.cat FOR VALUES IN ('b');
+		CREATE TABLE s.item (id int, region text, grp text, code text, note text, PRIMARY KEY (id, region),
+			FOREIGN KEY (grp, code) REFERENCES m.cat (grp, code) ON UPDATE CASCADE) PARTITION BY LIST (region);
+		CREATE TABLE s.item_eu PARTITION OF s.item FOR VALUES IN ('eu');
+		CREATE TABLE s.item_us PARTITION OF s.item FOR VALUES IN ('us');
+		INSERT INTO m.cat VALUES (1, 'a', 'x'), (2, 'b', 'x');
+		INSERT INTO s.item VALUES (1, 'eu', 'a', 'x', 'n'), (2, 'us', 'a', 'x', 'n'), (3, 'eu', 'b', 'x', 'n'), (4, 'us', 'b', 'x', 'n');`
+	const partitionedRows = `SELECT string_agg(id || '/' || grp || '/' || code, ' ' ORDER BY id) FROM m.cat
+		UNION ALL SELECT string_agg(id || '/' || region || '/' || grp || '/' || code || '/' || note, ' ' ORDER BY id) FROM s.item`
 	cases = append(cases,
 		actionCase{
 			// The action writes rows 1 and 2 as declared, and the update of
@@ -684,12 +747,17 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			wantRows: "[[1/y 2/z] [1/y/n 2/y/n 99/z/n]]", wantUpdated: 3, wantUneven: "[]",
 		},
 		actionCase{
-			// The apply does not read the default, so the rows that SET
-			// DEFAULT writes as declared still give room: the 2 updates of
-			// the trigger stay within it, which the counts cannot tell.
 			name: "rows that SET DEFAULT writes as declared, beside a trigger that writes as many", rows: slackRows,
 			schema: strings.ReplaceAll(slack, "{action}", "SET DEFAULT") + touch, files: slackFiles("1,z,n\n2,z,n\n"), tables: slackTables,
-			wantRows: "[[1/y 2/z] [1/z/n 2/z/n 99/z/n++]]", wantUpdated: 1, wantUneven: "[{app.b update 0 2}]",
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign key "b_a_code_fkey" (ON UPDATE SET DEFAULT) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			// SET DEFAULT writes the default z, and the update of the plan
+			// writes the declared code: 4 updates where the plan shows 2.
+			name: "rows that SET DEFAULT writes, and the update of the plan writes again", rows: slackRows,
+			schema: strings.ReplaceAll(slack, "{action}", "SET DEFAULT"), files: slackFiles("1,y,n\n2,y,n\n"), tables: slackTables,
+			wantRows: "[[1/y 2/z] [1/y/n 2/y/n 99/z/n]]", wantUpdated: 3, wantUneven: "[]",
 		},
 		actionCase{
 			// The action converts the text of the referenced column to
@@ -754,35 +822,45 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				"and the plan allows from 0 to 2"),
 		},
 		actionCase{
-			// Row 1 of app.b references row 1 of app.a through two keys. Each
-			// action writes one column, and the update of the plan finds the
-			// row as declared: 2 updates where the plan shows 1. The
-			// allowance counts the row for each key, 2, and the trigger
-			// b_touch, which the action of the first key fires once, updates
-			// row 99 beyond the plan within it.
-			name: "a row that two keys reach, beside a trigger that writes once",
-			schema: `CREATE SCHEMA app;
-				CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
-				CREATE TABLE app.b (id int PRIMARY KEY, first text REFERENCES app.a (code) ON UPDATE CASCADE,
-					second text REFERENCES app.a (code) ON UPDATE CASCADE, note text);
-				INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
-				INSERT INTO app.b VALUES (1, 'x', 'x', 'n'), (99, 'z', 'z', 'n');
-				CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
-				BEGIN UPDATE app.b SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
-				CREATE TRIGGER b_touch AFTER UPDATE OF first ON app.b FOR EACH ROW
-					WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`,
-			rows: `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
-				UNION ALL SELECT string_agg(id || '/' || first || '/' || second || '/' || note, ' ' ORDER BY id) FROM app.b`,
-			files:    map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,first,second,note\n1,y,y,n\n"},
-			tables:   []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "first", "second", "note")},
+			// Each action writes one column of row 1, and the update of the
+			// plan finds the row as declared: 2 updates where the plan shows
+			// 1, which the allowance holds.
+			name: "a row that two keys reach, which the actions write as declared", schema: twoKeys, rows: twoKeysRows,
+			files: twoKeysFiles("n"), tables: twoKeysTables,
+			wantRows: "[[1/y 2/z] [1/y/y/n 99/z/z/n]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1}]",
+		},
+		actionCase{
+			name: "a row that two keys reach, which the update of the plan writes again", schema: twoKeys, rows: twoKeysRows,
+			files: twoKeysFiles("m"), tables: twoKeysTables,
+			wantRows: "[[1/y 2/z] [1/y/y/m 99/z/z/n]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// The trigger b_touch, which the action of the first key fires
+			// once, updates row 99 beyond the plan.
+			name: "a row that two keys reach, beside a trigger that writes once", schema: twoKeys + twoKeysTouch, rows: twoKeysRows,
+			files: twoKeysFiles("n"), tables: twoKeysTables,
+			wantErr: onUpdateError("app.b", `3 updates in the transaction of the apply, which foreign keys "b_first_fkey" (ON UPDATE CASCADE) and "b_second_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			// A limit: the trigger b_second, before the update of the action
+			// of the first key, writes the new code into the column of the
+			// second key too, so the action of the second key finds no row,
+			// and the row has 1 update, not 2. The allowance counts both keys,
+			// and the update of row 99 beyond the plan stays within it.
+			name: "a row that two keys reach, whose second column a trigger before the first action writes, beside a trigger that writes once",
+			schema: twoKeys + twoKeysTouch + `CREATE FUNCTION app.second() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN NEW.second := NEW.first; RETURN NEW; END $$;
+				CREATE TRIGGER b_second BEFORE UPDATE OF first ON app.b FOR EACH ROW
+					WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.second();`,
+			rows: twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
 			wantRows: "[[1/y 2/z] [1/y/y/n 99/z/z/n+]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1}]",
 		},
 		actionCase{
 			// The cascade writes 2.04 into a column of numeric(10,1), which
 			// stores 2.0, the declared value, so the update of the plan finds
-			// the row as declared. The allowance counts the row, since the
-			// value of the action differs from the declared one, and the
-			// trigger updates row 99 within it.
+			// the row as declared: the update of the action stands for the
+			// one of the plan, and the trigger updates row 99 beyond it.
 			name: "a column of the key that rounds the new value to the declared one, beside a trigger that writes once",
 			schema: `CREATE SCHEMA app;
 				CREATE TABLE app.a (id int PRIMARY KEY, v numeric NOT NULL UNIQUE);
@@ -791,33 +869,138 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				INSERT INTO app.b VALUES (1, 1.0, 'n'), (99, 9.0, 'n');` + touch,
 			rows: `SELECT string_agg(id || '/' || v, ' ' ORDER BY id) FROM app.a
 				UNION ALL SELECT string_agg(id || '/' || a_v || '/' || note, ' ' ORDER BY id) FROM app.b`,
-			files:    map[string]string{"app/a.csv": "id,v\n1,2.04\n2,2.0\n3,9.0\n", "app/b.csv": "id,a_v,note\n1,2.0,n\n"},
-			tables:   []declaration.Table{csvTable("app", "a", "id", "v"), csvTable("app", "b", "id", "a_v", "note")},
-			wantRows: "[[1/2.04 2/2.0 3/9.0] [1/2.0/n 99/9.0/n+]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1}]",
+			files:  map[string]string{"app/a.csv": "id,v\n1,2.04\n2,2.0\n3,9.0\n", "app/b.csv": "id,a_v,note\n1,2.0,n\n"},
+			tables: []declaration.Table{csvTable("app", "a", "id", "v"), csvTable("app", "b", "id", "a_v", "note")},
+			wantErr: onUpdateError("app.b", `2 updates in the transaction of the apply, which foreign key "b_a_v_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
 		},
 		actionCase{
 			// app.a and app.b reference each other through deferrable keys, so
 			// the apply defers them, and writes app.a first, by its name. Its
 			// update gives row 1 the declared code y, and the cascade of the
-			// update of app.b, after it, finds no row that holds x. The
-			// allowance counts row 1 all the same, and the trigger a_touch,
-			// which the update of the plan fires, updates row 99 within it.
+			// update of app.b, after it, finds no row that holds x: the row
+			// gives no room, and the trigger a_touch, which the update of the
+			// plan fires, updates row 99 beyond the plan.
 			name: "a cycle of deferrable keys whose referencing table the apply updates first, beside a trigger that writes once",
-			schema: `CREATE SCHEMA app;
-				CREATE TABLE app.b (id int PRIMARY KEY, code text NOT NULL UNIQUE, a_id int);
-				CREATE TABLE app.a (id int PRIMARY KEY, b_code text REFERENCES app.b (code) ON UPDATE CASCADE DEFERRABLE, note text, v text);
-				ALTER TABLE app.b ADD FOREIGN KEY (a_id) REFERENCES app.a (id) DEFERRABLE;
-				INSERT INTO app.b VALUES (1, 'x', NULL), (2, 'z', NULL);
-				INSERT INTO app.a VALUES (1, 'x', 'n', ''), (99, 'z', 'n', '');
-				CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+			schema: cycle + `CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
 				BEGIN UPDATE app.a SET v = v || '+' WHERE id = 99; RETURN NULL; END $$;
 				CREATE TRIGGER a_touch AFTER UPDATE ON app.a FOR EACH ROW
 					WHEN (OLD.note IS DISTINCT FROM NEW.note) EXECUTE FUNCTION app.touch();`,
-			rows: `SELECT string_agg(id || '/' || COALESCE(b_code, 'NULL') || '/' || note || '/' || v, ' ' ORDER BY id) FROM app.a
-				UNION ALL SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.b`,
-			files:    map[string]string{"app/a.csv": "id,b_code,note\n1,y,m\n", "app/b.csv": "id,code\n1,y\n2,z\n"},
-			tables:   []declaration.Table{csvTable("app", "a", "id", "b_code", "note"), csvTable("app", "b", "id", "code")},
-			wantRows: "[[1/y/m/ 99/z/n/+] [1/y 2/z]]", wantUpdated: 2, wantUneven: "[]",
+			rows: cycleRows, files: cycleFiles, tables: cycleTables,
+			wantErr: onUpdateError("app.a", `2 updates in the transaction of the apply, which foreign key "a_b_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan has 1"),
+		},
+		actionCase{
+			name: "a cycle of deferrable keys whose tables the apply changes as declared", schema: cycle, rows: cycleRows, files: cycleFiles, tables: cycleTables,
+			wantRows: "[[1/y/m/ 99/z/n/] [1/y 2/z]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// The declaration of app.a leaves out the column of the key, so
+			// the update of app.a leaves it as it is, and the cascade, after
+			// it, writes row 1 again: the row gives room.
+			name:   "a cycle of deferrable keys whose referencing table the apply updates first, without the column of the key",
+			schema: cycle, rows: cycleRows,
+			files:    map[string]string{"app/a.csv": "id,note\n1,m\n", "app/b.csv": "id,code\n1,y\n2,z\n"},
+			tables:   []declaration.Table{csvTable("app", "a", "id", "note"), csvTable("app", "b", "id", "code")},
+			wantRows: "[[1/y/m/ 99/z/n/] [1/y 2/z]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// One statement updates rows 1 and 2, and the cascade, which runs
+			// after it, finds row 2, whose parent the declaration leaves as it
+			// is, and writes it again: the row gives room.
+			name: "a key of the table to itself, whose column the declaration does not hold",
+			schema: `CREATE SCHEMA m;
+				CREATE TABLE m.category (id int PRIMARY KEY, code text NOT NULL UNIQUE, parent_code text REFERENCES m.category (code) ON UPDATE CASCADE, label text);
+				INSERT INTO m.category VALUES (1, 'a', NULL, 'A'), (2, 'b', 'a', 'B');`,
+			rows:     `SELECT string_agg(id || '/' || code || '/' || COALESCE(parent_code, 'NULL') || '/' || label, ' ' ORDER BY id) FROM m.category`,
+			files:    map[string]string{"m/category.csv": "id,code,label\n1,x,A\n2,b,B2\n"},
+			tables:   []declaration.Table{csvTable("m", "category", "id", "code", "label")},
+			wantRows: "[[1/x/NULL/A 2/b/x/B2]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// The cascade writes rows 1 and 2 of s.item, in two partitions,
+			// and the update of the plan writes row 1 again for its note.
+			name: "partitioned tables on both sides of the key", schema: partitioned, rows: partitionedRows,
+			files: map[string]string{
+				"m/cat.csv":  "id,grp,code\n1,a,y\n2,b,x\n",
+				"s/item.csv": "id,region,grp,code,note\n1,eu,a,y,m\n2,us,a,y,n\n3,eu,b,x,n\n",
+			},
+			tables:   []declaration.Table{csvTable("m", "cat", "id", "grp", "code"), csvTable("s", "item", "id", "region", "grp", "code", "note")},
+			wantRows: "[[1/a/y 2/b/x] [1/eu/a/y/m 2/us/a/y/n 3/eu/b/x/n 4/us/b/x/n]]", wantUpdated: 2, wantUneven: "[{s.item update 1 2}]",
+		},
+		actionCase{
+			name: "declared partitions on both sides of the key", schema: partitioned, rows: partitionedRows,
+			files: map[string]string{
+				"m/cat_a.csv":   "id,grp,code\n1,a,y\n",
+				"s/item_eu.csv": "id,region,grp,code,note\n1,eu,a,y,m\n3,eu,b,x,n\n",
+				"s/item_us.csv": "id,region,grp,code,note\n2,us,a,y,n\n",
+			},
+			tables: []declaration.Table{
+				csvTable("m", "cat_a", "id", "grp", "code"),
+				csvTable("s", "item_eu", "id", "region", "grp", "code", "note"), csvTable("s", "item_us", "id", "region", "grp", "code", "note"),
+			},
+			wantRows: "[[1/a/y 2/b/x] [1/eu/a/y/m 2/us/a/y/n 3/eu/b/x/n 4/us/b/x/n]]", wantUpdated: 2, wantUneven: "[{s.item_us update 0 1}]",
+		},
+		actionCase{
+			// The cascade writes rows 1 and 2 of s.item, in two partitions, as
+			// declared, and the trigger touches row 4 beyond the plan.
+			name: "partitioned tables on both sides of the key, beside a trigger that writes once",
+			schema: partitioned + `CREATE FUNCTION s.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN UPDATE s.item SET note = note || '+' WHERE id = 4; RETURN NULL; END $$;
+				CREATE TRIGGER item_touch AFTER UPDATE ON s.item FOR EACH ROW
+					WHEN (NEW.id = 1 AND OLD.code IS DISTINCT FROM NEW.code) EXECUTE FUNCTION s.touch();`,
+			rows: partitionedRows,
+			files: map[string]string{
+				"m/cat.csv":  "id,grp,code\n1,a,y\n2,b,x\n",
+				"s/item.csv": "id,region,grp,code,note\n1,eu,a,y,n\n2,us,a,y,n\n3,eu,b,x,n\n",
+			},
+			tables: []declaration.Table{csvTable("m", "cat", "id", "grp", "code"), csvTable("s", "item", "id", "region", "grp", "code", "note")},
+			wantErr: onUpdateError("s.item", `3 updates in the transaction of the apply, which foreign key "item_grp_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			// The cascade writes rows 1 and 2, and the trigger price_drop,
+			// after the update of row 2, deletes the row, which the plan
+			// deletes: the deletion of the apply does not delete it, so the
+			// row gives no room, and the apply stops.
+			name: "a reached row to delete that a trigger deletes after the action updates it",
+			schema: currency + `INSERT INTO sales.price VALUES (1, 'JPY', 100), (2, 'JPY', 5);
+				CREATE FUNCTION sales.drop_two() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN DELETE FROM sales.price WHERE id = 2; RETURN NULL; END $$;
+				CREATE TRIGGER price_drop AFTER UPDATE ON sales.price FOR EACH ROW
+					WHEN (OLD.id = 2 AND OLD.currency_iso IS DISTINCT FROM NEW.currency_iso) EXECUTE FUNCTION sales.drop_two();`,
+			rows:     prices,
+			files:    map[string]string{"m/currency.csv": "id,iso\n1,JPN\n2,USD\n", "sales/price.csv": "id,currency_iso,amount\n1,JPN,100\n"},
+			tables:   currencyTables,
+			settings: sync, allowDelete: true,
+			wantErr: onUpdateError("sales.price", `2 updates in the transaction of the apply, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
+		},
+		actionCase{
+			// A limit: the trigger b_skip, before an update of app.b that
+			// changes the key and leaves the note, skips the row, so the
+			// cascade writes nothing, and the update of the plan writes row 1.
+			// The allowance counts the row, and the update of row 99 beyond
+			// the plan, by the trigger b_touch, stays within it.
+			name: "a reached row whose update of the action a trigger skips, beside a trigger that writes once",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+				CREATE TABLE app.b (id int PRIMARY KEY, a_code text REFERENCES app.a (code) ON UPDATE CASCADE, note text, v text);
+				INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+				INSERT INTO app.b VALUES (1, 'x', 'n', ''), (99, 'z', 'n', '');
+				CREATE FUNCTION app.skip() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN IF NEW.note IS NOT DISTINCT FROM OLD.note THEN RETURN NULL; END IF; RETURN NEW; END $$;
+				CREATE TRIGGER b_skip BEFORE UPDATE OF a_code ON app.b FOR EACH ROW
+					WHEN (OLD.a_code IS DISTINCT FROM NEW.a_code) EXECUTE FUNCTION app.skip();
+				CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN UPDATE app.b SET v = v || '+' WHERE id = 99; RETURN NULL; END $$;
+				CREATE TRIGGER b_touch AFTER UPDATE ON app.b FOR EACH ROW
+					WHEN (OLD.note IS DISTINCT FROM NEW.note) EXECUTE FUNCTION app.touch();`,
+			rows: `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+				UNION ALL SELECT string_agg(id || '/' || a_code || '/' || note || '/' || v, ' ' ORDER BY id) FROM app.b`,
+			files:    map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,a_code,note\n1,y,m\n"},
+			tables:   []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "a_code", "note")},
+			wantRows: "[[1/y 2/z] [1/y/m/ 99/z/n/+]]", wantUpdated: 2, wantUneven: "[]",
 		},
 	)
 	for _, srv := range eachServer(t) {
@@ -987,15 +1170,18 @@ func TestApplyGoesOnWhereAWriteFindsItsRowsWritten(t *testing.T) {
 				},
 				{
 					// The cascade updates the row to delete, which the action
-					// reaches, so its update is within the bound, and the
-					// deletion misses the row, whose key it changed: the line
-					// names the key, and the last line its step.
+					// reaches, and changes its key to the declared one, so the
+					// deletion misses the row and deletes nothing: the row gives
+					// no room, and the line names the update beyond the plan
+					// with the deletion below it, the key, and the last line its
+					// step (ADR-0088).
 					name: "mode sync, with --allow-delete", table: config.Table{Mode: config.ModeSync}, price: priceTables[1], delete: true,
 					priceCSV: "currency_iso,product,amount\nJPN,p1,100\nUSD,p2,1.50\n",
 					wantErr: "table sales.price: the database counted 0 deletions in the transaction of the apply, " +
 						"fewer than the plan has, as when an update changes the key of a row that the plan deletes, or a TRUNCATE takes it, which the database does not count, " +
-						`and foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make such an update, and the plan has 1` + "\n" +
-						countsFewer + countsCauses + countsOnUpdate + findTable + countsKeyStep,
+						`and foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make such an update, ` +
+						`and 1 update, which foreign key "price_currency_iso_fkey" (ON UPDATE CASCADE) can make, and the plan has 1 deletion and 0 updates` + "\n" +
+						countsOther + countsCauses + countsOnUpdate + findTable + countsKeyStep,
 				},
 				{
 					name: "mode sync, without --allow-delete", table: config.Table{Mode: config.ModeSync}, price: priceTables[1],

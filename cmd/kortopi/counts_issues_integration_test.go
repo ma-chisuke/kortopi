@@ -22,6 +22,11 @@ import (
 //   - issue 159: a trigger deletes the declared rows of a table of mode
 //     sync. The apply stops, and its error does not advise naming the table,
 //     which would not help.
+//   - issue 220: two keys ON UPDATE CASCADE reach a row, whose actions write
+//     it as declared, and a trigger of the first action updates a row beyond
+//     the plan once. The allowance of the actions holds the second update of
+//     the row and not the one beyond the plan, so the apply stops, and names
+//     the keys (ADR-0088).
 func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 	const shop = `CREATE SCHEMA shop;
 		CREATE TABLE shop.categories (id integer PRIMARY KEY, name text NOT NULL);
@@ -49,6 +54,18 @@ func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 		CREATE TRIGGER category_drop_labels AFTER DELETE ON ref.category FOR EACH ROW EXECUTE FUNCTION ref.drop_labels();`
 	const rows159 = `SELECT (SELECT string_agg(code, ' ' ORDER BY code) FROM ref.category),
 		(SELECT string_agg(category_code || '/' || lang, ' ' ORDER BY category_code, lang) FROM ref.category_label)`
+	const issue220 = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int PRIMARY KEY, first text REFERENCES app.a (code) ON UPDATE CASCADE,
+			second text REFERENCES app.a (code) ON UPDATE CASCADE, note text);
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'x', 'x', 'n'), (99, 'z', 'z', 'n');
+		CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN UPDATE app.b SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
+		CREATE TRIGGER b_touch AFTER UPDATE OF first ON app.b FOR EACH ROW
+			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`
+	const rows220 = `SELECT (SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a),
+		(SELECT string_agg(id || '/' || first || '/' || second || '/' || note, ' ' ORDER BY id) FROM app.b)`
 	// nameNotes is the last line of the error for shop.notes, with the
 	// causes for {beyond}.
 	const nameNotes = "kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: " +
@@ -176,6 +193,34 @@ func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 						"kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: " +
 						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that: " +
 						"find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it\n" +
+						"kortopi: nothing was changed\n",
+				},
+				{
+					name: "issue 220, a row that two keys reach, beside a trigger that writes once", schema: issue220, rows: rows220,
+					files: map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,first,second,note\n1,y,y,n\n", "kortopi.toml": ""},
+					wantStdout: lines(
+						"app.a (upsert, key: id)",
+						"  ~ id=1  code: x -> y",
+						"  0 to insert, 1 to update",
+						"",
+						"app.b (upsert, key: id)",
+						"  ~ id=1  first: x -> y  second: x -> y",
+						"  0 to insert, 1 to update",
+						"  1 stored row is not declared, which mode upsert does not delete",
+						"",
+						"Plan: 0 to insert, 2 to update, 0 to delete in 2 tables.",
+						"The changes can fire these triggers, and the plan does not show what they do:",
+						"  app.b: b_touch (UPDATE)",
+						"Not declared: 1 stored row in 1 table, which mode upsert does not delete.",
+					),
+					wantStderr: "kortopi: table app.b: the database counted 3 updates in the transaction of the apply, " +
+						`which foreign keys "b_first_fkey" (ON UPDATE CASCADE) and "b_second_fkey" (ON UPDATE CASCADE) can make, and the plan allows from 0 to 2` + "\n" +
+						"kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: " +
+						"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that, or an action ON UPDATE of a foreign key: " +
+						"find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it, " +
+						"or, where an action ON UPDATE of a foreign key that a line names made the updates, " +
+						"change the referenced key with an UPDATE of your own before the apply, which the action follows, " +
+						"or, if it changes the table on purpose, name it in allow_unplanned_changes of {settings}, as allow_unplanned_changes = [\"app.b\"]\n" +
 						"kortopi: nothing was changed\n",
 				},
 			} {
