@@ -287,9 +287,16 @@ func onUpdateError(table, line string) string {
 // written again, and a row to delete: each stops beside a trigger that
 // writes once, and the first commits without it. Two keys that share a
 // column that no action changes each count: the apply commits, and stops
-// beside a trigger that writes once.
+// beside a trigger that writes once. A trigger before the update of the
+// referenced table that writes the reached row first takes the room of the
+// action, which then finds no row, and the apply commits, but stops beside a
+// write of another row. In a tree whose rows an update can move, a reached
+// row to delete that a trigger deletes, beside a row that it inserts and the
+// deletion of the apply deletes in its place, gives its room to that pair,
+// which counts as an update: the apply commits, with the tables as declared,
+// and stops beside one more update.
 //
-// Five limits of the bounds hold. A row of a key of the table to itself
+// Six limits of the bounds hold. A row of a key of the table to itself
 // whose referenced row another action changes, in a statement of its own,
 // gives no room, so an apply that does what its plan shows stops, as
 // ADR-0084 states. A row that two keys reach, whose column of the second
@@ -301,7 +308,10 @@ func onUpdateError(table, line string) string {
 // first, write the row twice, and three keys, of which one shares a column
 // with each of the others, write it twice where the first action changes the
 // column of the second: the keys count once, and an apply that does what its
-// plan shows stops.
+// plan shows stops. In a cycle of deferrable keys, a cascade that comes into
+// the row through a third table, before the update of the table of the row,
+// which writes the row again, gives no room, so such an apply stops; with
+// the rest of the row as stored, it commits.
 //
 // A reached row that the action leaves as declared gives no room either:
 // its one update, the action, stands for the update of the plan, which
@@ -724,6 +734,54 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		INSERT INTO s.item VALUES (1, 'eu', 'a', 'x', 'n'), (2, 'us', 'a', 'x', 'n'), (3, 'eu', 'b', 'x', 'n'), (4, 'us', 'b', 'x', 'n');`
 	const partitionedRows = `SELECT string_agg(id || '/' || grp || '/' || code, ' ' ORDER BY id) FROM m.cat
 		UNION ALL SELECT string_agg(id || '/' || region || '/' || grp || '/' || code || '/' || note, ' ' ORDER BY id) FROM s.item`
+	// The deferrable keys of app.b and app.c make a cycle, and the code of
+	// app.c references app.a.
+	const chain = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.c (id int PRIMARY KEY, code text NOT NULL UNIQUE REFERENCES app.a (code) ON UPDATE CASCADE, b_id int);
+		CREATE TABLE app.b (id int PRIMARY KEY, c_code text REFERENCES app.c (code) ON UPDATE CASCADE DEFERRABLE, note text);
+		ALTER TABLE app.c ADD FOREIGN KEY (b_id) REFERENCES app.b (id) DEFERRABLE;
+		INSERT INTO app.a VALUES (1, 'x');
+		INSERT INTO app.c VALUES (1, 'x', NULL);
+		INSERT INTO app.b VALUES (1, 'x', 'n');`
+	const chainRows = `SELECT string_agg(id || '/' || code, ' ') FROM app.a UNION ALL SELECT string_agg(id || '/' || code, ' ') FROM app.c
+		UNION ALL SELECT string_agg(id || '/' || c_code || '/' || note, ' ') FROM app.b`
+	chainFiles := func(b string) map[string]string {
+		return map[string]string{"app/a.csv": "id,code\n1,y\n", "app/c.csv": "id,code\n1,y\n", "app/b.csv": "id,c_code,note\n" + b}
+	}
+	chainTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "c", "id", "code"), csvTable("app", "b", "id", "c_code", "note")}
+	// The trigger a_first, which the update of row 1 of app.a fires, writes
+	// row 1 of app.b before the action of its key runs.
+	const firstWrite = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int PRIMARY KEY, a_code text REFERENCES app.a (code) ON UPDATE CASCADE, note text, v text DEFAULT '');
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'x', 'n'), (99, 'z', 'n');
+		CREATE FUNCTION app.first() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN UPDATE app.b SET a_code = 'z' WHERE id = 1; RETURN NEW; END $$;
+		CREATE TRIGGER a_first BEFORE UPDATE ON app.a FOR EACH ROW WHEN (OLD.code = 'x') EXECUTE FUNCTION app.first();`
+	const firstWriteRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(id || '/' || a_code || '/' || note || '/' || v, ' ' ORDER BY id) FROM app.b`
+	firstWriteFiles := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,a_code,note\n1,y,n\n"}
+	// The partitions of app.b split it by a_code, which the key holds, so an
+	// update can move a row between them. The trigger a_swap, which the
+	// update of row 1 of app.a fires, deletes row 2 of app.b and inserts row
+	// 50.
+	const moved = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int NOT NULL, a_code text NOT NULL REFERENCES app.a (code) ON UPDATE CASCADE, note text,
+			PRIMARY KEY (id, a_code)) PARTITION BY LIST (a_code);
+		CREATE TABLE app.b_x PARTITION OF app.b FOR VALUES IN ('x');
+		CREATE TABLE app.b_rest PARTITION OF app.b DEFAULT;
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'z', 'n'), (2, 'x', 'n'), (99, 'z', 'n');
+		CREATE FUNCTION app.swap() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN DELETE FROM app.b WHERE id = 2; INSERT INTO app.b VALUES (50, 'z', 'n'); RETURN NEW; END $$;
+		CREATE TRIGGER a_swap BEFORE UPDATE ON app.a FOR EACH ROW WHEN (OLD.code = 'x') EXECUTE FUNCTION app.swap();`
+	const movedRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(id || '/' || a_code || '/' || note, ' ' ORDER BY id) FROM app.b`
+	movedFiles := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,a_code,note\n1,z,m\n99,z,n\n"}
+	movedTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "a_code", "note")}
 	// Two keys of app.b hold a_code. The declaration gives row 1 of app.a
 	// the code y. The trigger b_touch, which an update of row 1 that changes
 	// a_code fires, updates row 99 once.
@@ -1187,6 +1245,69 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			},
 			wantErr: onUpdateError("app.b", `2 updates in the transaction of the apply, which foreign keys "b_one" (ON UPDATE CASCADE), "b_both" (ON UPDATE CASCADE), and "b_two" (ON UPDATE CASCADE) can make, `+
 				"and the plan allows from 0 to 1"),
+		},
+		actionCase{
+			// A limit: the deferrable keys of app.b and app.c make a cycle, so
+			// the apply writes the tables by name, and updates app.b before
+			// app.c. The cascade from app.a into app.c cascades into row 1 of
+			// app.b, before the update of app.b, which writes the row again
+			// for its note: the row has 2 updates, but the key counts only
+			// where app.c comes first, or where the declaration keeps the
+			// column of the key, so an apply that does what its plan shows
+			// stops.
+			name: "a cycle of deferrable keys, whose action comes through a third table", schema: chain, rows: chainRows,
+			files: chainFiles("1,y,m\n"), tables: chainTables,
+			wantErr: onUpdateError("app.b", `2 updates in the transaction of the apply, which foreign key "b_c_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan has 1"),
+		},
+		actionCase{
+			// The way out of the limit above: a declaration that holds the
+			// rest of the row as stored finds the row as the cascade wrote it,
+			// and an apply after it changes the rest.
+			name: "a cycle of deferrable keys, whose action comes through a third table, with the rest of the row as stored", schema: chain, rows: chainRows,
+			files: chainFiles("1,y,n\n"), tables: chainTables,
+			wantRows: "[[1/y] [1/y] [1/y/n]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1} {app.c update 0 1}]",
+		},
+		actionCase{
+			// A trigger of the update of app.a writes row 1 of app.b before
+			// the action, which then finds no row, and the update of the plan
+			// writes the row again: the row has 2 updates, as the action and
+			// the update would have made, so its room takes the write of the
+			// trigger.
+			name: "a reached row that a trigger writes before the action", schema: firstWrite, rows: firstWriteRows,
+			files: firstWriteFiles, tables: slackTables,
+			wantRows: "[[1/y 2/z] [1/y/n/ 99/z/n/]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			name:   "a reached row that a trigger writes before the action, beside a trigger that writes once",
+			schema: strings.Replace(firstWrite, "WHERE id = 1;", "WHERE id = 1; UPDATE app.b SET v = v || '+' WHERE id = 99;", 1),
+			rows:   firstWriteRows, files: firstWriteFiles, tables: slackTables,
+			wantErr: onUpdateError("app.b", `3 updates in the transaction of the apply, which foreign key "b_a_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 1 to 2"),
+		},
+		actionCase{
+			// A trigger of the update of app.a deletes row 2 of app.b, which
+			// the plan deletes and the action would have updated, and inserts
+			// row 50, which the plan does not show. The deletion of the apply
+			// then deletes row 50 in its place. The tree counts 2 deletions
+			// and 1 insertion, which count as 1 deletion and 1 update, since
+			// an update can move a row between its partitions, and the room
+			// of row 2 takes that update: the tables end as declared.
+			name:   "a reached row to delete that a trigger deletes, beside a row that it inserts",
+			schema: moved, rows: movedRows, files: movedFiles, tables: movedTables,
+			settings: map[declaration.TableName]config.Table{tn("app", "b"): {Mode: config.ModeSync}}, allowDelete: true,
+			wantRows: "[[1/y 2/z] [1/z/m 99/z/n]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			name:   "a reached row to delete that a trigger deletes, beside a row that it inserts and a row that it updates",
+			schema: strings.Replace(moved, "RETURN NEW;", "UPDATE app.b SET note = note WHERE id = 99; RETURN NEW;", 1),
+			rows:   movedRows, files: movedFiles, tables: movedTables,
+			settings: map[declaration.TableName]config.Table{tn("app", "b"): {Mode: config.ModeSync}}, allowDelete: true,
+			wantErr: "table app.b: the database counted 3 updates or moves to another partition in the transaction of the apply, " +
+				`which foreign key "b_a_code_fkey" (ON UPDATE CASCADE) can make, and the plan allows from 1 to 2, ` +
+				"and naming the table in allow_unplanned_changes does not help, since an update can move its rows to another partition, " +
+				"which its counts cannot tell from a row that a trigger deletes and another that it inserts\n" +
+				countsBeyond + countsCauses + countsOnUpdate + findTable + countsKeyStep,
 		},
 	)
 	for _, srv := range eachServer(t) {
