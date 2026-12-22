@@ -247,7 +247,8 @@ func onUpdateError(table, line string) string {
 // writes of the apply did to them (ADR-0084, ADR-0088): a row to update
 // gives each key whose action writes it, less 1, plus 1 where the update of
 // the apply wrote it, and a row to delete gives each key that reaches it,
-// where the deletion of the apply deleted it.
+// where the deletion of the apply deleted it. Keys that share a column count
+// once for a row where the action of one changes a shared column there.
 //
 // Two declared tables that change together commit: the cascade updates the
 // referencing row, and the update of the plan writes it again for its other
@@ -280,14 +281,27 @@ func onUpdateError(table, line string) string {
 // the action updates it gives no room, as the deletion of the apply does not
 // delete it, so the apply stops, beside nothing beyond the plan.
 //
-// Three limits of the bounds hold. A row of a key of the table to itself
+// Two keys of one column, and two keys that share a column through a table
+// whose cascade comes into the row by the second key, count once, as the
+// action of the second key finds no row, for a row as declared, a row
+// written again, and a row to delete: each stops beside a trigger that
+// writes once, and the first commits without it. Two keys that share a
+// column that no action changes each count: the apply commits, and stops
+// beside a trigger that writes once.
+//
+// Five limits of the bounds hold. A row of a key of the table to itself
 // whose referenced row another action changes, in a statement of its own,
 // gives no room, so an apply that does what its plan shows stops, as
 // ADR-0084 states. A row that two keys reach, whose column of the second
 // key a trigger before the update of the first action writes, has 1
 // update, and the allowance counts 2 keys: a write beyond the plan takes
 // the room, and the apply commits. So does a write beyond the plan beside a
-// reached row whose update of the action a trigger before it skips.
+// reached row whose update of the action a trigger before it skips. Two keys
+// that share a column, where the action that leaves the column as it is runs
+// first, write the row twice, and three keys, of which one shares a column
+// with each of the others, write it twice where the first action changes the
+// column of the second: the keys count once, and an apply that does what its
+// plan shows stops.
 //
 // A reached row that the action leaves as declared gives no room either:
 // its one update, the action, stands for the update of the plan, which
@@ -710,6 +724,66 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		INSERT INTO s.item VALUES (1, 'eu', 'a', 'x', 'n'), (2, 'us', 'a', 'x', 'n'), (3, 'eu', 'b', 'x', 'n'), (4, 'us', 'b', 'x', 'n');`
 	const partitionedRows = `SELECT string_agg(id || '/' || grp || '/' || code, ' ' ORDER BY id) FROM m.cat
 		UNION ALL SELECT string_agg(id || '/' || region || '/' || grp || '/' || code || '/' || note, ' ' ORDER BY id) FROM s.item`
+	// Two keys of app.b hold a_code. The declaration gives row 1 of app.a
+	// the code y. The trigger b_touch, which an update of row 1 that changes
+	// a_code fires, updates row 99 once.
+	const sharedKeys = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int PRIMARY KEY, a_code text, note text, v text DEFAULT '',
+			CONSTRAINT b_first FOREIGN KEY (a_code) REFERENCES app.a (code) ON UPDATE CASCADE,
+			CONSTRAINT b_second FOREIGN KEY (a_code) REFERENCES app.a (code) ON UPDATE CASCADE);
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'x', 'n'), (99, 'z', 'n');`
+	const sharedTouch = `CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN UPDATE app.b SET v = v || '+' WHERE id = 99; RETURN NULL; END $$;
+		CREATE TRIGGER b_touch AFTER UPDATE OF a_code ON app.b FOR EACH ROW
+			WHEN (OLD.a_code IS DISTINCT FROM NEW.a_code AND NEW.id <> 99) EXECUTE FUNCTION app.touch();`
+	const sharedKeysRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(id || '/' || a_code || '/' || note || '/' || v, ' ' ORDER BY id) FROM app.b`
+	sharedKeysFiles := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,a_code,note\n1,y,n\n"}
+	sharedKeysTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "a_code", "note")}
+	// b_one references app.a, and b_two references app.ab, whose code
+	// references app.a in turn: the two keys share a_code.
+	const throughKeys = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.ab (id int PRIMARY KEY, code text NOT NULL REFERENCES app.a (code) ON UPDATE CASCADE, sub text NOT NULL, UNIQUE (code, sub));
+		CREATE TABLE app.b (id int PRIMARY KEY, a_code text, sub text, note text, v text DEFAULT '',
+			CONSTRAINT b_one FOREIGN KEY (a_code) REFERENCES app.a (code) ON UPDATE CASCADE,
+			CONSTRAINT b_two FOREIGN KEY (a_code, sub) REFERENCES app.ab (code, sub) ON UPDATE CASCADE);
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.ab VALUES (1, 'x', 's'), (2, 'z', 's');
+		INSERT INTO app.b VALUES (1, 'x', 's', 'n'), (99, 'z', 's', 'n');`
+	const throughKeysRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(id || '/' || code || '/' || sub, ' ' ORDER BY id) FROM app.ab
+		UNION ALL SELECT string_agg(id || '/' || a_code || '/' || sub || '/' || note || '/' || v, ' ' ORDER BY id) FROM app.b`
+	throughKeysFiles := func(b string) map[string]string {
+		return map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/ab.csv": "id,code,sub\n1,y,s\n2,z,s\n", "app/b.csv": "id,a_code,sub,note\n" + b}
+	}
+	throughKeysTables := []declaration.Table{
+		csvTable("app", "a", "id", "code"), csvTable("app", "ab", "id", "code", "sub"), csvTable("app", "b", "id", "a_code", "sub", "note"),
+	}
+	// Two keys of app.b share region, and the declaration changes the code
+	// of a product and of a store that row 1 references.
+	const regionKeys = `CREATE SCHEMA app;
+		CREATE TABLE app.product (id int PRIMARY KEY, region text NOT NULL, code text NOT NULL, UNIQUE (region, code));
+		CREATE TABLE app.store (id int PRIMARY KEY, region text NOT NULL, code text NOT NULL, UNIQUE (region, code));
+		CREATE TABLE app.b (id int PRIMARY KEY, region text, product_code text, store_code text, note text, v text DEFAULT '',
+			CONSTRAINT b_product FOREIGN KEY (region, product_code) REFERENCES app.product (region, code) ON UPDATE CASCADE,
+			CONSTRAINT b_store FOREIGN KEY (region, store_code) REFERENCES app.store (region, code) ON UPDATE CASCADE);
+		INSERT INTO app.product VALUES (1, 'jp', 'p'), (2, 'jp', 'q');
+		INSERT INTO app.store VALUES (1, 'jp', 's'), (2, 'jp', 't');
+		INSERT INTO app.b VALUES (1, 'jp', 'p', 's', 'n'), (99, 'jp', 'q', 't', 'n');`
+	const regionKeysRows = `SELECT string_agg(id || '/' || region || '/' || code, ' ' ORDER BY id) FROM app.product
+		UNION ALL SELECT string_agg(id || '/' || region || '/' || code, ' ' ORDER BY id) FROM app.store
+		UNION ALL SELECT string_agg(id || '/' || region || '/' || product_code || '/' || store_code || '/' || note || '/' || v, ' ' ORDER BY id) FROM app.b`
+	regionKeysFiles := map[string]string{
+		"app/product.csv": "id,region,code\n1,jp,p2\n2,jp,q\n", "app/store.csv": "id,region,code\n1,jp,s2\n2,jp,t\n",
+		"app/b.csv": "id,region,product_code,store_code,note\n1,jp,p2,s2,n\n",
+	}
+	regionKeysTables := []declaration.Table{
+		csvTable("app", "product", "id", "region", "code"), csvTable("app", "store", "id", "region", "code"),
+		csvTable("app", "b", "id", "region", "product_code", "store_code", "note"),
+	}
 	cases = append(cases,
 		actionCase{
 			// The action writes rows 1 and 2 as declared, and the update of
@@ -1001,6 +1075,118 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			files:    map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,a_code,note\n1,y,m\n"},
 			tables:   []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "a_code", "note")},
 			wantRows: "[[1/y 2/z] [1/y/m/ 99/z/n/+]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// The action of the first key writes y into row 1, and the action
+			// of the second, which looks for x, finds no row: the row has 1
+			// update, and the two keys count once.
+			name: "two keys of one column", schema: sharedKeys, rows: sharedKeysRows,
+			files: sharedKeysFiles, tables: sharedKeysTables,
+			wantRows: "[[1/y 2/z] [1/y/n/ 99/z/n/]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1}]",
+		},
+		actionCase{
+			name: "two keys of one column, beside a trigger that writes once", schema: sharedKeys + sharedTouch, rows: sharedKeysRows,
+			files: sharedKeysFiles, tables: sharedKeysTables,
+			wantErr: onUpdateError("app.b", `2 updates in the transaction of the apply, which foreign keys "b_first" (ON UPDATE CASCADE) and "b_second" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
+		},
+		actionCase{
+			// The cascade from app.a into app.ab cascades into row 1 of app.b
+			// through b_two, and b_one then finds no row that holds x: the
+			// row has 1 update, and the two keys, which share a_code, count
+			// once.
+			name:   "two keys that share a column, through a table that the plan changes too, beside a trigger that writes once",
+			schema: throughKeys + sharedTouch, rows: throughKeysRows, files: throughKeysFiles("1,y,s,n\n"), tables: throughKeysTables,
+			wantErr: onUpdateError("app.b", `2 updates in the transaction of the apply, which foreign keys "b_one" (ON UPDATE CASCADE) and "b_two" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
+		},
+		actionCase{
+			name:   "two keys that share a column, through a table that the plan changes too, written again, beside a trigger that writes once",
+			schema: throughKeys + sharedTouch, rows: throughKeysRows, files: throughKeysFiles("1,y,s,m\n"), tables: throughKeysTables,
+			wantErr: onUpdateError("app.b", `3 updates in the transaction of the apply, which foreign keys "b_one" (ON UPDATE CASCADE) and "b_two" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 1 to 2"),
+		},
+		actionCase{
+			name:   "two keys that share a column, through a table that the plan changes too, with a row to delete, beside a trigger that writes once",
+			schema: throughKeys + sharedTouch, rows: throughKeysRows, files: throughKeysFiles("99,z,s,n\n"), tables: throughKeysTables,
+			settings: map[declaration.TableName]config.Table{tn("app", "b"): {Mode: config.ModeSync}}, allowDelete: true,
+			wantErr: onUpdateError("app.b", `2 updates in the transaction of the apply, which foreign keys "b_one" (ON UPDATE CASCADE) and "b_two" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
+		},
+		actionCase{
+			// The two keys share region, which the plan does not change: each
+			// action writes one column of row 1, so the row has 2 updates.
+			name: "two keys that share a column that no action changes", schema: regionKeys, rows: regionKeysRows,
+			files: regionKeysFiles, tables: regionKeysTables,
+			wantRows: "[[1/jp/p2 2/jp/q] [1/jp/s2 2/jp/t] [1/jp/p2/s2/n/ 99/jp/q/t/n/]]", wantUpdated: 2, wantUneven: "[{app.b update 0 1}]",
+		},
+		actionCase{
+			name: "two keys that share a column that no action changes, beside a trigger that writes once",
+			schema: regionKeys + `CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN UPDATE app.b SET v = v || '+' WHERE id = 99; RETURN NULL; END $$;
+				CREATE TRIGGER b_touch AFTER UPDATE OF product_code ON app.b FOR EACH ROW
+					WHEN (OLD.product_code IS DISTINCT FROM NEW.product_code AND NEW.id <> 99) EXECUTE FUNCTION app.touch();`,
+			rows: regionKeysRows, files: regionKeysFiles, tables: regionKeysTables,
+			wantErr: onUpdateError("app.b", `3 updates in the transaction of the apply, which foreign keys "b_product" (ON UPDATE CASCADE) and "b_store" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			// A limit: the action of b_p, which runs first, since the apply
+			// updates app.p before app.q, writes y and leaves s as it is, so
+			// the action of b_q finds the row still, and changes s: the row
+			// has 2 updates, but the keys count once, since b_q changes s,
+			// which b_p holds too, so an apply that does what its plan shows
+			// stops.
+			name: "two keys that share a column, whose action that leaves the column as it is runs first",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.p (id int PRIMARY KEY, s text NOT NULL, y text NOT NULL, UNIQUE (s, y));
+				CREATE TABLE app.q (id int PRIMARY KEY, s text NOT NULL, x text NOT NULL, UNIQUE (s, x));
+				CREATE TABLE app.b (id int PRIMARY KEY, s text, x text, y text, note text,
+					CONSTRAINT b_p FOREIGN KEY (s, y) REFERENCES app.p (s, y) ON UPDATE CASCADE,
+					CONSTRAINT b_q FOREIGN KEY (s, x) REFERENCES app.q (s, x) ON UPDATE CASCADE);
+				INSERT INTO app.p VALUES (1, 's0', 'y0');
+				INSERT INTO app.q VALUES (1, 's0', 'x0');
+				INSERT INTO app.b VALUES (1, 's0', 'x0', 'y0', 'n');`,
+			rows: `SELECT string_agg(id || '/' || s || '/' || y, ' ' ORDER BY id) FROM app.p UNION ALL SELECT string_agg(id || '/' || s || '/' || x, ' ') FROM app.q
+				UNION ALL SELECT string_agg(id || '/' || s || '/' || x || '/' || y || '/' || note, ' ') FROM app.b`,
+			files: map[string]string{
+				"app/p.csv": "id,s,y\n1,s0,y1\n2,s1,y1\n", "app/q.csv": "id,s,x\n1,s1,x1\n", "app/b.csv": "id,s,x,y,note\n1,s1,x1,y1,n\n",
+			},
+			tables: []declaration.Table{csvTable("app", "p", "id", "s", "y"), csvTable("app", "q", "id", "s", "x"), csvTable("app", "b", "id", "s", "x", "y", "note")},
+			wantErr: onUpdateError("app.b", `2 updates in the transaction of the apply, which foreign keys "b_p" (ON UPDATE CASCADE) and "b_q" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
+		},
+		actionCase{
+			// A limit: b_one and b_two share no column, and b_both shares one
+			// with each, so the three keys are one group. b_one writes c1, and
+			// b_two writes c2, but b_both, whose check waits for the commit,
+			// finds no row, since b_one changed c1 first: the row has 2
+			// updates, and the group counts once, so an apply that does what
+			// its plan shows stops.
+			name: "three keys, of which one shares a column with each of the others",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+				CREATE TABLE app.ab (id int PRIMARY KEY, code1 text NOT NULL, code2 text NOT NULL, UNIQUE (code1, code2));
+				CREATE TABLE app.t (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+				CREATE TABLE app.b (id int PRIMARY KEY, c1 text, c2 text, note text,
+					CONSTRAINT b_one FOREIGN KEY (c1) REFERENCES app.a (code) ON UPDATE CASCADE,
+					CONSTRAINT b_both FOREIGN KEY (c1, c2) REFERENCES app.ab (code1, code2) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED,
+					CONSTRAINT b_two FOREIGN KEY (c2) REFERENCES app.t (code) ON UPDATE CASCADE);
+				INSERT INTO app.a VALUES (1, 'x');
+				INSERT INTO app.ab VALUES (1, 'x', 'u');
+				INSERT INTO app.t VALUES (1, 'u');
+				INSERT INTO app.b VALUES (1, 'x', 'u', 'n');`,
+			rows: `SELECT string_agg(code, ' ') FROM app.a UNION ALL SELECT string_agg(code1 || '/' || code2, ' ') FROM app.ab
+				UNION ALL SELECT string_agg(code, ' ') FROM app.t UNION ALL SELECT string_agg(id || '/' || c1 || '/' || c2 || '/' || note, ' ') FROM app.b`,
+			files: map[string]string{
+				"app/a.csv": "id,code\n1,y\n", "app/ab.csv": "id,code1,code2\n1,y,w\n", "app/t.csv": "id,code\n1,w\n", "app/b.csv": "id,c1,c2,note\n1,y,w,n\n",
+			},
+			tables: []declaration.Table{
+				csvTable("app", "a", "id", "code"), csvTable("app", "ab", "id", "code1", "code2"), csvTable("app", "t", "id", "code"),
+				csvTable("app", "b", "id", "c1", "c2", "note"),
+			},
+			wantErr: onUpdateError("app.b", `2 updates in the transaction of the apply, which foreign keys "b_one" (ON UPDATE CASCADE), "b_both" (ON UPDATE CASCADE), and "b_two" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
 		},
 	)
 	for _, srv := range eachServer(t) {

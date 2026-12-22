@@ -45,10 +45,13 @@ type reachPair struct {
 // update and of the deletion of the table; "deleted", true for a row that
 // the plan deletes; for each pair of pairs in its order, "r1", "r2", and so
 // on, whether the action of the key of the pair reaches the row through a
-// row of the declared table of the pair; and for each key of keys in its
+// row of the declared table of the pair; for each key of keys in its
 // order, "e1", "e2", and so on, whether the declaration holds, in each
 // column of the key that it names, the value that the row stores, so that
-// the update of the table leaves the columns of the key as they are.
+// the update of the table leaves the columns of the key as they are; and,
+// for each key of a group of two keys or more, "c1", "c2", and so on, by the
+// number of the key in keys, whether its action changes in the row a column
+// that another key of the group holds too (changesShared).
 type reachRecord struct {
 	table declaration.TableName
 	temp  string
@@ -58,6 +61,11 @@ type reachRecord struct {
 	// keys holds the keys of pairs, each once, in the order of their first
 	// pair.
 	keys []int
+	// groups holds the keys that share columns, by their numbers in keys,
+	// in the order of their first key: two keys of a group share a column,
+	// or each shares one with a third key of the group. A key that shares
+	// no column with another one is a group of its own.
+	groups [][]int
 }
 
 // actionAllowance is what the records of one declared table give the
@@ -106,7 +114,7 @@ func (s *Session) reachRecords(keys []updateKey) []reachRecord {
 			}
 			reached := false
 			for _, ref := range names {
-				if cond := s.reachOne(k, ref); cond != "" {
+				if cond := s.reachOne(k, ref, nil); cond != "" {
 					r.pairs = append(r.pairs, reachPair{key: i, ref: ref})
 					reaches = append(reaches, cond)
 					reached = true
@@ -120,8 +128,18 @@ func (s *Session) reachRecords(keys []updateKey) []reachRecord {
 		if len(r.pairs) == 0 {
 			continue
 		}
+		r.groups = keyGroups(keys, r.keys)
+		changes := make([]string, len(r.keys))
+		for _, g := range r.groups {
+			if len(g) < 2 {
+				continue
+			}
+			for _, e := range g {
+				changes[e] = s.changesShared(keys, r, g, e)
+			}
+		}
 		r.temp = s.nextTemp()
-		r.create = lt.reachSQL(r.temp, updates, deletes, reaches, keeps)
+		r.create = lt.reachSQL(r.temp, updates, deletes, reaches, keeps, changes)
 		out = append(out, r)
 	}
 	return out
@@ -141,15 +159,17 @@ const (
 // establish: ref is not within the referenced relation, has no rows to
 // update, or does not compare a referenced column, or the role may not read
 // the referenced columns. The comparison takes the collation by which the
-// action finds the referencing rows.
-func (s *Session) reachOne(k *updateKey, ref declaration.TableName) string {
+// action finds the referencing rows. With of, only the referenced columns
+// that pair with the columns of of in the key count as changed.
+func (s *Session) reachOne(k *updateKey, ref declaration.TableName, of []string) string {
 	rt := s.loaded[ref]
 	if !rt.within(k.refName) || rt.updates == 0 || !rt.meta.readable(k.refColumns) {
 		return ""
 	}
 	var differs []string
 	for _, col := range rt.c.compare {
-		if slices.Contains(k.refColumns, col.name) {
+		j := slices.Index(k.refColumns, col.name)
+		if j >= 0 && (of == nil || slices.Contains(of, k.columns[j])) {
 			differs = append(differs, differsExpr(col.eq, referencedAlias+"."+quoteIdent(col.name), referencedDeclaredAlias+"."+quoteIdent(col.name)))
 		}
 	}
@@ -162,6 +182,85 @@ func (s *Session) reachOne(k *updateKey, ref declaration.TableName) string {
 	}
 	return "EXISTS (SELECT FROM " + rt.c.stored + " AS " + referencedAlias + " JOIN " + rt.c.declared + " AS " + referencedDeclaredAlias +
 		" ON " + rt.c.matchWith(referencedDeclaredAlias, referencedAlias) + " WHERE (" + strings.Join(differs, " OR ") + ") AND " + strings.Join(refs, " AND ") + ")"
+}
+
+// keyGroups returns the keys of a reachRecord, by their numbers in held,
+// which holds their numbers in keys, grouped by the columns that they share:
+// the keys of a group are linked by keys that share a column of the table,
+// and a key that shares none is a group of its own. The groups come in the
+// order of their first key, and the keys of each in their order in held.
+func keyGroups(keys []updateKey, held []int) [][]int {
+	group := make([]int, len(held))
+	for e := range held {
+		group[e] = e
+	}
+	root := func(e int) int {
+		for group[e] != e {
+			e = group[e]
+		}
+		return e
+	}
+	for e := range held {
+		for f := e + 1; f < len(held); f++ {
+			if slices.ContainsFunc(keys[held[e]].columns, func(c string) bool { return slices.Contains(keys[held[f]].columns, c) }) {
+				a, b := root(e), root(f)
+				group[max(a, b)] = min(a, b)
+			}
+		}
+	}
+	var out [][]int
+	at := make(map[int]int)
+	for e := range held {
+		r := root(e)
+		if i, ok := at[r]; ok {
+			out[i] = append(out[i], e)
+			continue
+		}
+		at[r] = len(out)
+		out = append(out, []int{e})
+	}
+	return out
+}
+
+// changesShared returns the condition that the action of the key e of the
+// group g of the record r, by its number in r.keys, changes in the stored
+// row s a column of the key that another key of the group holds too: the
+// action of the other key, which finds the row by the value that the column
+// held before, then no longer finds it. SET NULL and SET DEFAULT write every
+// column of the key. CASCADE writes the new referenced value into a column
+// where the plan changes the referenced column of a row that s references,
+// through a declared table of the pairs of the key, and "false" is returned
+// where no such table compares a referenced column that pairs with a shared
+// column.
+func (s *Session) changesShared(keys []updateKey, r reachRecord, g []int, e int) string {
+	k := &keys[r.keys[e]]
+	if k.action != "CASCADE" {
+		return "true"
+	}
+	var shared []string
+	for _, f := range g {
+		if f == e {
+			continue
+		}
+		for _, c := range keys[r.keys[f]].columns {
+			if slices.Contains(k.columns, c) && !slices.Contains(shared, c) {
+				shared = append(shared, c)
+			}
+		}
+	}
+	var parts []string
+	for _, p := range r.pairs {
+		if p.key != r.keys[e] {
+			continue
+		}
+		if cond := s.reachOne(k, p.ref, shared); cond != "" {
+			parts = append(parts, cond)
+		}
+	}
+	if len(parts) == 0 {
+		return "false"
+	}
+	return strings.Join(parts, " OR ")
 }
 
 // keepsKey returns the condition that the declared row d holds, in each
@@ -186,8 +285,9 @@ func (lt *loadedTable) keepsKey(k *updateKey) string {
 // reachRecord of the table: the stored rows that reaches, the conditions of
 // its pairs, holds for at least one pair, among the rows that the plan
 // updates, with updates, and those that it deletes, with deletes, with the
-// conditions keeps of its keys.
-func (lt *loadedTable) reachSQL(temp string, updates, deletes bool, reaches, keeps []string) string {
+// conditions keeps of its keys, and the conditions changes of the keys of
+// its groups of two keys or more, "" for the others.
+func (lt *loadedTable) reachSQL(temp string, updates, deletes bool, reaches, keeps, changes []string) string {
 	c := lt.c
 	columns := []string{c.pickKeys(), declaredAlias + ".ctid IS NULL AS " + quoteIdent("deleted")}
 	for j, r := range reaches {
@@ -195,6 +295,11 @@ func (lt *loadedTable) reachSQL(temp string, updates, deletes bool, reaches, kee
 	}
 	for j, e := range keeps {
 		columns = append(columns, e+" AS "+quoteIdent("e"+strconv.Itoa(j+1)))
+	}
+	for j, ch := range changes {
+		if ch != "" {
+			columns = append(columns, ch+" AS "+quoteIdent("c"+strconv.Itoa(j+1)))
+		}
 	}
 	var kinds []string
 	if updates {
@@ -267,42 +372,51 @@ const allowanceWhat = "read the rows that the actions ON UPDATE of foreign keys 
 // first write; or, where it ran after it, or in the same statement, as for a
 // key of a table to itself, where the update of the table leaves the
 // columns of the key in the row as they are, so that the action finds the
-// row still. Each action writes the row once. Where the update of the apply
-// then finds the row as declared and writes nothing, one of those writes
-// stands for the update that the plan shows; where it writes the row, all of
-// them come on top. So a row to update gives the number of the keys that
-// count for it, less 1, plus 1 where the update of the apply wrote the row,
-// and never less than 0.
+// row still. Each action writes the row once, but where two keys share a
+// column of the row, the action of one can change it, and the action of the
+// other, which finds the row by the value that the column held before, then
+// writes nothing: the keys of a group (keyGroups) give 1 where a key that
+// counts changes such a column in the row (changesShared), and the number of
+// their keys that count otherwise. Where the update of the apply then finds
+// the row as declared and writes nothing, one of those writes stands for
+// the update that the plan shows; where it writes the row, all of them come
+// on top. So a row to update gives the number of the keys that count for
+// it, less 1, plus 1 where the update of the apply wrote the row, and never
+// less than 0.
 //
-// A row to delete gives the number of the keys that reach it, but only where
-// the deletion of the apply deleted the row itself (deletedRow): every
-// deletion runs after every update, so the actions have run by then, and a
-// row that another write deleted first may have gone before an action could
-// write it.
+// A row to delete gives the number of the keys that reach it, grouped in
+// the same way, but only where the deletion of the apply deleted the row
+// itself (deletedRow): every deletion runs after every update, so the
+// actions have run by then, and a row that another write deleted first may
+// have gone before an action could write it.
 func (s *Session) allowanceSQL() string {
 	plus, minus := " OPERATOR(pg_catalog.+) ", " OPERATOR(pg_catalog.-) "
 	parts := make([]string, 0, len(s.reach))
 	for i, r := range s.reach {
 		lt := s.loaded[r.table]
-		var counted, reached, deleting []string
+		counts := make([]string, len(r.keys))
+		reaches := make([]string, len(r.keys))
+		var deleting []string
 		for e, key := range r.keys {
-			var counts, reaches []string
+			var count, reach []string
 			for j, p := range r.pairs {
 				if p.key != key {
 					continue
 				}
 				col := reachAlias + "." + quoteIdent("r"+strconv.Itoa(j+1))
-				reaches = append(reaches, col)
+				reach = append(reach, col)
 				if s.updatedBefore(p.ref, r.table) {
-					counts = append(counts, col)
+					count = append(count, col)
 				} else {
-					counts = append(counts, "("+col+" AND "+reachAlias+"."+quoteIdent("e"+strconv.Itoa(e+1))+")")
+					count = append(count, "("+col+" AND "+reachAlias+"."+quoteIdent("e"+strconv.Itoa(e+1))+")")
 				}
 			}
-			counted = append(counted, "(CASE WHEN "+strings.Join(counts, " OR ")+" THEN 1 ELSE 0 END)")
-			reached = append(reached, "(CASE WHEN "+strings.Join(reaches, " OR ")+" THEN 1 ELSE 0 END)")
-			deleting = append(deleting, "CASE WHEN pg_catalog.bool_or("+reachAlias+".deleted AND ("+strings.Join(reaches, " OR ")+")) THEN '"+strconv.Itoa(key)+"' END")
+			counts[e] = strings.Join(count, " OR ")
+			reaches[e] = strings.Join(reach, " OR ")
+			deleting = append(deleting, "CASE WHEN pg_catalog.bool_or("+reachAlias+".deleted AND ("+reaches[e]+")) THEN '"+strconv.Itoa(key)+"' END")
 		}
+		counted := groupCounts(r.groups, counts)
+		reached := groupCounts(r.groups, reaches)
 		written := "(CASE WHEN " + lt.pickedRow(s.updatePicks[r.table]) + " THEN 1 ELSE 0 END)"
 		updates := "CASE WHEN NOT " + reachAlias + ".deleted THEN GREATEST(" + strings.Join(counted, plus) + plus + written + minus + "1, 0) END"
 		deletes := "CASE WHEN " + reachAlias + ".deleted AND " + lt.deletedRow(s.deletePicks[r.table]) + " THEN " + strings.Join(reached, plus) + " END"
@@ -310,6 +424,29 @@ func (s *Session) allowanceSQL() string {
 			"pg_catalog.concat_ws(',', "+strings.Join(deleting, ", ")+") FROM "+r.temp+" AS "+reachAlias)
 	}
 	return strings.Join(parts, " UNION ALL ")
+}
+
+// groupCounts returns, for each group of groups, the number of its keys
+// whose conditions of conds, by their numbers in the record, hold for the
+// row x of a reachRecord: 1 or 0 for a group of one key, and, for a group of
+// two keys or more, 1 where a key whose condition holds changes a column
+// that another key of the group holds ("c1", "c2", and so on).
+func groupCounts(groups [][]int, conds []string) []string {
+	out := make([]string, len(groups))
+	for i, g := range groups {
+		ones := make([]string, len(g))
+		changes := make([]string, len(g))
+		for j, e := range g {
+			ones[j] = "(CASE WHEN " + conds[e] + " THEN 1 ELSE 0 END)"
+			changes[j] = "((" + conds[e] + ") AND " + reachAlias + "." + quoteIdent("c"+strconv.Itoa(e+1)) + ")"
+		}
+		if len(g) == 1 {
+			out[i] = ones[0]
+			continue
+		}
+		out[i] = "(CASE WHEN " + strings.Join(changes, " OR ") + " THEN 1 ELSE " + strings.Join(ones, " OPERATOR(pg_catalog.+) ") + " END)"
+	}
+	return out
 }
 
 // pickedRow returns the condition that the pick picked, the temporary table
