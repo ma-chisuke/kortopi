@@ -296,7 +296,7 @@ func onUpdateError(table, line string) string {
 // which counts as an update: the apply commits, with the tables as declared,
 // and stops beside one more update.
 //
-// Six limits of the bounds hold. A row of a key of the table to itself
+// Nine limits of the bounds hold. A row of a key of the table to itself
 // whose referenced row another action changes, in a statement of its own,
 // gives no room, so an apply that does what its plan shows stops, as
 // ADR-0084 states. A row that two keys reach, whose column of the second
@@ -311,7 +311,17 @@ func onUpdateError(table, line string) string {
 // plan shows stops. In a cycle of deferrable keys, a cascade that comes into
 // the row through a third table, before the update of the table of the row,
 // which writes the row again, gives no room, so such an apply stops; with
-// the rest of the row as stored, it commits.
+// the rest of the row as stored, it commits. Two keys that share a column,
+// whose SET DEFAULT writes the value that the column holds, write the row
+// twice, and count once, so such an apply stops too. In a tree whose rows
+// an update can move, a reached row to delete of two keys of separate
+// groups gives room 2, and the pair of a deletion and an insertion that a
+// trigger makes takes 1: an update of another row fits in the rest, and the
+// apply commits it. So does one beside two keys that share a column, whose
+// referenced column a trigger of the referenced table changes, which the
+// declaration does not name: the plan does not show that the cascade
+// changes the shared column, and the keys count twice, where without that
+// change the apply stops.
 //
 // A reached row that the action leaves as declared gives no room either:
 // its one update, the action, stands for the update of the plan, which
@@ -782,6 +792,53 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		UNION ALL SELECT string_agg(id || '/' || a_code || '/' || note, ' ' ORDER BY id) FROM app.b`
 	movedFiles := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,a_code,note\n1,z,m\n99,z,n\n"}
 	movedTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "a_code", "note")}
+	// The same tree, whose rows also reference app.c through a key of its
+	// own, which shares no column with the other one. The trigger a_swap
+	// also updates row 99 once.
+	const movedTwo = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.c (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int NOT NULL, a_code text NOT NULL REFERENCES app.a (code) ON UPDATE CASCADE,
+			c_code text REFERENCES app.c (code) ON UPDATE CASCADE, note text, v text DEFAULT '', PRIMARY KEY (id, a_code)) PARTITION BY LIST (a_code);
+		CREATE TABLE app.b_x PARTITION OF app.b FOR VALUES IN ('x');
+		CREATE TABLE app.b_rest PARTITION OF app.b DEFAULT;
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.c VALUES (1, 'u'), (2, 'w');
+		INSERT INTO app.b (id, a_code, c_code, note) VALUES (1, 'z', 'w', 'n'), (2, 'x', 'u', 'n'), (99, 'z', 'w', 'n');
+		CREATE FUNCTION app.swap() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN DELETE FROM app.b WHERE id = 2; INSERT INTO app.b (id, a_code, c_code, note) VALUES (50, 'z', 'w', 'n');
+				UPDATE app.b SET v = v || '+' WHERE id = 99; RETURN NEW; END $$;
+		CREATE TRIGGER a_swap BEFORE UPDATE ON app.a FOR EACH ROW WHEN (OLD.code = 'x') EXECUTE FUNCTION app.swap();`
+	const movedTwoRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.c
+		UNION ALL SELECT string_agg(concat_ws('/', id, a_code, c_code, note, v), ' ' ORDER BY id) FROM app.b`
+	movedTwoFiles := map[string]string{
+		"app/a.csv": "id,code\n1,y\n2,z\n", "app/c.csv": "id,code\n1,u2\n2,w\n", "app/b.csv": "id,a_code,c_code,note\n1,z,w,m\n99,z,w,n\n",
+	}
+	movedTwoTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "c", "id", "code"), csvTable("app", "b", "id", "a_code", "c_code", "note")}
+	// Two keys of app.b share a_code. The declaration of app.ab does not
+	// name its code, and changes its sub; that of app.at changes t, and not
+	// the code. The trigger ab_recode, which the update of app.ab fires,
+	// runs body.
+	recode := func(body string) string {
+		return `CREATE SCHEMA app;
+		CREATE TABLE app.ab (id int PRIMARY KEY, code text NOT NULL, sub text NOT NULL, UNIQUE (code, sub));
+		CREATE TABLE app.at (id int PRIMARY KEY, code text NOT NULL, t text NOT NULL, UNIQUE (code, t));
+		CREATE TABLE app.b (id int PRIMARY KEY, a_code text, sub text, t text, note text, v text DEFAULT '',
+			CONSTRAINT b_ab FOREIGN KEY (a_code, sub) REFERENCES app.ab (code, sub) ON UPDATE CASCADE,
+			CONSTRAINT b_at FOREIGN KEY (a_code, t) REFERENCES app.at (code, t) ON UPDATE CASCADE);
+		INSERT INTO app.ab VALUES (1, 'x', 's');
+		INSERT INTO app.at VALUES (1, 'x', 'u'), (2, 'y', 'u');
+		INSERT INTO app.b VALUES (1, 'x', 's', 'u', 'n'), (99, NULL, NULL, NULL, 'n');
+		CREATE FUNCTION app.recode() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN ` + body + ` RETURN NEW; END $$;
+		CREATE TRIGGER ab_recode BEFORE UPDATE ON app.ab FOR EACH ROW WHEN (OLD.code = 'x') EXECUTE FUNCTION app.recode();`
+	}
+	const recodeRows = `SELECT string_agg(id || '/' || code || '/' || sub, ' ' ORDER BY id) FROM app.ab
+		UNION ALL SELECT string_agg(id || '/' || code || '/' || t, ' ' ORDER BY id) FROM app.at
+		UNION ALL SELECT string_agg(concat_ws('/', id, a_code, sub, t, note, v), ' ' ORDER BY id) FROM app.b`
+	recodeFiles := map[string]string{"app/ab.csv": "id,sub\n1,s2\n", "app/at.csv": "id,code,t\n1,x,u2\n2,y,u\n", "app/b.csv": "id,note\n1,m\n"}
+	recodeTables := []declaration.Table{csvTable("app", "ab", "id", "sub"), csvTable("app", "at", "id", "code", "t"), csvTable("app", "b", "id", "note")}
 	// Two keys of app.b hold a_code. The declaration gives row 1 of app.a
 	// the code y. The trigger b_touch, which an update of row 1 that changes
 	// a_code fires, updates row 99 once.
@@ -1308,6 +1365,64 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				"and naming the table in allow_unplanned_changes does not help, since an update can move its rows to another partition, " +
 				"which its counts cannot tell from a row that a trigger deletes and another that it inserts\n" +
 				countsBeyond + countsCauses + countsOnUpdate + findTable + countsKeyStep,
+		},
+		actionCase{
+			// A limit: two keys of separate groups reach row 2, so it gives
+			// room 2, and the pair of the deletion of row 50 and its insertion
+			// takes 1: the update of row 99 fits in the rest, and the apply
+			// commits it.
+			name:   "a reached row to delete of two keys that a trigger deletes, beside a row that it inserts and a row that it updates",
+			schema: movedTwo, rows: movedTwoRows, files: movedTwoFiles, tables: movedTwoTables,
+			settings: map[declaration.TableName]config.Table{tn("app", "b"): {Mode: config.ModeSync}}, allowDelete: true,
+			wantRows: "[[1/y 2/z] [1/u2 2/w] [1/z/w/m/ 99/z/w/n/+]]", wantUpdated: 3, wantUneven: "[]",
+		},
+		actionCase{
+			// A limit: the trigger ab_recode changes the code of the row of
+			// app.ab, which the declaration does not name, so the cascade of
+			// b_ab changes a_code, and the action of b_at then finds no row.
+			// The plan changes neither referenced column that pairs with
+			// a_code, so the keys count twice: the room of the action of b_at
+			// takes the update of row 99, and the apply commits it.
+			name:   "two keys that share a column that a trigger of the referenced table changes, beside a write of another row",
+			schema: recode("NEW.code := 'y'; UPDATE app.b SET v = v || '+' WHERE id = 99;"), rows: recodeRows, files: recodeFiles, tables: recodeTables,
+			wantRows: "[[1/y/s2] [1/x/u2 2/y/u] [1/y/s2/u/m/ 99/n/+]]", wantUpdated: 3, wantUneven: "[]",
+		},
+		actionCase{
+			// Without the change of the code, both actions write row 1.
+			name:   "two keys that share a column that no action changes, beside a trigger of the referenced table that writes another row",
+			schema: recode("UPDATE app.b SET v = v || '+' WHERE id = 99;"), rows: recodeRows, files: recodeFiles, tables: recodeTables,
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign keys "b_ab" (ON UPDATE CASCADE) and "b_at" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 1 to 3"),
+		},
+		actionCase{
+			// A limit: SET DEFAULT writes region jp, the value that row 1
+			// holds, so the action of b_store still finds the row, and both
+			// actions write it. The apply does not read the default, and takes
+			// SET DEFAULT to change each column of the key, so the keys count
+			// once, and an apply that does what its plan shows stops.
+			name: "two keys that share a column, whose SET DEFAULT writes the value that the column holds",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.product (id int PRIMARY KEY, region text NOT NULL, code text NOT NULL, UNIQUE (region, code));
+				CREATE TABLE app.store (id int PRIMARY KEY, region text NOT NULL, code text NOT NULL, UNIQUE (region, code));
+				CREATE TABLE app.b (id int PRIMARY KEY, region text DEFAULT 'jp', product_code text DEFAULT 'p0', store_code text, note text,
+					CONSTRAINT b_product FOREIGN KEY (region, product_code) REFERENCES app.product (region, code) ON UPDATE SET DEFAULT,
+					CONSTRAINT b_store FOREIGN KEY (region, store_code) REFERENCES app.store (region, code) ON UPDATE CASCADE);
+				INSERT INTO app.product VALUES (1, 'jp', 'p'), (2, 'jp', 'p0');
+				INSERT INTO app.store VALUES (1, 'jp', 's'), (2, 'jp', 't');
+				INSERT INTO app.b VALUES (1, 'jp', 'p', 's', 'n');`,
+			rows: `SELECT string_agg(id || '/' || region || '/' || code, ' ' ORDER BY id) FROM app.product
+				UNION ALL SELECT string_agg(id || '/' || region || '/' || code, ' ' ORDER BY id) FROM app.store
+				UNION ALL SELECT string_agg(id || '/' || region || '/' || product_code || '/' || store_code || '/' || note, ' ' ORDER BY id) FROM app.b`,
+			files: map[string]string{
+				"app/product.csv": "id,region,code\n1,jp,p2\n2,jp,p0\n", "app/store.csv": "id,region,code\n1,jp,s2\n2,jp,t\n",
+				"app/b.csv": "id,region,product_code,store_code,note\n1,jp,p0,s2,n\n",
+			},
+			tables: []declaration.Table{
+				csvTable("app", "product", "id", "region", "code"), csvTable("app", "store", "id", "region", "code"),
+				csvTable("app", "b", "id", "region", "product_code", "store_code", "note"),
+			},
+			wantErr: onUpdateError("app.b", `2 updates in the transaction of the apply, which foreign keys "b_product" (ON UPDATE SET DEFAULT) and "b_store" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
 		},
 	)
 	for _, srv := range eachServer(t) {
