@@ -226,12 +226,18 @@ func keyGroups(keys []updateKey, held []int) [][]int {
 // group g of the record r, by its number in r.keys, changes in the stored
 // row s a column of the key that another key of the group holds too: the
 // action of the other key, which finds the row by the value that the column
-// held before, then no longer finds it. SET NULL and SET DEFAULT write every
-// column of the key. CASCADE writes the new referenced value into a column
-// where the plan changes the referenced column of a row that s references,
-// through a declared table of the pairs of the key, and "false" is returned
-// where no such table compares a referenced column that pairs with a shared
-// column.
+// held before, then no longer finds it. SET NULL changes every column of the
+// key. SET DEFAULT writes every column of the key, and is taken to change
+// each, since the apply does not read the default, which can be volatile:
+// one that writes the value that a shared column holds leaves the other
+// action its row, and the row has more updates than the group counts.
+// CASCADE is taken to change a column where the plan changes the referenced
+// column that pairs with it, in a row that s references, through a declared
+// table of the pairs of the key, and "false" is returned where no such table
+// compares a referenced column that pairs with a shared column: a trigger of
+// the referenced table that changes a referenced column that the plan does
+// not change makes the cascade change the column all the same, which the
+// condition does not see.
 func (s *Session) changesShared(keys []updateKey, r reachRecord, g []int, e int) string {
 	k := &keys[r.keys[e]]
 	if k.action != "CASCADE" {
