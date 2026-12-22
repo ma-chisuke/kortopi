@@ -268,7 +268,11 @@ func onUpdateError(table, line string) string {
 // statement of its own, gives no room, so an apply that does what its plan
 // shows stops. A reached row that a trigger before the update of the
 // referenced table deletes still gives room, which a write beyond the plan
-// takes, and the apply commits.
+// takes, and the apply commits. So do the other cases of issue 220: a row
+// that two keys reach, a column of the key that rounds the new value to the
+// declared one, and a row that the update of the plan writes before the
+// action, in a cycle of deferrable keys, each beside a trigger that writes
+// a row beyond the plan once.
 //
 // A reached row that the action leaves as declared gives no room either:
 // its one update, the action, stands for the update of the plan, which
@@ -748,6 +752,72 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			tables: []declaration.Table{csvTable("app", "region", "id", "country", "code"), csvTable("app", "shop", "id", "country", "code", "note")},
 			wantErr: onUpdateError("app.shop", `4 updates in the transaction of the apply, which foreign key "shop_country_code_fkey" (ON UPDATE CASCADE) can make, `+
 				"and the plan allows from 0 to 2"),
+		},
+		actionCase{
+			// Row 1 of app.b references row 1 of app.a through two keys. Each
+			// action writes one column, and the update of the plan finds the
+			// row as declared: 2 updates where the plan shows 1. The
+			// allowance counts the row for each key, 2, and the trigger
+			// b_touch, which the action of the first key fires once, updates
+			// row 99 beyond the plan within it.
+			name: "a row that two keys reach, beside a trigger that writes once",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+				CREATE TABLE app.b (id int PRIMARY KEY, first text REFERENCES app.a (code) ON UPDATE CASCADE,
+					second text REFERENCES app.a (code) ON UPDATE CASCADE, note text);
+				INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+				INSERT INTO app.b VALUES (1, 'x', 'x', 'n'), (99, 'z', 'z', 'n');
+				CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN UPDATE app.b SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
+				CREATE TRIGGER b_touch AFTER UPDATE OF first ON app.b FOR EACH ROW
+					WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`,
+			rows: `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+				UNION ALL SELECT string_agg(id || '/' || first || '/' || second || '/' || note, ' ' ORDER BY id) FROM app.b`,
+			files:    map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,first,second,note\n1,y,y,n\n"},
+			tables:   []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "first", "second", "note")},
+			wantRows: "[[1/y 2/z] [1/y/y/n 99/z/z/n+]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1}]",
+		},
+		actionCase{
+			// The cascade writes 2.04 into a column of numeric(10,1), which
+			// stores 2.0, the declared value, so the update of the plan finds
+			// the row as declared. The allowance counts the row, since the
+			// value of the action differs from the declared one, and the
+			// trigger updates row 99 within it.
+			name: "a column of the key that rounds the new value to the declared one, beside a trigger that writes once",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.a (id int PRIMARY KEY, v numeric NOT NULL UNIQUE);
+				CREATE TABLE app.b (id int PRIMARY KEY, a_v numeric(10,1) REFERENCES app.a (v) ON UPDATE CASCADE, note text);
+				INSERT INTO app.a VALUES (1, 1.0), (2, 2.0), (3, 9.0);
+				INSERT INTO app.b VALUES (1, 1.0, 'n'), (99, 9.0, 'n');` + touch,
+			rows: `SELECT string_agg(id || '/' || v, ' ' ORDER BY id) FROM app.a
+				UNION ALL SELECT string_agg(id || '/' || a_v || '/' || note, ' ' ORDER BY id) FROM app.b`,
+			files:    map[string]string{"app/a.csv": "id,v\n1,2.04\n2,2.0\n3,9.0\n", "app/b.csv": "id,a_v,note\n1,2.0,n\n"},
+			tables:   []declaration.Table{csvTable("app", "a", "id", "v"), csvTable("app", "b", "id", "a_v", "note")},
+			wantRows: "[[1/2.04 2/2.0 3/9.0] [1/2.0/n 99/9.0/n+]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1}]",
+		},
+		actionCase{
+			// app.a and app.b reference each other through deferrable keys, so
+			// the apply defers them, and writes app.a first, by its name. Its
+			// update gives row 1 the declared code y, and the cascade of the
+			// update of app.b, after it, finds no row that holds x. The
+			// allowance counts row 1 all the same, and the trigger a_touch,
+			// which the update of the plan fires, updates row 99 within it.
+			name: "a cycle of deferrable keys whose referencing table the apply updates first, beside a trigger that writes once",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.b (id int PRIMARY KEY, code text NOT NULL UNIQUE, a_id int);
+				CREATE TABLE app.a (id int PRIMARY KEY, b_code text REFERENCES app.b (code) ON UPDATE CASCADE DEFERRABLE, note text, v text);
+				ALTER TABLE app.b ADD FOREIGN KEY (a_id) REFERENCES app.a (id) DEFERRABLE;
+				INSERT INTO app.b VALUES (1, 'x', NULL), (2, 'z', NULL);
+				INSERT INTO app.a VALUES (1, 'x', 'n', ''), (99, 'z', 'n', '');
+				CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN UPDATE app.a SET v = v || '+' WHERE id = 99; RETURN NULL; END $$;
+				CREATE TRIGGER a_touch AFTER UPDATE ON app.a FOR EACH ROW
+					WHEN (OLD.note IS DISTINCT FROM NEW.note) EXECUTE FUNCTION app.touch();`,
+			rows: `SELECT string_agg(id || '/' || COALESCE(b_code, 'NULL') || '/' || note || '/' || v, ' ' ORDER BY id) FROM app.a
+				UNION ALL SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.b`,
+			files:    map[string]string{"app/a.csv": "id,b_code,note\n1,y,m\n", "app/b.csv": "id,code\n1,y\n2,z\n"},
+			tables:   []declaration.Table{csvTable("app", "a", "id", "b_code", "note"), csvTable("app", "b", "id", "code")},
+			wantRows: "[[1/y/m/ 99/z/n/+] [1/y 2/z]]", wantUpdated: 2, wantUneven: "[]",
 		},
 	)
 	for _, srv := range eachServer(t) {
