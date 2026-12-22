@@ -93,3 +93,4 @@ Each record states one decision and the reason for it. A later record replaces a
 | [ADR-0085](ADR-0085-refuse-a-primary-key-whose-index-is-not-valid-as-a-match-key.md) | Refuse a primary key whose index is not valid as a match key | accepted | 2026-12-18 |
 | [ADR-0086](ADR-0086-check-the-match-key-of-a-table-right-before-the-insert-of-an-apply.md) | Check the match key of a table right before the insert of an apply | accepted | 2026-12-19 |
 | [ADR-0087](ADR-0087-take-a-unique-index-as-a-key-only-with-the-default-operator-class-of-the-type-of-each-column.md) | Take a unique index as a key only with the default operator class of the type of each column | accepted | 2026-12-20 |
+| [ADR-0088](ADR-0088-count-the-allowance-of-the-actions-on-update-by-the-rows-that-the-writes-of-the-apply-wrote.md) | Count the allowance of the actions ON UPDATE by the rows that the writes of the apply wrote | accepted | 2026-12-22 |
