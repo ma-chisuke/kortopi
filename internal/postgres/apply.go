@@ -411,7 +411,10 @@ func (s *Session) Insert(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 }
 
 // Update picks the rows whose compared columns differ when it runs, sets
-// those columns to the declared values, and returns both numbers.
+// those columns to the declared values, and returns both numbers. The
+// session keeps the order of the update among the updates of the apply, and
+// the temporary table of its pick, which holds the rows that its statement
+// wrote, for the allowance of the actions ON UPDATE (ADR-0088).
 func (s *Session) Update(ctx context.Context, req plan.DiffRequest) (_ apply.Count, err error) {
 	defer s.explainWait(ctx, &err)
 	lt, err := s.loadedFor(req)
@@ -419,6 +422,12 @@ func (s *Session) Update(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 		return apply.Count{}, err
 	}
 	picked := s.nextTemp()
+	if s.updated == nil {
+		s.updated = make(map[declaration.TableName]int)
+		s.updatePicks = make(map[declaration.TableName]string)
+	}
+	s.updated[lt.meta.name] = len(s.updated)
+	s.updatePicks[lt.meta.name] = picked
 	pick := batchStatement{what: "pick the rows to update in table " + lt.meta.name.String(), sql: lt.c.pickUpdatesSQL(picked), command: createTableAs}
 	return s.write(ctx, lt, "update", []batchStatement{pick}, lt.c.updateSQL(picked), nil)
 }
@@ -426,7 +435,9 @@ func (s *Session) Update(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 // Delete picks the rows that the declaration lacks, removes them, and
 // returns both numbers. The first call checks that the role may delete from
 // every loaded table that has rows to delete, before the first row is
-// deleted.
+// deleted. The session keeps the temporary table of the pick, which holds
+// the rows that the statement deleted, for the allowance of the actions ON
+// UPDATE (ADR-0088).
 func (s *Session) Delete(ctx context.Context, req plan.DiffRequest) (_ apply.Count, err error) {
 	defer s.explainWait(ctx, &err)
 	lt, err := s.loadedFor(req)
@@ -441,8 +452,10 @@ func (s *Session) Delete(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 	}
 	if s.deleted == nil {
 		s.deleted = make(map[declaration.TableName]int)
+		s.deletePicks = make(map[declaration.TableName]string)
 	}
 	picked := s.nextTemp()
+	s.deletePicks[lt.meta.name] = picked
 	var prepare []batchStatement
 	pick := batchStatement{what: "pick the rows to delete from table " + lt.meta.name.String(), sql: lt.c.pickDeletesSQL(picked), command: createTableAs}
 	// A deletion after the first reads the table again before its pick,
@@ -768,6 +781,8 @@ func (lt *loadedTable) matchKeyIndex(index string) bool {
 // Before the first write, it reads the tables that the foreign keys of the
 // loaded tables reference, for the error of a write that a foreign key
 // refuses after another session changed such a table (referencedChange).
+// The batch of the first write records, after its pick, the rows that the
+// actions ON UPDATE of foreign keys reach (recordReach, ADR-0088).
 //
 // probe, when it is not nil, runs right before the statement, and plans it
 // (keyCheck). An error of the probe that its explain does not explain is one
@@ -777,6 +792,7 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 	if err := s.readReferences(ctx); err != nil {
 		return apply.Count{}, err
 	}
+	prepare = s.recordReach(prepare)
 	what := verb + " table " + lt.meta.name.String()
 	pick, wrote, failed, isWrite, err := s.execWrite(ctx, prepare, batchStatement{what: what, sql: sql, probe: probe})
 	if err != nil {

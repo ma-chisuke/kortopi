@@ -122,18 +122,6 @@ type updateKey struct {
 	// partition: a partitioned table of the tree of rel has a key with one
 	// of columns, or with an expression.
 	moves bool
-	// reached holds, for each declared table whose rows are rows of rel,
-	// the rows that the action reaches and that the plan writes, as an
-	// apply reads them before its first write (reachedReads).
-	reached map[declaration.TableName]reachedRows
-}
-
-// reachedRows counts the rows of a declared table that an action ON UPDATE
-// of a foreign key reaches, by the values that they hold before the first
-// write of the apply, and that the plan updates, where the action does not
-// leave them as declared, or deletes.
-type reachedRows struct {
-	updated, deleted int64
 }
 
 // updateActions names the actions of pg_constraint.confupdtype that write.
@@ -248,13 +236,7 @@ func (s *Session) Triggers(ctx context.Context, writes []plan.TableWrites) (_ pl
 			roots = append(roots, f.rel)
 		}
 	}
-	// An apply reads, in the same round trip, the rows that each key
-	// reaches, before its first write.
-	var reads []batchRead
-	if s.apply {
-		reads = slices.Concat(s.reachedReads(keys), s.reachedReads(further))
-	}
-	rels, trees, err := s.readTrees(ctx, roots, reads...)
+	rels, trees, err := s.readTrees(ctx, roots)
 	if err != nil {
 		return plan.Triggers{}, err
 	}
@@ -744,28 +726,18 @@ func changesWith(attr, names string) string {
 		"WHERE ad.adrelid = " + attr + ".attrelid AND ad.adnum = " + attr + ".attnum AND b.attname::pg_catalog.text = ANY (" + names + "))))"
 }
 
-// batchRead is a query that a read sends in its own round trip, after its
-// own query: what an error of it says that it read, its statement, and
-// scan, which reads its rows.
-type batchRead struct {
-	what string
-	sql  string
-	scan func(pgx.Rows) error
-}
-
 // readTrees reads the tree of each relation of roots: the relation and its
 // partitions at every depth, by pg_inherits, which locks nothing, where
 // pg_partition_tree takes a lock on each partition. It returns the relations
 // of the trees by OID, and the relations of the tree of each root, the root
-// first. The queries of reads go in the same round trip, after it.
-func (s *Session) readTrees(ctx context.Context, roots []uint32, reads ...batchRead) (_ map[uint32]*treeRelation, _ map[uint32][]uint32, err error) {
+// first.
+func (s *Session) readTrees(ctx context.Context, roots []uint32) (map[uint32]*treeRelation, map[uint32][]uint32, error) {
 	rels := make(map[uint32]*treeRelation)
 	trees := make(map[uint32][]uint32, len(roots))
 	if len(roots) == 0 {
 		return rels, trees, nil
 	}
-	b := &pgx.Batch{}
-	b.Queue(`WITH RECURSIVE tree(root, relid, depth) AS (
+	rows, err := s.tx.Query(ctx, `WITH RECURSIVE tree(root, relid, depth) AS (
 			SELECT g.oid, g.oid, 0 FROM pg_catalog.unnest($1::pg_catalog.oid[]) AS g(oid)
 			UNION
 			SELECT t.root, h.inhrelid, t.depth + 1 FROM tree AS t
@@ -781,16 +753,6 @@ func (s *Session) readTrees(ctx context.Context, roots []uint32, reads ...batchR
 		JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
 		LEFT JOIN pg_catalog.pg_partitioned_table AS pt ON pt.partrelid = t.relid
 		ORDER BY t.root, t.depth, t.relid`, roots)
-	for _, r := range reads {
-		b.Queue(r.sql)
-	}
-	br := s.tx.SendBatch(ctx, b)
-	defer func() {
-		if cErr := br.Close(); err == nil && cErr != nil {
-			err = fmt.Errorf("read the partitions of the tables that the run writes: %w", cErr)
-		}
-	}()
-	rows, err := br.Query()
 	if err != nil {
 		return nil, nil, fmt.Errorf("read the partitions of the tables that the run writes: %w", err)
 	}
@@ -806,23 +768,12 @@ func (s *Session) readTrees(ctx context.Context, roots []uint32, reads ...batchR
 			trees[root] = append(trees[root], rel)
 		}
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, nil, fmt.Errorf("read the partitions of the tables that the run writes: %w", err)
 	}
 	for _, root := range roots {
 		if len(trees[root]) == 0 {
 			return nil, nil, fmt.Errorf("read the partitions of the tables that the run writes: the catalogs have no relation of OID %d", root)
-		}
-	}
-	for _, r := range reads {
-		rows, err := br.Query()
-		if err == nil {
-			err = r.scan(rows)
-			rows.Close()
-		}
-		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", r.what, err)
 		}
 	}
 	return rels, trees, nil

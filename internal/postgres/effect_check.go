@@ -107,26 +107,36 @@ const deferredWhat = "run the constraints deferred to the commit"
 // commit (referencedChange), and stays the error of the apply when an
 // interrupt comes during that read (failedBefore). With count, it reads the
 // counts of the transaction after them, in the same round trip, and returns
-// them: the check of an apply that deleted nothing reads them next.
-func (s *Session) runDeferred(ctx context.Context, count bool) (relationCounts, error) {
+// them: the check of an apply that deleted nothing reads them next. In the
+// same round trip, it reads what the records of the rows that the actions
+// ON UPDATE reach give the bounds of the counts, by declared table, where
+// the first write recorded them (allowanceSQL, ADR-0088).
+func (s *Session) runDeferred(ctx context.Context, count bool) (relationCounts, map[declaration.TableName]actionAllowance, error) {
 	var after []batchStatement
 	var reading countsReading
 	if count {
 		after = append(after, batchStatement{what: writtenWhat, sql: writtenSQL, read: reading.read})
 	}
+	allowance := allowanceReading{records: s.reach}
+	if len(s.reach) > 0 {
+		after = append(after, batchStatement{what: allowanceWhat, sql: s.allowanceSQL(), read: allowance.read})
+	}
 	_, _, failed, _, err := s.execWrite(ctx, nil, batchStatement{what: deferredWhat, sql: "SET CONSTRAINTS ALL IMMEDIATE"}, after...)
 	if err == nil {
 		if count && reading.err != nil {
-			return nil, fmt.Errorf("%s: %w", writtenWhat, reading.err)
+			return nil, nil, fmt.Errorf("%s: %w", writtenWhat, reading.err)
 		}
-		return reading.counts, nil
+		if allowance.err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", allowanceWhat, allowance.err)
+		}
+		return reading.counts, allowance.out, nil
 	}
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
-		return nil, fmt.Errorf("%s: %w", failed, err)
+		return nil, nil, fmt.Errorf("%s: %w", failed, err)
 	}
 	first := ctx.Err() == nil
-	return nil, failedBefore(ctx, first, s.referencedChange(ctx, deferredError(failed, pgErr, s.deletesChecked), false))
+	return nil, nil, failedBefore(ctx, first, s.referencedChange(ctx, deferredError(failed, pgErr, s.deletesChecked), false))
 }
 
 // countsReading reads the rows of writtenSQL as a statement of a batch of
