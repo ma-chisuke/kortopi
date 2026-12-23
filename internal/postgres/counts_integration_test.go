@@ -317,14 +317,17 @@ func onUpdateError(table, line string) string {
 // too, gets nothing from the note, and stops an apply that does what its
 // plan shows. A key that holds the match key of the table, whose cascade
 // moves a row that the insert of the apply puts back at its key, leaves the
-// table without a note, and stops beside a write of another row. A trigger
-// before the update of the referenced table that writes the reached row
-// first takes the room of the action, which then finds no row, and the apply
-// commits, but stops beside a write of another row. In a tree whose rows an
-// update can move, a reached row to delete that a trigger deletes, beside a
-// row that it inserts and the deletion of the apply deletes in its place,
-// gives its room to that pair, which counts as an update: the apply commits,
-// with the tables as declared, and stops beside one more update.
+// table without a note, and stops beside a write of another row. An event
+// trigger that renames a column of a key when the apply creates the pick of
+// the update fails the note, with an error that says so and names the event
+// trigger. A trigger before the update of the referenced table that writes
+// the reached row first takes the room of the action, which then finds no
+// row, and the apply commits, but stops beside a write of another row. In a
+// tree whose rows an update can move, a reached row to delete that a trigger
+// deletes, beside a row that it inserts and the deletion of the apply
+// deletes in its place, gives its room to that pair, which counts as an
+// update: the apply commits, with the tables as declared, and stops beside
+// one more update.
 //
 // These limits of the bounds hold. A row that two keys reach, whose column
 // of the second key a trigger before the update of the first action writes,
@@ -999,6 +1002,20 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		UNION ALL SELECT string_agg(concat_ws('/', id, c_code, note, v), ' ' ORDER BY id) FROM app.b`
 	repointCycleFiles := map[string]string{"app/c.csv": "id,code\n1,y\n2,w\n", "app/b.csv": "id,c_code,note\n1,y,m\n2,,n\n"}
 	repointCycleTables := []declaration.Table{csvTable("app", "c", "id", "code"), csvTable("app", "b", "id", "c_code", "note")}
+	// The schema of issue 221, and an event trigger that renames
+	// parent_code of e.r at the first creation of a temporary table from a
+	// query after the update of e.p.
+	const issue221Schema = `CREATE SCHEMA e;
+		CREATE TABLE e.p (id int PRIMARY KEY, x text NOT NULL UNIQUE);
+		CREATE TABLE e.r (id int PRIMARY KEY, code text UNIQUE REFERENCES e.p (x) ON UPDATE CASCADE,
+			parent_code text REFERENCES e.r (code) ON UPDATE CASCADE, note text);
+		INSERT INTO e.p VALUES (1, 'a');
+		INSERT INTO e.r VALUES (1, 'a', NULL, 'n'), (2, NULL, 'a', 'n');`
+	const renamer = `CREATE FUNCTION public.ren() RETURNS event_trigger LANGUAGE plpgsql AS $$
+		BEGIN IF EXISTS (SELECT FROM e.p WHERE x = 'b') AND EXISTS (SELECT FROM information_schema.columns
+			WHERE table_schema = 'e' AND table_name = 'r' AND column_name = 'parent_code')
+		THEN ALTER TABLE e.r RENAME COLUMN parent_code TO pc; END IF; END $$;
+		CREATE EVENT TRIGGER ren ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.ren();`
 	cases = append(cases,
 		actionCase{
 			// The action writes rows 1 and 2 as declared, and the update of
@@ -1845,6 +1862,22 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			schema: strings.Replace(repointCycle, "{write}", "UPDATE app.b SET v = v || '+' WHERE id = 99;", 1),
 			rows:   repointCycleRows, files: repointCycleFiles, tables: repointCycleTables,
 			wantErr: onUpdateError("app.b", `3 updates in the transaction of the apply, which foreign key "b_c_code_fkey" (ON UPDATE CASCADE) can make, and the plan allows from 1 to 2`),
+		},
+		actionCase{
+			// An event trigger renames parent_code, a column of the key of
+			// e.r to itself that the declaration does not name, when the
+			// apply creates the pick of the update of e.r. The note, which
+			// reads the column, fails, and its error says what changed and
+			// names the event trigger.
+			name:   "an event trigger that renames a column of a key at the pick of the update",
+			schema: issue221Schema + renamer,
+			rows:   `SELECT string_agg(id || '/' || x, ' ' ORDER BY id) FROM e.p UNION ALL SELECT string_agg(concat_ws('/', id, code, note), ' ' ORDER BY id) FROM e.r`,
+			files:  map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,note\n1,b,n\n2,,m\n"},
+			tables: []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "note")},
+			wantErr: "note which columns of the keys of the actions ON UPDATE of foreign keys changed in the rows of table e.r before its update: " +
+				"column s.parent_code does not exist (hint: the event triggers on DDL commands fire for the temporary tables of a run, " +
+				"and these can fire for CREATE TABLE AS: ren (ddl_command_end)): a column of a foreign key of the table changed after the apply read it, " +
+				"as an event trigger that fires for a command of the apply can do: find what changes the table, and change it",
 		},
 	)
 	for _, srv := range eachServer(t) {

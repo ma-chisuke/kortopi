@@ -514,13 +514,26 @@ func (s *Session) records() []reachRecord {
 // a column of its match key (keyMoves). The update puts it after its pick,
 // and the first write puts the records between the two (recordReach), so it
 // reads the record of the batch.
+//
+// The statement reads columns of keys that the declaration need not name,
+// which an event trigger that fires for a DDL command of the apply, as the
+// creation of a pick, can rename or drop: its error then says so, and names
+// the event triggers that can have fired for the creation of a temporary
+// table from a query (nameCommandTriggers).
 func (s *Session) noteReach(lt *loadedTable) (batchStatement, bool) {
 	for _, r := range s.records() {
 		if r.table == lt.meta.name && r.note != "" {
+			what := "note which columns of the keys of the actions ON UPDATE of foreign keys changed in the rows of table " + r.table.String() +
+				" before its update"
 			return batchStatement{
-				what: "note which columns of the keys of the actions ON UPDATE of foreign keys changed in the rows of table " + r.table.String() +
-					" before its update",
-				sql: r.note,
+				what: what, sql: r.note, after: createTableAs,
+				explain: func(err *pgconn.PgError) error {
+					if err.Code != undefinedColumn {
+						return nil
+					}
+					return &writeError{statement: what, err: err, advice: "a column of a foreign key of the table changed after the apply read it, " +
+						"as an event trigger that fires for a command of the apply can do: find what changes the table, and change it"}
+				},
 			}, true
 		}
 	}
