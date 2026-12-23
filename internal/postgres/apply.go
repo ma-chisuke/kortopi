@@ -414,7 +414,10 @@ func (s *Session) Insert(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 // those columns to the declared values, and returns both numbers. The
 // session keeps the order of the update among the updates of the apply, and
 // the temporary table of its pick, which holds the rows that its statement
-// wrote, for the allowance of the actions ON UPDATE (ADR-0088).
+// wrote, for the allowance of the actions ON UPDATE (ADR-0088). After the
+// pick, the batch notes which columns of the keys of those actions changed
+// in the reached rows of the table before its statement (noteReach,
+// ADR-0089).
 func (s *Session) Update(ctx context.Context, req plan.DiffRequest) (_ apply.Count, err error) {
 	defer s.explainWait(ctx, &err)
 	lt, err := s.loadedFor(req)
@@ -428,8 +431,11 @@ func (s *Session) Update(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 	}
 	s.updated[lt.meta.name] = len(s.updated)
 	s.updatePicks[lt.meta.name] = picked
-	pick := batchStatement{what: "pick the rows to update in table " + lt.meta.name.String(), sql: lt.c.pickUpdatesSQL(picked), command: createTableAs}
-	return s.write(ctx, lt, "update", []batchStatement{pick}, lt.c.updateSQL(picked), nil)
+	prepare := []batchStatement{{what: "pick the rows to update in table " + lt.meta.name.String(), sql: lt.c.pickUpdatesSQL(picked), command: createTableAs}}
+	if note, ok := s.noteReach(lt); ok {
+		prepare = append(prepare, note)
+	}
+	return s.write(ctx, lt, "update", prepare, lt.c.updateSQL(picked), nil)
 }
 
 // Delete picks the rows that the declaration lacks, removes them, and

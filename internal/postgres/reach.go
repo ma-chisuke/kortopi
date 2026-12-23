@@ -11,15 +11,17 @@ import (
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
 
-// The allowance of the actions ON UPDATE (ADR-0084, ADR-0088): the updates
-// that the actions ON UPDATE CASCADE, SET NULL, and SET DEFAULT of foreign
-// keys make in the rows of declared tables that the plan writes, which the
-// bounds of the updates of the check of the counts hold beyond the rows to
-// update of the plan. The first write of an apply records, before its
-// statement, the rows that the actions reach (reachRecord), and the check
-// joins them with the rows that the statements of the apply wrote, which
-// the pick of each write recorded, so that the allowance counts what the
-// apply observed of its own writes rather than what it predicted.
+// The allowance of the actions ON UPDATE (ADR-0084, ADR-0088, ADR-0089): the
+// updates that the actions ON UPDATE CASCADE, SET NULL, and SET DEFAULT of
+// foreign keys make in the rows of declared tables that the plan writes,
+// which the bounds of the updates of the check of the counts hold beyond the
+// rows to update of the plan. The first write of an apply records, before
+// its statement, the rows that the actions reach (reachRecord), and the
+// update of each declared table notes, before its statement, which columns
+// of the keys changed in those rows since (noteSQL). The check joins them
+// with the rows that the statements of the apply wrote, which the pick of
+// each write recorded, so that the allowance counts what the apply observed
+// of its own writes rather than what it predicted.
 
 // reachAlias is the alias of a row of the temporary table of a reachRecord.
 const reachAlias = "x"
@@ -48,16 +50,23 @@ type reachPair struct {
 // row of the declared table of the pair; for each key of keys in its
 // order, "e1", "e2", and so on, whether the declaration holds, in each
 // column of the key that it names, the value that the row stores, so that
-// the update of the table leaves the columns of the key as they are; and,
-// for each key of a group of two keys or more, "c1", "c2", and so on, by the
+// the update of the table leaves the columns of the key as they are; for
+// each key of a group of two keys or more, "c1", "c2", and so on, by the
 // number of the key in keys, whether its action changes in the row a column
-// that another key of the group holds too (changesShared).
+// that another key of the group holds too (changesShared); and, for each
+// key with columns of its own (own), the values that those columns stored,
+// in "o1", "o2", and so on (ownNames), and "n1", "n2", and so on, by the
+// number of the key in keys, false until the update of the table notes
+// whether one of them holds another value right before its statement
+// (noteSQL, ADR-0089).
 type reachRecord struct {
 	table declaration.TableName
 	temp  string
-	// create is the statement that creates temp from the rows.
-	create string
-	pairs  []reachPair
+	// create is the statement that creates temp from the rows, and note the
+	// statement that notes the columns of own that changed, or "" where no
+	// key has a column of its own.
+	create, note string
+	pairs        []reachPair
 	// keys holds the keys of pairs, each once, in the order of their first
 	// pair.
 	keys []int
@@ -66,6 +75,9 @@ type reachRecord struct {
 	// or each shares one with a third key of the group. A key that shares
 	// no column with another one is a group of its own.
 	groups [][]int
+	// own holds, for each key of keys, the columns of the key that no other
+	// key whose action can write the rows of the table holds (ownColumns).
+	own [][]string
 }
 
 // actionAllowance is what the records of one declared table give the
@@ -123,6 +135,7 @@ func (s *Session) reachRecords(keys []updateKey) []reachRecord {
 			if reached {
 				r.keys = append(r.keys, i)
 				keeps = append(keeps, lt.keepsKey(k))
+				r.own = append(r.own, lt.ownColumns(keys, i))
 			}
 		}
 		if len(r.pairs) == 0 {
@@ -139,7 +152,10 @@ func (s *Session) reachRecords(keys []updateKey) []reachRecord {
 			}
 		}
 		r.temp = s.nextTemp()
-		r.create = lt.reachSQL(r.temp, updates, deletes, reaches, keeps, changes)
+		r.create = lt.reachSQL(r.temp, updates, deletes, reaches, keeps, changes, r.own)
+		if updates {
+			r.note = lt.noteSQL(r.temp, r.own)
+		}
 		out = append(out, r)
 	}
 	return out
@@ -287,13 +303,99 @@ func (lt *loadedTable) keepsKey(k *updateKey) string {
 	return "NOT (" + strings.Join(differs, " OR ") + ")"
 }
 
+// ownColumns returns the columns of the key keys[i] that no other key of
+// keys whose action can write the rows of the table holds: a key of the
+// table, of a partitioned table above it, or of a partition below it
+// (sharesRows), whether or not it reaches a row of a record. keys holds
+// every key whose action ON UPDATE can run in the apply. Before the update
+// of the apply of the table, only those actions write its rows, unless a
+// trigger or a rule does, and each action writes the columns of its key
+// alone, so a column of the result that holds another value right before
+// that update was written by the action of keys[i] (ADR-0089).
+func (lt *loadedTable) ownColumns(keys []updateKey, i int) []string {
+	var out []string
+	for _, c := range keys[i].columns {
+		shared := false
+		for j := range keys {
+			if j != i && lt.sharesRows(keys[j].relName) && slices.Contains(keys[j].columns, c) {
+				shared = true
+				break
+			}
+		}
+		if !shared {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// sharesRows reports whether a row of the relation name can be a row of the
+// table: name is the table, a partitioned table above it, or a partition
+// below it.
+func (lt *loadedTable) sharesRows(name declaration.TableName) bool {
+	return lt.within(name) || slices.Contains(lt.meta.partitions, name)
+}
+
+// ownNames returns, for the columns own of each key of a reachRecord, the
+// columns of the record that hold their values before the first write: "o1",
+// "o2", and so on, in the order of the keys and then of their columns.
+func ownNames(own [][]string) [][]string {
+	out := make([][]string, len(own))
+	n := 0
+	for e, columns := range own {
+		for range columns {
+			n++
+			out[e] = append(out[e], quoteIdent("o"+strconv.Itoa(n)))
+		}
+	}
+	return out
+}
+
+// noteSQL returns the statement that notes, in the temporary table temp of
+// a reachRecord of the table, whose keys have the columns own of their own,
+// for each recorded row to update that the table still holds by its key,
+// and for each key with columns of its own, whether one of them holds
+// another value than the record: "n1", "n2", and so on, by the number of the
+// key. It runs in the batch of the update of the table, after its pick and
+// before its statement (Session.noteReach). It compares the images of the
+// values, as the operator *<> of records does, and not by an equality of
+// their types: a column of a key need not be declared, and the question is
+// whether a write wrote another value. It returns "" where no key has a
+// column of its own.
+func (lt *loadedTable) noteSQL(temp string, own [][]string) string {
+	var sets []string
+	for e, names := range ownNames(own) {
+		if len(names) == 0 {
+			continue
+		}
+		stored := make([]string, len(names))
+		recorded := make([]string, len(names))
+		for m, name := range names {
+			stored[m] = storedAlias + "." + quoteIdent(own[e][m])
+			recorded[m] = reachAlias + "." + name
+		}
+		sets = append(sets, quoteIdent("n"+strconv.Itoa(e+1))+" = ROW("+strings.Join(stored, ", ")+")::pg_catalog.record OPERATOR(pg_catalog.*<>) ROW("+
+			strings.Join(recorded, ", ")+")::pg_catalog.record")
+	}
+	if len(sets) == 0 {
+		return ""
+	}
+	keys := make([]string, len(lt.c.key))
+	for i, k := range lt.c.key {
+		keys[i] = equalExpr(k.eq, reachAlias+"."+pickedKey(i), storedAlias+"."+quoteIdent(k.name))
+	}
+	return "UPDATE " + temp + " AS " + reachAlias + " SET " + strings.Join(sets, ", ") + " FROM " + lt.c.stored + " AS " + storedAlias +
+		" WHERE NOT " + reachAlias + "." + quoteIdent("deleted") + " AND " + strings.Join(keys, " AND ")
+}
+
 // reachSQL returns the statement that creates the temporary table temp of a
 // reachRecord of the table: the stored rows that reaches, the conditions of
 // its pairs, holds for at least one pair, among the rows that the plan
 // updates, with updates, and those that it deletes, with deletes, with the
-// conditions keeps of its keys, and the conditions changes of the keys of
-// its groups of two keys or more, "" for the others.
-func (lt *loadedTable) reachSQL(temp string, updates, deletes bool, reaches, keeps, changes []string) string {
+// conditions keeps of its keys, the conditions changes of the keys of its
+// groups of two keys or more, "" for the others, and the values of the
+// columns own of each key, with its note, false.
+func (lt *loadedTable) reachSQL(temp string, updates, deletes bool, reaches, keeps, changes []string, own [][]string) string {
 	c := lt.c
 	columns := []string{c.pickKeys(), declaredAlias + ".ctid IS NULL AS " + quoteIdent("deleted")}
 	for j, r := range reaches {
@@ -305,6 +407,14 @@ func (lt *loadedTable) reachSQL(temp string, updates, deletes bool, reaches, kee
 	for j, ch := range changes {
 		if ch != "" {
 			columns = append(columns, ch+" AS "+quoteIdent("c"+strconv.Itoa(j+1)))
+		}
+	}
+	for e, names := range ownNames(own) {
+		for m, name := range names {
+			columns = append(columns, storedAlias+"."+quoteIdent(own[e][m])+" AS "+name)
+		}
+		if len(names) > 0 {
+			columns = append(columns, "false AS "+quoteIdent("n"+strconv.Itoa(e+1)))
 		}
 	}
 	var kinds []string
@@ -335,8 +445,7 @@ func (s *Session) recordReach(prepare []batchStatement) []batchStatement {
 		return prepare
 	}
 	s.reachRecorded = true
-	s.reach = s.reachRecords(s.updateKeys)
-	if len(s.reach) == 0 {
+	if len(s.records()) == 0 {
 		return prepare
 	}
 	statements := make([]batchStatement, len(s.reach))
@@ -350,6 +459,38 @@ func (s *Session) recordReach(prepare []batchStatement) []batchStatement {
 		at = len(prepare)
 	}
 	return slices.Insert(slices.Clone(prepare), at, statements...)
+}
+
+// records returns the records of the rows that the actions ON UPDATE reach,
+// which it builds at its first call (reachRecords): the first write of the
+// apply queues them (recordReach), and an update builds its note from them
+// before that, where it is the first write (noteReach).
+func (s *Session) records() []reachRecord {
+	if !s.reachBuilt {
+		s.reachBuilt = true
+		s.reach = s.reachRecords(s.updateKeys)
+	}
+	return s.reach
+}
+
+// noteReach returns the statement of the batch of the update of the table
+// that notes, after its pick and before its statement, which columns of
+// their keys the actions ON UPDATE changed in the rows of its record since
+// the first write (noteSQL, ADR-0089), and false where the table has no
+// record or no key with a column of its own. The update puts it after its
+// pick, and the first write puts the records between the two (recordReach),
+// so it reads the record of the batch.
+func (s *Session) noteReach(lt *loadedTable) (batchStatement, bool) {
+	for _, r := range s.records() {
+		if r.table == lt.meta.name && r.note != "" {
+			return batchStatement{
+				what: "note which columns of the keys of the actions ON UPDATE of foreign keys changed in the rows of table " + r.table.String() +
+					" before its update",
+				sql: r.note,
+			}, true
+		}
+	}
+	return batchStatement{}, false
 }
 
 // updatedBefore reports whether the update of the declared table ref ran
@@ -383,12 +524,20 @@ const allowanceWhat = "read the rows that the actions ON UPDATE of foreign keys 
 // other, which finds the row by the value that the column held before, then
 // writes nothing: the keys of a group (keyGroups) give 1 where a key that
 // counts changes such a column in the row (changesShared), and the number of
-// their keys that count otherwise. Where the update of the apply then finds
-// the row as declared and writes nothing, one of those writes stands for
-// the update that the plan shows; where it writes the row, all of them come
-// on top. So a row to update gives the number of the keys that count for
-// it, less 1, plus 1 where the update of the apply wrote the row, and never
-// less than 0.
+// their keys that count otherwise. The row gives 1 more where a group that
+// gives 0 holds a key that reaches the row and whose columns of their own
+// held another value right before the update of the table (noteSQL,
+// ADR-0089): without a trigger or a rule, only the action of such a key
+// writes those columns there, so an action of the group wrote the row that
+// the order of the updates does not show, as where another action changed
+// the referenced row in a statement of its own. It is 1 for the row, however
+// many keys and groups it holds for: one write of a trigger can change the
+// columns of several keys, and takes that 1 itself, so it leaves no room for
+// a write of another row. Where the update of the apply then finds the row
+// as declared and writes nothing, one of those writes stands for the update
+// that the plan shows; where it writes the row, all of them come on top. So
+// a row to update gives the number of the keys that count for it, less 1,
+// plus 1 where the update of the apply wrote the row, and never less than 0.
 //
 // A row to delete gives the number of the keys that reach it, grouped in
 // the same way, but only where the deletion of the apply deleted the row
@@ -422,6 +571,15 @@ func (s *Session) allowanceSQL() string {
 			deleting = append(deleting, "CASE WHEN pg_catalog.bool_or("+reachAlias+".deleted AND ("+reaches[e]+")) THEN '"+strconv.Itoa(key)+"' END")
 		}
 		counted := groupCounts(r.groups, counts)
+		var early []string
+		for j, g := range r.groups {
+			if noted := r.noted(g, reaches); noted != "" {
+				early = append(early, "("+counted[j]+" OPERATOR(pg_catalog.=) 0 AND ("+noted+"))")
+			}
+		}
+		if len(early) > 0 {
+			counted = append(counted, "(CASE WHEN "+strings.Join(early, " OR ")+" THEN 1 ELSE 0 END)")
+		}
 		reached := groupCounts(r.groups, reaches)
 		written := "(CASE WHEN " + lt.pickedRow(s.updatePicks[r.table]) + " THEN 1 ELSE 0 END)"
 		updates := "CASE WHEN NOT " + reachAlias + ".deleted THEN GREATEST(" + strings.Join(counted, plus) + plus + written + minus + "1, 0) END"
@@ -453,6 +611,20 @@ func groupCounts(groups [][]int, conds []string) []string {
 		out[i] = "(CASE WHEN " + strings.Join(changes, " OR ") + " THEN 1 ELSE " + strings.Join(ones, " OPERATOR(pg_catalog.+) ") + " END)"
 	}
 	return out
+}
+
+// noted returns the condition that a key of the group g of the record, by
+// their numbers in r.keys, whose condition of reaches holds for the row x,
+// has a note that holds ("n1", "n2", and so on, noteSQL), or "" where no key
+// of g has a column of its own.
+func (r reachRecord) noted(g []int, reaches []string) string {
+	var conds []string
+	for _, e := range g {
+		if len(r.own[e]) > 0 {
+			conds = append(conds, "(("+reaches[e]+") AND "+reachAlias+"."+quoteIdent("n"+strconv.Itoa(e+1))+")")
+		}
+	}
+	return strings.Join(conds, " OR ")
 }
 
 // pickedRow returns the condition that the pick picked, the temporary table

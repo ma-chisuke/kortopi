@@ -27,6 +27,12 @@ import (
 //     the plan once. The allowance of the actions holds the second update of
 //     the row and not the one beyond the plan, so the apply stops, and names
 //     the keys (ADR-0088).
+//   - issue 221: the cascade of a key writes a row of a table, and the cascade
+//     of a key of that table to itself then writes another row, which the
+//     update of the plan writes again. The column of the key of that row held
+//     another value right before the update of the table, so the action of
+//     the key counts for the row, and the apply, which did what its plan
+//     shows, commits (ADR-0089).
 func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 	const shop = `CREATE SCHEMA shop;
 		CREATE TABLE shop.categories (id integer PRIMARY KEY, name text NOT NULL);
@@ -66,6 +72,14 @@ func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`
 	const rows220 = `SELECT (SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a),
 		(SELECT string_agg(id || '/' || first || '/' || second || '/' || note, ' ' ORDER BY id) FROM app.b)`
+	const issue221 = `CREATE SCHEMA e;
+		CREATE TABLE e.p (id int PRIMARY KEY, x text NOT NULL UNIQUE);
+		CREATE TABLE e.r (id int PRIMARY KEY, code text UNIQUE REFERENCES e.p (x) ON UPDATE CASCADE,
+			parent_code text REFERENCES e.r (code) ON UPDATE CASCADE, note text);
+		INSERT INTO e.p VALUES (1, 'a');
+		INSERT INTO e.r VALUES (1, 'a', NULL, 'n'), (2, NULL, 'a', 'n');`
+	const rows221 = `SELECT (SELECT string_agg(id || '/' || x, ' ' ORDER BY id) FROM e.p),
+		(SELECT string_agg(id || '/' || COALESCE(code, 'NULL') || '/' || COALESCE(parent_code, 'NULL') || '/' || note, ' ' ORDER BY id) FROM e.r)`
 	// nameNotes is the last line of the error for shop.notes, with the
 	// causes for {beyond}.
 	const nameNotes = "kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: " +
@@ -83,6 +97,9 @@ func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 				args               []string
 				wantStdout         string
 				wantStderr         string
+				// wantRows, when it is set, holds the rows after an apply that
+				// commits, with exit status 0.
+				wantRows string
 			}{
 				{
 					name:   "issue 208, a trigger of an insert that deletes the rows of another table",
@@ -223,6 +240,27 @@ func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 						"or, if it changes the table on purpose, name it in allow_unplanned_changes of {settings}, as allow_unplanned_changes = [\"app.b\"]\n" +
 						"kortopi: nothing was changed\n",
 				},
+				{
+					name: "issue 221, a key of the table to itself whose referenced row another action changes", schema: issue221, rows: rows221,
+					files: map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,parent_code,note\n1,b,,n\n2,,b,m\n", "kortopi.toml": ""},
+					wantStdout: lines(
+						"e.p (upsert, key: id)",
+						"  ~ id=1  x: a -> b",
+						"  0 to insert, 1 to update",
+						"",
+						"e.r (upsert, key: id)",
+						"  ~ id=1  code: a -> b",
+						"  ~ id=2  parent_code: a -> b  note: n -> m",
+						"  0 to insert, 2 to update",
+						"",
+						"Plan: 0 to insert, 3 to update, 0 to delete in 2 tables.",
+						"Where the plan cannot tell what a foreign key reaches, the names of the triggers and the rules stop there.",
+						"",
+						"Applied: 0 inserted, 2 updated, 0 deleted.",
+						"Fewer than planned: 1 row to update of e.r held its declared values already, after the other writes of the apply.",
+					),
+					wantRows: "[[1/b 1/b/NULL/n 2/NULL/b/m]]",
+				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					t.Parallel()
@@ -233,11 +271,15 @@ func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 					before := fmt.Sprint(db.Query(t, tt.rows))
 					code, stdout, stderr := e.command(t, append([]string{"apply", "--dir", dir}, tt.args...)...)
 					wantStderr := strings.ReplaceAll(tt.wantStderr, "{settings}", filepath.Join(dir, "kortopi.toml"))
-					if code != exitError || stdout != tt.wantStdout || stderr != wantStderr {
-						t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, exitError, tt.wantStdout, wantStderr)
+					wantCode, wantRows := exitError, before
+					if tt.wantRows != "" {
+						wantCode, wantRows = exitOK, tt.wantRows
 					}
-					if got := fmt.Sprint(db.Query(t, tt.rows)); got != before {
-						t.Errorf("rows after the failed apply: %s, want %s", got, before)
+					if code != wantCode || stdout != tt.wantStdout || stderr != wantStderr {
+						t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr\n%s", code, stdout, stderr, wantCode, tt.wantStdout, wantStderr)
+					}
+					if got := fmt.Sprint(db.Query(t, tt.rows)); got != wantRows {
+						t.Errorf("rows after the apply: %s, want %s", got, wantRows)
 					}
 				})
 			}
