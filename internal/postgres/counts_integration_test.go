@@ -317,8 +317,11 @@ func onUpdateError(table, line string) string {
 // table, whose cascade moves a row that the insert of the apply puts back at
 // its key, counts for the row by the order, and stops beside a write of
 // another row. The note reads the match key and the version of the row
-// alone: an event trigger that renames a column of a key when the apply
-// creates the pick of the update leaves it as it is, and the apply commits.
+// alone: an event trigger that renames a column of a key, or changes its
+// type, when the apply creates the pick of the update leaves it as it is,
+// and the apply commits. An update of a reached row that an exception block
+// of an event trigger rolls back counts, and leaves the row in its version:
+// the row gives nothing, and the apply stops.
 // A trigger that deletes a reached row and inserts it again gives it another
 // version without an update: the row gives 1, but the deletion beyond the
 // plan stops the apply. A trigger before the update of the referenced table
@@ -357,7 +360,9 @@ func onUpdateError(table, line string) string {
 // that rewrites the table, as ALTER TABLE ... TYPE ... USING does, can give
 // a reached row another version without an update that the counts show: the
 // row gives 1, and an update of another row beyond the plan commits in it,
-// where it stopped before. In a tree whose rows an update can move, a
+// where it stopped before; where no version that no one sees stands before
+// the row, the rewrite puts it back at its place, and the apply stops. In a
+// tree whose rows an update can move, a
 // reached row to delete of two keys of separate groups gives room 2, and the
 // pair of a deletion and an insertion that a trigger makes takes 1: an
 // update of another row fits in the rest, and the apply commits it. So does
@@ -1007,9 +1012,9 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		UNION ALL SELECT string_agg(concat_ws('/', id, c_code, note, v), ' ' ORDER BY id) FROM app.b`
 	repointCycleFiles := map[string]string{"app/c.csv": "id,code\n1,y\n2,w\n", "app/b.csv": "id,c_code,note\n1,y,m\n2,,n\n"}
 	repointCycleTables := []declaration.Table{csvTable("app", "c", "id", "code"), csvTable("app", "b", "id", "c_code", "note")}
-	// The schema of issue 221, and an event trigger that renames
-	// parent_code of e.r at the first creation of a temporary table from a
-	// query after the update of e.p.
+	// The schema of issue 221, and event triggers that rename parent_code
+	// of e.r, and that change its type, at the first creation of a temporary
+	// table from a query after the update of e.p.
 	const issue221Schema = `CREATE SCHEMA e;
 		CREATE TABLE e.p (id int PRIMARY KEY, x text NOT NULL UNIQUE);
 		CREATE TABLE e.r (id int PRIMARY KEY, code text UNIQUE REFERENCES e.p (x) ON UPDATE CASCADE,
@@ -1021,15 +1026,20 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			WHERE table_schema = 'e' AND table_name = 'r' AND column_name = 'parent_code')
 		THEN ALTER TABLE e.r RENAME COLUMN parent_code TO pc; END IF; END $$;
 		CREATE EVENT TRIGGER ren ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.ren();`
+	const retyper = `CREATE FUNCTION public.ret() RETURNS event_trigger LANGUAGE plpgsql AS $$
+		BEGIN IF EXISTS (SELECT FROM e.p WHERE x = 'b') AND EXISTS (SELECT FROM information_schema.columns
+			WHERE table_schema = 'e' AND table_name = 'r' AND column_name = 'parent_code' AND data_type = 'text')
+		THEN ALTER TABLE e.r ALTER COLUMN parent_code TYPE varchar(50); END IF; END $$;
+		CREATE EVENT TRIGGER ret ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.ret();`
 	// Row 2 of e.r references row 1 by the key of e.r to itself. Row 1 was
-	// updated once, so a version of it that no one sees stands before row 2.
-	// The event trigger rw, at the creation of the record of e.r, the first
-	// temporary table with a column "deleted", runs {rewrite}.
+	// updated once (deadVersion), so a version of it that no one sees stands
+	// before row 2. The event trigger rw, at the creation of the record of
+	// e.r, the first temporary table with a column "deleted", runs {rewrite}.
 	const rewrite = `CREATE SCHEMA e;
 		CREATE TABLE e.r (id int PRIMARY KEY, code text UNIQUE,
 			parent_code text CONSTRAINT r_self REFERENCES e.r (code) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED, note text);
 		INSERT INTO e.r VALUES (1, 'a', NULL, 'n'), (2, NULL, 'a', 'n'), (99, NULL, NULL, 'n');
-		UPDATE e.r SET note = note WHERE id = 1;
+		{deadVersion}
 		CREATE FUNCTION public.rw() RETURNS event_trigger LANGUAGE plpgsql AS $$
 		DECLARE o oid;
 		BEGIN
@@ -1040,6 +1050,9 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			END IF;
 		END $$;
 		CREATE EVENT TRIGGER rw ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.rw();`
+	const deadVersion = "UPDATE e.r SET note = note WHERE id = 1;"
+	const retypeParent = "ALTER TABLE e.r ALTER COLUMN parent_code TYPE text USING NULLIF(parent_code, 'a');"
+	const touch99 = "UPDATE e.r SET note = note || '+' WHERE id = 99;"
 	const rewriteRows = `SELECT string_agg(concat_ws('/', id, code, parent_code, note), ' ' ORDER BY id) FROM e.r`
 	rewriteFiles := map[string]string{"e/r.csv": "id,code,parent_code,note\n1,b,,n\n2,,b,m\n"}
 	rewriteTables := []declaration.Table{csvTable("e", "r", "id", "code", "parent_code", "note")}
@@ -1930,11 +1943,21 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			wantRows: "[[1/b] [1/b/n 2/m]]", wantUpdated: 2, wantUneven: "[{e.r update 1 2}]",
 		},
 		actionCase{
+			// So does one that changes the type of parent_code there, which
+			// rewrites e.r.
+			name:     "an event trigger that changes the type of a column of a key at the pick of the update",
+			schema:   issue221Schema + retyper,
+			rows:     `SELECT string_agg(id || '/' || x, ' ' ORDER BY id) FROM e.p UNION ALL SELECT string_agg(concat_ws('/', id, code, note), ' ' ORDER BY id) FROM e.r`,
+			files:    map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,note\n1,b,n\n2,,m\n"},
+			tables:   []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "note")},
+			wantRows: "[[1/b] [1/b/n 2/m]]", wantUpdated: 2, wantUneven: "[{e.r update 1 2}]",
+		},
+		actionCase{
 			// An event trigger that changes parent_code of row 2 by a rewrite
 			// of e.r, which no count shows, leaves the cascade of r_self no
 			// row, and the apply commits, as the counts cannot tell.
 			name:   "an event trigger that rewrites a column of a key of a reached row",
-			schema: strings.Replace(rewrite, "{rewrite}", "ALTER TABLE e.r ALTER COLUMN parent_code TYPE text USING NULLIF(parent_code, 'a');", 1),
+			schema: strings.NewReplacer("{deadVersion}", deadVersion, "{rewrite}", retypeParent).Replace(rewrite),
 			rows:   rewriteRows, files: rewriteFiles, tables: rewriteTables,
 			wantRows: "[[1/b/n 2/b/m 99/n]]", wantUpdated: 2, wantUneven: "[]",
 		},
@@ -1945,11 +1968,30 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			// counts show. The order of the updates gives the row nothing, so
 			// it gives 1, and the update of row 99 beyond the plan commits in
 			// it, where the apply stopped without the note.
-			name: "an event trigger that rewrites a column of a key of a reached row, beside a write of another row",
-			schema: strings.Replace(rewrite, "{rewrite}", "ALTER TABLE e.r ALTER COLUMN parent_code TYPE text USING NULLIF(parent_code, 'a'); "+
-				"UPDATE e.r SET note = note || '+' WHERE id = 99;", 1),
-			rows: rewriteRows, files: rewriteFiles, tables: rewriteTables,
+			name:   "an event trigger that rewrites a column of a key of a reached row, beside a write of another row",
+			schema: strings.NewReplacer("{deadVersion}", deadVersion, "{rewrite}", retypeParent+" "+touch99).Replace(rewrite),
+			rows:   rewriteRows, files: rewriteFiles, tables: rewriteTables,
 			wantRows: "[[1/b/n 2/b/m 99/n+]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// Without the version of row 1 that no one sees, the rewrite puts
+			// row 2 back at its place: the note does not hold, the row gives
+			// nothing, and the update of row 99 stops the apply, as it did
+			// without the note.
+			name:   "an event trigger that rewrites a column of a key of a reached row in its place, beside a write of another row",
+			schema: strings.NewReplacer("{deadVersion}", "", "{rewrite}", retypeParent+" "+touch99).Replace(rewrite),
+			rows:   rewriteRows, files: rewriteFiles, tables: rewriteTables,
+			wantErr: onUpdateError("e.r", `3 updates in the transaction of the apply, which foreign key "r_self" (ON UPDATE CASCADE) can make, and the plan has 2`),
+		},
+		actionCase{
+			// An update of row 2 that an exception block rolls back counts,
+			// and leaves the row in its version: the note does not hold, and
+			// the apply stops, as it did without the note.
+			name: "an event trigger that updates a reached row in a subtransaction that it rolls back",
+			schema: strings.NewReplacer("{deadVersion}", "",
+				"{rewrite}", "BEGIN UPDATE e.r SET note = 'z' WHERE id = 2; RAISE EXCEPTION 'undo'; EXCEPTION WHEN OTHERS THEN NULL; END;").Replace(rewrite),
+			rows: rewriteRows, files: rewriteFiles, tables: rewriteTables,
+			wantErr: onUpdateError("e.r", `3 updates in the transaction of the apply, which foreign key "r_self" (ON UPDATE CASCADE) can make, and the plan has 2`),
 		},
 		actionCase{
 			// The trigger p_again, before the update of e.p, deletes row 2 of
