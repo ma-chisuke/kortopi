@@ -54,10 +54,13 @@ type reachPair struct {
 // each key of a group of two keys or more, "c1", "c2", and so on, by the
 // number of the key in keys, whether its action changes in the row a column
 // that another key of the group holds too (changesShared); and, in a table
-// whose rows the plan updates, "rel" and "tid", the tableoid and the ctid of
-// the stored row, its version, and "early", false until the update of the
-// table notes whether the table holds the row by its key in another version
-// right before its statement (noteSQL, ADR-0089).
+// whose rows the plan updates and that the role may read as a whole, "rel"
+// and "tid", the tableoid and the ctid of the stored row, its version, and
+// "early", false until the update of the table notes whether the table holds
+// the row by its key in another version right before its statement
+// (noteSQL, ADR-0089). A read of the system columns needs SELECT on the
+// table, which a privilege on each column does not give: without it, the
+// table gets no version and no note, as before ADR-0089.
 type reachRecord struct {
 	table declaration.TableName
 	temp  string
@@ -114,6 +117,7 @@ func (s *Session) reachRecords(keys []updateKey) []reachRecord {
 			continue
 		}
 		r := reachRecord{table: name}
+		noting := updates && lt.meta.wholeReadable
 		var reaches, keeps []string
 		for i := range keys {
 			k := &keys[i]
@@ -147,8 +151,8 @@ func (s *Session) reachRecords(keys []updateKey) []reachRecord {
 			}
 		}
 		r.temp = s.nextTemp()
-		r.create = lt.reachSQL(r.temp, updates, deletes, reaches, keeps, changes)
-		if updates {
+		r.create = lt.reachSQL(r.temp, updates, deletes, noting, reaches, keeps, changes)
+		if noting {
 			r.note = lt.noteSQL(r.temp)
 		}
 		out = append(out, r)
@@ -302,14 +306,18 @@ func (lt *loadedTable) keepsKey(k *updateKey) string {
 // a reachRecord of the table, for each recorded row to update that the table
 // holds by its match key in another version than the record, another
 // tableoid or ctid, that the row was written since the first write:
-// "early". Every update of a row makes a new version of it in another
-// place, and the version that it replaced keeps its place until the commit,
-// so the table holds the row in another version where it was written, where
-// another row took its key, as after a deletion and an insertion, or where a
-// command that no count shows rewrote the table, as ALTER TABLE ... TYPE
-// can (ADR-0089). It runs in the batch of the update of the table, after its
+// "early". In the heap, every update of a row makes a new version of it in
+// another place, and the version that it replaced keeps its place until the
+// commit, so the table holds the row in another version where a write that
+// stands wrote it, where another row took its key, as after a deletion and an
+// insertion, or where a command that no count shows rewrote the table, as
+// ALTER TABLE ... TYPE can. A write that a subtransaction rolled back is
+// counted, and leaves the row in its version; a rewrite of the table can put
+// a written row back at its place: both give no note, and only stop an apply
+// (ADR-0089). It runs in the batch of the update of the table, after its
 // pick and before its statement (Session.noteReach). It reads the match key
-// and the system columns of the table alone.
+// and the system columns of the table alone, the relation that the
+// statements of the apply name, which needs SELECT on it (wholeReadable).
 func (lt *loadedTable) noteSQL(temp string) string {
 	keys := make([]string, len(lt.c.key))
 	for i, k := range lt.c.key {
@@ -326,9 +334,9 @@ func (lt *loadedTable) noteSQL(temp string) string {
 // its pairs, holds for at least one pair, among the rows that the plan
 // updates, with updates, and those that it deletes, with deletes, with the
 // conditions keeps of its keys, the conditions changes of the keys of its
-// groups of two keys or more, "" for the others, and, with updates, the
+// groups of two keys or more, "" for the others, and, with noting, the
 // version of the stored row, with its note, false.
-func (lt *loadedTable) reachSQL(temp string, updates, deletes bool, reaches, keeps, changes []string) string {
+func (lt *loadedTable) reachSQL(temp string, updates, deletes, noting bool, reaches, keeps, changes []string) string {
 	c := lt.c
 	columns := []string{c.pickKeys(), declaredAlias + ".ctid IS NULL AS " + quoteIdent("deleted")}
 	for j, r := range reaches {
@@ -342,7 +350,7 @@ func (lt *loadedTable) reachSQL(temp string, updates, deletes bool, reaches, kee
 			columns = append(columns, ch+" AS "+quoteIdent("c"+strconv.Itoa(j+1)))
 		}
 	}
-	if updates {
+	if noting {
 		columns = append(columns, storedAlias+".tableoid AS "+quoteIdent("rel"), storedAlias+".ctid AS "+quoteIdent("tid"), "false AS "+quoteIdent("early"))
 	}
 	var kinds []string

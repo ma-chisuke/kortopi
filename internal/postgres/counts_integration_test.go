@@ -2022,39 +2022,85 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 }
 
 // The note of the rows that were written before the update of their table
-// reads the match key and the version of the row alone, so a role that may
-// not use the type of a column of a key, which the declaration does not
-// name, applies the case of issue 221 (ADR-0089).
-func TestApplyCountsTheActionsOnUpdateWithoutTheTypeOfAKey(t *testing.T) {
+// reads the match key and the version of the row alone (ADR-0089). A role
+// that may not use the type of a column of a key, which the declaration does
+// not name, applies the rows of issue 221 without that column: the apply
+// commits without the note too, and the case guards against a record that
+// copies the values of the columns of the keys. A role that holds its
+// privileges on the columns of e.r alone may not read the version, a system
+// column, which needs SELECT on the table: e.r gets no note, the same rows
+// commit as without the note, and the case of issue 221, which declares the
+// column of the key of e.r to itself, stops as it did before ADR-0089.
+func TestApplyCountsTheActionsOnUpdateForALimitedRole(t *testing.T) {
+	const onTables = "GRANT USAGE ON SCHEMA e TO {role}; GRANT SELECT, INSERT, UPDATE, DELETE ON e.p, e.r TO {role};"
+	const onColumns = "GRANT USAGE ON SCHEMA e TO {role}; GRANT SELECT, INSERT, UPDATE, DELETE ON e.p TO {role}; " +
+		"GRANT SELECT (id, code, parent_code, note), INSERT (id, code, parent_code, note), UPDATE (code, parent_code, note) ON e.r TO {role};"
+	withoutParent := map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,note\n1,b,n\n2,,m\n"}
+	withoutParentTables := []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "note")}
+	tests := []struct {
+		name, grant string
+		revokeType  bool
+		files       map[string]string
+		tables      []declaration.Table
+		wantErr     string
+	}{
+		{name: "without the type of a key", grant: onTables, revokeType: true, files: withoutParent, tables: withoutParentTables},
+		{name: "with privileges on the columns", grant: onColumns, files: withoutParent, tables: withoutParentTables},
+		{
+			name: "with privileges on the columns, the case of issue 221", grant: onColumns,
+			files:  map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,parent_code,note\n1,b,,n\n2,,b,m\n"},
+			tables: []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "parent_code", "note")},
+			wantErr: onUpdateError("e.r", `3 updates in the transaction of the apply, which foreign keys "r_code_fkey" (ON UPDATE CASCADE) and `+
+				`"r_parent_code_fkey" (ON UPDATE CASCADE) can make, and the plan allows from 1 to 2`),
+		},
+	}
+	const rows = `SELECT string_agg(concat_ws('/', id, code, parent_code, note), ' ' ORDER BY id) FROM e.r`
 	for _, srv := range eachServer(t) {
 		t.Run(srv.Name, func(t *testing.T) {
-			db := database(t, srv)
-			db.Exec(t, `CREATE SCHEMA e;
-				CREATE DOMAIN e.code_t AS text;
-				CREATE TABLE e.p (id int PRIMARY KEY, x text NOT NULL UNIQUE);
-				CREATE TABLE e.r (id int PRIMARY KEY, code text UNIQUE REFERENCES e.p (x) ON UPDATE CASCADE,
-					parent_code e.code_t REFERENCES e.r (code) ON UPDATE CASCADE, note text);
-				INSERT INTO e.p VALUES (1, 'a');
-				INSERT INTO e.r VALUES (1, 'a', NULL, 'n'), (2, NULL, 'a', 'n');
-				REVOKE USAGE ON TYPE e.code_t FROM PUBLIC;`)
-			cfg := db.Role(t, "applier")
-			db.Exec(t, "GRANT USAGE ON SCHEMA e TO "+quoteIdent(cfg.User)+"; GRANT SELECT, INSERT, UPDATE, DELETE ON e.p, e.r TO "+quoteIdent(cfg.User))
-			dir := writeFiles(t, map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,note\n1,b,n\n2,,m\n"})
-			decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "note")}}
-			s, err := ConnectConfig(runContext(t), cfg, Options{Dir: dir, Apply: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			r, err := apply.Run(t.Context(), decl, nil, s, apply.Options{MaxDelete: apply.DefaultMaxDelete})
-			if err := s.Close(context.Background()); err != nil {
-				t.Error(err)
-			}
-			if err != nil || r.Updated != 2 || fmt.Sprint(r.Uneven) != "[{e.r update 1 2}]" {
-				t.Fatalf("apply = %+v, %v, want 2 updated and uneven [{e.r update 1 2}]", r, err)
-			}
-			const want = "[[1/b/n 2/b/m]]"
-			if got := fmt.Sprint(db.Query(t, `SELECT string_agg(concat_ws('/', id, code, parent_code, note), ' ' ORDER BY id) FROM e.r`)); got != want {
-				t.Errorf("rows after the apply: %s, want %s", got, want)
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					db := database(t, srv)
+					schema := `CREATE SCHEMA e;
+						CREATE DOMAIN e.code_t AS text;
+						CREATE TABLE e.p (id int PRIMARY KEY, x text NOT NULL UNIQUE);
+						CREATE TABLE e.r (id int PRIMARY KEY, code text UNIQUE REFERENCES e.p (x) ON UPDATE CASCADE,
+							parent_code e.code_t REFERENCES e.r (code) ON UPDATE CASCADE, note text);
+						INSERT INTO e.p VALUES (1, 'a');
+						INSERT INTO e.r VALUES (1, 'a', NULL, 'n'), (2, NULL, 'a', 'n');`
+					if tt.revokeType {
+						schema += "REVOKE USAGE ON TYPE e.code_t FROM PUBLIC;"
+					}
+					db.Exec(t, schema)
+					cfg := db.Role(t, "applier")
+					db.Exec(t, strings.ReplaceAll(tt.grant, "{role}", quoteIdent(cfg.User)))
+					dir := writeFiles(t, tt.files)
+					before := fmt.Sprint(db.Query(t, rows))
+					s, err := ConnectConfig(runContext(t), cfg, Options{Dir: dir, Apply: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					r, err := apply.Run(t.Context(), &declaration.Declaration{Dir: dir, Tables: tt.tables}, nil, s, apply.Options{MaxDelete: apply.DefaultMaxDelete})
+					if err := s.Close(context.Background()); err != nil {
+						t.Error(err)
+					}
+					if tt.wantErr != "" {
+						want := strings.ReplaceAll(tt.wantErr, "{settings}", filepath.Join(dir, config.FileName))
+						if err == nil || err.Error() != want {
+							t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+						}
+						if got := fmt.Sprint(db.Query(t, rows)); got != before {
+							t.Errorf("rows after the failed apply: %s, want %s", got, before)
+						}
+						return
+					}
+					if err != nil || r.Updated != 2 || fmt.Sprint(r.Uneven) != "[{e.r update 1 2}]" {
+						t.Fatalf("apply = %+v, %v, want 2 updated and uneven [{e.r update 1 2}]", r, err)
+					}
+					const want = "[[1/b/n 2/b/m]]"
+					if got := fmt.Sprint(db.Query(t, rows)); got != want {
+						t.Errorf("rows after the apply: %s, want %s", got, want)
+					}
+				})
 			}
 		})
 	}
