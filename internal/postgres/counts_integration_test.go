@@ -249,11 +249,11 @@ func onUpdateError(table, line string) string {
 // update of the apply wrote it, and a row to delete gives each key that
 // reaches it, where the deletion of the apply deleted it. Keys that share a
 // column count once for a row where the action of one changes a shared
-// column there. A row to update gives 1 more where a group of keys that
-// gives it 0 holds a key that reaches it and whose column that no other key
-// of the table holds held another value right before the update of the
-// table, which only its action writes: 1 for the row, however many keys
-// that holds for.
+// column there. A row to update to which no key counts gives 1 where a key
+// that reaches it has a column that no other key of the table holds, which
+// held another value right before the update of the table: something wrote
+// the row before that update, and that write takes the 1. A table whose
+// match key a key holds gets no note.
 //
 // Two declared tables that change together commit: the cascade updates the
 // referencing row, and the update of the plan writes it again for its other
@@ -299,59 +299,64 @@ func onUpdateError(table, line string) string {
 // beside a trigger that writes once. In a cycle of deferrable keys, a
 // cascade that comes into the row through a third table, before the update
 // of the table of the row, which writes the row again, changed the column of
-// the key before that update, so the row gives 1 more, and the apply commits
+// the key before that update, so the row gives 1, and the apply commits
 // (issue 241, item 5), as it does with the rest of the row as stored. Two
 // keys of the table to itself, whose columns another key of the table writes
 // in one update, through a referenced row that only an action changes, so
 // that it reaches no row that the apply can tell, hold no column that no
-// other key holds: they give no room for that write, and stop beside a
+// other key holds: they give nothing for that write, and stop beside a
 // trigger that writes once. One write of a trigger that changes the columns
 // of two keys of the table to itself gives the row 1, and stops beside a
 // write of another row; one that changes the columns of their own of two
 // keys that share a column, which the order counts once, gives nothing, and
-// stops so too. A trigger before the update of the referenced table that
-// writes the reached row first takes the room of the action, which then
-// finds no row, and the apply commits, but stops beside a write of another
-// row. In a tree whose rows an update can move, a reached row to delete that
-// a trigger deletes, beside a row that it inserts and the deletion of the
-// apply deletes in its place, gives its room to that pair, which counts as
-// an update: the apply commits, with the tables as declared, and stops
-// beside one more update.
+// stops so too. So do one write of a trigger, and one of a volatile default
+// that the insert of the apply evaluates, that change the column of a key
+// that the order counts and a column of a key of the table to itself: the
+// order gives the row 1, and the note nothing. A row that the order counts a
+// key for, and that the action of a key of the table to itself writes early
+// too, gets nothing from the note, and stops an apply that does what its
+// plan shows. A key that holds the match key of the table, whose cascade
+// moves a row that the insert of the apply puts back at its key, leaves the
+// table without a note, and stops beside a write of another row. A trigger
+// before the update of the referenced table that writes the reached row
+// first takes the room of the action, which then finds no row, and the apply
+// commits, but stops beside a write of another row. In a tree whose rows an
+// update can move, a reached row to delete that a trigger deletes, beside a
+// row that it inserts and the deletion of the apply deletes in its place,
+// gives its room to that pair, which counts as an update: the apply commits,
+// with the tables as declared, and stops beside one more update.
 //
 // These limits of the bounds hold. A row that two keys reach, whose column
 // of the second key a trigger before the update of the first action writes,
 // has 1 update, and the allowance counts 2 keys: a write beyond the plan
-// takes the room, and the apply commits. So it does where the second key is
-// a key of the table to itself, which the order does not count: its column
-// held another value before the update of the table, so the row gives 1
-// more, where it stopped before the note of the columns of the keys. So
-// does a write beyond the plan beside a reached row whose update of the
-// action a trigger before it skips, and beside one write of a trigger that
-// changes the columns of two keys of separate groups that the order counts,
-// before their actions. Where the trigger writes the column of the second
-// key of two that share a column, the group counts once, and the apply
-// stops. Two keys that share a column, whose action that leaves the column
-// as it is runs first, and two whose SET DEFAULT writes the value that the
-// shared column holds, write the row twice, and the keys count once: the
-// notes add nothing to a group that the order counts, so an apply that does
-// what its plan shows stops (issue 241, items 2 and 4). So does an apply
-// whose two keys of the table to itself both had an action write the row
-// before the update of the table: the notes give the row 1. Three keys, of
-// which one shares a column with each of the others, write the row twice
-// where the first action changes the column of the second, and no key holds
-// a column of its own: the keys count once, and an apply that does what its
-// plan shows stops. A trigger that points a row of a key of the table to
-// itself at another row before the update of the table takes the room of
-// the action of the key, which the order of the updates does not give: the
-// apply commits where it stopped before, and stops beside a write of
-// another row. In a tree whose rows an update can move, a reached row to
-// delete of two keys of separate groups gives room 2, and the pair of a
-// deletion and an insertion that a trigger makes takes 1: an update of
-// another row fits in the rest, and the apply commits it. So does one beside
-// two keys that share a column, whose referenced column a trigger of the
-// referenced table changes, which the declaration does not name: the plan
-// does not show that the cascade changes the shared column, and the keys
-// count twice, where without that change the apply stops.
+// takes the room, and the apply commits. Where the second key is a key of
+// the table to itself, which the order does not count, or shares a column
+// with the first, the apply stops. So does a write beyond the plan beside a
+// reached row whose update of the action a trigger before it skips, and
+// beside one write of a trigger that changes the columns of two keys of
+// separate groups that the order counts, before their actions. Two keys that
+// share a column, whose action that leaves the column as it is runs first,
+// and two whose SET DEFAULT writes the value that the shared column holds,
+// write the row twice, and the keys count once: the notes add nothing to a
+// group that the order counts, so an apply that does what its plan shows
+// stops (issue 241, items 2 and 4). So does an apply whose two keys of the
+// table to itself both had an action write the row before the update of the
+// table: the notes give the row 1. Three keys, of which one shares a column
+// with each of the others, write the row twice where the first action
+// changes the column of the second, and no key holds a column of its own:
+// the keys count once, and an apply that does what its plan shows stops. A
+// trigger that points a row of a key of the table to itself, or of a key of
+// a cycle whose referencing table the apply updates first, at another row
+// before the update of the table takes the 1 of the row, which the order of
+// the updates does not give: the apply commits where it stopped before, and
+// stops beside a write of another row. In a tree whose rows an update can
+// move, a reached row to delete of two keys of separate groups gives room 2,
+// and the pair of a deletion and an insertion that a trigger makes takes 1:
+// an update of another row fits in the rest, and the apply commits it. So
+// does one beside two keys that share a column, whose referenced column a
+// trigger of the referenced table changes, which the declaration does not
+// name: the plan does not show that the cascade changes the shared column,
+// and the keys count twice, where without that change the apply stops.
 //
 // A reached row that the action leaves as declared gives no room either:
 // its one update, the action, stands for the update of the plan, which
@@ -569,10 +574,10 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			// Issue 221: the cascade from e.p writes row 1 of e.r in a
 			// statement of its own, and the cascade of the key of e.r to
 			// itself then writes row 2, which the update of the plan writes
-			// again for its note. Right before that update, the column of
-			// the key of row 2 holds another value than before the first
-			// write, which only the action of that key writes: the row gives
-			// room, and the apply commits.
+			// again for its note. The order of the updates gives the row
+			// nothing, and right before that update, the column of the key of
+			// row 2 holds another value than before the first write: the row
+			// gives 1, and the apply commits.
 			name: "a key of the table to itself whose referenced row another action changes",
 			schema: `CREATE SCHEMA e;
 				CREATE TABLE e.p (id int PRIMARY KEY, x text NOT NULL UNIQUE);
@@ -959,6 +964,41 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 	const repointRows = `SELECT string_agg(id || '/' || code || '/' || COALESCE(parent_code, 'NULL') || '/' || label, ' ' ORDER BY id) FROM m.category`
 	repointFiles := map[string]string{"m/category.csv": "id,code,parent_code,label\n1,x,,A\n2,b,x,B2\n3,c,,C\n"}
 	repointTables := []declaration.Table{csvTable("m", "category", "id", "code", "parent_code", "label")}
+	// The function app.first, which the trigger a_first runs before the
+	// update of row 1 of app.a, makes the write {write}. Row 2 of app.b
+	// references row 1 of app.a by b_a, which the order of the updates
+	// counts, and row 1 of app.b by b_self, the key of the table to itself.
+	const bothColumns = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int PRIMARY KEY, code text UNIQUE,
+			a_code text CONSTRAINT b_a REFERENCES app.a (code) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED,
+			parent text CONSTRAINT b_self REFERENCES app.b (code) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED, note text, v text DEFAULT '');
+		INSERT INTO app.a VALUES (1, 'x');
+		INSERT INTO app.b (id, code, a_code, parent, note) VALUES (1, 'k', NULL, NULL, 'n'), (2, NULL, 'x', 'k', 'n'), (99, NULL, NULL, NULL, 'n');
+		CREATE FUNCTION app.first() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN {write} RETURN NEW; END $$;
+		CREATE TRIGGER a_first BEFORE UPDATE ON app.a FOR EACH ROW WHEN (OLD.code = 'x') EXECUTE FUNCTION app.first();`
+	const bothColumnsRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(concat_ws('/', id, code, a_code, parent, note, v), ' ' ORDER BY id) FROM app.b`
+	bothColumnsFiles := map[string]string{"app/a.csv": "id,code\n1,y\n", "app/b.csv": "id,code,a_code,parent,note\n1,k2,,,n\n2,,y,k2,m\n"}
+	bothColumnsTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "code", "a_code", "parent", "note")}
+	// app.b and app.c make a cycle of deferrable keys, so the apply writes
+	// them by their names. The trigger b_repoint, which the insert of row 2
+	// of app.b fires, points row 1 at row 2 of app.c, and makes the write
+	// {write}.
+	const repointCycle = `CREATE SCHEMA app;
+		CREATE TABLE app.c (id int PRIMARY KEY, code text NOT NULL UNIQUE, b_id int);
+		CREATE TABLE app.b (id int PRIMARY KEY, c_code text REFERENCES app.c (code) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED, note text, v text DEFAULT '');
+		ALTER TABLE app.c ADD FOREIGN KEY (b_id) REFERENCES app.b (id) DEFERRABLE;
+		INSERT INTO app.c VALUES (1, 'x', NULL), (2, 'w', NULL);
+		INSERT INTO app.b (id, c_code, note) VALUES (1, 'x', 'n'), (99, NULL, 'n');
+		CREATE FUNCTION app.repoint() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN UPDATE app.b SET c_code = 'w' WHERE id = 1; {write} RETURN NULL; END $$;
+		CREATE TRIGGER b_repoint AFTER INSERT ON app.b FOR EACH ROW EXECUTE FUNCTION app.repoint();`
+	const repointCycleRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.c
+		UNION ALL SELECT string_agg(concat_ws('/', id, c_code, note, v), ' ' ORDER BY id) FROM app.b`
+	repointCycleFiles := map[string]string{"app/c.csv": "id,code\n1,y\n2,w\n", "app/b.csv": "id,c_code,note\n1,y,m\n2,,n\n"}
+	repointCycleTables := []declaration.Table{csvTable("app", "c", "id", "code"), csvTable("app", "b", "id", "c_code", "note")}
 	cases = append(cases,
 		actionCase{
 			// The action writes rows 1 and 2 as declared, and the update of
@@ -1390,7 +1430,7 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			// again for its note: the row has 2 updates. The order of the
 			// updates gives the key nothing, but the column of the key holds
 			// another value right before the update of app.b, so the row
-			// gives 1 more, and the apply commits.
+			// gives 1, and the apply commits.
 			name: "a cycle of deferrable keys, whose action comes through a third table", schema: chain, rows: chainRows,
 			files: chainFiles("1,y,m\n"), tables: chainTables,
 			wantRows: "[[1/y] [1/y] [1/y/m]]", wantUpdated: 2, wantUneven: "[{app.c update 0 1}]",
@@ -1532,10 +1572,16 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			// holds it, but its action writes c1 and c2 of row 2 of app.b in
 			// one update, before the update of app.b. Neither b_one nor b_two
 			// holds a column that no other key of the table holds, so the row
-			// gives no room for that write, and the update of row 99 beyond
-			// the plan, by the trigger mid_touch, stops the apply. Counted by
-			// the keys that reach the row alone, c1 and c2 would give the two
-			// keys room for 2 actions, where 1 wrote the row.
+			// gives nothing for that write, and the update of row 99 beyond
+			// the plan, by the trigger mid_touch, stops the apply: "the plan
+			// has 2". With the columns of their own taken from the keys of the
+			// record alone, c1 and c2 would be columns of their own of b_one
+			// and b_two, the row would give 1, which the write of b_mid takes,
+			// and the error would say "allows from 2 to 3": the case pins the
+			// definition by that bound alone. Where every group gives the row
+			// 0, the 1 holds only where something wrote the row before the
+			// update of the table, and that write takes it, so no apply
+			// commits for the definition.
 			name: "two keys of the table to itself whose columns a key that reaches no row writes, beside a trigger that writes once",
 			schema: `CREATE SCHEMA app;
 				CREATE TABLE app.pair (id int PRIMARY KEY, p1 text NOT NULL, p2 text NOT NULL, UNIQUE (p1, p2));
@@ -1642,15 +1688,14 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			wantRows: "[[1/y 2/t] [1/w] [1/y/w/n 99/n+]]", wantUpdated: 3, wantUneven: "[]",
 		},
 		actionCase{
-			// A limit: the action of b_c1, which the order of the updates
-			// counts, writes c1 of row 2, and the trigger b_second, before
-			// that update, writes into c2, which only b_self, the key of the
-			// table to itself, holds. The order of the updates gives b_self
-			// nothing, and its action finds no row after the update of app.b,
-			// but c2 holds another value right before that update, so the row
-			// gives 1 more, where only 1 action wrote it, and the update of
-			// row 99 beyond the plan, by the trigger b_touch, fits in it. The
-			// apply stopped without the note of the columns of the keys.
+			// The action of b_c1, which the order of the updates counts,
+			// writes c1 of row 2, and the trigger b_second, before that
+			// update, writes into c2, which only b_self, the key of the table
+			// to itself, holds. b_self finds no row after the update of
+			// app.b. c2 holds another value right before that update, but the
+			// order of the updates gives the row 1 already, so the note gives
+			// nothing, and the update of row 99 beyond the plan, by the
+			// trigger b_touch, stops the apply.
 			name: "a key that the order counts, whose update a trigger before it joins with the column of a key of the table to itself, beside a trigger that writes once",
 			schema: `CREATE SCHEMA app;
 				CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
@@ -1668,9 +1713,10 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 					WHEN (OLD.c1 IS DISTINCT FROM NEW.c1) EXECUTE FUNCTION app.touch();`,
 			rows: `SELECT string_agg(id || '/' || code, ' ') FROM app.a
 				UNION ALL SELECT string_agg(concat_ws('/', id, code, c1, c2, note, v), ' ' ORDER BY id) FROM app.b`,
-			files:    map[string]string{"app/a.csv": "id,code\n1,y\n", "app/b.csv": "id,code,c1,c2,note\n1,k2,,,n\n2,,y,k2,m\n"},
-			tables:   []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "code", "c1", "c2", "note")},
-			wantRows: "[[1/y] [1/k2/n/ 2/y/k2/m/ 99/n/+]]", wantUpdated: 3, wantUneven: "[]",
+			files:  map[string]string{"app/a.csv": "id,code\n1,y\n", "app/b.csv": "id,code,c1,c2,note\n1,k2,,,n\n2,,y,k2,m\n"},
+			tables: []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "code", "c1", "c2", "note")},
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign keys "b_c1" (ON UPDATE CASCADE) and "b_self" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 2 to 3"),
 		},
 		actionCase{
 			// A limit: the cascades from e.p write row 1 of e.r twice, once
@@ -1699,6 +1745,106 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			},
 			wantErr: onUpdateError("e.r", `5 updates in the transaction of the apply, which foreign keys "r_code_fkey" (ON UPDATE CASCADE), "r_code2_fkey" (ON UPDATE CASCADE), `+
 				`"r_parent_code_fkey" (ON UPDATE CASCADE), and "r_parent_code2_fkey" (ON UPDATE CASCADE) can make, and the plan allows from 1 to 4`),
+		},
+		actionCase{
+			// The trigger a_first, before the update of app.a, writes a_code
+			// of row 2 of app.b, so the action of b_a, which the order of the
+			// updates counts, finds no row, and in the same write parent,
+			// which only b_self, the key of the table to itself, holds. The
+			// order gives the row 1, which that write takes, so the note gives
+			// nothing, and the write of row 99 stops the apply.
+			name:   "a key that the order counts and a key of the table to itself, whose columns one write of a trigger changes, beside a write of another row",
+			schema: strings.Replace(bothColumns, "{write}", "UPDATE app.b SET a_code = 'y', parent = 'k2' WHERE id = 2; UPDATE app.b SET v = v || '+' WHERE id = 99;", 1),
+			rows:   bothColumnsRows, files: bothColumnsFiles, tables: bothColumnsTables,
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign keys "b_a" (ON UPDATE CASCADE) and "b_self" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 2 to 3"),
+		},
+		actionCase{
+			// The same write comes from a volatile default of a column of
+			// app.a, which the insert of row 2 of app.a evaluates, without a
+			// trigger or a rule, and stops the apply so too.
+			name: "a key that the order counts and a key of the table to itself, whose columns one write of a default changes, beside a write of another row",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.b (id int PRIMARY KEY, code text UNIQUE, a_code text, parent text, note text, v text DEFAULT '');
+				CREATE FUNCTION app.early() RETURNS text LANGUAGE plpgsql AS $$
+				BEGIN UPDATE app.b SET a_code = 'y', parent = 'k2' WHERE id = 2; UPDATE app.b SET v = v || '+' WHERE id = 99; RETURN 'w'; END $$;
+				CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE, w text DEFAULT app.early());
+				ALTER TABLE app.b ADD CONSTRAINT b_a FOREIGN KEY (a_code) REFERENCES app.a (code) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED,
+					ADD CONSTRAINT b_self FOREIGN KEY (parent) REFERENCES app.b (code) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED;
+				INSERT INTO app.a (id, code, w) VALUES (1, 'x', '');
+				INSERT INTO app.b (id, code, a_code, parent, note) VALUES (1, 'k', NULL, NULL, 'n'), (2, NULL, 'x', 'k', 'n'), (99, NULL, NULL, NULL, 'n');`,
+			rows:   bothColumnsRows,
+			files:  map[string]string{"app/a.csv": "id,code\n1,y\n2,t\n", "app/b.csv": "id,code,a_code,parent,note\n1,k2,,,n\n2,,y,k2,m\n"},
+			tables: bothColumnsTables,
+			wantErr: onUpdateError("app.b", `4 updates in the transaction of the apply, which foreign keys "b_a" (ON UPDATE CASCADE) and "b_self" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 2 to 3"),
+		},
+		actionCase{
+			// The cascade of t_q changes id, the match key of app.t, of row 1
+			// to 9, and the insert of the apply puts the declared row 1 in its
+			// place. Since t_q holds a column of the match key, app.t gets no
+			// note, which would find that new row by the key and compare it
+			// with the record, so the write of row 99, by the trigger t_touch,
+			// stops the apply.
+			name: "a key that holds the match key, whose cascade moves a row that the insert puts back, beside a write of another row",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.q (id int PRIMARY KEY, y int NOT NULL, g text NOT NULL, UNIQUE (y, g));
+				CREATE TABLE app.t (id int PRIMARY KEY, g text, code text UNIQUE, parent text, note text, v text DEFAULT '',
+					CONSTRAINT t_q FOREIGN KEY (id, g) REFERENCES app.q (y, g) ON UPDATE CASCADE,
+					CONSTRAINT t_self FOREIGN KEY (parent) REFERENCES app.t (code) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED);
+				INSERT INTO app.q VALUES (1, 1, 'x'), (2, 1, 'o');
+				INSERT INTO app.t (id, g, code, parent, note) VALUES (1, 'x', 'c', 'c', 'n'), (99, NULL, NULL, NULL, 'n');
+				CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN UPDATE app.t SET v = v || '+' WHERE id = 99; RETURN NULL; END $$;
+				CREATE TRIGGER t_touch AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.touch();`,
+			rows: `SELECT string_agg(concat_ws('/', id, y, g), ' ' ORDER BY id) FROM app.q
+				UNION ALL SELECT string_agg(concat_ws('/', id, g, code, parent, note, v), ' ' ORDER BY id) FROM app.t`,
+			files:  map[string]string{"app/q.csv": "id,y,g\n1,9,x\n2,1,o\n", "app/t.csv": "id,g,code,parent,note\n1,o,c2,c2,n\n9,x,c,c,n\n"},
+			tables: []declaration.Table{csvTable("app", "q", "id", "y", "g"), csvTable("app", "t", "id", "g", "code", "parent", "note")},
+			wantErr: onUpdateError("app.t", `2 updates in the transaction of the apply, which foreign keys "t_q" (ON UPDATE CASCADE) and "t_self" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 0 to 1"),
+		},
+		actionCase{
+			// The order of the updates counts r_code for row 2 of e.r, and the
+			// action of the key of e.r to itself writes the row too, in a
+			// statement of its own: the row has 2 updates of actions, and the
+			// note gives nothing to a row that the order counts, so an apply
+			// that does what its plan shows stops.
+			name: "a key that the order counts, beside a key of the table to itself whose referenced row another action changes",
+			schema: `CREATE SCHEMA e;
+				CREATE TABLE e.p (id int PRIMARY KEY, x text NOT NULL UNIQUE);
+				CREATE TABLE e.r (id int PRIMARY KEY, code text UNIQUE REFERENCES e.p (x) ON UPDATE CASCADE,
+					parent_code text REFERENCES e.r (code) ON UPDATE CASCADE, note text);
+				INSERT INTO e.p VALUES (1, 'a'), (2, 'a2');
+				INSERT INTO e.r VALUES (1, 'a', NULL, 'n'), (2, 'a2', 'a', 'n');`,
+			rows: `SELECT string_agg(id || '/' || x, ' ' ORDER BY id) FROM e.p
+				UNION ALL SELECT string_agg(concat_ws('/', id, code, parent_code, note), ' ' ORDER BY id) FROM e.r`,
+			files:  map[string]string{"e/p.csv": "id,x\n1,b\n2,b2\n", "e/r.csv": "id,code,parent_code,note\n1,b,,n\n2,b2,b,m\n"},
+			tables: []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "parent_code", "note")},
+			wantErr: onUpdateError("e.r", `4 updates in the transaction of the apply, which foreign keys "r_code_fkey" (ON UPDATE CASCADE) and "r_parent_code_fkey" (ON UPDATE CASCADE) can make, `+
+				"and the plan allows from 1 to 3"),
+		},
+		actionCase{
+			// A limit: in the cycle of app.b and app.c, the apply updates app.b
+			// first, by the names of the tables, so the order of the updates
+			// gives b_c_code_fkey nothing. The trigger b_repoint, which the
+			// insert of row 2 of app.b fires, points row 1 at row 2 of app.c
+			// before the update of app.b, which writes the row again, and the
+			// cascade then finds no row. c_code held another value right
+			// before that update, so the write of the trigger counts as the
+			// action of the key, and takes the 1 of the row: the apply
+			// commits, where it stopped without the note.
+			name: "a key of a cycle whose column a trigger changes before the update", schema: strings.Replace(repointCycle, "{write}", "", 1),
+			rows: repointCycleRows, files: repointCycleFiles, tables: repointCycleTables,
+			wantRows: "[[1/y 2/w] [1/y/m/ 2/n/ 99/n/]]", wantUpdated: 2, wantUneven: "[]",
+		},
+		actionCase{
+			// The 1 goes to the write of the trigger, so a write of another
+			// row stops the apply.
+			name:   "a key of a cycle whose column a trigger changes before the update, beside a write of another row",
+			schema: strings.Replace(repointCycle, "{write}", "UPDATE app.b SET v = v || '+' WHERE id = 99;", 1),
+			rows:   repointCycleRows, files: repointCycleFiles, tables: repointCycleTables,
+			wantErr: onUpdateError("app.b", `3 updates in the transaction of the apply, which foreign key "b_c_code_fkey" (ON UPDATE CASCADE) can make, and the plan allows from 1 to 2`),
 		},
 	)
 	for _, srv := range eachServer(t) {
