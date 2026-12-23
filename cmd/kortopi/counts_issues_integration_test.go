@@ -30,9 +30,9 @@ import (
 //   - issue 221: the cascade of a key writes a row of a table, and the cascade
 //     of a key of that table to itself then writes another row, which the
 //     update of the plan writes again. The order of the updates gives that
-//     row nothing, and the column of its key held another value right before
-//     the update of the table, so the row gives 1 for the action, and the
-//     apply, which did what its plan shows, commits (ADR-0089).
+//     row nothing, and the table held it in another version right before the
+//     update of the table, so the row gives 1 for the action, and the apply,
+//     which did what its plan shows, commits (ADR-0089).
 func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 	const shop = `CREATE SCHEMA shop;
 		CREATE TABLE shop.categories (id integer PRIMARY KEY, name text NOT NULL);

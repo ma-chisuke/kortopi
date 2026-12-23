@@ -819,12 +819,11 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 			}
 			failed, isWrite = what, true
 		}
-		readCtx, cancel := context.WithTimeout(ctx, s.readWait())
-		defer cancel()
 		if explained := explainFailed(prepare, failed, err); explained != nil {
-			s.nameCommandTriggers(readCtx, prepare, failed, explained)
 			return apply.Count{}, failedBefore(ctx, first, explained)
 		}
+		readCtx, cancel := context.WithTimeout(ctx, s.readWait())
+		defer cancel()
 		facts := s.failureFacts(readCtx, lt, verb, isWrite, err)
 		failure := lt.writeFailure(failed, isWrite, verb, err, facts)
 		s.nameCommandTriggers(readCtx, prepare, failed, failure)
@@ -836,8 +835,7 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 
 // nameCommandTriggers gives failure, the error of a write whose statement
 // that failed, which failed names, is a DDL command of kortopi of prepare,
-// or reads what such a command before it can have changed (after), the
-// event triggers that can have fired for the command, which it reads
+// the event triggers that can have fired for the command, which it reads
 // outside the transaction, once that has ended, within the deadline of ctx
 // (ADR-0082). A read that fails leaves failure as it was.
 //
@@ -851,18 +849,14 @@ func (s *Session) nameCommandTriggers(ctx context.Context, prepare []batchStatem
 		return
 	}
 	for _, p := range prepare {
-		command := p.command
-		if command == "" {
-			command = p.after
-		}
-		if p.what != failed || command == "" {
+		if p.what != failed || p.command == "" {
 			continue
 		}
 		if !s.endFailed(ctx) {
 			return
 		}
-		if triggers := commandTriggers(ctx, s.queryOutside, command); len(triggers) > 0 {
-			we.hint = eventTriggersHint(command, triggers)
+		if triggers := commandTriggers(ctx, s.queryOutside, p.command); len(triggers) > 0 {
+			we.hint = eventTriggersHint(p.command, triggers)
 		}
 		return
 	}

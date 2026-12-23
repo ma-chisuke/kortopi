@@ -124,10 +124,7 @@ func commitSQL(values [][2]string) (string, error) {
 // the apply when the statement fails with err, in place of the error of the
 // statement, or return nil. command is the command tag of a statement that
 // is a DDL command, the creation of a temporary table, which fires the
-// event triggers on DDL commands (ddlError), and after, of a statement that
-// reads what the event triggers of such a command before it can have
-// changed, the command tag of that command, whose event triggers its error
-// names (nameCommandTriggers).
+// event triggers on DDL commands (ddlError).
 //
 // probe, of the statement that writes, is a statement that runs right
 // before it, with the same settings, and changes nothing: it checks what
@@ -139,7 +136,6 @@ type batchStatement struct {
 	read    func(*pgconn.Result)
 	explain func(err *pgconn.PgError) error
 	command string
-	after   string
 	probe   *batchStatement
 }
 
