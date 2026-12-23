@@ -415,9 +415,9 @@ func (s *Session) Insert(ctx context.Context, req plan.DiffRequest) (_ apply.Cou
 // session keeps the order of the update among the updates of the apply, and
 // the temporary table of its pick, which holds the rows that its statement
 // wrote, for the allowance of the actions ON UPDATE (ADR-0088). After the
-// pick, the batch notes which columns of the keys of those actions changed
-// in the reached rows of the table before its statement (noteReach,
-// ADR-0089).
+// pick, the batch notes which reached rows of the table are no longer in the
+// version that the first write recorded, which marks a row that something
+// wrote since, before its statement (noteReach, ADR-0089).
 func (s *Session) Update(ctx context.Context, req plan.DiffRequest) (_ apply.Count, err error) {
 	defer s.explainWait(ctx, &err)
 	lt, err := s.loadedFor(req)

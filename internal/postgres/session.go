@@ -229,8 +229,8 @@ type Session struct {
 	// plan updates or deletes, reachBuilt is true once the session built
 	// them (records), and reachRecorded once the first write has queued them
 	// (recordReach, ADR-0088). The update of each declared table notes in
-	// its own which columns of the keys changed before it (noteReach,
-	// ADR-0089).
+	// its record which of its rows are no longer in the recorded version,
+	// before its statement (noteReach, ADR-0089).
 	reach                     []reachRecord
 	reachBuilt, reachRecorded bool
 	// updated holds the order of the tables whose rows Update updated, and
