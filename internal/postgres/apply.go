@@ -826,6 +826,7 @@ func (s *Session) write(ctx context.Context, lt *loadedTable, verb string, prepa
 		defer cancel()
 		facts := s.failureFacts(readCtx, lt, verb, isWrite, err)
 		failure := lt.writeFailure(failed, isWrite, verb, err, facts)
+		s.adviseSave(failed, failure)
 		s.nameCommandTriggers(readCtx, prepare, failed, failure)
 		err = s.referencedChange(ctx, failure, false)
 		return apply.Count{}, failedBefore(ctx, first, err)

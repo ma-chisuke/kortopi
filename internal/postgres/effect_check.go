@@ -114,7 +114,8 @@ const deferredWhat = "run the constraints deferred to the commit"
 // of the versions of the rows that the plan does not show found, by tree,
 // where the first write saved them (versionsSQL, ADR-0090): a name of a top
 // that finds another table than the top stops the apply there, as a read
-// that finds no table by that name does.
+// that finds no table by that name does, and an error of that read gets the
+// advice of versionsReadAdvice.
 func (s *Session) runDeferred(ctx context.Context, count bool) (afterWrites, error) {
 	var after []batchStatement
 	var reading countsReading
@@ -151,8 +152,8 @@ func (s *Session) runDeferred(ctx context.Context, count bool) (afterWrites, err
 	}
 	first := ctx.Err() == nil
 	failure := deferredError(failed, pgErr, s.deletesChecked)
-	if failed == versionsWhat && pgErr.Code == undefinedTable {
-		failure = &writeError{statement: failed, err: pgErr, advice: versionsGoneAdvice(s.versions)}
+	if failed == versionsWhat {
+		failure = &writeError{statement: failed, err: pgErr, advice: s.versionsReadAdvice(pgErr)}
 	}
 	return afterWrites{}, failedBefore(ctx, first, s.referencedChange(ctx, failure, false))
 }

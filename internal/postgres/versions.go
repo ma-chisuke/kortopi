@@ -1,14 +1,17 @@
 package postgres
 
 import (
+	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/ma-chisuke/kortopi/internal/config"
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 	"github.com/ma-chisuke/kortopi/internal/plan"
 )
@@ -379,6 +382,83 @@ func versionsGoneAdvice(gone []versionSave) string {
 		"and the transaction of the apply renamed one of them, moved it to another schema, or dropped it after its first write, as " + byTransaction +
 		" can, or it or another session renamed the schema of one of them, so nothing was written: " +
 		findWhat("renames, moves, or drops one of the tables "+joinAnd(names)+", or renames its schema")
+}
+
+// versionsAdvice returns the advice of an error of the save of the versions
+// of the trees of saves, or of their read (versionsSQL), that has no advice
+// of its own. Each statement reads a tree through its top, by its name, and
+// the transaction of the apply or another session can have changed the top
+// or its partitions since the apply began in a way that the statement does
+// not stand, as where another session attached a foreign table, whose
+// server the statement then reaches, or the transaction put a view under
+// the name of the top. The next apply reads the tree as it is then, and
+// leaves out a tree that holds a foreign table, and naming the top in
+// allow_unplanned_changes leaves its tree out of the check, but where the
+// name holds a dot, which the setting cannot name (dotted).
+func (s *Session) versionsAdvice(saves []versionSave) string {
+	names := make([]string, len(saves))
+	var nameable []string
+	for i, v := range saves {
+		names[i] = v.name.String()
+		if !dotted(v.name) {
+			nameable = append(nameable, names[i])
+		}
+	}
+	advice := "it reads the tree of table " + names[0] + " through the table, by its name, for the check of the rows that the plan does not show, " +
+		"and the transaction of the apply or another session can have changed the table or its partitions since the apply began: run the apply again"
+	if len(saves) > 1 {
+		advice = "it reads the trees of the tables " + joinAnd(names) + " through those tables, by their names, for the check of the rows that the plan does not show, " +
+			"and the transaction of the apply or another session can have changed one of the tables or its partitions since the apply began: run the apply again"
+	}
+	var name string
+	switch {
+	case len(nameable) == 0:
+		return advice
+	case len(saves) == 1:
+		name = "the table"
+	case len(nameable) == len(saves):
+		name = "one of them"
+	case len(nameable) == 1:
+		name = "table " + nameable[0]
+	default:
+		name = "one of the tables " + joinAnd(nameable)
+	}
+	return advice + ", or name " + name + " in " + config.UnplannedKey + " of " + filepath.Join(s.dir, config.FileName) + ", which leaves its tree out of the check"
+}
+
+// adviseSave gives failure, the error of a write whose statement that
+// failed, which failed names, is one of a save of the versions
+// (versionSaves), the advice of versionsAdvice, where it has no advice of
+// its own: a lock timeout and a cancel get theirs from explainWait.
+func (s *Session) adviseSave(failed string, failure error) {
+	var we *writeError
+	if !errors.As(failure, &we) || we.advice != "" || we.err.Code == lockNotAvailable || we.err.Code == queryCanceled {
+		return
+	}
+	for _, v := range s.versions {
+		if v.saveWhat() == failed {
+			we.advice = s.versionsAdvice([]versionSave{v})
+			return
+		}
+	}
+}
+
+// versionsReadAdvice returns the advice of err, the error of the read of
+// versionsSQL: for a top that the read does not find by its name, that of
+// versionsGoneAdvice; for a serialization failure, a deadlock, and a
+// missing privilege, that of its kind; for a lock timeout and a cancel,
+// none, since explainWait gives theirs; and for any other, that of
+// versionsAdvice.
+func (s *Session) versionsReadAdvice(err *pgconn.PgError) string {
+	switch err.Code {
+	case undefinedTable:
+		return versionsGoneAdvice(s.versions)
+	case lockNotAvailable, queryCanceled:
+		return ""
+	case "40001", deadlockDetected, insufficientPrivilege:
+		return adviceFor(err, "", declaration.TableName{})
+	}
+	return s.versionsAdvice(s.versions)
 }
 
 // versionsReplacedError is the error of the read of versionsSQL where the

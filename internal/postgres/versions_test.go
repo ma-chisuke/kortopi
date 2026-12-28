@@ -45,3 +45,51 @@ func TestVersionsGoneAdvice(t *testing.T) {
 		})
 	}
 }
+
+// TestVersionsAdvice holds the advice of an error of the save or of the read
+// of the check of the versions that has no advice of its own (ADR-0090): it
+// says what the statement reads, and advises running the apply again, or
+// naming a top in allow_unplanned_changes, which cannot name one whose name
+// holds a dot.
+func TestVersionsAdvice(t *testing.T) {
+	t.Parallel()
+
+	b := versionSave{name: declaration.TableName{Schema: "app", Name: "b"}}
+	c := versionSave{name: declaration.TableName{Schema: "shop", Name: "c"}}
+	dot := versionSave{name: declaration.TableName{Schema: "app", Name: "d.e"}}
+	const one = "it reads the tree of table app.b through the table, by its name, for the check of the rows that the plan does not show, " +
+		"and the transaction of the apply or another session can have changed the table or its partitions since the apply began: run the apply again"
+	const several = " through those tables, by their names, for the check of the rows that the plan does not show, " +
+		"and the transaction of the apply or another session can have changed one of the tables or its partitions since the apply began: run the apply again"
+	const setting = " in allow_unplanned_changes of data/kortopi.toml, which leaves its tree out of the check"
+	s := &Session{dir: "data"}
+	for _, tt := range []struct {
+		name  string
+		saves []versionSave
+		want  string
+	}{
+		{name: "one save", saves: []versionSave{b}, want: one + ", or name the table" + setting},
+		{
+			name: "one save whose name holds a dot", saves: []versionSave{dot},
+			want: "it reads the tree of table app.d.e through the table, by its name, for the check of the rows that the plan does not show, " +
+				"and the transaction of the apply or another session can have changed the table or its partitions since the apply began: run the apply again",
+		},
+		{name: "two saves", saves: []versionSave{b, c}, want: "it reads the trees of the tables app.b and shop.c" + several + ", or name one of them" + setting},
+		{
+			name: "two saves, one of whose names holds a dot", saves: []versionSave{dot, c},
+			want: "it reads the trees of the tables app.d.e and shop.c" + several + ", or name table shop.c" + setting,
+		},
+		{
+			name: "three saves, one of whose names holds a dot", saves: []versionSave{b, dot, c},
+			want: "it reads the trees of the tables app.b, app.d.e, and shop.c" + several + ", or name one of the tables app.b and shop.c" + setting,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := s.versionsAdvice(tt.saves); got != tt.want {
+				t.Errorf("versionsAdvice() =\n%s\nwant\n%s", got, tt.want)
+			}
+		})
+	}
+}

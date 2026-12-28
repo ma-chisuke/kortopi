@@ -1547,6 +1547,21 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			wantErr: replacedError,
 		},
 		actionCase{
+			// One that puts a view under the name of the top makes the read
+			// fail before it compares what the name finds, since a view has
+			// no tableoid: the error says what the read does, and advises
+			// running the apply again.
+			name: "a row of a declared partition that two keys reach, beside an event trigger that puts a view under the name of the top after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b RENAME TO b_renamed; CREATE VIEW app.b AS SELECT * FROM app.b_renamed;"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: "read the rows that the plan does not show and the transaction of the apply wrote: column t.tableoid does not exist: " +
+				"it reads the tree of table app.b through the table, by its name, for the check of the rows that the plan does not show, " +
+				"and the transaction of the apply or another session can have changed the table or its partitions since the apply began: " +
+				"run the apply again, or name the table in allow_unplanned_changes of {settings}, which leaves its tree out of the check",
+		},
+		actionCase{
 			// Two checked trees: a trigger writes row 99 of app.b in the room
 			// of the two keys, and an event trigger at the record detaches
 			// app.c_old from the tree of the declared partition app.c_one.
