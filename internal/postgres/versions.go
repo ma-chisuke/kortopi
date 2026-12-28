@@ -44,7 +44,9 @@ import (
 // also holds the relations that the newest catalogs hold in the tree right
 // before it, and the read compares those of the newest catalogs then with
 // both lists of the save: a partition that another session attached after
-// the save is one whose rows the save does not hold. The read finds the top
+// the save is one whose rows the save does not hold, and one that only the
+// newest catalogs held at the save and no longer hold is one that the
+// transaction detached or dropped. The read finds the top
 // by its name, and stops where the name finds no table or another one. A
 // write of the transaction before the save changes the rows that the save
 // sees, which no version tells, so the save also holds the updates and the
@@ -326,11 +328,22 @@ const versionsWhat = "read the rows that the plan does not show and the transact
 // file node changed; the updates and the deletions that the database
 // counted in the tree before the save; the relations that the transaction
 // sees in the tree now and the save does not hold as such, or that the save
-// holds as such and the transaction no longer sees there; the relations that
-// the newest catalogs hold in the tree and the save does not hold at all,
-// which another session attached after the save; and whether the name of the
-// top now finds another table than the top. It returns "" where the session
-// holds no save.
+// holds as such and the transaction no longer sees there, with those that
+// the save holds as only the newest catalogs held them and that the newest
+// catalogs no longer hold there; the relations that the newest catalogs hold
+// in the tree and the save does not hold at all, which another session
+// attached or created after the statement before the save; and whether the
+// name of the top now finds another table than the top. It returns "" where
+// the session holds no save.
+//
+// A relation that the save holds as only the newest catalogs held it is a
+// partition that another session attached or created after the snapshot of
+// the transaction, and before the statement before the save, which takes
+// ACCESS SHARE on it until the commit: no other session can then detach it
+// without CONCURRENTLY or drop it, and the newest catalogs still hold a
+// partition whose detach another session began with CONCURRENTLY after the
+// snapshot. Where the newest catalogs no longer hold it, the transaction of
+// the apply detached or dropped it.
 func (s *Session) versionsSQL() string {
 	parts := make([]string, 0, len(s.versions))
 	for i, v := range s.versions {
@@ -342,6 +355,10 @@ func (s *Session) versionsSQL() string {
 		}
 		changed := "(SELECT pg_catalog.count(*) FROM (" + treeRelationsSQL(v) + ") AS n(rel) FULL JOIN (SELECT " + y + ".rel FROM " + v.temp + " AS " + y +
 			" WHERE " + y + ".tid IS NULL AND " + y + ".seen) AS z(rel) ON z.rel OPERATOR(pg_catalog.=) n.rel WHERE n.rel IS NULL OR z.rel IS NULL)"
+		if v.newest != "" {
+			changed = "(" + changed + " OPERATOR(pg_catalog.+) (SELECT pg_catalog.count(*) FROM " + v.temp + " AS " + y + " WHERE " + y + ".tid IS NULL AND NOT " +
+				y + ".seen AND NOT EXISTS (SELECT FROM (" + newestRelationsSQL(v) + ") AS w(rel) WHERE w.rel OPERATOR(pg_catalog.=) " + y + ".rel)))"
+		}
 		attached := "(SELECT pg_catalog.count(*) FROM (" + newestRelationsSQL(v) + ") AS w(rel) WHERE NOT EXISTS (SELECT FROM " + v.temp + " AS " + y +
 			" WHERE " + y + ".tid IS NULL AND " + y + ".rel OPERATOR(pg_catalog.=) w.rel))"
 		replaced := "(pg_catalog.to_regclass(" + nameLiteral(v.name) + ")::pg_catalog.oid OPERATOR(pg_catalog.=) " + oidLiteral(v.top) + ") IS NOT TRUE"

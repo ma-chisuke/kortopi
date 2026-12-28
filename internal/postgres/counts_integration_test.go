@@ -299,10 +299,11 @@ func inPlaceTablespace(t *testing.T, db testDB, name string) error {
 	return err
 }
 
-// partitionsError is the error of the check of the versions for table,
-// the top of a tree whose partitions the transaction changed after the
-// first write of the apply.
-func partitionsError(table string) string {
+// partitionsError is the error of the check of the versions for table
+// app.b, the top of a tree whose partitions the transaction changed after
+// the first write of the apply.
+func partitionsError() string {
+	const table = "app.b"
 	return "table " + table + ": the transaction of the apply attached, detached, created, or dropped a partition in the tree of the table after its first write, " +
 		"so the apply cannot tell whether it changed rows that the plan does not show\n" + countsUnclear + countsCauses + findTable + countsPartitionsStep + nameIt("{settings}", table)
 }
@@ -1482,7 +1483,7 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` + twoKeysSecond +
 				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b ATTACH PARTITION app.b_old FOR VALUES IN ('old'); UPDATE app.b SET note = note || '+' WHERE id = 99;"),
 			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
-			wantErr: partitionsError("app.b"),
+			wantErr: partitionsError(),
 		},
 		actionCase{
 			// An event trigger at the record detaches app.b_old, whose row 99
@@ -1495,7 +1496,7 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
 				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b DETACH PARTITION app.b_old;"),
 			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
-			wantErr: partitionsError("app.b"),
+			wantErr: partitionsError(),
 		},
 		actionCase{
 			// So does one that drops app.b_old, which the line does not take
@@ -1505,7 +1506,7 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
 				eventWith("ddl_command_end", atRecord, "DROP TABLE app.b_old;"),
 			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
-			wantErr: partitionsError("app.b"),
+			wantErr: partitionsError(),
 		},
 		actionCase{
 			// An event trigger at the record renames app.b, the top of the
@@ -2795,7 +2796,8 @@ func TestApplyChecksNoTreeThatItMayNotRead(t *testing.T) {
 // newest catalogs hold it, and the save holds those relations too, so the
 // apply checks the rows of the partition as the others, and commits, unless
 // a trigger updates a row of it in the room of the actions, which stops the
-// apply with the line of the rows.
+// apply with the line of the rows, or an event trigger detaches or drops it
+// after the save, which stops the apply with the line of the partitions.
 //
 // After the save, the other session holds app.b_one in SHARE mode, so the
 // apply waits in its first write, after the save, and then attaches a
@@ -2839,6 +2841,16 @@ func TestApplyChecksAPartitionThatAnotherSessionAdds(t *testing.T) {
 		"run the apply again, and make schema changes before an apply, not while it runs"
 	const attach = "ALTER TABLE app.b ATTACH PARTITION app.b_new FOR VALUES IN ('new')"
 	const beforeSave, afterSave = "LOCK TABLE app.a IN ACCESS EXCLUSIVE MODE", "LOCK TABLE app.b_one IN SHARE MODE"
+	// atRecord is an event trigger that runs body once, at the end of the
+	// creation of a record of the allowance, the temporary table with a
+	// column "deleted", after the save.
+	atRecord := func(body string) string {
+		return `CREATE FUNCTION public.at_record() RETURNS event_trigger LANGUAGE plpgsql AS $$
+			BEGIN IF COALESCE(current_setting('test.at_record', true), '') = '' AND EXISTS (SELECT FROM pg_catalog.pg_event_trigger_ddl_commands() AS c
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.objid WHERE a.attname = 'deleted' AND NOT a.attisdropped) THEN
+				PERFORM set_config('test.at_record', 'done', true); ` + body + ` END IF; END $$;
+			CREATE EVENT TRIGGER at_record ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.at_record();`
+	}
 	files := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
 	decl := func(dir string) *declaration.Declaration {
 		return &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
@@ -2863,6 +2875,14 @@ func TestApplyChecksAPartitionThatAnotherSessionAdds(t *testing.T) {
 			lock: beforeSave, change: attach,
 			wantErr: unshownError("app.b", `1 row that the plan does not show, within the updates that foreign keys "b_one_first_fkey" (ON UPDATE CASCADE) `+
 				`and "b_one_second_fkey" (ON UPDATE CASCADE) can make: the database counted 2 updates, and the plan allows from 0 to 2`),
+		},
+		{
+			name: "an attach before the save, and a detach of that partition after the save", extra: newTable + atRecord("ALTER TABLE app.b DETACH PARTITION app.b_new;"),
+			lock: beforeSave, change: attach, wantErr: partitionsError(),
+		},
+		{
+			name: "an attach before the save, and a drop of that partition after the save", extra: newTable + atRecord("DROP TABLE app.b_new;"),
+			lock: beforeSave, change: attach, wantErr: partitionsError(),
 		},
 		{name: "an attach after the save", extra: newTable, lock: afterSave, change: attach, wantErr: attached, next: true},
 		{
