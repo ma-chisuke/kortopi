@@ -120,8 +120,9 @@ func (s *Session) versionSaves() []versionSave {
 // shownRows returns the queries of the rows of the tree top that the plan
 // shows as written, by their tableoid and ctid in the snapshot: those that
 // the updates of the plan write, and those that the deletions of an apply
-// that deletes delete, in each declared table of the tree, and the rows that
-// the effect of those deletions deletes or changes (ADR-0039). It returns
+// that deletes delete, in each declared table of the tree, and the rows of
+// the relations of the tree that the effect of those deletions deletes or
+// changes (ADR-0039). It returns
 // false where the role may not read the system columns of such a declared
 // table, which a privilege on each column does not give (wholeReadable): the
 // tree is then not checked.
@@ -143,8 +144,8 @@ func (s *Session) shownRows(top uint32) ([]string, bool) {
 			" LEFT JOIN "+lt.c.declared+" AS "+declaredAlias+" ON "+lt.c.match()+" WHERE "+kinds)
 	}
 	if s.writesDeletes && s.effect != "" {
-		out = append(out, "SELECT e.rel, e.tid FROM "+s.effect+" AS e WHERE e.kind OPERATOR(pg_catalog.=) '"+kindDeleted+
-			"' OR e.kind OPERATOR(pg_catalog.=) '"+kindChanged+"'")
+		out = append(out, "SELECT e.rel, e.tid FROM "+s.effect+" AS e WHERE (e.kind OPERATOR(pg_catalog.=) '"+kindDeleted+
+			"' OR e.kind OPERATOR(pg_catalog.=) '"+kindChanged+"') AND e.rel OPERATOR(pg_catalog.=) ANY (ARRAY("+treeRelationsSQL(top)+"))")
 	}
 	return out, true
 }
@@ -178,7 +179,8 @@ func (lt *loadedTable) writtenKinds(updates, deletes bool) string {
 // excluded, and a row for each relation of the tree, with its file node and
 // what the database counted in it for the transaction so far. The counts at
 // the beginning of the transaction (readStart) are taken from them in the
-// statement, by their numbers.
+// statement, by their numbers, for each relation whatever its tree was then,
+// so that a relation that moved to the tree since keeps its start.
 func (s *Session) saveSQL(v versionSave, excluded []string) string {
 	minus := " OPERATOR(pg_catalog.-) "
 	rows := "SELECT " + treeAlias + ".tableoid AS rel, " + treeAlias + ".ctid AS tid, " + treeAlias + ".xmin AS xm, " +
@@ -191,7 +193,7 @@ func (s *Session) saveSQL(v versionSave, excluded []string) string {
 	relations := " FROM (" + treeRelationsSQL(v.top) + ") AS r(rel)"
 	var starts []string
 	for _, rel := range slices.Sorted(maps.Keys(s.writtenStart)) {
-		if n := s.writtenStart[rel]; n.top == v.top && (n.updated != 0 || n.deleted != 0) {
+		if n := s.writtenStart[rel]; n.updated != 0 || n.deleted != 0 {
 			starts = append(starts, fmt.Sprintf("(%d::pg_catalog.oid, %d::pg_catalog.int8, %d::pg_catalog.int8)", rel, n.updated, n.deleted))
 		}
 	}

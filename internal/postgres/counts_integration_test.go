@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
@@ -277,6 +278,25 @@ func rewriteError() string {
 	return "table e.r: the transaction of the apply rewrote the table after its first write, " +
 		"as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
 		"so the apply cannot tell whether it changed rows that the plan does not show\n" + countsUnclear + countsCauses + findTable + countsRewriteStep + nameIt("{settings}", "e.r")
+}
+
+// inPlaceTablespace creates the tablespace name in the directory of the
+// server, which allow_in_place_tablespaces lets the superuser do without a
+// directory of its own, for a test of ALTER TABLE ... SET TABLESPACE. The
+// tablespace stays on the server of the tests, and the drop of the database
+// takes its files.
+func inPlaceTablespace(t *testing.T, db testDB, name string) error {
+	t.Helper()
+	cfg := db.Config.Copy()
+	cfg.Tracer = nil
+	cfg.RuntimeParams["allow_in_place_tablespaces"] = "on"
+	conn, err := pgx.ConnectConfig(t.Context(), cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	_, err = conn.PgConn().Exec(t.Context(), "CREATE TABLESPACE "+quoteIdent(name)+" LOCATION ''").ReadAll()
+	return err
 }
 
 // partitionsError is the error of the check of the versions for table,
@@ -2331,6 +2351,24 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			wantErr: rewriteError(),
 		},
 		actionCase{
+			// A new stop of ADR-0090: a TRUNCATE of e.r after the save, with
+			// an insertion of its rows as they were, gives e.r a new file
+			// node, and the apply stops.
+			name: "an event trigger that truncates the table and inserts its rows again",
+			schema: strings.NewReplacer("{deadVersion}", "",
+				"{rewrite}", "TRUNCATE e.r; INSERT INTO e.r VALUES (1, 'a', NULL, 'n'), (2, NULL, 'a', 'n'), (99, NULL, NULL, 'n');").Replace(rewrite),
+			rows: rewriteRows, files: rewriteFiles, tables: rewriteTables,
+			wantErr: rewriteError(),
+		},
+		actionCase{
+			// So does a move of e.r to another tablespace, which changes no
+			// value. The test needs a tablespace, which an in-place one gives.
+			name:   "an event trigger that moves the table to another tablespace",
+			schema: strings.NewReplacer("{deadVersion}", "", "{rewrite}", "ALTER TABLE e.r SET TABLESPACE {tablespace};").Replace(rewrite),
+			rows:   rewriteRows, files: rewriteFiles, tables: rewriteTables,
+			wantErr: rewriteError(),
+		},
+		actionCase{
 			// Without the version of row 1 that no one sees, the rewrite puts
 			// row 2 back at its place: the note does not hold, the row gives
 			// nothing, and the update of row 99 stops the apply, as it did
@@ -2386,7 +2424,15 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 						t.Skipf("PostgreSQL %d refuses the schema", srv.Major)
 					}
 					db := database(t, srv)
-					db.Exec(t, strings.ReplaceAll(tt.schema, "{action}", "CASCADE"))
+					schema := strings.ReplaceAll(tt.schema, "{action}", "CASCADE")
+					if strings.Contains(schema, "{tablespace}") {
+						space := db.Name + "_space"
+						if err := inPlaceTablespace(t, db, space); err != nil {
+							t.Skipf("the server gives the test no tablespace: %v", err)
+						}
+						schema = strings.ReplaceAll(schema, "{tablespace}", quoteIdent(space))
+					}
+					db.Exec(t, schema)
 					dir := writeFiles(t, tt.files)
 					decl := &declaration.Declaration{Dir: dir, Tables: tt.tables}
 					var settings *config.Settings
