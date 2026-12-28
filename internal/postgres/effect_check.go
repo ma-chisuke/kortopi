@@ -145,7 +145,11 @@ func (s *Session) runDeferred(ctx context.Context, count bool) (afterWrites, err
 		return afterWrites{}, fmt.Errorf("%s: %w", failed, err)
 	}
 	first := ctx.Err() == nil
-	return afterWrites{}, failedBefore(ctx, first, s.referencedChange(ctx, deferredError(failed, pgErr, s.deletesChecked), false))
+	failure := deferredError(failed, pgErr, s.deletesChecked)
+	if failed == versionsWhat && pgErr.Code == undefinedTable {
+		failure = &writeError{statement: failed, err: pgErr, advice: s.versionsGoneAdvice(pgErr)}
+	}
+	return afterWrites{}, failedBefore(ctx, first, s.referencedChange(ctx, failure, false))
 }
 
 // afterWrites is what runDeferred read after the writes of an apply: the

@@ -250,6 +250,29 @@ func (s *Session) versionsSQL() string {
 	return strings.Join(parts, " UNION ALL ")
 }
 
+// versionsGoneAdvice returns the advice of err, an error of the read of
+// versionsSQL for a relation that does not exist. The read names the top of
+// each checked tree by its name, and finds none where the transaction of
+// the apply renamed it, moved it to another schema, or dropped it after the
+// save, as an event trigger can: the save holds ACCESS SHARE on the top
+// until the commit, so no other session can. A rename of the schema of the
+// top takes no lock on the top, so it can come from another session too.
+// PostgreSQL names the relation as the statement wrote it, its schema and
+// its name joined by a dot, without quotes.
+func (s *Session) versionsGoneAdvice(err *pgconn.PgError) string {
+	table, does := "the table at the top of a tree whose rows the apply checks", "renames, moves, or drops that table, or renames its schema"
+	for _, v := range s.versions {
+		if strings.Contains(err.Message, `"`+v.name.Schema+"."+v.name.Name+`"`) {
+			table = "table " + v.name.String() + ", the top of a tree whose rows the apply checks,"
+			does = "renames, moves, or drops table " + v.name.String() + ", or renames schema " + v.name.Schema
+			break
+		}
+	}
+	return "the read finds " + table + " by its name, and the transaction of the apply renamed the table, moved it to another schema, or dropped it " +
+		"after its first write, as " + byTransaction + " can, or it or another session renamed the schema of the table, " +
+		"so nothing was written: " + findWhat(does)
+}
+
 // versionCount is what the check of the versions found in a checked tree:
 // written, the saved rows that the transaction deleted or updated, in
 // relations that kept their file node; rewritten, the relations of saved

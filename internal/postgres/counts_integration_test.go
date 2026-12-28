@@ -1478,6 +1478,22 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			wantErr: partitionsError("app.b"),
 		},
 		actionCase{
+			// An event trigger at the record renames app.b, the top of the
+			// tree, after the save: the read after the writes finds the top
+			// by its name, and fails, and the error says why.
+			name: "a row of a declared partition that two keys reach, beside an event trigger that renames the top after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b RENAME TO b_renamed;"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: `read the rows that the plan does not show and the transaction of the apply wrote: relation "app.b" does not exist: ` +
+				"the read finds table app.b, the top of a tree whose rows the apply checks, by its name, and the transaction of the apply renamed the table, " +
+				"moved it to another schema, or dropped it after its first write, as a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger can, " +
+				"or it or another session renamed the schema of the table, so nothing was written: find what renames, moves, or drops table app.b, or renames schema app, " +
+				"among the triggers, the rules, and the constraint triggers of that table and of others, and the event triggers on DDL commands, " +
+				"which the temporary tables of the apply fire, and change it",
+		},
+		actionCase{
 			// The deletion of row 3 of app.a sets owner of row 77 of app.b,
 			// which the declaration does not hold, to NULL, as the plan
 			// shows: the save leaves the row out, and the apply commits, as
