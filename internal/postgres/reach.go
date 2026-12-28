@@ -21,7 +21,10 @@ import (
 // rows were written since (noteSQL). The check joins them with the rows that
 // the statements of the apply wrote, which the pick of each write recorded,
 // so that the allowance counts what the apply observed of its own writes
-// rather than what it predicted.
+// rather than what it predicted. The same statements of the first write
+// begin with the save of the versions of the rows that the plan does not
+// show (versionSave, ADR-0090), so that the room that the allowance leaves
+// cannot take a write of such a row.
 
 // reachAlias is the alias of a row of the temporary table of a reachRecord.
 const reachAlias = "x"
@@ -353,29 +356,23 @@ func (lt *loadedTable) reachSQL(temp string, updates, deletes, noting bool, reac
 	if noting {
 		columns = append(columns, storedAlias+".tableoid AS "+quoteIdent("rel"), storedAlias+".ctid AS "+quoteIdent("tid"), "false AS "+quoteIdent("early"))
 	}
-	var kinds []string
-	if updates {
-		differs := make([]string, len(c.compare))
-		for i, col := range c.compare {
-			differs[i] = c.differs(col)
-		}
-		kinds = append(kinds, declaredAlias+".ctid IS NOT NULL AND ("+strings.Join(differs, " OR ")+")")
-	}
-	if deletes {
-		kinds = append(kinds, declaredAlias+".ctid IS NULL")
-	}
 	return "CREATE TEMPORARY TABLE " + temp + " ON COMMIT DROP AS SELECT " + strings.Join(columns, ", ") +
 		" FROM " + c.stored + " AS " + storedAlias + " LEFT JOIN " + c.declared + " AS " + declaredAlias + " ON " + c.match() +
-		" WHERE (" + strings.Join(kinds, " OR ") + ") AND (" + strings.Join(reaches, " OR ") + ")"
+		" WHERE " + lt.writtenKinds(updates, deletes) + " AND (" + strings.Join(reaches, " OR ") + ")"
 }
 
 // recordReach returns prepare, the statements of the batch of a write of an
-// apply, with the statements that create the records of the rows that the
-// actions ON UPDATE reach after the first of them that reads nothing, its
-// pick, where the write is the first of the apply: the records hold the
-// rows by the values that they hold before the first write, in the round
-// trip of that write (ADR-0088). Each is a DDL command of kortopi, whose
-// error names the event triggers that can have fired for it (ADR-0082).
+// apply, with the statements that save the versions of the rows that the
+// plan does not show in each checked tree, each after the one that keeps the
+// relations of a partitioned tree that the newest catalogs hold
+// (versionSaves, ADR-0090), and then those that create the records of the
+// rows that the actions ON UPDATE reach, after the first of them that reads
+// nothing, its pick, where the write is the first of the apply: the saves
+// and the records hold the rows as they are before the first write, in the
+// round trip of that write (ADR-0088). The saves come first, so that an
+// event trigger that fires for a record comes after them. Each is a DDL
+// command of kortopi, whose error names the event triggers that can have
+// fired for it (ADR-0082).
 func (s *Session) recordReach(prepare []batchStatement) []batchStatement {
 	if s.reachRecorded {
 		return prepare
@@ -384,11 +381,18 @@ func (s *Session) recordReach(prepare []batchStatement) []batchStatement {
 	if len(s.records()) == 0 {
 		return prepare
 	}
-	statements := make([]batchStatement, len(s.reach))
-	for i, r := range s.reach {
-		statements[i] = batchStatement{
-			what: "record the rows of table " + r.table.String() + " that the actions ON UPDATE of foreign keys reach", sql: r.create, command: createTableAs,
+	s.versions = s.versionSaves()
+	statements := make([]batchStatement, 0, 2*len(s.versions)+len(s.reach))
+	for _, v := range s.versions {
+		if v.newestCreate != "" {
+			statements = append(statements, batchStatement{what: v.saveWhat(), sql: v.newestCreate, command: createTableAs})
 		}
+		statements = append(statements, batchStatement{what: v.saveWhat(), sql: v.create, command: createTableAs})
+	}
+	for _, r := range s.reach {
+		statements = append(statements, batchStatement{
+			what: "record the rows of table " + r.table.String() + " that the actions ON UPDATE of foreign keys reach", sql: r.create, command: createTableAs,
+		})
 	}
 	at := slices.IndexFunc(prepare, func(p batchStatement) bool { return p.read == nil }) + 1
 	if at == 0 {

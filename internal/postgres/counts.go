@@ -40,6 +40,7 @@ func (s *Session) PrepareWrites(ctx context.Context, deletes bool) (err error) {
 			"the apply checks before its commit that the database counted no deletion and no update beyond its plan, "+
 			"and PostgreSQL keeps those counts only with track_counts on: apply in a session that leaves track_counts on, as it is by default", s.trackCounts)
 	}
+	s.writesDeletes = deletes
 	return s.readBeforeWrites(ctx, deletes)
 }
 
@@ -75,6 +76,18 @@ func (s *Session) PrepareWrites(ctx context.Context, deletes bool) (err error) {
 // the actions reach (allowanceSQL). A table that no write reaches has no
 // deletion and no update. One error names every table whose counts differ.
 //
+// The bounds leave room where an action that the allowance counts did not
+// write its row, so a tree within them is checked once more, in the same
+// round trip (ADR-0090): the first write saved the versions of the rows of
+// the tree that the plan does not show, with the file node of each of its
+// relations and the updates and deletions counted before the save
+// (versionSave), and the read after the writes (versionsSQL) finds the
+// saved rows that the transaction deleted or updated, the relations that it
+// rewrote, and the writes before the save. A tree that shows any of them
+// gets a line of its own in the error. A tree that the settings name, whose
+// top the role may not read whole, or that holds a foreign table is not
+// checked so.
+//
 // A table of unplanned, which the settings name in allow_unplanned_changes,
 // may show more deletions and updates than the plan, and any insertions,
 // but not fewer than the plan counted (ADR-0051), unless an update can move
@@ -99,9 +112,9 @@ func (s *Session) CheckCounts(ctx context.Context, tables []apply.TableWrites, u
 	deleted := s.effect != "" && s.deletesChecked
 	var now relationCounts
 	var effect map[uint32]effectCount
-	var allowed map[declaration.TableName]actionAllowance
+	var after afterWrites
 	if deleted {
-		if _, allowed, err = s.runDeferred(ctx, false); err != nil {
+		if after, err = s.runDeferred(ctx, false); err != nil {
 			return apply.Counted{}, err
 		}
 		if err := s.checkReachable(ctx); err != nil {
@@ -116,8 +129,10 @@ func (s *Session) CheckCounts(ctx context.Context, tables []apply.TableWrites, u
 		if now, effect, err = s.readCountsAndEffect(ctx); err != nil {
 			return apply.Counted{}, err
 		}
-	} else if now, allowed, err = s.runDeferred(ctx, true); err != nil {
+	} else if after, err = s.runDeferred(ctx, true); err != nil {
 		return apply.Counted{}, err
+	} else {
+		now = after.counts
 	}
 	named := make(map[uint32]declaration.TableName, len(unplanned))
 	for oid, name := range s.unplannedTops {
@@ -125,8 +140,8 @@ func (s *Session) CheckCounts(ctx context.Context, tables []apply.TableWrites, u
 			named[oid] = name
 		}
 	}
-	bounds := countBounds(s.countedTables(tables), effect, s.updateKeys, allowed)
-	c := countCheck{s: s, now: now, bounds: bounds, named: named, unplanned: unplanned, deleted: deleted}
+	bounds := countBounds(s.countedTables(tables), effect, s.updateKeys, after.allowed)
+	c := countCheck{s: s, now: now, bounds: bounds, versions: after.versions, named: named, unplanned: unplanned, deleted: deleted}
 	return c.run(ctx, tables)
 }
 
@@ -364,6 +379,9 @@ type countCheck struct {
 	// now holds the counts at the check, by relation.
 	now    relationCounts
 	bounds map[uint32]*treeBound
+	// versions holds what the check of the versions of the rows that the
+	// plan does not show found, by the top of each checked tree (ADR-0090).
+	versions map[uint32]versionCount
 	// named holds the tables of allow_unplanned_changes that are no
 	// partitions, by their OIDs, and unplanned their names.
 	named     map[uint32]declaration.TableName
@@ -426,6 +444,14 @@ func (c *countCheck) run(ctx context.Context, tables []apply.TableWrites) (apply
 		_, set := setBack[top]
 		l := b.check(names[top], w, isNamed || set)
 		if l.fails() {
+			lines = append(lines, l)
+			continue
+		}
+		// A checked tree within its bounds whose transaction wrote rows that
+		// the plan does not show, as in the room that the allowance of the
+		// actions ON UPDATE gives (ADR-0090).
+		if v, ok := c.versions[top]; ok && !isNamed && v.fails() {
+			l.versions = &v
 			lines = append(lines, l)
 			continue
 		}
@@ -512,6 +538,10 @@ type boundLine struct {
 	// which bound the counts break.
 	fewerDeletions, moreDeletions, fewerUpdates, moreUpdates bool
 	named                                                    bool
+	// versions, of a tree within its bounds, is what the check of the
+	// versions of the rows that the plan does not show found there, which
+	// stops the apply (ADR-0090), and nil for a line of the bounds.
+	versions *versionCount
 }
 
 // fails reports whether the counts break a bound.
@@ -566,7 +596,30 @@ func (b *treeBound) check(name declaration.TableName, got written, named bool) b
 // and the comparison before the commit, or the check of those rows, stops
 // the apply all the same.
 func (l boundLine) letThrough() bool {
+	if l.versions != nil {
+		// The check of the versions leaves out a tree that the setting
+		// names, but a partition that another session attached or created
+		// is no cause for the setting: the next apply saves its rows.
+		return !l.named && !dotted(l.name) && l.versions.kind() != versionsAttached
+	}
 	return !l.named && !l.short() && !l.b.moves && !dotted(l.name) && (!l.b.sync || !l.moreDeletions)
+}
+
+// writtenByKeys reports whether the line of the versions counts rows that
+// the transaction wrote, which an action ON UPDATE can have written, rather
+// than writes before the first write of the apply, a change of the
+// partitions, or a rewrite.
+func (l boundLine) writtenByKeys() bool {
+	return l.versionsKind() == versionsRows && len(l.b.keys) > 0
+}
+
+// versionsKind returns the kind of the line of the versions, or 0 for a line
+// of the bounds.
+func (l boundLine) versionsKind() int {
+	if l.versions == nil {
+		return 0
+	}
+	return l.versions.kind()
 }
 
 // dotted reports whether the name of a table holds a dot, which
@@ -581,6 +634,9 @@ func dotted(name declaration.TableName) bool {
 // bound reads them, "has 2" for the deletions, and "allows from 2 to 4" for
 // the updates.
 func (l boundLine) text(settingsFile string) string {
+	if l.versions != nil {
+		return l.versionsText()
+	}
 	var parts, has []string
 	deletions := l.fewerDeletions || l.moreDeletions
 	updates := l.fewerUpdates || l.moreUpdates
@@ -703,6 +759,80 @@ func (l boundLine) text(settingsFile string) string {
 	return line
 }
 
+// attachedWhat says when another session attached or created the partition
+// of a line of the versions whose rows the save does not hold (versionsText).
+const attachedWhat = " during or after the first write of the apply"
+
+// versionsText returns the line of the error for l, a line of the versions
+// of the rows that the plan does not show (ADR-0090): what the transaction
+// wrote before the first write of the apply, where the database counted
+// such writes; a change of the partitions of the tree after the first
+// write; a rewrite of the table or of a partition of it after the first
+// write; the rows that the plan does not show that the transaction deleted
+// or updated, with the counts of the updates and their bounds, within which
+// they fell; or a partition that another session attached to the tree, or
+// created in it, after the statement before the save listed the partitions,
+// in the round trip of the first write.
+//
+// The line of another session says that it attached or created the
+// partition during or after the first write. ATTACH PARTITION takes SHARE
+// UPDATE EXCLUSIVE on the partitioned table, which the locks of the save do
+// not hold off where the tree has no default partition, and CREATE TABLE ...
+// PARTITION OF takes ACCESS EXCLUSIVE on it, which comes in between the
+// statement before the save, which locks the partitions that it lists and
+// not the top, and the save, whose scan holds ACCESS SHARE on the top until
+// the commit. A partition that comes in between the two statements is one
+// that neither list of the save holds, though the scan of the save may have
+// read its rows, so the line says no more than that the apply cannot tell
+// whether its transaction changed them. A partition that another session
+// attached or created before the statement before the save is one that the
+// save holds.
+func (l boundLine) versionsText() string {
+	v := l.versions
+	line := "table " + l.name.String() + ": "
+	switch v.kind() {
+	case versionsEarly:
+		var parts []string
+		if v.updated > 0 {
+			parts = append(parts, counted(v.updated, "update", "updates"))
+		}
+		if v.deleted > 0 {
+			parts = append(parts, counted(v.deleted, "deletion", "deletions"))
+		}
+		return line + "the database counted " + strings.Join(parts, " and ") + " in the transaction of the apply before its first write, " +
+			"which an event trigger that fires for a temporary table of the apply can make, also in a block that it rolls back, " +
+			"so the apply cannot tell which rows were written"
+	case versionsPartitions:
+		return line + "the transaction of the apply attached, detached, created, or dropped a partition in the tree of the table after its first write, " +
+			"so the apply cannot tell whether it changed rows that the plan does not show"
+	case versionsRewrite:
+		what := "the table"
+		if v.partitioned {
+			what = "the table, or a partition of it,"
+		}
+		return line + "the transaction of the apply rewrote " + what + " after its first write, " +
+			"as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
+			"so the apply cannot tell whether it changed rows that the plan does not show"
+	case versionsAttached:
+		return line + "another session attached or created a partition in the tree of the table" + attachedWhat +
+			", so the apply cannot tell whether its transaction changed rows of that partition"
+	}
+	within := "the updates that the plan allows"
+	if len(l.b.keys) > 0 {
+		within = "the updates that " + keysPhrase(l.b.keys) + " can make"
+	}
+	noun, nouns := "update", "updates"
+	if l.b.moves {
+		noun, nouns = "update or move to another partition", "updates or moves to another partition"
+	}
+	bound := fmt.Sprintf("and the plan allows from %d to %d", l.b.least, l.b.most)
+	if l.b.least == l.b.most {
+		bound = fmt.Sprintf("and the plan has %d", l.b.least)
+	}
+	return line + "the transaction of the apply deleted or updated " + counted(v.written, "row", "rows") + " that the plan does not show, within " + within +
+		": the database counted " + counted(l.updates, noun, nouns) + ", " + bound
+}
+
 // keysPhrase names the foreign keys of keys with their actions, as in
 // `foreign key "labels_category_fkey" (ON UPDATE CASCADE)`.
 func keysPhrase(keys []updateKey) string {
@@ -724,31 +854,79 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 	settingsFile := filepath.Join(c.s.dir, config.FileName)
 	out := make([]string, 0, len(lines)+1)
 	var through []string
-	var beyond, short, byKeys, keyed bool
+	// unclear counts the lines of the versions that cannot tell whether rows
+	// changed: a write before the save, a change of the partitions, or a
+	// rewrite, of which the last two are commands that the step can move out
+	// of the apply. attached counts the lines of a partition that another
+	// session attached or created, and own the other lines, whose causes
+	// the transaction holds.
+	var beyond, short, byKeys, keyed, rewrites, partitions bool
+	var unclear, attached, own int
 	for _, l := range lines {
 		out = append(out, l.text(settingsFile))
+		kind := l.versionsKind()
+		if kind == versionsAttached {
+			attached++
+			continue
+		}
+		own++
 		if l.letThrough() {
 			through = append(through, strconv.Quote(l.name.String()))
 		}
-		beyond = beyond || l.moreDeletions || l.moreUpdates
+		beyond = beyond || l.moreDeletions || l.moreUpdates || kind == versionsRows
+		if kind == versionsEarly || kind == versionsPartitions || kind == versionsRewrite {
+			unclear++
+		}
+		rewrites = rewrites || kind == versionsRewrite
+		partitions = partitions || kind == versionsPartitions
 		short = short || l.short()
-		byKeys = byKeys || l.moreUpdates || l.namesDeleteKeys()
+		byKeys = byKeys || l.moreUpdates || l.namesDeleteKeys() || l.writtenByKeys()
 		keyed = keyed || l.namesKeys() || l.namesDeleteKeys()
 	}
-	what := "the database deleted or updated rows beyond the plan"
+	// A partition that another session attached or created does not come
+	// back in the next apply, which saves its rows, as a change of the
+	// schema of another session does not (ADR-0082).
+	if own == 0 {
+		what := "a partition in the tree of the table"
+		if attached > 1 {
+			what = "partitions in the trees of these tables"
+		}
+		return errors.New(strings.Join(append(out, "another session attached or created "+what+attachedWhat+
+			", so the apply stops before its commit: run the apply again, and make schema changes before an apply, not while it runs"), "\n"))
+	}
+	these, them := "these tables", "them"
+	if own == 1 {
+		these, them = "the table", "it"
+	}
+	var what string
 	switch {
 	case beyond && short:
 		what = "the database counted other deletions or updates than the plan has"
 	case short:
 		what = "the database counted fewer deletions or updates than the plan has"
+	case beyond:
+		what = "the database deleted or updated rows beyond the plan"
+	}
+	// A line of the versions that cannot tell whether rows changed does not
+	// say that the database deleted or updated rows beyond the plan.
+	const unclearWhat = " in a way that keeps the apply from telling whether it deleted or updated rows that the plan does not show"
+	switch {
+	case unclear > 0 && what == "":
+		what = "the transaction of the apply changed " + these + unclearWhat
+	case unclear == 1:
+		what += ", and the transaction of the apply changed another table" + unclearWhat
+	case unclear > 1:
+		what += ", and the transaction of the apply changed other tables" + unclearWhat
+	}
+	switch {
+	case attached == 1:
+		what += ", and another session attached or created a partition in the tree of another table" + attachedWhat
+	case attached > 1:
+		what += ", and another session attached or created partitions in the trees of other tables" + attachedWhat
 	}
 	causes := countCauses + " does that"
 	if byKeys {
 		causes += ", or an action ON UPDATE of a foreign key"
-	}
-	these, them := "these tables", "them"
-	if len(lines) == 1 {
-		these, them = "the table", "it"
 	}
 	last := what + ", so the apply stops before its commit: " + causes + ": find what changes " + these +
 		", among the triggers, the rules, and the event triggers that the plan names, and change it"
@@ -759,16 +937,33 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 		last += ", or, where an action ON UPDATE of a foreign key that a line names made the updates, " +
 			"change the referenced key with an UPDATE of your own before the apply, which the action follows"
 	}
+	if rewrites || partitions {
+		// A command that rewrites a table or changes its partitions does
+		// what it does as well outside the transaction of the apply, where
+		// the check of the versions does not see it.
+		command, table := "the command", "the table"
+		if own > 1 {
+			command, table = "a command", "a table"
+		}
+		does := "rewrites " + table
+		switch {
+		case rewrites && partitions:
+			does += " or changes its partitions"
+		case partitions:
+			does = "changes the partitions of " + table
+		}
+		last += ", or run " + command + " that " + does + " before or after the apply, rather than in its transaction"
+	}
 	if len(through) > 0 {
 		changes := them
-		if len(lines) == 1 {
+		if own == 1 {
 			changes = "the table"
 		}
 		names, list := "them", "["+strings.Join(through, ", ")+"]"
 		if len(through) == 1 {
 			names = "it"
 		}
-		if len(through) < len(lines) {
+		if len(through) < own {
 			names = "those that naming lets through"
 			if len(through) == 1 {
 				names = "the one that naming lets through"

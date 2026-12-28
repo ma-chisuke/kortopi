@@ -341,5 +341,8 @@
 | name（設定ファイルでテーブルを、計画の出力でトリガーを） | 挙げる、名前を挙げる |
 | fire（トリガー、ルールが・を）, fire（外部キーの動作が・を） | 発火する・発火させる、働く・働かせる |
 | row trigger, statement trigger（`FOR EACH ROW`、`FOR EACH STATEMENT`） | 行トリガー、文トリガー |
+| version（ヒープの行の。その `tableoid` と `ctid`）, note（テーブルの更新より前に書かれた更新する行の。ADR-0089） | 行バージョン、書き込みの印 |
+| another writer（キーの動作のほかに行を書くもの） | ほかの書き手 |
+| save（計画が示さない行の行バージョンの。ADR-0090）, file node（リレーションの。`pg_relation_filenode`） | 控え、ファイルノード |
 
-<!-- i18n-source: translation.md sha256:be559625da212122a0229e8bea2dc93454e8a287ca844e21ba31d4389156f087 -->
+<!-- i18n-source: translation.md sha256:4c088a30ef4738dc6d19508bb2b97998056ab37cf9141fbc550b7d01d795e764 -->

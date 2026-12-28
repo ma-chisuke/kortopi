@@ -233,6 +233,14 @@ type Session struct {
 	// before its statement (noteReach, ADR-0089).
 	reach                     []reachRecord
 	reachBuilt, reachRecorded bool
+	// versions holds the temporary tables in which the first write of an
+	// apply saved the versions of the rows of each checked tree that the plan
+	// does not show, which the check of the counts reads after the writes,
+	// and writesDeletes is true for an apply that deletes the rows to delete
+	// of its plan, as PrepareWrites was told, whose save leaves out the rows
+	// that the deletions delete or change (ADR-0090).
+	versions      []versionSave
+	writesDeletes bool
 	// updated holds the order of the tables whose rows Update updated, and
 	// updatePicks and deletePicks the temporary tables in which the pick of
 	// the update and of the deletion of each table recorded the rows that its

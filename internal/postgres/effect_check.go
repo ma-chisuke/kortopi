@@ -110,8 +110,13 @@ const deferredWhat = "run the constraints deferred to the commit"
 // them: the check of an apply that deleted nothing reads them next. In the
 // same round trip, it reads what the records of the rows that the actions
 // ON UPDATE reach give the bounds of the counts, by declared table, where
-// the first write recorded them (allowanceSQL, ADR-0088).
-func (s *Session) runDeferred(ctx context.Context, count bool) (relationCounts, map[declaration.TableName]actionAllowance, error) {
+// the first write recorded them (allowanceSQL, ADR-0088), and what the saves
+// of the versions of the rows that the plan does not show found, by tree,
+// where the first write saved them (versionsSQL, ADR-0090): a name of a top
+// that finds another table than the top stops the apply there, as a read
+// that finds no table by that name does, and an error of that read gets the
+// advice of versionsReadAdvice.
+func (s *Session) runDeferred(ctx context.Context, count bool) (afterWrites, error) {
 	var after []batchStatement
 	var reading countsReading
 	if count {
@@ -121,22 +126,46 @@ func (s *Session) runDeferred(ctx context.Context, count bool) (relationCounts, 
 	if len(s.reach) > 0 {
 		after = append(after, batchStatement{what: allowanceWhat, sql: s.allowanceSQL(), read: allowance.read})
 	}
+	versions := versionsReading{saves: s.versions}
+	if len(s.versions) > 0 {
+		after = append(after, batchStatement{what: versionsWhat, sql: s.versionsSQL(), read: versions.read})
+	}
 	_, _, failed, _, err := s.execWrite(ctx, nil, batchStatement{what: deferredWhat, sql: "SET CONSTRAINTS ALL IMMEDIATE"}, after...)
 	if err == nil {
 		if count && reading.err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", writtenWhat, reading.err)
+			return afterWrites{}, fmt.Errorf("%s: %w", writtenWhat, reading.err)
 		}
 		if allowance.err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", allowanceWhat, allowance.err)
+			return afterWrites{}, fmt.Errorf("%s: %w", allowanceWhat, allowance.err)
 		}
-		return reading.counts, allowance.out, nil
+		if versions.err != nil {
+			return afterWrites{}, fmt.Errorf("%s: %w", versionsWhat, versions.err)
+		}
+		if len(versions.replaced) > 0 {
+			return afterWrites{}, versionsReplacedError(versions.replaced)
+		}
+		return afterWrites{counts: reading.counts, allowed: allowance.out, versions: versions.out}, nil
 	}
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
-		return nil, nil, fmt.Errorf("%s: %w", failed, err)
+		return afterWrites{}, fmt.Errorf("%s: %w", failed, err)
 	}
 	first := ctx.Err() == nil
-	return nil, nil, failedBefore(ctx, first, s.referencedChange(ctx, deferredError(failed, pgErr, s.deletesChecked), false))
+	failure := deferredError(failed, pgErr, s.deletesChecked)
+	if failed == versionsWhat {
+		failure = &writeError{statement: failed, err: pgErr, advice: s.versionsReadAdvice(pgErr)}
+	}
+	return afterWrites{}, failedBefore(ctx, first, s.referencedChange(ctx, failure, false))
+}
+
+// afterWrites is what runDeferred read after the writes of an apply: the
+// counts of the transaction, where it read them, the allowance of the
+// actions ON UPDATE by declared table, and what the check of the versions
+// found by tree.
+type afterWrites struct {
+	counts   relationCounts
+	allowed  map[declaration.TableName]actionAllowance
+	versions map[uint32]versionCount
 }
 
 // countsReading reads the rows of writtenSQL as a statement of a batch of

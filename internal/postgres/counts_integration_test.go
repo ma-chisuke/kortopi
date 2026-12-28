@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ma-chisuke/kortopi/internal/apply"
@@ -28,8 +31,18 @@ const (
 	countsOther    = "the database counted other deletions or updates than the plan has, so the apply stops before its commit: "
 	countsCauses   = "a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that"
 	countsOnUpdate = ", or an action ON UPDATE of a foreign key"
-	findTable      = ": find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it"
-	findTables     = ": find what changes these tables, among the triggers, the rules, and the event triggers that the plan names, and change it"
+	// countsUnclear starts the last line of an error whose one line is one
+	// of the check of the versions that cannot tell whether rows changed: a
+	// write before the save, a change of the partitions, or a rewrite
+	// (ADR-0090). countsRewriteStep and countsPartitionsStep are the step of
+	// the last line where the line is of a rewrite or of a change of the
+	// partitions.
+	countsUnclear = "the transaction of the apply changed the table in a way that keeps the apply from telling whether it deleted or updated rows " +
+		"that the plan does not show, so the apply stops before its commit: "
+	countsRewriteStep    = ", or run the command that rewrites the table before or after the apply, rather than in its transaction"
+	countsPartitionsStep = ", or run the command that changes the partitions of the table before or after the apply, rather than in its transaction"
+	findTable            = ": find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it"
+	findTables           = ": find what changes these tables, among the triggers, the rules, and the event triggers that the plan names, and change it"
 	// countsKeyStep is the step of the last line where a line names a
 	// foreign key with an action ON UPDATE.
 	countsKeyStep = ", or, where an action ON UPDATE of a foreign key that a line names made the updates, " +
@@ -241,6 +254,62 @@ func onUpdateError(table, line string) string {
 	return "table " + table + ": the database counted " + line + "\n" + countsBeyond + countsCauses + countsOnUpdate + findTable + countsKeyStep + nameIt("{settings}", table)
 }
 
+// unshownError is the error of the check of the versions of the rows that
+// the plan does not show (ADR-0090) for table, the top of a tree within its
+// bounds whose transaction deleted or updated such rows, with line after
+// "deleted or updated": the rows, the keys that gave the room, and the
+// counts of the updates with their bounds.
+func unshownError(table, line string) string {
+	return "table " + table + ": the transaction of the apply deleted or updated " + line + "\n" +
+		countsBeyond + countsCauses + countsOnUpdate + findTable + nameIt("{settings}", table)
+}
+
+// earlyError is the error of the check of the versions for table, whose
+// tree shows the updates or the deletions of counts before the first write
+// of the apply.
+func earlyError(table, counts string) string {
+	return "table " + table + ": the database counted " + counts + " in the transaction of the apply before its first write, " +
+		"which an event trigger that fires for a temporary table of the apply can make, also in a block that it rolls back, " +
+		"so the apply cannot tell which rows were written\n" + countsUnclear + countsCauses + findTable + nameIt("{settings}", table)
+}
+
+// rewriteError is the error of the check of the versions for e.r, a table
+// that is no partition and that a command rewrote after the first write of
+// the apply.
+func rewriteError() string {
+	return "table e.r: the transaction of the apply rewrote the table after its first write, " +
+		"as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
+		"so the apply cannot tell whether it changed rows that the plan does not show\n" + countsUnclear + countsCauses + findTable + countsRewriteStep + nameIt("{settings}", "e.r")
+}
+
+// inPlaceTablespace creates the tablespace name in the directory of the
+// server, which allow_in_place_tablespaces lets the superuser do without a
+// directory of its own, for a test of ALTER TABLE ... SET TABLESPACE. The
+// tablespace stays on the server of the tests, and the drop of the database
+// takes its files.
+func inPlaceTablespace(t *testing.T, db testDB, name string) error {
+	t.Helper()
+	cfg := db.Config.Copy()
+	cfg.Tracer = nil
+	cfg.RuntimeParams["allow_in_place_tablespaces"] = "on"
+	conn, err := pgx.ConnectConfig(t.Context(), cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	_, err = conn.PgConn().Exec(t.Context(), "CREATE TABLESPACE "+quoteIdent(name)+" LOCATION ''").ReadAll()
+	return err
+}
+
+// partitionsError is the error of the check of the versions for table
+// app.b, the top of a tree whose partitions the transaction changed after
+// the first write of the apply.
+func partitionsError() string {
+	const table = "app.b"
+	return "table " + table + ": the transaction of the apply attached, detached, created, or dropped a partition in the tree of the table after its first write, " +
+		"so the apply cannot tell whether it changed rows that the plan does not show\n" + countsUnclear + countsCauses + findTable + countsPartitionsStep + nameIt("{settings}", table)
+}
+
 // The check of the counts allows an action ON UPDATE of a foreign key that
 // references a column that an update of the plan changes the rows of the
 // referencing table that it reaches and that the plan writes, by what the
@@ -319,7 +388,10 @@ func onUpdateError(table, line string) string {
 // another row. The note reads the match key and the version of the row
 // alone: an event trigger that renames a column of a key, or changes its
 // type, when the apply creates the pick of the update leaves it as it is,
-// and the apply commits. An update of a reached row that an exception block
+// and the apply commits. Beside a row that the plan does not show, the
+// change of type rewrites the table after the save of the versions, and the
+// apply stops (ADR-0090), while a change to a type that needs no rewrite
+// commits. An update of a reached row that an exception block
 // of an event trigger rolls back counts, and leaves the row in its version:
 // the row gives nothing, and the apply stops.
 // A trigger that deletes a reached row and inserts it again gives it another
@@ -333,15 +405,28 @@ func onUpdateError(table, line string) string {
 // an update: the apply commits, with the tables as declared, and stops
 // beside one more update.
 //
-// These limits of the bounds hold. A row that two keys reach, whose column
-// of the second key a trigger before the update of the first action writes,
-// has 1 update, and the allowance counts 2 keys: a write beyond the plan
-// takes the room, and the apply commits. Where the second key is a key of
-// the table to itself, which the order does not count, or shares a column
-// with the first, the apply stops. So does a write beyond the plan beside a
-// reached row whose update of the action a trigger before it skips, and
-// beside one write of a trigger that changes the columns of two keys of
-// separate groups that the order counts, before their actions. Two keys that
+// These limits of the bounds hold, and the check of the versions of the
+// rows that the plan does not show (ADR-0090) stops the apply where such a
+// row takes the room that they leave. A row that two keys reach, whose
+// column of the second key a trigger before the update of the first action
+// writes, has 1 update, and the allowance counts 2 keys: a write of another
+// row takes the room, and the check stops the apply (issue 240, item 1), as
+// it does where that row is in a partition that the declaration does not
+// name. Where the settings name the table, the check leaves its tree out,
+// and the apply commits. A row that a trigger inserts, and updates in the
+// room, is no row of the save, and the apply commits; so does an update of
+// another row that an exception block rolls back, which takes the room and
+// leaves the row in its version, and a row that ON DELETE SET NULL writes as
+// the plan shows. An update of another row by an event trigger before the
+// first write, also one that an exception block rolls back, and one at the
+// start of the save itself, is in the counts that the save stores, and the
+// apply stops. Where the second key is a key of the table to itself, which
+// the order does not count, or shares a column with the first, the apply
+// stops by the bounds. A write beyond the plan beside a reached row whose
+// update of the action a trigger before it skips (item 2), and beside one
+// write of a trigger that changes the columns of two keys of separate groups
+// that the order counts, before their actions (item 5), stops by the check.
+// Two keys that
 // share a column, whose action that leaves the column as it is runs first,
 // and two whose SET DEFAULT writes the value that the shared column holds,
 // write the row twice, and the keys count once: the note adds nothing to a
@@ -356,20 +441,28 @@ func onUpdateError(table, line string) string {
 // nothing, as a row of a key of the table to itself, or of a key of a cycle
 // whose referencing table the apply updates first, takes the 1 of the row,
 // in a column of the key or in another column: the apply commits where it
-// stopped before, and stops beside a write of another row. An event trigger
-// that rewrites the table, as ALTER TABLE ... TYPE ... USING does, can give
-// a reached row another version without an update that the counts show: the
-// row gives 1, and an update of another row beyond the plan commits in it,
-// where it stopped before; where no version that no one sees stands before
-// the row, the rewrite puts it back at its place, and the apply stops. In a
-// tree whose rows an update can move, a
-// reached row to delete of two keys of separate groups gives room 2, and the
-// pair of a deletion and an insertion that a trigger makes takes 1: an
-// update of another row fits in the rest, and the apply commits it. So does
-// one beside two keys that share a column, whose referenced column a trigger
-// of the referenced table changes, which the declaration does not name: the
-// plan does not show that the cascade changes the shared column, and the
-// keys count twice, where without that change the apply stops.
+// stopped before, and stops beside a write of another row. Where the row is
+// one that the plan updates, the check does not read it, and the write of a
+// column that the declaration does not name commits (issue 243, item 1). An
+// event trigger that rewrites the table, as ALTER TABLE ... TYPE ... USING
+// does, can give a reached row another version without an update that the
+// counts show: the row gives 1, and an update of another row beyond the plan
+// fits in it (issue 243, item 2), but the check finds the table rewritten
+// after the save, and the apply stops. It stops without that update too, as
+// for any rewrite after the save, also one that changes no value, and
+// CLUSTER of a table in the order that it has, while a change of type that
+// needs no rewrite commits. Where no version that no one sees stands before
+// the row, the rewrite puts it back at its place, and the apply stops by the
+// bounds. In a tree whose rows an update can move, a reached row to delete
+// of two keys of separate groups gives room 2, and the pair of a deletion
+// and an insertion that a trigger makes takes 1: an update of another row
+// fits in the rest, and so does a deletion of another row that the trigger
+// inserts again, but the check stops the apply (item 4). So does one beside
+// two keys that share a column, whose referenced column a trigger of the
+// referenced table changes, which the declaration does not name: the plan
+// does not show that the cascade changes the shared column, and the keys
+// count twice, where without that change the apply stops by the bounds (item
+// 3).
 //
 // A reached row that the action leaves as declared gives no room either:
 // its one update, the action, stands for the update of the plan, which
@@ -403,7 +496,9 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		files              map[string]string
 		tables             []declaration.Table
 		settings           map[declaration.TableName]config.Table
-		allowDelete        bool
+		// unplanned holds the tables of allow_unplanned_changes.
+		unplanned   []declaration.TableName
+		allowDelete bool
 		// refusedSince is the first major version of PostgreSQL that refuses
 		// the schema, or 0.
 		refusedSince int
@@ -414,6 +509,20 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		wantErr, wantRows, wantUneven, wantPrinted string
 		wantUpdated                                int
 	}
+	// replacedError is the error of the read of the check of the versions
+	// where the name app.b finds another table than the top that the save
+	// read.
+	const replacedError = "read the rows that the plan does not show and the transaction of the apply wrote: " +
+		"the name app.b finds another table than the one whose rows the save read: " +
+		"the read finds table app.b, the top of a tree whose rows the apply checks, by its name, and the transaction of the apply renamed the table, " +
+		"moved it to another schema, or dropped it after its first write, as a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger can, " +
+		"or it or another session renamed the schema of the table, so nothing was written: find what renames, moves, or drops table app.b, or renames schema app, " +
+		"among the triggers, the rules, and the constraint triggers of that table and of others, and the event triggers on DDL commands, " +
+		"which the temporary tables of the apply fire, and change it"
+	// twoKeysUnshown is the line of the check of the versions for row 99 of
+	// app.b, which a trigger writes in the room that b_second leaves.
+	const twoKeysUnshown = `1 row that the plan does not show, within the updates that foreign keys "b_first_fkey" (ON UPDATE CASCADE) and ` +
+		`"b_second_fkey" (ON UPDATE CASCADE) can make: the database counted 2 updates, and the plan allows from 0 to 2`
 	cases := []actionCase{
 		{
 			name: "two declared tables that change together", schema: currency + "INSERT INTO sales.price VALUES (1, 'JPY', 100);", rows: prices,
@@ -758,6 +867,54 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		BEGIN UPDATE app.b SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
 		CREATE TRIGGER b_touch AFTER UPDATE OF first ON app.b FOR EACH ROW
 			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`
+	// The trigger b_second, before the update of the action of the first
+	// key, writes the new code into the column of the second key too, so the
+	// action of the second key finds no row: row 1 has 1 update, where the
+	// allowance counts 2, which leaves room 1. touchWith is a trigger, like
+	// b_touch, that runs body once, in the update of the first action.
+	const twoKeysSecond = `CREATE FUNCTION app.second() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN NEW.second := NEW.first; RETURN NEW; END $$;
+		CREATE TRIGGER b_second BEFORE UPDATE OF first ON app.b FOR EACH ROW
+			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.second();`
+	touchWith := func(body string) string {
+		return `CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN ` + body + ` RETURN NULL; END $$;
+			CREATE TRIGGER b_touch AFTER UPDATE OF first ON app.b FOR EACH ROW
+				WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`
+	}
+	// eventWith is an event trigger that runs body once, at event of the
+	// first creation of a table from a query in the apply for which
+	// condition holds: before the first write where the event is
+	// ddl_command_end and the condition holds for any such table, as for the
+	// temporary tables of the declared rows, and after the save of the
+	// versions where it holds for a record (atRecord). It sets a setting of
+	// the transaction, so that body runs once also where it rolls its write
+	// back. A setting that a transaction set before reads as empty, not as
+	// NULL.
+	eventWith := func(event, condition, body string) string {
+		return `CREATE FUNCTION public.early() RETURNS event_trigger LANGUAGE plpgsql AS $$
+			BEGIN IF COALESCE(current_setting('test.early', true), '') = '' AND ` + condition + ` THEN
+				PERFORM set_config('test.early', 'done', true); ` + body + ` END IF; END $$;
+			CREATE EVENT TRIGGER early ON ` + event + ` WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.early();`
+	}
+	// atRecord holds at the end of the creation of a record of the allowance,
+	// the temporary table with a column "deleted", after the save.
+	const atRecord = `EXISTS (SELECT FROM pg_catalog.pg_event_trigger_ddl_commands() AS c JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.objid
+		WHERE a.attname = 'deleted' AND NOT a.attisdropped)`
+	// twoKeysParts is app.b of twoKeys, partitioned, of which the
+	// declaration names the partition app.b_one, with the rows of
+	// twoKeysPartsRows and the files of twoKeysPartsFiles.
+	const twoKeysParts = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int, part text, first text REFERENCES app.a (code) ON UPDATE CASCADE,
+			second text REFERENCES app.a (code) ON UPDATE CASCADE, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+		CREATE TABLE app.b_one PARTITION OF app.b FOR VALUES IN ('one');
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'one', 'x', 'x', 'n');`
+	const twoKeysPartsRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id) FROM app.b`
+	twoKeysPartsFiles := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
+	twoKeysPartsTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note")}
 	const twoKeysRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
 		UNION ALL SELECT string_agg(id || '/' || first || '/' || second || '/' || note, ' ' ORDER BY id) FROM app.b`
 	twoKeysTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "first", "second", "note")}
@@ -1217,18 +1374,238 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				"and the plan allows from 0 to 2"),
 		},
 		actionCase{
-			// A limit: the trigger b_second, before the update of the action
-			// of the first key, writes the new code into the column of the
-			// second key too, so the action of the second key finds no row,
-			// and the row has 1 update, not 2. The allowance counts both keys,
-			// and the update of row 99 beyond the plan stays within it.
-			name: "a row that two keys reach, whose second column a trigger before the first action writes, beside a trigger that writes once",
-			schema: twoKeys + twoKeysTouch + `CREATE FUNCTION app.second() RETURNS trigger LANGUAGE plpgsql AS $$
-				BEGIN NEW.second := NEW.first; RETURN NEW; END $$;
-				CREATE TRIGGER b_second BEFORE UPDATE OF first ON app.b FOR EACH ROW
-					WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.second();`,
-			rows: twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
+			// Issue 240, item 1: the trigger b_second, before the update of
+			// the action of the first key, writes the new code into the column
+			// of the second key too, so the action of the second key finds no
+			// row, and the row has 1 update, not 2. The allowance counts both
+			// keys, and the update of row 99 beyond the plan stays within it,
+			// but the check of the versions finds row 99, which the plan does
+			// not show, written, and the apply stops.
+			name:   "a row that two keys reach, whose second column a trigger before the first action writes, beside a trigger that writes once",
+			schema: twoKeys + twoKeysTouch + twoKeysSecond,
+			rows:   twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
+			wantErr: unshownError("app.b", twoKeysUnshown),
+		},
+		actionCase{
+			// The settings name app.b, so the check of the versions leaves its
+			// tree out, and the update of row 99 commits in the room, as it
+			// did before ADR-0090.
+			name:   "a row that two keys reach, whose second column a trigger before the first action writes, beside a trigger that writes once, named in the settings",
+			schema: twoKeys + twoKeysTouch + twoKeysSecond,
+			rows:   twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables, unplanned: []declaration.TableName{tn("app", "b")},
 			wantRows: "[[1/y 2/z] [1/y/y/n 99/z/z/n+]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1}]",
+		},
+		actionCase{
+			// A row that a trigger inserts is no row of the save, and an
+			// insertion is in no bound of the updates: the apply commits.
+			name:   "a row that two keys reach, whose second column a trigger before the first action writes, beside a trigger that inserts a row",
+			schema: twoKeys + twoKeysSecond + touchWith("INSERT INTO app.b VALUES (50, 'z', 'z', 'n');"),
+			rows:   twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
+			wantRows: "[[1/y 2/z] [1/y/y/n 50/z/z/n 99/z/z/n]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1}]",
+		},
+		actionCase{
+			// The update of the row that the trigger inserted takes the room,
+			// and the row is no row of the save, so the apply commits it.
+			name: "a row that two keys reach, whose second column a trigger before the first action writes, beside a trigger that inserts a row and updates it",
+			schema: twoKeys + twoKeysSecond +
+				touchWith("INSERT INTO app.b VALUES (50, 'z', 'z', 'n'); UPDATE app.b SET note = note || '+' WHERE id = 50;"),
+			rows: twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
+			wantRows: "[[1/y 2/z] [1/y/y/n 50/z/z/n+ 99/z/z/n]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1}]",
+		},
+		actionCase{
+			// An update of row 99 that a block of the trigger rolls back counts,
+			// and takes the room, as before ADR-0090, and leaves the row in its
+			// version: the check of the versions finds nothing written, and the
+			// apply commits.
+			name: "a row that two keys reach, whose second column a trigger before the first action writes, beside a trigger that writes once in a block that it rolls back",
+			schema: twoKeys + twoKeysSecond +
+				touchWith("BEGIN UPDATE app.b SET note = note || '+' WHERE id = 99; RAISE EXCEPTION 'undo'; EXCEPTION WHEN OTHERS THEN NULL; END;"),
+			rows: twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
+			wantRows: "[[1/y 2/z] [1/y/y/n 99/z/z/n]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1}]",
+		},
+		actionCase{
+			// An event trigger updates row 99 once, at the end of the first
+			// creation of a temporary table from a query, before the first
+			// write: the save sees the row as it wrote it, but holds the
+			// update that the database counted, and the apply stops.
+			name:   "a row that two keys reach, whose second column a trigger before the first action writes, beside an event trigger that writes once before the first write",
+			schema: twoKeys + twoKeysSecond + eventWith("ddl_command_end", "true", "UPDATE app.b SET note = note || '+' WHERE id = 99;"),
+			rows:   twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
+			wantErr: earlyError("app.b", "1 update"),
+		},
+		actionCase{
+			// An event trigger at the start of the save itself runs before
+			// its scan, and the save reads the counts after it, in the same
+			// statement: the apply stops.
+			name: "a row that two keys reach, whose second column a trigger before the first action writes, beside an event trigger that writes once at the start of the save",
+			schema: twoKeys + twoKeysSecond +
+				eventWith("ddl_command_start", "current_query() LIKE '%pg_relation_filenode%'", "UPDATE app.b SET note = note || '+' WHERE id = 99;"),
+			rows: twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
+			wantErr: earlyError("app.b", "1 update"),
+		},
+		actionCase{
+			// A write before the first write that a block of the event
+			// trigger rolls back is counted too, which the save cannot tell
+			// from one that stands: the apply stops.
+			name: "a row that two keys reach, whose second column a trigger before the first action writes, beside an event trigger that writes once before the first write in a block that it rolls back",
+			schema: twoKeys + twoKeysSecond + eventWith("ddl_command_end", "true",
+				"BEGIN UPDATE app.b SET note = note || '+' WHERE id = 99; RAISE EXCEPTION 'undo'; EXCEPTION WHEN OTHERS THEN NULL; END;"),
+			rows: twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
+			wantErr: earlyError("app.b", "1 update"),
+		},
+		actionCase{
+			// The same keys in a partitioned app.b, of which the declaration
+			// names the partition app.b_one: the trigger writes row 99 of the
+			// partition app.b_two, which it does not name, in the room. The
+			// save reads the tree through its top, so it holds row 99, and the
+			// apply stops.
+			name: "a row of a declared partition that two keys reach, whose second column a trigger before the first action writes, beside a trigger that writes a row of another partition",
+			schema: `CREATE SCHEMA app;
+				CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+				CREATE TABLE app.b (id int, part text, first text REFERENCES app.a (code) ON UPDATE CASCADE,
+					second text REFERENCES app.a (code) ON UPDATE CASCADE, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+				CREATE TABLE app.b_one PARTITION OF app.b FOR VALUES IN ('one');
+				CREATE TABLE app.b_two PARTITION OF app.b FOR VALUES IN ('two');
+				INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+				INSERT INTO app.b VALUES (1, 'one', 'x', 'x', 'n'), (99, 'two', 'z', 'z', 'n');` + twoKeysSecond + twoKeysTouch,
+			rows: `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+				UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id) FROM app.b`,
+			files:   map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"},
+			tables:  []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note")},
+			wantErr: unshownError("app.b", twoKeysUnshown),
+		},
+		actionCase{
+			// An event trigger at the record of app.b_one, after the save,
+			// attaches app.b_old, with row 99, to the tree, and updates row
+			// 99 in the room that b_second leaves. The save does not hold the
+			// row, but the tree holds a relation that the save does not, and
+			// the apply stops.
+			name: "a row of a declared partition that two keys reach, whose second column a trigger before the first action writes, beside a partition that an event trigger attaches after the save and a write of its row",
+			schema: twoKeysParts + `CREATE TABLE app.b_old (id int NOT NULL, part text NOT NULL, first text, second text, note text);
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` + twoKeysSecond +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b ATTACH PARTITION app.b_old FOR VALUES IN ('old'); UPDATE app.b SET note = note || '+' WHERE id = 99;"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: partitionsError(),
+		},
+		actionCase{
+			// An event trigger at the record detaches app.b_old, whose row 99
+			// the save holds: the read no longer finds the row through the
+			// top, and the tree no longer holds a relation that the save
+			// holds. The line names the change of the partitions, not a write
+			// of the row.
+			name: "a row of a declared partition that two keys reach, beside a partition that an event trigger detaches after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b DETACH PARTITION app.b_old;"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: partitionsError(),
+		},
+		actionCase{
+			// So does one that drops app.b_old, which the line does not take
+			// for a rewrite.
+			name: "a row of a declared partition that two keys reach, beside a partition that an event trigger drops after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "DROP TABLE app.b_old;"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: partitionsError(),
+		},
+		actionCase{
+			// An event trigger at the record renames app.b, the top of the
+			// tree, after the save: the read after the writes finds the top
+			// by its name, and fails, and the error says why.
+			name: "a row of a declared partition that two keys reach, beside an event trigger that renames the top after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b RENAME TO b_renamed;"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: `read the rows that the plan does not show and the transaction of the apply wrote: relation "app.b" does not exist: ` +
+				"the read finds table app.b, the top of a tree whose rows the apply checks, by its name, and the transaction of the apply renamed the table, " +
+				"moved it to another schema, or dropped it after its first write, as a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger can, " +
+				"or it or another session renamed the schema of the table, so nothing was written: find what renames, moves, or drops table app.b, or renames schema app, " +
+				"among the triggers, the rules, and the constraint triggers of that table and of others, and the event triggers on DDL commands, " +
+				"which the temporary tables of the apply fire, and change it",
+		},
+		actionCase{
+			// An event trigger at the record renames app.b after the save and
+			// creates another partitioned table under its name: the read then
+			// finds that table by the name, which the check compares with
+			// the top that the save read.
+			name: "a row of a declared partition that two keys reach, beside an event trigger that replaces the top under its name after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b RENAME TO b_renamed; CREATE TABLE app.b (LIKE app.b_renamed) PARTITION BY LIST (part);"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: replacedError,
+		},
+		actionCase{
+			// So does one that moves the partitions to the new top.
+			name: "a row of a declared partition that two keys reach, beside an event trigger that replaces the top with its partitions after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, `ALTER TABLE app.b DETACH PARTITION app.b_one; ALTER TABLE app.b DETACH PARTITION app.b_old;
+					ALTER TABLE app.b RENAME TO b_renamed; CREATE TABLE app.b (LIKE app.b_renamed) PARTITION BY LIST (part);
+					ALTER TABLE app.b ATTACH PARTITION app.b_one FOR VALUES IN ('one'); ALTER TABLE app.b ATTACH PARTITION app.b_old FOR VALUES IN ('old');`),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: replacedError,
+		},
+		actionCase{
+			// One that puts a view under the name of the top makes the read
+			// fail before it compares what the name finds, since a view has
+			// no tableoid: the error says what the read does, and advises
+			// running the apply again, then finding what changes the table.
+			name: "a row of a declared partition that two keys reach, beside an event trigger that puts a view under the name of the top after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b RENAME TO b_renamed; CREATE VIEW app.b AS SELECT * FROM app.b_renamed;"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: "read the rows that the plan does not show and the transaction of the apply wrote: column t.tableoid does not exist: " +
+				"it reads the tree of table app.b through the table, by its name, for the check of the rows that the plan does not show, " +
+				"and the transaction of the apply or another session can have changed the table or its partitions since the apply began: " +
+				"run the apply again, and make schema changes before an apply, not while it runs; if it stops again, find what changes table app.b or its partitions, " +
+				"among the triggers, the rules, and the constraint triggers of that table and of others, and the event triggers on DDL commands, " +
+				"which the temporary tables of the apply fire, and change it, or name the table in allow_unplanned_changes of {settings}, which leaves its tree out of the check",
+		},
+		actionCase{
+			// Two checked trees: a trigger writes row 99 of app.b in the room
+			// of the two keys, and an event trigger at the record detaches
+			// app.c_old from the tree of the declared partition app.c_one.
+			// The last line names the one other table in the singular.
+			name: "a row that two keys reach, whose second column a trigger before the first action writes, beside a partition of another tree that an event trigger detaches",
+			schema: twoKeys + twoKeysTouch + twoKeysSecond + `
+				CREATE TABLE app.c (id int, part text, a_code text REFERENCES app.a (code) ON UPDATE CASCADE, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+				CREATE TABLE app.c_one PARTITION OF app.c FOR VALUES IN ('one');
+				CREATE TABLE app.c_old PARTITION OF app.c FOR VALUES IN ('old');
+				INSERT INTO app.c VALUES (1, 'one', 'x', 'n'), (97, 'old', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.c DETACH PARTITION app.c_old;"),
+			rows: twoKeysRows + " UNION ALL SELECT string_agg(concat_ws('/', id, part, a_code, note), ' ' ORDER BY id) FROM app.c",
+			files: map[string]string{
+				"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,first,second,note\n1,y,y,n\n", "app/c_one.csv": "id,part,a_code,note\n1,one,y,n\n",
+			},
+			tables: []declaration.Table{
+				csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "first", "second", "note"), csvTable("app", "c_one", "id", "part", "a_code", "note"),
+			},
+			wantErr: "table app.b: the transaction of the apply deleted or updated " + twoKeysUnshown + "\n" +
+				"table app.c: the transaction of the apply attached, detached, created, or dropped a partition in the tree of the table after its first write, " +
+				"so the apply cannot tell whether it changed rows that the plan does not show\n" +
+				"the database deleted or updated rows beyond the plan, and the transaction of the apply changed another table in a way that keeps the apply " +
+				"from telling whether it deleted or updated rows that the plan does not show, so the apply stops before its commit: " + countsCauses + countsOnUpdate + findTables +
+				", or run a command that changes the partitions of a table before or after the apply, rather than in its transaction" +
+				`, or, if it changes them on purpose, name them in allow_unplanned_changes of {settings}, as allow_unplanned_changes = ["app.b", "app.c"]`,
+		},
+		actionCase{
+			// The deletion of row 3 of app.a sets owner of row 77 of app.b,
+			// which the declaration does not hold, to NULL, as the plan
+			// shows: the save leaves the row out, and the apply commits, as
+			// it did before ADR-0090.
+			name: "a row that two keys reach, whose second column a trigger before the first action writes, beside a row that ON DELETE SET NULL writes",
+			schema: strings.Replace(twoKeys, "note text);", "note text, owner int REFERENCES app.a (id) ON DELETE SET NULL);", 1) +
+				"INSERT INTO app.a VALUES (3, 'w'); INSERT INTO app.b VALUES (77, 'z', 'z', 'n', 3);" + twoKeysSecond,
+			rows: `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+				UNION ALL SELECT string_agg(concat_ws('/', id, first, second, note, owner), ' ' ORDER BY id) FROM app.b`,
+			files: twoKeysFiles("n"), tables: twoKeysTables,
+			settings: map[declaration.TableName]config.Table{tn("app", "a"): {Mode: config.ModeSync}}, allowDelete: true,
+			wantRows: "[[1/y 2/z] [1/y/y/n 77/z/z/n 99/z/z/n]]", wantUpdated: 1, wantUneven: "[{app.b update 0 1}]",
 		},
 		actionCase{
 			// The cascade writes 2.04 into a column of numeric(10,1), which
@@ -1351,11 +1728,13 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				"and the plan allows from 0 to 1"),
 		},
 		actionCase{
-			// A limit: the trigger b_skip, before an update of app.b that
-			// changes the key and leaves the note, skips the row, so the
-			// cascade writes nothing, and the update of the plan writes row 1.
-			// The allowance counts the row, and the update of row 99 beyond
-			// the plan, by the trigger b_touch, stays within it.
+			// Issue 240, item 2: the trigger b_skip, before an update of
+			// app.b that changes the key and leaves the note, skips the row,
+			// so the cascade writes nothing, and the update of the plan writes
+			// row 1. The allowance counts the row, and the update of row 99
+			// beyond the plan, by the trigger b_touch, stays within it, but
+			// the check of the versions finds row 99 written, and the apply
+			// stops.
 			name: "a reached row whose update of the action a trigger skips, beside a trigger that writes once",
 			schema: `CREATE SCHEMA app;
 				CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
@@ -1372,9 +1751,10 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 					WHEN (OLD.note IS DISTINCT FROM NEW.note) EXECUTE FUNCTION app.touch();`,
 			rows: `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
 				UNION ALL SELECT string_agg(id || '/' || a_code || '/' || note || '/' || v, ' ' ORDER BY id) FROM app.b`,
-			files:    map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,a_code,note\n1,y,m\n"},
-			tables:   []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "a_code", "note")},
-			wantRows: "[[1/y 2/z] [1/y/m/ 99/z/n/+]]", wantUpdated: 2, wantUneven: "[]",
+			files:  map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,a_code,note\n1,y,m\n"},
+			tables: []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "a_code", "note")},
+			wantErr: unshownError("app.b", `1 row that the plan does not show, within the updates that foreign key "b_a_code_fkey" (ON UPDATE CASCADE) can make: `+
+				"the database counted 2 updates, and the plan allows from 1 to 2"),
 		},
 		actionCase{
 			// The action of the first key writes y into row 1, and the action
@@ -1569,25 +1949,43 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				countsBeyond + countsCauses + countsOnUpdate + findTable + countsKeyStep,
 		},
 		actionCase{
-			// A limit: two keys of separate groups reach row 2, so it gives
-			// room 2, and the pair of the deletion of row 50 and its insertion
-			// takes 1: the update of row 99 fits in the rest, and the apply
-			// commits it.
+			// Issue 240, item 4: two keys of separate groups reach row 2, so
+			// it gives room 2, and the pair of the deletion of row 50 and its
+			// insertion takes 1: the update of row 99 fits in the rest, but
+			// the check of the versions finds row 99, a declared row whose
+			// update the plan does not show, written, and the apply stops.
 			name:   "a reached row to delete of two keys that a trigger deletes, beside a row that it inserts and a row that it updates",
 			schema: movedTwo, rows: movedTwoRows, files: movedTwoFiles, tables: movedTwoTables,
 			settings: map[declaration.TableName]config.Table{tn("app", "b"): {Mode: config.ModeSync}}, allowDelete: true,
-			wantRows: "[[1/y 2/z] [1/u2 2/w] [1/z/w/m/ 99/z/w/n/+]]", wantUpdated: 3, wantUneven: "[]",
+			wantErr: unshownError("app.b", `1 row that the plan does not show, within the updates that foreign keys "b_a_code_fkey" (ON UPDATE CASCADE) and `+
+				`"b_c_code_fkey" (ON UPDATE CASCADE) can make: the database counted 3 updates or moves to another partition, and the plan allows from 1 to 3`),
 		},
 		actionCase{
-			// A limit: the trigger ab_recode changes the code of the row of
-			// app.ab, which the declaration does not name, so the cascade of
-			// b_ab changes a_code, and the action of b_at then finds no row.
-			// The plan changes neither referenced column that pairs with
-			// a_code, so the keys count twice: the room of the action of b_at
-			// takes the update of row 99, and the apply commits it.
+			// The trigger deletes row 99, which the declaration holds as it
+			// is, and inserts it again, in the place of the update: the pair
+			// counts as a move, which fits in the room of row 2, and the
+			// tables end as declared, but the check of the versions finds the
+			// version of row 99 deleted, and the apply stops.
+			name: "a reached row to delete of two keys that a trigger deletes, beside a row that it inserts and a row that it deletes and inserts again",
+			schema: strings.Replace(movedTwo, "UPDATE app.b SET v = v || '+' WHERE id = 99;",
+				"DELETE FROM app.b WHERE id = 99; INSERT INTO app.b (id, a_code, c_code, note) VALUES (99, 'z', 'w', 'n');", 1),
+			rows: movedTwoRows, files: movedTwoFiles, tables: movedTwoTables,
+			settings: map[declaration.TableName]config.Table{tn("app", "b"): {Mode: config.ModeSync}}, allowDelete: true,
+			wantErr: unshownError("app.b", `1 row that the plan does not show, within the updates that foreign keys "b_a_code_fkey" (ON UPDATE CASCADE) and `+
+				`"b_c_code_fkey" (ON UPDATE CASCADE) can make: the database counted 3 updates or moves to another partition, and the plan allows from 1 to 3`),
+		},
+		actionCase{
+			// Issue 240, item 3: the trigger ab_recode changes the code of the
+			// row of app.ab, which the declaration does not name, so the
+			// cascade of b_ab changes a_code, and the action of b_at then finds
+			// no row. The plan changes neither referenced column that pairs
+			// with a_code, so the keys count twice: the room of the action of
+			// b_at takes the update of row 99, but the check of the versions
+			// finds row 99 written, and the apply stops.
 			name:   "two keys that share a column that a trigger of the referenced table changes, beside a write of another row",
 			schema: recode("NEW.code := 'y'; UPDATE app.b SET v = v || '+' WHERE id = 99;"), rows: recodeRows, files: recodeFiles, tables: recodeTables,
-			wantRows: "[[1/y/s2] [1/x/u2 2/y/u] [1/y/s2/u/m/ 99/n/+]]", wantUpdated: 3, wantUneven: "[]",
+			wantErr: unshownError("app.b", `1 row that the plan does not show, within the updates that foreign keys "b_ab" (ON UPDATE CASCADE) and `+
+				`"b_at" (ON UPDATE CASCADE) can make: the database counted 3 updates, and the plan allows from 1 to 3`),
 		},
 		actionCase{
 			// Without the change of the code, both actions write row 1.
@@ -1721,14 +2119,14 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				"and the plan allows from 1 to 2"),
 		},
 		actionCase{
-			// A limit: the trigger a_early, which the insert into app.a fires,
-			// writes c1 and c2 of row 1 of app.b in one update, before the
-			// actions of b_one and b_two, which then find no row, and writes
-			// row 99 beyond the plan. The order of the updates counts both
-			// keys, which share no column, so the row gives room for 2
-			// actions where 1 write came: the write of row 99 fits in the
-			// rest, and the apply commits it, as before the note of the rows
-			// written before the update of their table.
+			// Issue 240, item 5: the trigger a_early, which the insert into
+			// app.a fires, writes c1 and c2 of row 1 of app.b in one update,
+			// before the actions of b_one and b_two, which then find no row,
+			// and writes row 99 beyond the plan. The order of the updates
+			// counts both keys, which share no column, so the row gives room
+			// for 2 actions where 1 write came: the write of row 99 fits in
+			// the rest, but the check of the versions finds row 99 written,
+			// and the apply stops.
 			name: "two keys of separate groups whose columns one write of a trigger changes before the actions, beside a write of another row",
 			schema: `CREATE SCHEMA app;
 				CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
@@ -1744,9 +2142,10 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			rows: `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
 				UNION ALL SELECT string_agg(id || '/' || code, ' ') FROM app.a2
 				UNION ALL SELECT string_agg(concat_ws('/', id, c1, c2, note), ' ' ORDER BY id) FROM app.b`,
-			files:    map[string]string{"app/a.csv": "id,code\n1,y\n2,t\n", "app/a2.csv": "id,code\n1,w\n", "app/b.csv": "id,c1,c2,note\n1,y,w,n\n"},
-			tables:   []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "a2", "id", "code"), csvTable("app", "b", "id", "c1", "c2", "note")},
-			wantRows: "[[1/y 2/t] [1/w] [1/y/w/n 99/n+]]", wantUpdated: 3, wantUneven: "[]",
+			files:  map[string]string{"app/a.csv": "id,code\n1,y\n2,t\n", "app/a2.csv": "id,code\n1,w\n", "app/b.csv": "id,c1,c2,note\n1,y,w,n\n"},
+			tables: []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "a2", "id", "code"), csvTable("app", "b", "id", "c1", "c2", "note")},
+			wantErr: unshownError("app.b", `1 row that the plan does not show, within the updates that foreign keys "b_one" (ON UPDATE CASCADE) and `+
+				`"b_two" (ON UPDATE CASCADE) can make: the database counted 3 updates, and the plan allows from 1 to 3`),
 		},
 		actionCase{
 			// The action of b_c1, which the order of the updates counts,
@@ -1907,13 +2306,15 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			wantErr: onUpdateError("app.b", `3 updates in the transaction of the apply, which foreign key "b_c_code_fkey" (ON UPDATE CASCADE) can make, and the plan allows from 1 to 2`),
 		},
 		actionCase{
-			// A limit: the trigger b_repoint writes v of row 1 of app.b, a
-			// column of no key, before the update of app.b, which writes the
-			// row again, and the cascade then finds no row, since that update
-			// changed c_code first. The order of the updates gives the row
-			// nothing, and the write of the trigger takes the 1 that the row
-			// gives as it was written before that update: the apply commits,
-			// where it stopped without the note.
+			// A limit (issue 243, item 1): the trigger b_repoint writes v of
+			// row 1 of app.b, a column of no key, before the update of app.b,
+			// which writes the row again, and the cascade then finds no row,
+			// since that update changed c_code first. The order of the updates
+			// gives the row nothing, and the write of the trigger takes the 1
+			// that the row gives as it was written before that update: the
+			// apply commits, where it stopped without the note. The plan
+			// updates row 1, so the check of the versions (ADR-0090) does not
+			// read it, and the write stays a commit.
 			name: "a key of a cycle whose row a trigger writes in another column before the update",
 			schema: strings.NewReplacer("UPDATE app.b SET c_code = 'w' WHERE id = 1;", "UPDATE app.b SET v = v || '!' WHERE id = 1;", "{write}", "").
 				Replace(repointCycle),
@@ -1944,7 +2345,10 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		},
 		actionCase{
 			// So does one that changes the type of parent_code there, which
-			// rewrites e.r.
+			// rewrites e.r after the save of the versions, at the pick of the
+			// second write: the plan updates every row of e.r, so the save
+			// holds none of them, and the rewrite changes nothing that the
+			// check of the versions reads.
 			name:     "an event trigger that changes the type of a column of a key at the pick of the update",
 			schema:   issue221Schema + retyper,
 			rows:     `SELECT string_agg(id || '/' || x, ' ' ORDER BY id) FROM e.p UNION ALL SELECT string_agg(concat_ws('/', id, code, note), ' ' ORDER BY id) FROM e.r`,
@@ -1953,25 +2357,96 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			wantRows: "[[1/b] [1/b/n 2/m]]", wantUpdated: 2, wantUneven: "[{e.r update 1 2}]",
 		},
 		actionCase{
-			// An event trigger that changes parent_code of row 2 by a rewrite
-			// of e.r, which no count shows, leaves the cascade of r_self no
-			// row, and the apply commits, as the counts cannot tell.
+			// A new stop of ADR-0090: beside row 99, which the plan does not
+			// show and the save holds, the rewrite, after the save, changes
+			// the file node of e.r, and the apply stops, though it changes no
+			// value of row 99.
+			name:    "an event trigger that changes the type of a column of a key at the pick of the update, beside a row that the plan does not show",
+			schema:  issue221Schema + "INSERT INTO e.r VALUES (99, NULL, NULL, 'n');" + retyper,
+			rows:    `SELECT string_agg(id || '/' || x, ' ' ORDER BY id) FROM e.p UNION ALL SELECT string_agg(concat_ws('/', id, code, note), ' ' ORDER BY id) FROM e.r`,
+			files:   map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,note\n1,b,n\n2,,m\n"},
+			tables:  []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "note")},
+			wantErr: rewriteError(),
+		},
+		actionCase{
+			// A change of type from text to varchar without a length needs no
+			// rewrite, and the apply commits.
+			name:     "an event trigger that changes the type of a column of a key without a rewrite, beside a row that the plan does not show",
+			schema:   issue221Schema + "INSERT INTO e.r VALUES (99, NULL, NULL, 'n');" + strings.Replace(retyper, "TYPE varchar(50)", "TYPE varchar", 1),
+			rows:     `SELECT string_agg(id || '/' || x, ' ' ORDER BY id) FROM e.p UNION ALL SELECT string_agg(concat_ws('/', id, code, note), ' ' ORDER BY id) FROM e.r`,
+			files:    map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,note\n1,b,n\n2,,m\n"},
+			tables:   []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "note")},
+			wantRows: "[[1/b] [1/b/n 2/m 99/n]]", wantUpdated: 2, wantUneven: "[{e.r update 1 2}]",
+		},
+		actionCase{
+			// A new stop of ADR-0090: an event trigger that changes
+			// parent_code of row 2 by a rewrite of e.r, which no count shows,
+			// leaves the cascade of r_self no row, and the counts cannot tell.
+			// The rewrite comes at the record of e.r, after the save of the
+			// versions, and changes the file node of e.r, which holds row 99,
+			// a row of the save: the apply stops, where it committed before.
 			name:   "an event trigger that rewrites a column of a key of a reached row",
 			schema: strings.NewReplacer("{deadVersion}", deadVersion, "{rewrite}", retypeParent).Replace(rewrite),
+			rows:   rewriteRows, files: rewriteFiles, tables: rewriteTables,
+			wantErr: rewriteError(),
+		},
+		actionCase{
+			// Issue 243, item 2: the rewrite puts row 2 in another place,
+			// since the version of row 1 that no one sees stands before it, so
+			// the table holds the row in another version, without an update
+			// that the counts show. The order of the updates gives the row
+			// nothing, so it gives 1, and the update of row 99 beyond the plan
+			// fits in it, but the check of the storage finds e.r rewritten
+			// after the save, and the apply stops.
+			name:   "an event trigger that rewrites a column of a key of a reached row, beside a write of another row",
+			schema: strings.NewReplacer("{deadVersion}", deadVersion, "{rewrite}", retypeParent+" "+touch99).Replace(rewrite),
+			rows:   rewriteRows, files: rewriteFiles, tables: rewriteTables,
+			wantErr: rewriteError(),
+		},
+		actionCase{
+			// A new stop of ADR-0090: a rewrite that changes no value, as a
+			// change of the type of note from text to varchar(50), after the
+			// save, stops the apply all the same.
+			name:   "an event trigger that rewrites a column of no key, changing no value",
+			schema: strings.NewReplacer("{deadVersion}", "", "{rewrite}", "ALTER TABLE e.r ALTER COLUMN note TYPE varchar(50);").Replace(rewrite),
+			rows:   rewriteRows, files: rewriteFiles, tables: rewriteTables,
+			wantErr: rewriteError(),
+		},
+		actionCase{
+			// A change of type from text to varchar without a length needs no
+			// rewrite, and the apply commits.
+			name:   "an event trigger that changes the type of a column of no key without a rewrite",
+			schema: strings.NewReplacer("{deadVersion}", "", "{rewrite}", "ALTER TABLE e.r ALTER COLUMN note TYPE varchar;").Replace(rewrite),
 			rows:   rewriteRows, files: rewriteFiles, tables: rewriteTables,
 			wantRows: "[[1/b/n 2/b/m 99/n]]", wantUpdated: 2, wantUneven: "[]",
 		},
 		actionCase{
-			// A limit: the rewrite puts row 2 in another place, since the
-			// version of row 1 that no one sees stands before it, so the table
-			// holds the row in another version, without an update that the
-			// counts show. The order of the updates gives the row nothing, so
-			// it gives 1, and the update of row 99 beyond the plan commits in
-			// it, where the apply stopped without the note.
-			name:   "an event trigger that rewrites a column of a key of a reached row, beside a write of another row",
-			schema: strings.NewReplacer("{deadVersion}", deadVersion, "{rewrite}", retypeParent+" "+touch99).Replace(rewrite),
+			// A new stop of ADR-0090: CLUSTER keeps the xmin of each row, and
+			// on a table in the order of its index it can leave every row in
+			// its place, but it changes the file node of the table, and the
+			// apply stops.
+			name:   "an event trigger that clusters the table in the order that it has",
+			schema: strings.NewReplacer("{deadVersion}", "", "{rewrite}", "CLUSTER e.r USING r_pkey;").Replace(rewrite),
 			rows:   rewriteRows, files: rewriteFiles, tables: rewriteTables,
-			wantRows: "[[1/b/n 2/b/m 99/n+]]", wantUpdated: 2, wantUneven: "[]",
+			wantErr: rewriteError(),
+		},
+		actionCase{
+			// A new stop of ADR-0090: a TRUNCATE of e.r after the save, with
+			// an insertion of its rows as they were, gives e.r a new file
+			// node, and the apply stops.
+			name: "an event trigger that truncates the table and inserts its rows again",
+			schema: strings.NewReplacer("{deadVersion}", "",
+				"{rewrite}", "TRUNCATE e.r; INSERT INTO e.r VALUES (1, 'a', NULL, 'n'), (2, NULL, 'a', 'n'), (99, NULL, NULL, 'n');").Replace(rewrite),
+			rows: rewriteRows, files: rewriteFiles, tables: rewriteTables,
+			wantErr: rewriteError(),
+		},
+		actionCase{
+			// So does a move of e.r to another tablespace, which changes no
+			// value. The test needs a tablespace, which an in-place one gives.
+			name:   "an event trigger that moves the table to another tablespace",
+			schema: strings.NewReplacer("{deadVersion}", "", "{rewrite}", "ALTER TABLE e.r SET TABLESPACE {tablespace};").Replace(rewrite),
+			rows:   rewriteRows, files: rewriteFiles, tables: rewriteTables,
+			wantErr: rewriteError(),
 		},
 		actionCase{
 			// Without the version of row 1 that no one sees, the rewrite puts
@@ -2029,12 +2504,20 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 						t.Skipf("PostgreSQL %d refuses the schema", srv.Major)
 					}
 					db := database(t, srv)
-					db.Exec(t, strings.ReplaceAll(tt.schema, "{action}", "CASCADE"))
+					schema := strings.ReplaceAll(tt.schema, "{action}", "CASCADE")
+					if strings.Contains(schema, "{tablespace}") {
+						space := db.Name + "_space"
+						if err := inPlaceTablespace(t, db, space); err != nil {
+							t.Skipf("the server gives the test no tablespace: %v", err)
+						}
+						schema = strings.ReplaceAll(schema, "{tablespace}", quoteIdent(space))
+					}
+					db.Exec(t, schema)
 					dir := writeFiles(t, tt.files)
 					decl := &declaration.Declaration{Dir: dir, Tables: tt.tables}
 					var settings *config.Settings
-					if tt.settings != nil {
-						settings = config.New(tt.settings)
+					if tt.settings != nil || tt.unplanned != nil {
+						settings = config.New(tt.settings, tt.unplanned...)
 					}
 					before := fmt.Sprint(db.Query(t, tt.rows))
 					r, err := applyWith(t, db, decl, settings, apply.Options{AllowDelete: tt.allowDelete, MaxDelete: apply.DefaultMaxDelete})
@@ -2073,18 +2556,46 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 // column, which needs SELECT on the table: e.r gets no note, the same rows
 // commit as without the note, and the case of issue 221, which declares the
 // column of the key of e.r to itself, stops as it did before ADR-0089.
+//
+// The check of the versions of the rows that the plan does not show
+// (ADR-0090) reads the tree through its top, which needs SELECT on the
+// table too. A case of issue 240, item 2, where a trigger skips the update
+// of the cascade of row 1 and another trigger updates row 99, which the
+// plan does not show, in the room that it leaves, stops for a role with
+// privileges on the tables, and commits, as before ADR-0090, for one with
+// privileges on the columns alone.
 func TestApplyCountsTheActionsOnUpdateForALimitedRole(t *testing.T) {
 	const onTables = "GRANT USAGE ON SCHEMA e TO {role}; GRANT SELECT, INSERT, UPDATE, DELETE ON e.p, e.r TO {role};"
 	const onColumns = "GRANT USAGE ON SCHEMA e TO {role}; GRANT SELECT, INSERT, UPDATE, DELETE ON e.p TO {role}; " +
 		"GRANT SELECT (id, code, parent_code, note), INSERT (id, code, parent_code, note), UPDATE (code, parent_code, note) ON e.r TO {role};"
 	withoutParent := map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,note\n1,b,n\n2,,m\n"}
 	withoutParentTables := []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "note")}
+	// skipAndTouch adds row 99 to e.r, and the triggers of issue 240, item
+	// 2: r_skip skips an update of the code that leaves the note, as the
+	// cascade of row 1 is, and r_touch updates row 99 once, at the update of
+	// the plan that changes the note of row 1.
+	const skipAndTouch = `INSERT INTO e.r VALUES (99, NULL, NULL, 'n');
+		CREATE FUNCTION e.skip() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN IF NEW.note IS NOT DISTINCT FROM OLD.note THEN RETURN NULL; END IF; RETURN NEW; END $$;
+		CREATE TRIGGER r_skip BEFORE UPDATE OF code ON e.r FOR EACH ROW
+			WHEN (OLD.code IS DISTINCT FROM NEW.code) EXECUTE FUNCTION e.skip();
+		CREATE FUNCTION e.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN UPDATE e.r SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
+		CREATE TRIGGER r_touch AFTER UPDATE ON e.r FOR EACH ROW
+			WHEN (NEW.id = 1 AND OLD.note IS DISTINCT FROM NEW.note) EXECUTE FUNCTION e.touch();`
+	skipAndTouchFiles := map[string]string{"e/p.csv": "id,x\n1,b\n", "e/r.csv": "id,code,note\n1,b,m\n2,,m\n"}
 	tests := []struct {
 		name, grant string
 		revokeType  bool
-		files       map[string]string
-		tables      []declaration.Table
-		wantErr     string
+		// schema is added to the schema of the test.
+		schema  string
+		files   map[string]string
+		tables  []declaration.Table
+		wantErr string
+		// wantRows, wantUpdated and wantUneven are the result of an apply
+		// that commits, where they differ from the rows of issue 221.
+		wantRows, wantUneven string
+		wantUpdated          int
 	}{
 		{name: "without the type of a key", grant: onTables, revokeType: true, files: withoutParent, tables: withoutParentTables},
 		{name: "with privileges on the columns", grant: onColumns, files: withoutParent, tables: withoutParentTables},
@@ -2094,6 +2605,17 @@ func TestApplyCountsTheActionsOnUpdateForALimitedRole(t *testing.T) {
 			tables: []declaration.Table{csvTable("e", "p", "id", "x"), csvTable("e", "r", "id", "code", "parent_code", "note")},
 			wantErr: onUpdateError("e.r", `3 updates in the transaction of the apply, which foreign keys "r_code_fkey" (ON UPDATE CASCADE) and `+
 				`"r_parent_code_fkey" (ON UPDATE CASCADE) can make, and the plan allows from 1 to 2`),
+		},
+		{
+			name: "with privileges on the tables, a case of issue 240", grant: onTables, schema: skipAndTouch,
+			files: skipAndTouchFiles, tables: withoutParentTables,
+			wantErr: unshownError("e.r", `1 row that the plan does not show, within the updates that foreign keys "r_code_fkey" (ON UPDATE CASCADE) and `+
+				`"r_parent_code_fkey" (ON UPDATE CASCADE) can make: the database counted 4 updates, and the plan allows from 2 to 4`),
+		},
+		{
+			name: "with privileges on the columns, a case of issue 240", grant: onColumns, schema: skipAndTouch,
+			files: skipAndTouchFiles, tables: withoutParentTables,
+			wantRows: "[[1/b/m 2/b/m 99/n+]]", wantUpdated: 3, wantUneven: "[]",
 		},
 	}
 	const rows = `SELECT string_agg(concat_ws('/', id, code, parent_code, note), ' ' ORDER BY id) FROM e.r`
@@ -2109,6 +2631,7 @@ func TestApplyCountsTheActionsOnUpdateForALimitedRole(t *testing.T) {
 							parent_code e.code_t REFERENCES e.r (code) ON UPDATE CASCADE, note text);
 						INSERT INTO e.p VALUES (1, 'a');
 						INSERT INTO e.r VALUES (1, 'a', NULL, 'n'), (2, NULL, 'a', 'n');`
+					schema += tt.schema
 					if tt.revokeType {
 						schema += "REVOKE USAGE ON TYPE e.code_t FROM PUBLIC;"
 					}
@@ -2135,14 +2658,491 @@ func TestApplyCountsTheActionsOnUpdateForALimitedRole(t *testing.T) {
 						}
 						return
 					}
-					if err != nil || r.Updated != 2 || fmt.Sprint(r.Uneven) != "[{e.r update 1 2}]" {
-						t.Fatalf("apply = %+v, %v, want 2 updated and uneven [{e.r update 1 2}]", r, err)
+					want, updated, uneven := "[[1/b/n 2/b/m]]", 2, "[{e.r update 1 2}]"
+					if tt.wantRows != "" {
+						want, updated, uneven = tt.wantRows, tt.wantUpdated, tt.wantUneven
 					}
-					const want = "[[1/b/n 2/b/m]]"
+					if err != nil || r.Updated != updated || fmt.Sprint(r.Uneven) != uneven {
+						t.Fatalf("apply = %+v, %v, want %d updated and uneven %s", r, err, updated, uneven)
+					}
 					if got := fmt.Sprint(db.Query(t, rows)); got != want {
 						t.Errorf("rows after the apply: %s, want %s", got, want)
 					}
 				})
+			}
+		})
+	}
+}
+
+// The check of the versions of the rows that the plan does not show
+// (ADR-0090) reads a tree through its top, by its name, and leaves out a
+// tree that the role may not read so, and one that holds a foreign table:
+// such a tree is held to its counts alone, and no apply stops for a
+// privilege that the check lacks. The keys of app.b_one, a declared
+// partition, reach row 1, and the trigger b_second, before the first
+// action, writes the column of the second key, which leaves room 1, in
+// which the trigger b_touch updates row 99 of app.b_two, which the plan
+// does not show. A role that may read the top stops; one without USAGE on
+// the schema of the top, without SELECT on it, or with row-level security
+// in effect for it commits, as before ADR-0090, and so does a tree with a
+// foreign partition.
+func TestApplyChecksNoTreeThatItMayNotRead(t *testing.T) {
+	// The keys and the triggers are those of the partition, and b_touch,
+	// SECURITY DEFINER, writes app.b_two whatever the role of the apply.
+	// {top} is the schema of the top, and {pk} its primary key, which a
+	// tree with a foreign partition cannot have: app.b_one then gets one of
+	// its own ({onePk}).
+	const schema = `CREATE SCHEMA app; CREATE SCHEMA hidden;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE {top}.b (id int, part text, first text, second text, note text{pk}) PARTITION BY LIST (part);
+		CREATE TABLE app.b_one PARTITION OF {top}.b FOR VALUES IN ('one');
+		CREATE TABLE app.b_two PARTITION OF {top}.b FOR VALUES IN ('two');
+		ALTER TABLE app.b_one {onePk}ADD FOREIGN KEY (first) REFERENCES app.a (code) ON UPDATE CASCADE,
+			ADD FOREIGN KEY (second) REFERENCES app.a (code) ON UPDATE CASCADE;
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO {top}.b VALUES (1, 'one', 'x', 'x', 'n'), (99, 'two', 'z', 'z', 'n');
+		CREATE FUNCTION app.second() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN NEW.second := NEW.first; RETURN NEW; END $$;
+		CREATE TRIGGER b_second BEFORE UPDATE OF first ON app.b_one FOR EACH ROW
+			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.second();
+		CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+			BEGIN UPDATE app.b_two SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
+		CREATE TRIGGER b_touch AFTER UPDATE OF first ON app.b_one FOR EACH ROW
+			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`
+	const writes = "GRANT USAGE ON SCHEMA app TO {role}; GRANT SELECT, INSERT, UPDATE, DELETE ON app.a, app.b_one TO {role};"
+	tests := []struct {
+		name, top, grant, extra string
+		// noKey leaves the top without its primary key.
+		noKey   bool
+		wantErr string
+	}{
+		{
+			name: "a role that may read the top", top: "app", grant: writes + " GRANT SELECT ON app.b TO {role};",
+			wantErr: unshownError("app.b", `1 row that the plan does not show, within the updates that foreign keys "b_one_first_fkey" (ON UPDATE CASCADE) and `+
+				`"b_one_second_fkey" (ON UPDATE CASCADE) can make: the database counted 2 updates, and the plan allows from 0 to 2`),
+		},
+		{name: "a role without USAGE on the schema of the top", top: "hidden", grant: writes + " GRANT SELECT ON hidden.b TO {role};"},
+		{name: "a role without SELECT on the top", top: "app", grant: writes},
+		{
+			name: "a role for which row-level security is in effect on the top", top: "app", grant: writes + " GRANT SELECT ON app.b TO {role};",
+			extra: "ALTER TABLE app.b ENABLE ROW LEVEL SECURITY; CREATE POLICY every ON app.b USING (true);",
+		},
+		{
+			// The server of the foreign table cannot be reached, so a read of
+			// the tree through its top would fail.
+			name: "a tree with a foreign partition", top: "app", noKey: true,
+			extra: `CREATE EXTENSION postgres_fdw;
+				CREATE SERVER far FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host '127.0.0.1', port '1', dbname 'none');
+				CREATE FOREIGN TABLE app.b_far PARTITION OF app.b FOR VALUES IN ('far') SERVER far;`,
+		},
+	}
+	files := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
+	tables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note")}
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					db := database(t, srv)
+					pk, onePk := ", PRIMARY KEY (id, part)", ""
+					if tt.noKey {
+						pk, onePk = "", "ADD PRIMARY KEY (id, part), "
+					}
+					db.Exec(t, strings.NewReplacer("{top}", tt.top, "{pk}", pk, "{onePk}", onePk).Replace(schema)+tt.extra)
+					rows := `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+						UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id)
+						FROM (SELECT * FROM app.b_one UNION ALL SELECT * FROM app.b_two) AS b`
+					cfg := db.Config
+					if tt.grant != "" {
+						cfg = db.Role(t, "applier")
+						db.Exec(t, strings.ReplaceAll(tt.grant, "{role}", quoteIdent(cfg.User)))
+					}
+					dir := writeFiles(t, files)
+					before := fmt.Sprint(db.Query(t, rows))
+					s, err := ConnectConfig(runContext(t), cfg, Options{Dir: dir, Apply: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					r, err := apply.Run(t.Context(), &declaration.Declaration{Dir: dir, Tables: tables}, nil, s, apply.Options{MaxDelete: apply.DefaultMaxDelete})
+					if err := s.Close(context.Background()); err != nil {
+						t.Error(err)
+					}
+					if tt.wantErr != "" {
+						want := strings.ReplaceAll(tt.wantErr, "{settings}", filepath.Join(dir, config.FileName))
+						if err == nil || err.Error() != want {
+							t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+						}
+						if got := fmt.Sprint(db.Query(t, rows)); got != before {
+							t.Errorf("rows after the failed apply: %s, want %s", got, before)
+						}
+						return
+					}
+					if err != nil || r.Updated != 1 || len(r.Unplanned) != 0 || fmt.Sprint(r.Uneven) != "[{app.b_one update 0 1}]" {
+						t.Fatalf("apply = %+v, %v, want 1 updated, nothing unplanned, and uneven [{app.b_one update 0 1}]", r, err)
+					}
+					if got, want := fmt.Sprint(db.Query(t, rows)), "[[1/y 2/z] [1/one/y/y/n 99/two/z/z/n+]]"; got != want {
+						t.Errorf("rows after the apply: %s, want %s", got, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestApplyChecksAPartitionThatAnotherSessionAdds runs an apply of a declared
+// partition whose tree the check of the versions holds (ADR-0090) while
+// another session adds a partition to the tree, and commits.
+//
+// Before the save, the other session holds app.a in ACCESS EXCLUSIVE mode,
+// so the apply waits for its first lock on app.a, after its snapshot, and
+// before it holds a lock on app.b: the other session then attaches or
+// creates a partition, also in a tree with a default partition, which needs
+// a lock on that partition too. The scan of the save reads the tree as the
+// newest catalogs hold it, and the save holds those relations too, so the
+// apply checks the rows of the partition as the others, and commits, unless
+// a trigger updates a row of it in the room of the actions, which stops the
+// apply with the line of the rows, or an event trigger detaches or drops it
+// after the save, which stops the apply with the line of the partitions.
+//
+// Between the statement before the save, which lists the partitions of the
+// tree, and the save, an event trigger at the end of that statement waits
+// for a lock that the other session holds, which then attaches or creates
+// a partition, as it can there: the list statement locks the partitions and
+// not the top. The scan of the save can read the rows of that partition,
+// but neither list of the save holds it, so the apply stops before its
+// commit with the line of another session, and the next apply commits.
+//
+// After the save, the other session holds app.b_one in SHARE mode, so the
+// apply waits in its first write, after the save, and then attaches a
+// partition, at the top or below a partition of a partition, which needs no
+// more than SHARE UPDATE EXCLUSIVE on the partitioned table. The save holds
+// no row of that partition, so the apply stops before its commit, with a
+// line that names the other session, and the advice to run the apply again.
+// The next apply saves the rows of the partition, and commits.
+func TestApplyChecksAPartitionThatAnotherSessionAdds(t *testing.T) {
+	const schema = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int, part text, first text, second text, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+		CREATE TABLE app.b_one PARTITION OF app.b FOR VALUES IN ('one');
+		CREATE TABLE app.b_two PARTITION OF app.b FOR VALUES IN ('two');
+		ALTER TABLE app.b_one ADD FOREIGN KEY (first) REFERENCES app.a (code) ON UPDATE CASCADE,
+			ADD FOREIGN KEY (second) REFERENCES app.a (code) ON UPDATE CASCADE;
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'one', 'x', 'x', 'n'), (99, 'two', 'z', 'z', 'n');`
+	const newTable = `CREATE TABLE app.b_new (id int NOT NULL, part text NOT NULL, first text, second text, note text);
+		INSERT INTO app.b_new VALUES (500, 'new', 'z', 'z', 'n');`
+	// The trigger before the update of app.b_one writes the column of the
+	// second key with the first action, so the second action finds no row,
+	// and the trigger after it updates a row of app.b_new in that room.
+	const touchNew = `CREATE FUNCTION app.second() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN NEW.second := NEW.first; RETURN NEW; END $$;
+		CREATE TRIGGER b_second BEFORE UPDATE OF first ON app.b_one FOR EACH ROW
+			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.second();
+		CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN UPDATE app.b_new SET note = note || '+' WHERE id = 500; RETURN NULL; END $$;
+		CREATE TRIGGER b_touch AFTER UPDATE OF first ON app.b_one FOR EACH ROW
+			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`
+	const subpartition = `CREATE TABLE app.b_sub PARTITION OF app.b FOR VALUES IN ('s1', 's2') PARTITION BY LIST (part);
+		CREATE TABLE app.b_sub1 PARTITION OF app.b_sub FOR VALUES IN ('s1');
+		CREATE TABLE app.b_s2 (id int NOT NULL, part text NOT NULL, first text, second text, note text);
+		INSERT INTO app.b_s2 VALUES (600, 's2', 'z', 'z', 'n');`
+	const rows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id) FROM app.b_one`
+	const attached = "table app.b: another session attached or created a partition in the tree of the table during or after the first write of the apply, " +
+		"so the apply cannot tell whether its transaction changed rows of that partition\n" +
+		"another session attached or created a partition in the tree of the table during or after the first write of the apply, so the apply stops before its commit: " +
+		"run the apply again, and make schema changes before an apply, not while it runs"
+	const attach = "ALTER TABLE app.b ATTACH PARTITION app.b_new FOR VALUES IN ('new')"
+	const beforeSave, afterSave = "LOCK TABLE app.a IN ACCESS EXCLUSIVE MODE", "LOCK TABLE app.b_one IN SHARE MODE"
+	// atList is an event trigger that waits, once, at the end of the
+	// statement before the save, which creates a temporary table whose one
+	// column is "rel", for a lock on public.gate, which inWindow holds.
+	const atList = `CREATE TABLE public.gate ();
+		CREATE FUNCTION public.at_list() RETURNS event_trigger LANGUAGE plpgsql AS $$
+		BEGIN IF COALESCE(current_setting('test.at_list', true), '') = '' AND EXISTS (SELECT FROM pg_catalog.pg_event_trigger_ddl_commands() AS c
+			WHERE (SELECT pg_catalog.array_agg(a.attname::text) FROM pg_catalog.pg_attribute AS a
+				WHERE a.attrelid = c.objid AND a.attnum > 0 AND NOT a.attisdropped) = ARRAY['rel']) THEN
+			PERFORM set_config('test.at_list', 'done', true); LOCK TABLE public.gate IN ACCESS SHARE MODE; END IF; END $$;
+		CREATE EVENT TRIGGER at_list ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.at_list();`
+	const inWindow = "LOCK TABLE public.gate IN ACCESS EXCLUSIVE MODE"
+	// atRecord is an event trigger that runs body once, at the end of the
+	// creation of a record of the allowance, the temporary table with a
+	// column "deleted", after the save.
+	atRecord := func(body string) string {
+		return `CREATE FUNCTION public.at_record() RETURNS event_trigger LANGUAGE plpgsql AS $$
+			BEGIN IF COALESCE(current_setting('test.at_record', true), '') = '' AND EXISTS (SELECT FROM pg_catalog.pg_event_trigger_ddl_commands() AS c
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.objid WHERE a.attname = 'deleted' AND NOT a.attisdropped) THEN
+				PERFORM set_config('test.at_record', 'done', true); ` + body + ` END IF; END $$;
+			CREATE EVENT TRIGGER at_record ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.at_record();`
+	}
+	files := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
+	decl := func(dir string) *declaration.Declaration {
+		return &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+			csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note"),
+		}}
+	}
+	tests := []struct {
+		name, extra, lock, change string
+		// wantErr is the error of the apply, and next whether the next
+		// apply commits.
+		wantErr string
+		next    bool
+	}{
+		{name: "an attach before the save", extra: newTable, lock: beforeSave, change: attach},
+		{name: "a partition created before the save", lock: beforeSave, change: "CREATE TABLE app.b_new PARTITION OF app.b FOR VALUES IN ('new')"},
+		{
+			name: "an attach before the save, in a tree with a default partition", extra: "CREATE TABLE app.b_rest PARTITION OF app.b DEFAULT;" + newTable,
+			lock: beforeSave, change: attach,
+		},
+		{
+			name: "an attach before the save, and a row of the partition that a trigger updates in the room", extra: newTable + touchNew,
+			lock: beforeSave, change: attach,
+			wantErr: unshownError("app.b", `1 row that the plan does not show, within the updates that foreign keys "b_one_first_fkey" (ON UPDATE CASCADE) `+
+				`and "b_one_second_fkey" (ON UPDATE CASCADE) can make: the database counted 2 updates, and the plan allows from 0 to 2`),
+		},
+		{
+			name: "an attach before the save, and a detach of that partition after the save", extra: newTable + atRecord("ALTER TABLE app.b DETACH PARTITION app.b_new;"),
+			lock: beforeSave, change: attach, wantErr: partitionsError(),
+		},
+		{
+			name: "an attach before the save, and a drop of that partition after the save", extra: newTable + atRecord("DROP TABLE app.b_new;"),
+			lock: beforeSave, change: attach, wantErr: partitionsError(),
+		},
+		{name: "an attach between the list of the partitions and the save", extra: newTable + atList, lock: inWindow, change: attach, wantErr: attached, next: true},
+		{
+			name: "a partition created between the list of the partitions and the save", extra: atList, lock: inWindow,
+			change: "CREATE TABLE app.b_new PARTITION OF app.b FOR VALUES IN ('new')", wantErr: attached, next: true,
+		},
+		{name: "an attach after the save", extra: newTable, lock: afterSave, change: attach, wantErr: attached, next: true},
+		{
+			name: "an attach below a partition of a partition after the save", extra: subpartition, lock: afterSave,
+			change: "ALTER TABLE app.b_sub ATTACH PARTITION app.b_s2 FOR VALUES IN ('s2')", wantErr: attached, next: true,
+		},
+	}
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, schema+tt.extra)
+					dir := writeFiles(t, files)
+					before := fmt.Sprint(db.Query(t, rows))
+					locker := holder(t, db, tt.lock)
+					s, err := ConnectConfig(runContext(t), db.Config, Options{Dir: dir, Apply: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					type result struct {
+						r   *apply.Result
+						err error
+					}
+					done := make(chan result, 1)
+					go func() {
+						r, err := apply.Run(t.Context(), decl(dir), nil, s, apply.Options{MaxDelete: apply.DefaultMaxDelete})
+						done <- result{r, err}
+					}()
+					waitForBackend(t, db, "wait_event_type = 'Lock'")
+					if _, err := locker.Exec(t.Context(), tt.change); err != nil {
+						t.Fatal(err)
+					}
+					if err := locker.Commit(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					got := <-done
+					if err := s.Close(context.Background()); err != nil {
+						t.Error(err)
+					}
+					if tt.wantErr == "" {
+						if got.err != nil || got.r.Updated != 1 || fmt.Sprint(got.r.Uneven) != "[{app.b_one update 0 1}]" {
+							t.Fatalf("apply = %+v, %v, want 1 updated, and uneven [{app.b_one update 0 1}]", got.r, got.err)
+						}
+						if after, want := fmt.Sprint(db.Query(t, rows)), "[[1/y 2/z] [1/one/y/y/n]]"; after != want {
+							t.Errorf("rows after the apply: %s, want %s", after, want)
+						}
+						return
+					}
+					want := strings.ReplaceAll(tt.wantErr, "{settings}", filepath.Join(dir, config.FileName))
+					if got.err == nil || got.err.Error() != want {
+						t.Fatalf("apply = %+v, %v, want the error:\n%s", got.r, got.err, want)
+					}
+					if after := fmt.Sprint(db.Query(t, rows)); after != before {
+						t.Errorf("rows after the failed apply: %s, want %s", after, before)
+					}
+					if !tt.next {
+						return
+					}
+					r, err := applyWith(t, db, decl(dir), nil, apply.Options{MaxDelete: apply.DefaultMaxDelete})
+					if err != nil || r.Updated != 1 || fmt.Sprint(r.Uneven) != "[{app.b_one update 0 1}]" {
+						t.Fatalf("the next apply = %+v, %v, want 1 updated, and uneven [{app.b_one update 0 1}]", r, err)
+					}
+					if after, want := fmt.Sprint(db.Query(t, rows)), "[[1/y 2/z] [1/one/y/y/n]]"; after != want {
+						t.Errorf("rows after the next apply: %s, want %s", after, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestApplyCommitsBesideAConcurrentDetachOfAnotherSession runs an apply of a
+// declared partition whose tree the check of the versions holds (ADR-0090),
+// in which another session attaches a partition before the save, as in
+// TestApplyChecksAPartitionThatAnotherSessionAdds, and begins a DETACH
+// PARTITION ... CONCURRENTLY of that partition, or of a partition that the
+// transaction sees, after the save, while an event trigger at the end of the
+// creation of a record of the allowance waits for a lock that the test
+// holds. The first transaction of the detach commits, and marks the
+// partition pending detach; the second waits for the commit of the apply.
+// The newest catalogs still hold the partition for the read, so the apply
+// commits, and the detach ends after it.
+func TestApplyCommitsBesideAConcurrentDetachOfAnotherSession(t *testing.T) {
+	const schema = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int, part text, first text, second text, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+		CREATE TABLE app.b_one PARTITION OF app.b FOR VALUES IN ('one');
+		CREATE TABLE app.b_two PARTITION OF app.b FOR VALUES IN ('two');
+		ALTER TABLE app.b_one ADD FOREIGN KEY (first) REFERENCES app.a (code) ON UPDATE CASCADE,
+			ADD FOREIGN KEY (second) REFERENCES app.a (code) ON UPDATE CASCADE;
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'one', 'x', 'x', 'n'), (99, 'two', 'z', 'z', 'n');
+		CREATE TABLE app.b_new (id int NOT NULL, part text NOT NULL, first text, second text, note text);
+		INSERT INTO app.b_new VALUES (500, 'new', 'z', 'z', 'n');
+		CREATE TABLE public.gate ();
+		CREATE FUNCTION public.at_record() RETURNS event_trigger LANGUAGE plpgsql AS $$
+			BEGIN IF COALESCE(current_setting('test.at_record', true), '') = '' AND EXISTS (SELECT FROM pg_catalog.pg_event_trigger_ddl_commands() AS c
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.objid WHERE a.attname = 'deleted' AND NOT a.attisdropped) THEN
+				PERFORM set_config('test.at_record', 'done', true); LOCK TABLE public.gate IN ACCESS SHARE MODE; END IF; END $$;
+		CREATE EVENT TRIGGER at_record ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.at_record();`
+	const rows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id) FROM app.b_one`
+	files := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, partition := range []string{"app.b_new", "app.b_two"} {
+				t.Run(partition, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, schema)
+					dir := writeFiles(t, files)
+					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+						csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note"),
+					}}
+					beforeSave := holder(t, db, "LOCK TABLE app.a IN ACCESS EXCLUSIVE MODE")
+					gate := holder(t, db, "LOCK TABLE public.gate IN ACCESS EXCLUSIVE MODE")
+					s, err := ConnectConfig(runContext(t), db.Config, Options{Dir: dir, Apply: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					type result struct {
+						r   *apply.Result
+						err error
+					}
+					done := make(chan result, 1)
+					go func() {
+						r, err := apply.Run(t.Context(), decl, nil, s, apply.Options{MaxDelete: apply.DefaultMaxDelete})
+						done <- result{r, err}
+					}()
+					waitForBackend(t, db, "wait_event_type = 'Lock'")
+					if _, err := beforeSave.Exec(t.Context(), "ALTER TABLE app.b ATTACH PARTITION app.b_new FOR VALUES IN ('new')"); err != nil {
+						t.Fatal(err)
+					}
+					if err := beforeSave.Commit(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					waitForBackend(t, db, "pid IN (SELECT pid FROM pg_catalog.pg_locks WHERE NOT granted AND relation = 'public.gate'::regclass)")
+					detached := make(chan error, 1)
+					go func() {
+						conn, err := pgx.ConnectConfig(context.Background(), db.Config)
+						if err != nil {
+							detached <- err
+							return
+						}
+						defer func() { _ = conn.Close(context.Background()) }()
+						_, err = conn.Exec(context.Background(), "ALTER TABLE app.b DETACH PARTITION "+partition+" CONCURRENTLY")
+						detached <- err
+					}()
+					pending := "SELECT inhdetachpending FROM pg_catalog.pg_inherits WHERE inhrelid = '" + partition + "'::regclass"
+					for deadline := time.Now().Add(time.Minute); fmt.Sprint(db.Query(t, pending)) != "[[t]]"; time.Sleep(20 * time.Millisecond) {
+						if time.Now().After(deadline) {
+							t.Fatalf("%s is not pending detach: %v", partition, db.Query(t, pending))
+						}
+					}
+					if err := gate.Commit(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					got := <-done
+					if err := s.Close(context.Background()); err != nil {
+						t.Error(err)
+					}
+					if err := <-detached; err != nil {
+						t.Errorf("the detach of %s: %v", partition, err)
+					}
+					if got.err != nil || got.r.Updated != 1 || fmt.Sprint(got.r.Uneven) != "[{app.b_one update 0 1}]" {
+						t.Fatalf("apply = %+v, %v, want 1 updated, and uneven [{app.b_one update 0 1}]", got.r, got.err)
+					}
+					if after, want := fmt.Sprint(db.Query(t, rows)), "[[1/y 2/z] [1/one/y/y/n]]"; after != want {
+						t.Errorf("rows after the apply: %s, want %s", after, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestApplyStopsWhereTheCheckOfTheVersionsLacksRoom runs an apply whose
+// check of the versions (ADR-0090) holds a tree of 200,000 rows that the
+// plan does not show, on a database whose work_mem and temp_file_limit are
+// small: the read of the check writes more temporary files than the limit
+// allows, so the apply stops, and the error says what the read holds and
+// advises raising the limit or naming the table in allow_unplanned_changes.
+// The next apply, with the table named there, leaves the tree out of the
+// check, and commits.
+func TestApplyStopsWhereTheCheckOfTheVersionsLacksRoom(t *testing.T) {
+	const schema = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int, part text, first text, second text, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+		CREATE TABLE app.b_one PARTITION OF app.b FOR VALUES IN ('one');
+		CREATE TABLE app.b_two PARTITION OF app.b FOR VALUES IN ('two');
+		ALTER TABLE app.b_one ADD FOREIGN KEY (first) REFERENCES app.a (code) ON UPDATE CASCADE,
+			ADD FOREIGN KEY (second) REFERENCES app.a (code) ON UPDATE CASCADE;
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'one', 'x', 'x', 'n');
+		INSERT INTO app.b SELECT g, 'two', 'z', 'z', 'n' FROM generate_series(1000, 200999) AS g;
+		ANALYZE app.b;
+		DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET work_mem = %L', current_database(), '64kB');
+			EXECUTE format('ALTER DATABASE %I SET temp_file_limit = %L', current_database(), '256kB'); END $$;`
+	const rows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id) FROM app.b_one
+		UNION ALL SELECT concat_ws('/', count(*), sum(id)) FROM app.b_two`
+	files := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, schema)
+			dir := writeFiles(t, files)
+			decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+				csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note"),
+			}}
+			before := fmt.Sprint(db.Query(t, rows))
+			limit := "temp_file_limit"
+			if srv.Major >= 18 {
+				limit = strconv.Quote(limit)
+			}
+			want := "read the rows that the plan does not show and the transaction of the apply wrote: temporary file size exceeds " + limit + " (256kB): " +
+				"it joins the tree of table app.b with the saved rows, a row for each row of the tree that the plan does not show, for the check of those rows, " +
+				"so the room that it needs on the server grows with the tree: raise the limit that the message names, " +
+				"or name the table in allow_unplanned_changes of " + filepath.Join(dir, config.FileName) + ", which leaves its tree out of the check"
+			r, err := applyWith(t, db, decl, nil, apply.Options{MaxDelete: apply.DefaultMaxDelete})
+			if err == nil || err.Error() != want {
+				t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+			}
+			if after := fmt.Sprint(db.Query(t, rows)); after != before {
+				t.Errorf("rows after the failed apply: %s, want %s", after, before)
+			}
+			r, err = applyWith(t, db, decl, config.New(nil, declaration.TableName{Schema: "app", Name: "b"}), apply.Options{MaxDelete: apply.DefaultMaxDelete})
+			if err != nil || r.Updated != 1 {
+				t.Fatalf("the apply with app.b in allow_unplanned_changes = %+v, %v, want 1 updated", r, err)
+			}
+			if after, want := fmt.Sprint(db.Query(t, rows)), "[[1/y 2/z] [1/one/y/y/n] [200000/20199900000]]"; after != want {
+				t.Errorf("rows after the apply: %s, want %s", after, want)
 			}
 		})
 	}
