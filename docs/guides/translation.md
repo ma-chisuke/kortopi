@@ -341,3 +341,6 @@ Use these Japanese terms. The table grows when a new term appears; add the term 
 | name (a table in the settings file, or a trigger in the output of a plan) | 挙げる、名前を挙げる |
 | fire (a trigger, a rule), fire (an action of a foreign key) | 発火する・発火させる、働く・働かせる |
 | row trigger, statement trigger (`FOR EACH ROW`, `FOR EACH STATEMENT`) | 行トリガー、文トリガー |
+| version (of a row in the heap, its `tableoid` and `ctid`), note (of a row to update written before the update of its table, ADR-0089) | 行バージョン、書き込みの印 |
+| another writer (that writes a row besides the action of a key) | ほかの書き手 |
+| save (of the versions of the rows that the plan does not show, ADR-0090), file node (of a relation, `pg_relation_filenode`) | 控え、ファイルノード |
