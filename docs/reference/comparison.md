@@ -44,6 +44,7 @@ They decide how PostgreSQL reads the values of your files and how a plan prints 
 | `array_nulls` | `on` | `{NULL}` in an array is a NULL element, not the text `NULL`. |
 | `timezone_abbreviations` | `Default` | An abbreviation of a time zone in a value, such as `EST`, reads with the set `Default` of PostgreSQL, where `EST` is five hours behind UTC. |
 
+A plan and an apply pin `enable_tidscan` on too, which changes no value: the check of the versions of an apply finds rows by their place with it, whatever the database sets ([kortopi apply](apply.md#the-counts-of-the-transaction)).
 An apply reads and compares in these settings too, but it writes the rows with the settings that the session had before kortopi pinned them, so the defaults and the triggers of your tables see the settings of your application ([kortopi apply](apply.md#the-settings-of-the-writes)).
 [kortopi export](export.md) writes values in these settings too, so a plan reads its files back as the same values.
 A plan printed as SQL writes each value so that it reads the same in a session with other settings ([Values in the script](plan.md#values-in-the-script)).
