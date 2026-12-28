@@ -2458,6 +2458,120 @@ func TestApplyCountsTheActionsOnUpdateForALimitedRole(t *testing.T) {
 	}
 }
 
+// The check of the versions of the rows that the plan does not show
+// (ADR-0090) reads a tree through its top, by its name, and leaves out a
+// tree that the role may not read so, and one that holds a foreign table:
+// such a tree is held to its counts alone, and no apply stops for a
+// privilege that the check lacks. The keys of app.b_one, a declared
+// partition, reach row 1, and the trigger b_second, before the first
+// action, writes the column of the second key, which leaves room 1, in
+// which the trigger b_touch updates row 99 of app.b_two, which the plan
+// does not show. A role that may read the top stops; one without USAGE on
+// the schema of the top, without SELECT on it, or with row-level security
+// in effect for it commits, as before ADR-0090, and so does a tree with a
+// foreign partition.
+func TestApplyChecksNoTreeThatItMayNotRead(t *testing.T) {
+	// The keys and the triggers are those of the partition, and b_touch,
+	// SECURITY DEFINER, writes app.b_two whatever the role of the apply.
+	// {top} is the schema of the top, and {pk} its primary key, which a
+	// tree with a foreign partition cannot have: app.b_one then gets one of
+	// its own ({onePk}).
+	const schema = `CREATE SCHEMA app; CREATE SCHEMA hidden;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE {top}.b (id int, part text, first text, second text, note text{pk}) PARTITION BY LIST (part);
+		CREATE TABLE app.b_one PARTITION OF {top}.b FOR VALUES IN ('one');
+		CREATE TABLE app.b_two PARTITION OF {top}.b FOR VALUES IN ('two');
+		ALTER TABLE app.b_one {onePk}ADD FOREIGN KEY (first) REFERENCES app.a (code) ON UPDATE CASCADE,
+			ADD FOREIGN KEY (second) REFERENCES app.a (code) ON UPDATE CASCADE;
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO {top}.b VALUES (1, 'one', 'x', 'x', 'n'), (99, 'two', 'z', 'z', 'n');
+		CREATE FUNCTION app.second() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN NEW.second := NEW.first; RETURN NEW; END $$;
+		CREATE TRIGGER b_second BEFORE UPDATE OF first ON app.b_one FOR EACH ROW
+			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.second();
+		CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+			BEGIN UPDATE app.b_two SET note = note || '+' WHERE id = 99; RETURN NULL; END $$;
+		CREATE TRIGGER b_touch AFTER UPDATE OF first ON app.b_one FOR EACH ROW
+			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`
+	const writes = "GRANT USAGE ON SCHEMA app TO {role}; GRANT SELECT, INSERT, UPDATE, DELETE ON app.a, app.b_one TO {role};"
+	tests := []struct {
+		name, top, grant, extra string
+		// noKey leaves the top without its primary key.
+		noKey   bool
+		wantErr string
+	}{
+		{
+			name: "a role that may read the top", top: "app", grant: writes + " GRANT SELECT ON app.b TO {role};",
+			wantErr: unshownError("app.b", `1 row that the plan does not show, within the updates that foreign keys "b_one_first_fkey" (ON UPDATE CASCADE) and `+
+				`"b_one_second_fkey" (ON UPDATE CASCADE) can make: the database counted 2 updates, and the plan allows from 0 to 2`),
+		},
+		{name: "a role without USAGE on the schema of the top", top: "hidden", grant: writes + " GRANT SELECT ON hidden.b TO {role};"},
+		{name: "a role without SELECT on the top", top: "app", grant: writes},
+		{
+			name: "a role for which row-level security is in effect on the top", top: "app", grant: writes + " GRANT SELECT ON app.b TO {role};",
+			extra: "ALTER TABLE app.b ENABLE ROW LEVEL SECURITY; CREATE POLICY every ON app.b USING (true);",
+		},
+		{
+			// The server of the foreign table cannot be reached, so a read of
+			// the tree through its top would fail.
+			name: "a tree with a foreign partition", top: "app", noKey: true,
+			extra: `CREATE EXTENSION postgres_fdw;
+				CREATE SERVER far FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host '127.0.0.1', port '1', dbname 'none');
+				CREATE FOREIGN TABLE app.b_far PARTITION OF app.b FOR VALUES IN ('far') SERVER far;`,
+		},
+	}
+	files := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
+	tables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note")}
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					db := database(t, srv)
+					pk, onePk := ", PRIMARY KEY (id, part)", ""
+					if tt.noKey {
+						pk, onePk = "", "ADD PRIMARY KEY (id, part), "
+					}
+					db.Exec(t, strings.NewReplacer("{top}", tt.top, "{pk}", pk, "{onePk}", onePk).Replace(schema)+tt.extra)
+					rows := `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+						UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id)
+						FROM (SELECT * FROM app.b_one UNION ALL SELECT * FROM app.b_two) AS b`
+					cfg := db.Config
+					if tt.grant != "" {
+						cfg = db.Role(t, "applier")
+						db.Exec(t, strings.ReplaceAll(tt.grant, "{role}", quoteIdent(cfg.User)))
+					}
+					dir := writeFiles(t, files)
+					before := fmt.Sprint(db.Query(t, rows))
+					s, err := ConnectConfig(runContext(t), cfg, Options{Dir: dir, Apply: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					r, err := apply.Run(t.Context(), &declaration.Declaration{Dir: dir, Tables: tables}, nil, s, apply.Options{MaxDelete: apply.DefaultMaxDelete})
+					if err := s.Close(context.Background()); err != nil {
+						t.Error(err)
+					}
+					if tt.wantErr != "" {
+						want := strings.ReplaceAll(tt.wantErr, "{settings}", filepath.Join(dir, config.FileName))
+						if err == nil || err.Error() != want {
+							t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+						}
+						if got := fmt.Sprint(db.Query(t, rows)); got != before {
+							t.Errorf("rows after the failed apply: %s, want %s", got, before)
+						}
+						return
+					}
+					if err != nil || r.Updated != 1 || len(r.Unplanned) != 0 || fmt.Sprint(r.Uneven) != "[{app.b_one update 0 1}]" {
+						t.Fatalf("apply = %+v, %v, want 1 updated, nothing unplanned, and uneven [{app.b_one update 0 1}]", r, err)
+					}
+					if got, want := fmt.Sprint(db.Query(t, rows)), "[[1/y 2/z] [1/one/y/y/n 99/two/z/z/n+]]"; got != want {
+						t.Errorf("rows after the apply: %s, want %s", got, want)
+					}
+				})
+			}
+		})
+	}
+}
+
 // A write of an apply that finds its rows written already by a trigger goes
 // on, whatever the names of the tables, where the counts and the comparison
 // before the commit hold the result (ADR-0084), as the two cases of issue

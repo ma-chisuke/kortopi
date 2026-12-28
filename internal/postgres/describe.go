@@ -59,12 +59,13 @@ type tableMeta struct {
 	wholeReadable bool
 	// topReadable is true when the role of the session may read the
 	// partitioned table at the top of the tree of the table, or the table
-	// itself where it is no partition, as a whole, SELECT on it, and row-level
-	// security hides none of its rows from the role; foreignTop is true when
-	// that tree holds a foreign table. The check of the rows that the plan
-	// does not show reads the tree through its top, so it leaves out a tree
-	// that it may not read so, and one that holds a foreign table, whose read
-	// would reach the server of the foreign table (ADR-0090).
+	// itself where it is no partition, as a whole and by its name: USAGE on
+	// its schema, SELECT on it, and row-level security hides none of its rows
+	// from the role; foreignTop is true when that tree holds a foreign table.
+	// The check of the rows that the plan does not show reads the tree
+	// through its top, by its name, so it leaves out a tree that it may not
+	// read so, and one that holds a foreign table, whose read would reach the
+	// server of the foreign table (ADR-0090).
 	topReadable, foreignTop bool
 	// hasRules is true when the catalogs mark the table as one that has, or
 	// had, rules, and rules holds those that can rewrite a write of an
@@ -312,7 +313,8 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 			c.relkind IN ('r', 'p') AND pg_catalog.has_table_privilege(c.oid, 'DELETE'),
 			c.relkind IN ('r', 'p') AND pg_catalog.has_table_privilege(c.oid, 'SELECT'),
 			c.relkind IN ('r', 'p') AND COALESCE(pg_catalog.has_table_privilege(`+treeTopSQL+`, 'SELECT')
-				AND NOT pg_catalog.row_security_active(`+treeTopSQL+`), false),
+				AND NOT pg_catalog.row_security_active(`+treeTopSQL+`)
+				AND pg_catalog.has_schema_privilege((SELECT tc.relnamespace FROM pg_catalog.pg_class AS tc WHERE tc.oid = `+treeTopSQL+`), 'USAGE'), false),
 			c.relispartition AND `+holdsForeignSQL(treeTopSQL)+`,
 			ARRAY(SELECT ARRAY[an.nspname::pg_catalog.text, ac.relname::pg_catalog.text]
 				FROM pg_catalog.pg_partition_ancestors(c.oid::pg_catalog.regclass) WITH ORDINALITY AS pa(relid, n)

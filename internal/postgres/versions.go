@@ -39,10 +39,10 @@ import (
 // A tree is checked where a declared table of it has a record of the
 // allowance, the settings do not name its top in allow_unplanned_changes,
 // the tree holds no foreign table (foreignTop), and the role may read as a
-// whole its top (topReadable) and every declared table of it whose rows the
-// plan writes, by whose system columns the save leaves those rows out
-// (wholeReadable). Any other tree is held to its counts alone, as before
-// ADR-0090.
+// whole its top, by its name (topReadable), and every declared table of it
+// whose rows the plan writes, by whose system columns the save leaves those
+// rows out (wholeReadable). Any other tree is held to its counts alone, as
+// before ADR-0090.
 
 // treeAlias is the alias of a row of a checked tree, read through its top,
 // in the statements of the check of the versions.
