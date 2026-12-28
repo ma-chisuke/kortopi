@@ -94,5 +94,6 @@
 | [ADR-0086](ADR-0086-check-the-match-key-of-a-table-right-before-the-insert-of-an-apply.ja.md) | apply の挿入の直前に、テーブルの照合キーを確かめる | accepted | 2026-12-19 |
 | [ADR-0087](ADR-0087-take-a-unique-index-as-a-key-only-with-the-default-operator-class-of-the-type-of-each-column.ja.md) | 一意インデックスは、各列の型の既定の演算子クラスを使うときだけキーとみなす | accepted | 2026-12-20 |
 | [ADR-0088](ADR-0088-count-the-allowance-of-the-actions-on-update-by-the-rows-that-the-writes-of-the-apply-wrote.ja.md) | `ON UPDATE` の動作の許容分を、apply の書き込みが書いた行で数える | accepted | 2026-12-22 |
+| [ADR-0089](ADR-0089-count-one-action-on-update-for-a-row-that-the-order-gives-nothing-and-that-was-written-before-the-update-of-the-apply.ja.md) | 更新の順番が何も与えず、apply の更新より前に書かれた行に、`ON UPDATE` の動作を1つ数える | accepted | 2026-12-24 |
 
-<!-- i18n-source: README.md sha256:1c12f6478ec291ac2ee0bd9fc37ea9719ce44e4ec3878b159b93f5fcedca8ed1 -->
+<!-- i18n-source: README.md sha256:b23382e941c8a4a795fcda8a447ef8c8c10167b50c79b9e6a5a042d9e125ff49 -->

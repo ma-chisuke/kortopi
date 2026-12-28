@@ -226,10 +226,13 @@ type Session struct {
 	updateKeys []updateKey
 	// reach holds the temporary tables in which the first write of an apply
 	// recorded the rows that the actions of updateKeys reach and that the
-	// plan updates or deletes, and reachRecorded is true once that write
-	// has queued them (recordReach, ADR-0088).
-	reach         []reachRecord
-	reachRecorded bool
+	// plan updates or deletes, reachBuilt is true once the session built
+	// them (records), and reachRecorded once the first write has queued them
+	// (recordReach, ADR-0088). The update of each declared table notes in
+	// its record which of its rows are no longer in the recorded version,
+	// before its statement (noteReach, ADR-0089).
+	reach                     []reachRecord
+	reachBuilt, reachRecorded bool
 	// updated holds the order of the tables whose rows Update updated, and
 	// updatePicks and deletePicks the temporary tables in which the pick of
 	// the update and of the deletion of each table recorded the rows that its

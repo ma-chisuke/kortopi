@@ -52,6 +52,11 @@ type tableMeta struct {
 	// deletable is true when the role of the session may delete rows of the
 	// table.
 	deletable bool
+	// wholeReadable is true when the role of the session may read the table
+	// as a whole, SELECT on the table, which a read of its system columns,
+	// as tableoid and ctid, needs: a privilege on each column does not give
+	// them.
+	wholeReadable bool
 	// hasRules is true when the catalogs mark the table as one that has, or
 	// had, rules, and rules holds those that can rewrite a write of an
 	// apply.
@@ -296,6 +301,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 			a.attnum IS NOT NULL AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'INSERT'),
 			a.attnum IS NOT NULL AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'UPDATE'),
 			c.relkind IN ('r', 'p') AND pg_catalog.has_table_privilege(c.oid, 'DELETE'),
+			c.relkind IN ('r', 'p') AND pg_catalog.has_table_privilege(c.oid, 'SELECT'),
 			ARRAY(SELECT ARRAY[an.nspname::pg_catalog.text, ac.relname::pg_catalog.text]
 				FROM pg_catalog.pg_partition_ancestors(c.oid::pg_catalog.regclass) WITH ORDINALITY AS pa(relid, n)
 				JOIN pg_catalog.pg_class AS ac ON ac.oid = pa.relid
@@ -336,7 +342,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 		var rowSecurity, hasRules, noKeyCheck, foreignTree, localPartitions bool
 		// The functions of the privileges read the newest catalogs, and give
 		// NULL for a table of the snapshot that is gone.
-		var schemaUsage, selectable, insertable, updatable, deletable *bool
+		var schemaUsage, selectable, insertable, updatable, deletable, wholeReadable *bool
 		var column *string
 		var notNull, generated, identityAlways, hasDefault *bool
 		var typeName []string
@@ -345,7 +351,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 		var partitionOf, partitions [][]string
 		var sequence []string
 		if err := rows.Scan(&schema, &table, &oid, &kind, &rowSecurity, &schemaUsage, &column, &notNull, &generated, &identityAlways, &typ, &hasDefault, &typeName, &collatable,
-			&selectable, &insertable, &updatable, &deletable, &partitionOf, &partitions, &hasRules, &noKeyCheck, &foreignTree, &localPartitions, &sequence); err != nil {
+			&selectable, &insertable, &updatable, &deletable, &wholeReadable, &partitionOf, &partitions, &hasRules, &noKeyCheck, &foreignTree, &localPartitions, &sequence); err != nil {
 			return nil, fmt.Errorf("read the columns of the tables: %w", err)
 		}
 		m := metas[declaration.TableName{Schema: schema, Name: table}]
@@ -353,7 +359,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 			// The table is there, and its column is gone.
 			return nil, &storageError{cause: fmt.Sprintf("dropped column %q of table %s", *column, m.name), work: s.work(), apply: s.apply, catalogs: true}
 		}
-		if schemaUsage == nil || selectable == nil || insertable == nil || updatable == nil || deletable == nil {
+		if schemaUsage == nil || selectable == nil || insertable == nil || updatable == nil || deletable == nil || wholeReadable == nil {
 			return nil, s.droppedError(m.name)
 		}
 		if kind != "r" && kind != "p" {
@@ -373,6 +379,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 		m.rowSecurity = rowSecurity
 		m.schemaUsage = *schemaUsage
 		m.deletable = *deletable
+		m.wholeReadable = *wholeReadable
 		m.hasRules = hasRules
 		m.noKeyCheck = noKeyCheck
 		m.oid = oid
