@@ -255,13 +255,14 @@ apply は最後の書き込みのあとで、コミットを待つ制約と制�
 最初の書き込みは、計画が示さない木の各行の行バージョン（`tableoid`・`ctid`・`xmin`）を、木の頂点のテーブルを通して読んで控える。控えるのは、その往復の中の選択の直後で、許容分を書き留める一時テーブルより前である。控えは、木ごとにもう1つの一時テーブルに入れる。
 控えは、計画が書くと示す行を除く。木の宣言したテーブルの更新が書く行と、削除する apply では、その削除が削除する行と、削除の外部キーが削除または変更する木の行である。
 同じ文は、木の各リレーションを、そのファイルノード（`pg_relation_filenode`）と、トランザクションの開始からそこでデータベースが数えた更新と削除とともに記録する。木のリレーションは、トランザクションの中で `pg_inherits` から読む。この読み取りが見るのは、apply のスナップショットと、そのあとに自身のトランザクションが変えたものである。
+控えはこれと並べて、最新のカタログが木に持つリレーションも記録する。それは控えの直前の文が `pg_partition_tree` で読み、もう1つの一時テーブルに入れる。頂点のテーブルを通したスキャンはそこにあるパーティションを探すので、apply の開始のあとで、控えより前にほかのセッションが接続や作成をしたパーティションの行も控えに入る。読み取りはそれを木のほかの部分と同じく確かめる。
 最後の書き込みのあと、数を読む往復の中で、apply は木をもう一度読む。
 範囲に収まる木でも、読み取りが次のどれかを見つけると apply は止まり、1つのエラーの中にその木の行が入る（[計画を超える削除と更新](#計画を超える削除と更新)）。
 
 - 木がもう自分の場所にその `xmin` で持たない控えた行。PostgreSQL のテーブルの既定のストレージであるヒープでは、更新、削除、ほかのパーティションへの移動のどれも、トランザクションから見える行バージョンをその行の場所に残さない。何がそれをしたかは問わない。動作、トリガー、ルール、イベントトリガー、文が評価する関数のどれでもよい。
 - ファイルノードが変わったリレーション。最初の書き込みのあとでリレーションを書き換えるコマンドは、その行を置き直すので、そこでは行バージョンが何も示さない。コマンドが値を変えたかどうかは問わない。テーブルを書き換える `ALTER TABLE`（列の型の変更がそうなりうる）、インデックスの順に並んだテーブルのものも含む `CLUSTER`、`ALTER TABLE ... SET TABLESPACE` がそれにあたる。トランザクションがそれより前に新しいファイルノードを与えていないリレーションの `TRUNCATE` もそうである。
-- 控えと、トランザクションから見た木の、一方にだけあるリレーション。最初の書き込みのあとでトランザクションが接続、切り離し、作成、削除したパーティションがそれにあたる。読み取りは木を控えた行と結合するので、接続されたパーティションの行は見えないからである。
-- 最新のカタログでは木にあり、トランザクションからは見えないパーティション。ほかのセッションが apply の開始のあとで接続したパーティションは、これにあたる。デフォルトパーティションのない木では、`ATTACH PARTITION` がパーティションテーブルに取るのは `SHARE UPDATE EXCLUSIVE` までである。そのため、apply が木に `ACCESS SHARE` を持つあいだにも接続できる。控えはそのパーティションの行を持たないので、トランザクションによるその行の書き込みは余地の中で通ってしまう。行はほかのセッションを挙げ、もう一度 apply するよう勧める。次の apply はそのパーティションの行を控える。
+- トランザクションが今は木に見て、控えのときには見なかったリレーション、または控えのときに見て、今は見ないリレーション。最初の書き込みのあとでトランザクションが接続、切り離し、作成、削除したパーティションがそれにあたる。読み取りは木を控えた行と結合するので、接続されたパーティションの行は見えないからである。
+- 最新のカタログでは木にあり、控えが持たないパーティション。apply の最初の書き込みのあとでほかのセッションが接続したパーティションは、これにあたる。デフォルトパーティションのない木では、`ATTACH PARTITION` がパーティションテーブルに取るのは `SHARE UPDATE EXCLUSIVE` までである。そのため、apply が木に `ACCESS SHARE` を持つあいだにも接続できる。控えはそのパーティションの行を持たないので、トランザクションによるその行の書き込みは余地の中で通ってしまう。行はほかのセッションを挙げ、もう一度 apply するよう勧める。次の apply はそのパーティションの行を控える。最初の書き込みより前にほかのセッションが接続または作成したパーティションは、控えが持つものである。
 - 控えより前にデータベースが木で数えた更新や削除。apply の一時テーブルで発火するイベントトリガーの書き込みがそれにあたる。そのブロックがロールバックした書き込みも含む。そうした書き込みがどの行を書いたかを、控えは見分けられない。
 
 行のロックは行バージョンを保ち、控えのあとでトリガーのブロックがロールバックした書き込みも保つ。
@@ -277,7 +278,8 @@ apply は最後の書き込みのあとで、コミットを待つ制約と制�
 そうした木は範囲だけに照らされ、検査に足りない権限のために止まる apply はない（[apply に要るもの](#apply-に要るもの)、[分かっている制限](#分かっている制限)）。
 控えは、宣言が挙げないパーティションも含む木のすべてのリレーションにコミットまで `ACCESS SHARE` を取り、木をスキャンし、計画が示さない木の行ごとに1行を持つ。
 そのため、ほかのセッションがそうしたパーティションに `ACCESS EXCLUSIVE` モードで持つロックを、最初の書き込みが `--lock-timeout` の範囲で待つことがある。
-逆に、頂点のテーブルかそうしたパーティションに `ACCESS EXCLUSIVE` を要するほかのセッションのコマンドは、apply のコミットを待つ。apply がそのリレーションに何も書かないときも同じである。`CREATE TABLE ... PARTITION OF`、`CONCURRENTLY` のない `ALTER TABLE ... DETACH PARTITION`、パーティションの `DROP TABLE` がそうしたコマンドである。
+逆に、最初の書き込みからあとは、頂点のテーブルかそうしたパーティションに `ACCESS EXCLUSIVE` を要するほかのセッションのコマンドが、apply のコミットを待つ。apply がそのリレーションに何も書かないときも同じである。`CREATE TABLE ... PARTITION OF`、`CONCURRENTLY` のない `ALTER TABLE ... DETACH PARTITION`、パーティションの `DROP TABLE` がそうしたコマンドである。
+最初の書き込みより前の apply は、宣言しない木の頂点のテーブルにも、宣言が挙げないパーティションにもロックを持たない。そのあいだにほかのセッションが切り離しや削除をしたパーティションは、控えより前に木を出る。トランザクションによるその書き込みは、そのリレーション自身の数に照らされる。そのあいだにほかのセッションが作成や接続をしたパーティションは、控えに入る。
 一方がこうして他方を待ち、他方も一方を待つと、PostgreSQL はその一方を終わらせる。そのセッションが宣言したパーティションのロックを持つ場合などである。apply が終わらされたときは、apply はデッドロックのエラーで終わり、そのエラーはもう一度 apply することを勧める。
 
 ### シーケンス
@@ -1051,7 +1053,7 @@ apply はこれらを終了コード 0 でコミットしうる。
   外部テーブルをパーティションに持つテーブルは宣言できない（[宣言のファイル](declaration.ja.md#行を照合できないキー)）。そのため、計画は外部テーブルに何も書かない。木のほかのパーティションでの計画を超える削除や更新は、データベースが数えるので、apply を止める。
   行バージョンの検査はそうした木を外す。頂点を通した読み取りは外部テーブルを読むからである。そのため、`ON UPDATE` の動作の分の余地の中で計画が示さない行を書く書き込みは、検査が外すほかの木と同じく、そこではコミットする。
 - トリガーのブロックがロールバックした削除や更新も、データベースは数える。`EXCEPTION` のあるブロックがその例である。そのため、そうしたブロックは、行の変わらない apply を止めることがある。
-- 行バージョンの検査が確かめる木（[トランザクションの数](#トランザクションの数)）では、apply の最初の書き込みのあとで木のリレーションを書き換えるトランザクションのコマンドは、値を変えるかどうかにかかわらず apply を止める。テーブルを書き換える `ALTER TABLE`、インデックスの順に並んだテーブルのものも含む `CLUSTER`、`ALTER TABLE ... SET TABLESPACE`、`TRUNCATE` がそれにあたる。最初の書き込みのあとで木のパーティションを接続、切り離し、作成、削除するコマンドも止める。最初の書き込みより前の木での更新や削除も止める。apply の一時テーブルで発火するイベントトリガーの書き込みがそれにあたる。そのブロックがロールバックした書き込みも含む。そうしたコマンドは apply のトランザクションの中ではなく、apply の前かあとに動かすか、テーブルを `allow_unplanned_changes` に挙げる。挙げた木は検査から外れる。apply の実行中にほかのセッションが木に接続したパーティションも apply を止め、もう一度 apply するよう勧める。控えはそのパーティションの行を持たないからである。書き込みのあとの読み取りは、木の頂点のテーブルを名前で見つける。そのため、最初の書き込みのあとでトランザクションがそのテーブルの名前を変える、ほかのスキーマへ移す、削除すると、読み取りのエラーで apply は止まる。トランザクションかほかのセッションがそのスキーマの名前を変えたときも同じであり、ほかのテーブルがその名前を取ったときも同じである。
+- 行バージョンの検査が確かめる木（[トランザクションの数](#トランザクションの数)）では、apply の最初の書き込みのあとで木のリレーションを書き換えるトランザクションのコマンドは、値を変えるかどうかにかかわらず apply を止める。テーブルを書き換える `ALTER TABLE`、インデックスの順に並んだテーブルのものも含む `CLUSTER`、`ALTER TABLE ... SET TABLESPACE`、`TRUNCATE` がそれにあたる。最初の書き込みのあとで木のパーティションを接続、切り離し、作成、削除するコマンドも止める。最初の書き込みより前の木での更新や削除も止める。apply の一時テーブルで発火するイベントトリガーの書き込みがそれにあたる。そのブロックがロールバックした書き込みも含む。そうしたコマンドは apply のトランザクションの中ではなく、apply の前かあとに動かすか、テーブルを `allow_unplanned_changes` に挙げる。挙げた木は検査から外れる。apply の最初の書き込みのあとでほかのセッションが木に接続したパーティションも apply を止め、もう一度 apply するよう勧める。控えはそのパーティションの行を持たないからである。書き込みのあとの読み取りは、木の頂点のテーブルを名前で見つける。そのため、最初の書き込みのあとでトランザクションがそのテーブルの名前を変える、ほかのスキーマへ移す、削除すると、読み取りのエラーで apply は止まる。トランザクションかほかのセッションがそのスキーマの名前を変えたときも同じであり、ほかのテーブルがその名前を取ったときも同じである。
 - `TRUNCATE` が消すものは数えず、ほかの検査が止めなければ apply は続く。
   削除のない apply では、`TRUNCATE` が空にした `allow_unplanned_changes` のテーブルについて、コミットのあとの行はそのあとにデータベースが数えたものだけを伝える。設定が挙げないテーブルでは、`TRUNCATE` は見えない。
   行バージョンの検査が確かめる木でも、最初の書き込みより前の `TRUNCATE` と挿入は見えず、それらが残した行を控えが取る。トランザクションが先に新しいファイルノードを与えたリレーションを最初の書き込みのあとで `TRUNCATE` すると、そのリレーションはファイルノードを保ったままその場で空になる。トランザクションの先の `TRUNCATE` がそうしたリレーションの例である。そのあとの挿入は、控えた場所にトランザクションの `xmin` で行を置き、検査はそれらを控えた行とみなす。そのため、そうして戻った変わった行は余地の中でコミットする。
@@ -1661,14 +1663,14 @@ kortopi: the transaction of the apply changed the table in a way that keeps the 
 the database deleted or updated rows beyond the plan, and the transaction of the apply changed another table in a way that keeps the apply from telling whether it deleted or updated rows that the plan does not show
 ```
 
-apply の開始のあとでほかのセッションが木に接続したパーティションには、専用の行がある。最後の行は、テーブルを挙げることではなく、もう一度 apply することを勧める。次の apply はそのパーティションの行を控えるからである。
+apply の最初の書き込みのあとでほかのセッションが木に接続したパーティションには、専用の行がある。最後の行は、テーブルを挙げることではなく、もう一度 apply することを勧める。次の apply はそのパーティションの行を控えるからである。
 
 ```text
-kortopi: table app.b: another session attached a partition to the tree of the table after the apply began, and the apply did not save the rows of that partition, so it cannot tell whether its transaction changed them
-kortopi: another session attached a partition to the table after the apply began, so the apply stops before its commit: run the apply again, and make schema changes before an apply, not while it runs
+kortopi: table app.b: another session attached a partition to the tree of the table after the first write of the apply, and the apply did not save the rows of that partition, so it cannot tell whether its transaction changed them
+kortopi: another session attached a partition to the table after the first write of the apply, so the apply stops before its commit: run the apply again, and make schema changes before an apply, not while it runs
 ```
 
-ほかの種類の行と並ぶときは、最後の行はそれらの行の手順を示す。それらの行が示すことのあとには `and another session attached a partition to another table after the apply began` を加える。
+ほかの種類の行と並ぶときは、最後の行はそれらの行の手順を示す。それらの行が示すことのあとには `and another session attached a partition to another table after the first write of the apply` を加える。
 
 読み取りは、各木の頂点のテーブルを名前で見つける。最初の書き込みのあとでトランザクションがそのテーブルの名前の変更・ほかのスキーマへの移動・削除のどれかをすると、読み取りは失敗する。そのエラーがそう伝える。トランザクションかほかのセッションがそのテーブルのスキーマの名前を変えたときも同じである。イベントトリガーがそれらをすることがある。apply が複数の木を確かめるときは、エラーはそれらの頂点のテーブルをすべて `one of the tables` として挙げる。PostgreSQL のエラーはどれかを示さないからである。
 
@@ -1677,6 +1679,12 @@ kortopi: read the rows that the plan does not show and the transaction of the ap
 ```
 
 そのあとでほかのテーブルがその名前を取ったときは、読み取りはそのテーブルを見つける。そのとき apply は、`the name app.b finds another table than the one whose rows the save read` に続けて同じ助言を示して止まる。
+
+控えや読み取りのほかのエラーで、自分の助言を持たないものは、その文が何を読むかを言う。トランザクションがテーブルの名前の下にビューを置いた場合や、ほかのセッションが木に外部テーブルを接続し、文がそのサーバーに届いた場合がそうである。そのエラーは、もう一度 apply するか、テーブルを `allow_unplanned_changes` に挙げるよう勧める。次の apply は、外部テーブルを含む木を外す。
+
+```text
+kortopi: read the rows that the plan does not show and the transaction of the apply wrote: column t.tableoid does not exist: it reads the tree of table app.b through the table, by its name, for the check of the rows that the plan does not show, and the transaction of the apply or another session can have changed the table or its partitions since the apply began: run the apply again, or name the table in allow_unplanned_changes of data/kortopi.toml, which leaves its tree out of the check
+```
 
 範囲を下回る数には、残る原因を挙げる専用の語がある。そのとき最後の行は、データベースが計画より少ないか違う削除や更新を数えたと伝える。設定のテーブルでは、設定が許すのは多いほうであって少ないほうではないと、行が添える。
 
@@ -1991,4 +1999,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。[ADR-0084](../adr/ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.ja.md) もそのあとの決定である。
 
-<!-- i18n-source: apply.md sha256:1d292bb975194a01a732b2b55f276738384ef741d6f57207feb47a89ff5aedb9 -->
+<!-- i18n-source: apply.md sha256:f295d5cc9c6f904de7abb56bb4478be8171656dca860c853a5944c3f100e8294 -->
