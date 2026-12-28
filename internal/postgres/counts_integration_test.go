@@ -506,6 +506,16 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 		wantErr, wantRows, wantUneven, wantPrinted string
 		wantUpdated                                int
 	}
+	// replacedError is the error of the read of the check of the versions
+	// where the name app.b finds another table than the top that the save
+	// read.
+	const replacedError = "read the rows that the plan does not show and the transaction of the apply wrote: " +
+		"the name app.b finds another table than the one whose rows the save read: " +
+		"the read finds table app.b, the top of a tree whose rows the apply checks, by its name, and the transaction of the apply renamed the table, " +
+		"moved it to another schema, or dropped it after its first write, as a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger can, " +
+		"or it or another session renamed the schema of the table, so nothing was written: find what renames, moves, or drops table app.b, or renames schema app, " +
+		"among the triggers, the rules, and the constraint triggers of that table and of others, and the event triggers on DDL commands, " +
+		"which the temporary tables of the apply fire, and change it"
 	// twoKeysUnshown is the line of the check of the versions for row 99 of
 	// app.b, which a trigger writes in the room that b_second leaves.
 	const twoKeysUnshown = `1 row that the plan does not show, within the updates that foreign keys "b_first_fkey" (ON UPDATE CASCADE) and ` +
@@ -1512,6 +1522,29 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 				"or it or another session renamed the schema of the table, so nothing was written: find what renames, moves, or drops table app.b, or renames schema app, " +
 				"among the triggers, the rules, and the constraint triggers of that table and of others, and the event triggers on DDL commands, " +
 				"which the temporary tables of the apply fire, and change it",
+		},
+		actionCase{
+			// An event trigger at the record renames app.b after the save and
+			// creates another partitioned table under its name: the read then
+			// finds that table by the name, which the check compares with
+			// the top that the save read.
+			name: "a row of a declared partition that two keys reach, beside an event trigger that replaces the top under its name after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b RENAME TO b_renamed; CREATE TABLE app.b (LIKE app.b_renamed) PARTITION BY LIST (part);"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: replacedError,
+		},
+		actionCase{
+			// So does one that moves the partitions to the new top.
+			name: "a row of a declared partition that two keys reach, beside an event trigger that replaces the top with its partitions after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, `ALTER TABLE app.b DETACH PARTITION app.b_one; ALTER TABLE app.b DETACH PARTITION app.b_old;
+					ALTER TABLE app.b RENAME TO b_renamed; CREATE TABLE app.b (LIKE app.b_renamed) PARTITION BY LIST (part);
+					ALTER TABLE app.b ATTACH PARTITION app.b_one FOR VALUES IN ('one'); ALTER TABLE app.b ATTACH PARTITION app.b_old FOR VALUES IN ('old');`),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: replacedError,
 		},
 		actionCase{
 			// The deletion of row 3 of app.a sets owner of row 77 of app.b,

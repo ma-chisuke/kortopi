@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ma-chisuke/kortopi/internal/declaration"
+	"github.com/ma-chisuke/kortopi/internal/plan"
 )
 
 // The check of the rows that the plan does not show (ADR-0090). The
@@ -38,7 +39,7 @@ import (
 // with those of the newest catalogs, which also hold a partition that
 // another session attached after the snapshot, whose rows the save does not
 // hold. The read finds the top by its name, and stops where the name finds
-// no table. A write of the transaction before
+// no table or another one. A write of the transaction before
 // the save changes the rows that the save sees, which no version tells, so
 // the save also holds the updates and the deletions that the database
 // counted in each relation of the tree up to its scan, in the same
@@ -241,6 +242,20 @@ func newestRelationsSQL(v versionSave) string {
 	return "SELECT " + oid + " AS rel UNION SELECT pt.relid::pg_catalog.oid FROM pg_catalog.pg_partition_tree(" + oid + "::pg_catalog.regclass) AS pt"
 }
 
+// nameLiteral returns the qualified, quoted name of a table as a literal of
+// text, which to_regclass looks up as a statement does, whatever the search
+// path is.
+func nameLiteral(name declaration.TableName) string {
+	text := quoteTable(name)
+	if lit, err := literal(plan.Value{Text: text}); err == nil {
+		return lit
+	}
+	// A name of the catalogs is valid UTF-8 in a database whose encoding is
+	// UTF-8, which kortopi asks for, and the session pins
+	// standard_conforming_strings on.
+	return "'" + strings.ReplaceAll(text, "'", "''") + "'"
+}
+
 // oidLiteral returns oid as a literal of the type oid.
 func oidLiteral(oid uint32) string {
 	return strconv.FormatUint(uint64(oid), 10) + "::pg_catalog.oid"
@@ -261,10 +276,11 @@ const versionsWhat = "read the rows that the plan does not show and the transact
 // file node changed; the updates and the deletions that the database
 // counted in the tree before the save; the relations that the transaction
 // sees in the tree now and the save does not hold, or that the save holds
-// and the transaction no longer sees there; and the relations that the
-// newest catalogs hold in the tree and the transaction does not see, which
-// another session attached after the snapshot. It returns "" where the
-// session holds no save.
+// and the transaction no longer sees there; the relations that the newest
+// catalogs hold in the tree and the transaction does not see, which another
+// session attached after the snapshot; and whether the name of the top now
+// finds another table than the top. It returns "" where the session holds
+// no save.
 func (s *Session) versionsSQL() string {
 	parts := make([]string, 0, len(s.versions))
 	for i, v := range s.versions {
@@ -278,9 +294,10 @@ func (s *Session) versionsSQL() string {
 			" WHERE " + y + ".tid IS NULL) AS z(rel) ON z.rel OPERATOR(pg_catalog.=) n.rel WHERE n.rel IS NULL OR z.rel IS NULL)"
 		attached := "(SELECT pg_catalog.count(*) FROM (" + newestRelationsSQL(v) + ") AS w(rel) WHERE NOT EXISTS (SELECT FROM (" + treeRelationsSQL(v) +
 			") AS n(rel) WHERE n.rel OPERATOR(pg_catalog.=) w.rel))"
+		replaced := "(pg_catalog.to_regclass(" + nameLiteral(v.name) + ")::pg_catalog.oid OPERATOR(pg_catalog.=) " + oidLiteral(v.top) + ") IS NOT TRUE"
 		parts = append(parts, "SELECT "+strconv.Itoa(i)+
 			", pg_catalog.count(*) FILTER (WHERE r.rewritten IS NOT TRUE AND ("+treeAlias+".xmin OPERATOR(pg_catalog.=) "+x+".xm) IS NOT TRUE)"+
-			", pg_catalog.count(DISTINCT "+x+".rel) FILTER (WHERE r.rewritten), "+counted("upd")+", "+counted("del")+", "+changed+", "+attached+
+			", pg_catalog.count(DISTINCT "+x+".rel) FILTER (WHERE r.rewritten), "+counted("upd")+", "+counted("del")+", "+changed+", "+attached+", "+replaced+
 			" FROM "+v.temp+" AS "+x+" LEFT JOIN ("+rewritten+") AS r(rel, rewritten) ON r.rel OPERATOR(pg_catalog.=) "+x+".rel"+
 			" LEFT JOIN "+v.from()+" AS "+treeAlias+" ON "+treeAlias+".tableoid OPERATOR(pg_catalog.=) "+x+".rel AND "+
 			treeAlias+".ctid OPERATOR(pg_catalog.=) "+x+".tid WHERE "+x+".tid IS NOT NULL")
@@ -289,10 +306,10 @@ func (s *Session) versionsSQL() string {
 }
 
 // versionsGoneAdvice returns the advice of an error of the read of
-// versionsSQL that finds none of the tops of gone by its name. The read
-// names the top of each checked tree by its name, and finds none where the
-// transaction of the apply renamed it, moved it to another schema, or
-// dropped it after the save, as an event trigger can:
+// versionsSQL that finds none of the tops of gone, or another table by its
+// name. The read names the top of each checked tree by its name, and finds
+// none, or another, where the transaction of the apply renamed it, moved it
+// to another schema, or dropped it after the save, as an event trigger can:
 // the save holds ACCESS SHARE on the top until the commit, so no other
 // session can. A rename of the schema of the top takes no lock on the top,
 // so it can come from another session too. The error of PostgreSQL for a
@@ -315,6 +332,22 @@ func versionsGoneAdvice(gone []versionSave) string {
 		"and the transaction of the apply renamed one of them, moved it to another schema, or dropped it after its first write, as " + byTransaction +
 		" can, or it or another session renamed the schema of one of them, so nothing was written: " +
 		findWhat("renames, moves, or drops one of the tables "+joinAnd(names)+", or renames its schema")
+}
+
+// versionsReplacedError is the error of the read of versionsSQL where the
+// names of the tops of replaced find other tables than those tops, as where
+// the transaction of the apply renamed a top after the save and created
+// another table under its name: the read then read that table.
+func versionsReplacedError(replaced []versionSave) error {
+	names := make([]string, len(replaced))
+	for i, v := range replaced {
+		names[i] = v.name.String()
+	}
+	what := "the name " + names[0] + " finds another table than the one whose rows the save read"
+	if len(names) > 1 {
+		what = "the names " + joinAnd(names) + " find other tables than those whose rows the save read"
+	}
+	return fmt.Errorf("%s: %s: %s", versionsWhat, what, versionsGoneAdvice(replaced))
 }
 
 // versionCount is what the check of the versions found in a checked tree:
@@ -369,19 +402,21 @@ func (v versionCount) kind() int {
 
 // versionsReading reads the rows of versionsSQL as a statement of a batch of
 // execWrite returns them, in text, for the saves of the session, by the OID
-// of the top of each tree.
+// of the top of each tree, and the saves whose top the name no longer finds
+// in replaced.
 type versionsReading struct {
-	saves []versionSave
-	out   map[uint32]versionCount
-	err   error
+	saves    []versionSave
+	out      map[uint32]versionCount
+	replaced []versionSave
+	err      error
 }
 
 // read reads the result of versionsSQL.
 func (r *versionsReading) read(res *pgconn.Result) {
 	r.out = make(map[uint32]versionCount, len(r.saves))
 	for _, row := range res.Rows {
-		if len(row) != 7 {
-			r.err = fmt.Errorf("the statement returned %d columns, not 7", len(row))
+		if len(row) != 8 {
+			r.err = fmt.Errorf("the statement returned %d columns, not 8", len(row))
 			return
 		}
 		i, err := strconv.Atoi(string(row[0]))
@@ -400,6 +435,9 @@ func (r *versionsReading) read(res *pgconn.Result) {
 		}
 		r.out[r.saves[i].top] = versionCount{
 			written: n[0], rewritten: n[1], updated: n[2], deleted: n[3], relations: n[4], attached: n[5], partitioned: r.saves[i].partitioned,
+		}
+		if string(row[7]) == "t" {
+			r.replaced = append(r.replaced, r.saves[i])
 		}
 	}
 }

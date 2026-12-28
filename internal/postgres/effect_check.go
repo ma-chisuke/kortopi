@@ -112,7 +112,9 @@ const deferredWhat = "run the constraints deferred to the commit"
 // ON UPDATE reach give the bounds of the counts, by declared table, where
 // the first write recorded them (allowanceSQL, ADR-0088), and what the saves
 // of the versions of the rows that the plan does not show found, by tree,
-// where the first write saved them (versionsSQL, ADR-0090).
+// where the first write saved them (versionsSQL, ADR-0090): a name of a top
+// that finds another table than the top stops the apply there, as a read
+// that finds no table by that name does.
 func (s *Session) runDeferred(ctx context.Context, count bool) (afterWrites, error) {
 	var after []batchStatement
 	var reading countsReading
@@ -137,6 +139,9 @@ func (s *Session) runDeferred(ctx context.Context, count bool) (afterWrites, err
 		}
 		if versions.err != nil {
 			return afterWrites{}, fmt.Errorf("%s: %w", versionsWhat, versions.err)
+		}
+		if len(versions.replaced) > 0 {
+			return afterWrites{}, versionsReplacedError(versions.replaced)
 		}
 		return afterWrites{counts: reading.counts, allowed: allowance.out, versions: versions.out}, nil
 	}
