@@ -598,8 +598,8 @@ func (b *treeBound) check(name declaration.TableName, got written, named bool) b
 func (l boundLine) letThrough() bool {
 	if l.versions != nil {
 		// The check of the versions leaves out a tree that the setting
-		// names, but a partition that another session attached is no cause
-		// for the setting: the next apply saves its rows.
+		// names, but a partition that another session attached or created
+		// is no cause for the setting: the next apply saves its rows.
 		return !l.named && !dotted(l.name) && l.versions.kind() != versionsAttached
 	}
 	return !l.named && !l.short() && !l.b.moves && !dotted(l.name) && (!l.b.sync || !l.moreDeletions)
@@ -759,6 +759,10 @@ func (l boundLine) text(settingsFile string) string {
 	return line
 }
 
+// attachedWhat says when another session attached or created the partition
+// of a line of the versions whose rows the save does not hold (versionsText).
+const attachedWhat = " during or after the first write of the apply"
+
 // versionsText returns the line of the error for l, a line of the versions
 // of the rows that the plan does not show (ADR-0090): what the transaction
 // wrote before the first write of the apply, where the database counted
@@ -766,16 +770,23 @@ func (l boundLine) text(settingsFile string) string {
 // write; a rewrite of the table or of a partition of it after the first
 // write; the rows that the plan does not show that the transaction deleted
 // or updated, with the counts of the updates and their bounds, within which
-// they fell; or a partition that another session attached to the tree after
-// the save, in the round trip of the first write.
+// they fell; or a partition that another session attached to the tree, or
+// created in it, after the statement before the save listed the partitions,
+// in the round trip of the first write.
 //
-// The line of another session says that it attached the partition, also
-// for one that it created: CREATE TABLE ... PARTITION OF takes ACCESS
-// EXCLUSIVE on the partitioned table that it adds the partition to, and the
-// save holds ACCESS SHARE on the top and on each partition of the tree until
-// the commit, so such a statement of another session waits for the commit
-// of the apply. A partition that another session created or attached before
-// the save is one that the save holds.
+// The line of another session says that it attached or created the
+// partition during or after the first write. ATTACH PARTITION takes SHARE
+// UPDATE EXCLUSIVE on the partitioned table, which the locks of the save do
+// not hold off where the tree has no default partition, and CREATE TABLE ...
+// PARTITION OF takes ACCESS EXCLUSIVE on it, which comes in between the
+// statement before the save, which locks the partitions that it lists and
+// not the top, and the save, whose scan holds ACCESS SHARE on the top until
+// the commit. A partition that comes in between the two statements is one
+// that neither list of the save holds, though the scan of the save may have
+// read its rows, so the line says no more than that the apply cannot tell
+// whether its transaction changed them. A partition that another session
+// attached or created before the statement before the save is one that the
+// save holds.
 func (l boundLine) versionsText() string {
 	v := l.versions
 	line := "table " + l.name.String() + ": "
@@ -803,8 +814,8 @@ func (l boundLine) versionsText() string {
 			"as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
 			"so the apply cannot tell whether it changed rows that the plan does not show"
 	case versionsAttached:
-		return line + "another session attached a partition to the tree of the table after the first write of the apply, " +
-			"and the apply did not save the rows of that partition, so it cannot tell whether its transaction changed them"
+		return line + "another session attached or created a partition in the tree of the table" + attachedWhat +
+			", so the apply cannot tell whether its transaction changed rows of that partition"
 	}
 	within := "the updates that the plan allows"
 	if len(l.b.keys) > 0 {
@@ -847,8 +858,8 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 	// changed: a write before the save, a change of the partitions, or a
 	// rewrite, of which the last two are commands that the step can move out
 	// of the apply. attached counts the lines of a partition that another
-	// session attached, and own the other lines, whose causes the
-	// transaction holds.
+	// session attached or created, and own the other lines, whose causes
+	// the transaction holds.
 	var beyond, short, byKeys, keyed, rewrites, partitions bool
 	var unclear, attached, own int
 	for _, l := range lines {
@@ -872,16 +883,15 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 		byKeys = byKeys || l.moreUpdates || l.namesDeleteKeys() || l.writtenByKeys()
 		keyed = keyed || l.namesKeys() || l.namesDeleteKeys()
 	}
-	// A partition that another session attached does not come back in the
-	// next apply, which saves its rows, as a change of the schema of another
-	// session does not (ADR-0082).
-	const attachedWhat = " after the first write of the apply"
+	// A partition that another session attached or created does not come
+	// back in the next apply, which saves its rows, as a change of the
+	// schema of another session does not (ADR-0082).
 	if own == 0 {
-		these := "these tables"
-		if attached == 1 {
-			these = "the table"
+		what := "a partition in the tree of the table"
+		if attached > 1 {
+			what = "partitions in the trees of these tables"
 		}
-		return errors.New(strings.Join(append(out, "another session attached a partition to "+these+attachedWhat+
+		return errors.New(strings.Join(append(out, "another session attached or created "+what+attachedWhat+
 			", so the apply stops before its commit: run the apply again, and make schema changes before an apply, not while it runs"), "\n"))
 	}
 	these, them := "these tables", "them"
@@ -910,9 +920,9 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 	}
 	switch {
 	case attached == 1:
-		what += ", and another session attached a partition to another table" + attachedWhat
+		what += ", and another session attached or created a partition in the tree of another table" + attachedWhat
 	case attached > 1:
-		what += ", and another session attached partitions to other tables" + attachedWhat
+		what += ", and another session attached or created partitions in the trees of other tables" + attachedWhat
 	}
 	causes := countCauses + " does that"
 	if byKeys {

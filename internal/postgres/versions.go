@@ -43,16 +43,16 @@ import (
 // partition that another session attached after the snapshot, so the save
 // also holds the relations that the newest catalogs hold in the tree right
 // before it, and the read compares those of the newest catalogs then with
-// both lists of the save: a partition that another session attached after
-// the save is one whose rows the save does not hold, and one that only the
-// newest catalogs held at the save and no longer hold is one that the
-// transaction detached or dropped. The read finds the top
-// by its name, and stops where the name finds no table or another one. A
-// write of the transaction before the save changes the rows that the save
-// sees, which no version tells, so the save also holds the updates and the
-// deletions that the database counted in each relation of the tree up to
-// its scan, in the same statement, after any event trigger that fires for it
-// at its start.
+// both lists of the save: a partition that another session attached or
+// created after the statement before the save is one that neither list
+// holds, whose rows the save may not hold, and one that only the newest
+// catalogs held at the save and no longer hold is one that the transaction
+// detached or dropped. The read finds the top by its name, and stops where
+// the name finds no table or another one. A write of the transaction before
+// the save changes the rows that the save sees, which no version tells, so
+// the save also holds the updates and the deletions that the database
+// counted in each relation of the tree up to its scan, in the same
+// statement, after any event trigger that fires for it at its start.
 //
 // A tree is checked where a declared table of it has a record of the
 // allowance, the settings do not name its top in allow_unplanned_changes,
@@ -502,7 +502,8 @@ func versionsReplacedError(replaced []versionSave) error {
 // relations, the relations that the transaction added to the tree or took
 // from it after the save, as by an ATTACH, a DETACH, a CREATE, or a DROP of
 // a partition; and attached, the partitions that another session attached
-// to the tree after the save, whose rows the save could not hold. A tree
+// to the tree, or created in it, after the statement before the save, whose
+// rows the save may not hold. A tree
 // that is partitioned gets the error of a rewrite that names its
 // partitions.
 type versionCount struct {
@@ -518,8 +519,8 @@ func (v versionCount) fails() bool {
 // The kinds of what the check of the versions found in a tree, in the
 // order of their precedence: a tree gets the line of the first that holds.
 // What the transaction did comes before a partition that another session
-// attached: a cause of the transaction comes back in the next apply, and
-// such a partition does not.
+// attached or created: a cause of the transaction comes back in the next
+// apply, and such a partition does not.
 const (
 	versionsEarly      = iota + 1 // a write of the tree before the save
 	versionsPartitions            // a relation more or less in the tree

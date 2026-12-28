@@ -2799,6 +2799,14 @@ func TestApplyChecksNoTreeThatItMayNotRead(t *testing.T) {
 // apply with the line of the rows, or an event trigger detaches or drops it
 // after the save, which stops the apply with the line of the partitions.
 //
+// Between the statement before the save, which lists the partitions of the
+// tree, and the save, an event trigger at the end of that statement waits
+// for a lock that the other session holds, which then attaches or creates
+// a partition, as it can there: the list statement locks the partitions and
+// not the top. The scan of the save can read the rows of that partition,
+// but neither list of the save holds it, so the apply stops before its
+// commit with the line of another session, and the next apply commits.
+//
 // After the save, the other session holds app.b_one in SHARE mode, so the
 // apply waits in its first write, after the save, and then attaches a
 // partition, at the top or below a partition of a partition, which needs no
@@ -2835,12 +2843,23 @@ func TestApplyChecksAPartitionThatAnotherSessionAdds(t *testing.T) {
 		INSERT INTO app.b_s2 VALUES (600, 's2', 'z', 'z', 'n');`
 	const rows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
 		UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id) FROM app.b_one`
-	const attached = "table app.b: another session attached a partition to the tree of the table after the first write of the apply, " +
-		"and the apply did not save the rows of that partition, so it cannot tell whether its transaction changed them\n" +
-		"another session attached a partition to the table after the first write of the apply, so the apply stops before its commit: " +
+	const attached = "table app.b: another session attached or created a partition in the tree of the table during or after the first write of the apply, " +
+		"so the apply cannot tell whether its transaction changed rows of that partition\n" +
+		"another session attached or created a partition in the tree of the table during or after the first write of the apply, so the apply stops before its commit: " +
 		"run the apply again, and make schema changes before an apply, not while it runs"
 	const attach = "ALTER TABLE app.b ATTACH PARTITION app.b_new FOR VALUES IN ('new')"
 	const beforeSave, afterSave = "LOCK TABLE app.a IN ACCESS EXCLUSIVE MODE", "LOCK TABLE app.b_one IN SHARE MODE"
+	// atList is an event trigger that waits, once, at the end of the
+	// statement before the save, which creates a temporary table whose one
+	// column is "rel", for a lock on public.gate, which inWindow holds.
+	const atList = `CREATE TABLE public.gate ();
+		CREATE FUNCTION public.at_list() RETURNS event_trigger LANGUAGE plpgsql AS $$
+		BEGIN IF COALESCE(current_setting('test.at_list', true), '') = '' AND EXISTS (SELECT FROM pg_catalog.pg_event_trigger_ddl_commands() AS c
+			WHERE (SELECT pg_catalog.array_agg(a.attname::text) FROM pg_catalog.pg_attribute AS a
+				WHERE a.attrelid = c.objid AND a.attnum > 0 AND NOT a.attisdropped) = ARRAY['rel']) THEN
+			PERFORM set_config('test.at_list', 'done', true); LOCK TABLE public.gate IN ACCESS SHARE MODE; END IF; END $$;
+		CREATE EVENT TRIGGER at_list ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.at_list();`
+	const inWindow = "LOCK TABLE public.gate IN ACCESS EXCLUSIVE MODE"
 	// atRecord is an event trigger that runs body once, at the end of the
 	// creation of a record of the allowance, the temporary table with a
 	// column "deleted", after the save.
@@ -2883,6 +2902,11 @@ func TestApplyChecksAPartitionThatAnotherSessionAdds(t *testing.T) {
 		{
 			name: "an attach before the save, and a drop of that partition after the save", extra: newTable + atRecord("DROP TABLE app.b_new;"),
 			lock: beforeSave, change: attach, wantErr: partitionsError(),
+		},
+		{name: "an attach between the list of the partitions and the save", extra: newTable + atList, lock: inWindow, change: attach, wantErr: attached, next: true},
+		{
+			name: "a partition created between the list of the partitions and the save", extra: atList, lock: inWindow,
+			change: "CREATE TABLE app.b_new PARTITION OF app.b FOR VALUES IN ('new')", wantErr: attached, next: true,
 		},
 		{name: "an attach after the save", extra: newTable, lock: afterSave, change: attach, wantErr: attached, next: true},
 		{
