@@ -40,6 +40,7 @@ func (s *Session) PrepareWrites(ctx context.Context, deletes bool) (err error) {
 			"the apply checks before its commit that the database counted no deletion and no update beyond its plan, "+
 			"and PostgreSQL keeps those counts only with track_counts on: apply in a session that leaves track_counts on, as it is by default", s.trackCounts)
 	}
+	s.writesDeletes = deletes
 	return s.readBeforeWrites(ctx, deletes)
 }
 
@@ -75,6 +76,18 @@ func (s *Session) PrepareWrites(ctx context.Context, deletes bool) (err error) {
 // the actions reach (allowanceSQL). A table that no write reaches has no
 // deletion and no update. One error names every table whose counts differ.
 //
+// The bounds leave room where an action that the allowance counts did not
+// write its row, so a tree within them is checked once more, in the same
+// round trip (ADR-0090): the first write saved the versions of the rows of
+// the tree that the plan does not show, with the file node of each of its
+// relations and the updates and deletions counted before the save
+// (versionSave), and the read after the writes (versionsSQL) finds the
+// saved rows that the transaction deleted or updated, the relations that it
+// rewrote, and the writes before the save. A tree that shows any of them
+// gets a line of its own in the error. A tree that the settings name, whose
+// top the role may not read whole, or that holds a foreign table is not
+// checked so.
+//
 // A table of unplanned, which the settings name in allow_unplanned_changes,
 // may show more deletions and updates than the plan, and any insertions,
 // but not fewer than the plan counted (ADR-0051), unless an update can move
@@ -99,9 +112,9 @@ func (s *Session) CheckCounts(ctx context.Context, tables []apply.TableWrites, u
 	deleted := s.effect != "" && s.deletesChecked
 	var now relationCounts
 	var effect map[uint32]effectCount
-	var allowed map[declaration.TableName]actionAllowance
+	var after afterWrites
 	if deleted {
-		if _, allowed, err = s.runDeferred(ctx, false); err != nil {
+		if after, err = s.runDeferred(ctx, false); err != nil {
 			return apply.Counted{}, err
 		}
 		if err := s.checkReachable(ctx); err != nil {
@@ -116,8 +129,10 @@ func (s *Session) CheckCounts(ctx context.Context, tables []apply.TableWrites, u
 		if now, effect, err = s.readCountsAndEffect(ctx); err != nil {
 			return apply.Counted{}, err
 		}
-	} else if now, allowed, err = s.runDeferred(ctx, true); err != nil {
+	} else if after, err = s.runDeferred(ctx, true); err != nil {
 		return apply.Counted{}, err
+	} else {
+		now = after.counts
 	}
 	named := make(map[uint32]declaration.TableName, len(unplanned))
 	for oid, name := range s.unplannedTops {
@@ -125,8 +140,8 @@ func (s *Session) CheckCounts(ctx context.Context, tables []apply.TableWrites, u
 			named[oid] = name
 		}
 	}
-	bounds := countBounds(s.countedTables(tables), effect, s.updateKeys, allowed)
-	c := countCheck{s: s, now: now, bounds: bounds, named: named, unplanned: unplanned, deleted: deleted}
+	bounds := countBounds(s.countedTables(tables), effect, s.updateKeys, after.allowed)
+	c := countCheck{s: s, now: now, bounds: bounds, versions: after.versions, named: named, unplanned: unplanned, deleted: deleted}
 	return c.run(ctx, tables)
 }
 
@@ -364,6 +379,9 @@ type countCheck struct {
 	// now holds the counts at the check, by relation.
 	now    relationCounts
 	bounds map[uint32]*treeBound
+	// versions holds what the check of the versions of the rows that the
+	// plan does not show found, by the top of each checked tree (ADR-0090).
+	versions map[uint32]versionCount
 	// named holds the tables of allow_unplanned_changes that are no
 	// partitions, by their OIDs, and unplanned their names.
 	named     map[uint32]declaration.TableName
@@ -426,6 +444,14 @@ func (c *countCheck) run(ctx context.Context, tables []apply.TableWrites) (apply
 		_, set := setBack[top]
 		l := b.check(names[top], w, isNamed || set)
 		if l.fails() {
+			lines = append(lines, l)
+			continue
+		}
+		// A checked tree within its bounds whose transaction wrote rows that
+		// the plan does not show, as in the room that the allowance of the
+		// actions ON UPDATE gives (ADR-0090).
+		if v, ok := c.versions[top]; ok && !isNamed && v.fails() {
+			l.versions = &v
 			lines = append(lines, l)
 			continue
 		}
@@ -512,6 +538,10 @@ type boundLine struct {
 	// which bound the counts break.
 	fewerDeletions, moreDeletions, fewerUpdates, moreUpdates bool
 	named                                                    bool
+	// versions, of a tree within its bounds, is what the check of the
+	// versions of the rows that the plan does not show found there, which
+	// stops the apply (ADR-0090), and nil for a line of the bounds.
+	versions *versionCount
 }
 
 // fails reports whether the counts break a bound.
@@ -566,7 +596,19 @@ func (b *treeBound) check(name declaration.TableName, got written, named bool) b
 // and the comparison before the commit, or the check of those rows, stops
 // the apply all the same.
 func (l boundLine) letThrough() bool {
+	if l.versions != nil {
+		// The check of the versions leaves out a tree that the setting names.
+		return !l.named && !dotted(l.name)
+	}
 	return !l.named && !l.short() && !l.b.moves && !dotted(l.name) && (!l.b.sync || !l.moreDeletions)
+}
+
+// writtenByKeys reports whether the line of the versions counts rows that
+// the transaction wrote, which an action ON UPDATE can have written, rather
+// than writes before the first write of the apply or a rewrite.
+func (l boundLine) writtenByKeys() bool {
+	v := l.versions
+	return v != nil && v.updated == 0 && v.deleted == 0 && v.rewritten == 0 && len(l.b.keys) > 0
 }
 
 // dotted reports whether the name of a table holds a dot, which
@@ -581,6 +623,9 @@ func dotted(name declaration.TableName) bool {
 // bound reads them, "has 2" for the deletions, and "allows from 2 to 4" for
 // the updates.
 func (l boundLine) text(settingsFile string) string {
+	if l.versions != nil {
+		return l.versionsText()
+	}
 	var parts, has []string
 	deletions := l.fewerDeletions || l.moreDeletions
 	updates := l.fewerUpdates || l.moreUpdates
@@ -703,6 +748,53 @@ func (l boundLine) text(settingsFile string) string {
 	return line
 }
 
+// versionsText returns the line of the error for l, a line of the versions
+// of the rows that the plan does not show (ADR-0090): what the transaction
+// wrote before the first write of the apply, where the database counted
+// such writes; a rewrite of the table or of a partition of it after the
+// first write; or the rows that the plan does not show that the transaction
+// deleted or updated, with the counts of the updates and their bounds,
+// within which they fell.
+func (l boundLine) versionsText() string {
+	v := l.versions
+	line := "table " + l.name.String() + ": "
+	if v.updated > 0 || v.deleted > 0 {
+		var parts []string
+		if v.updated > 0 {
+			parts = append(parts, counted(v.updated, "update", "updates"))
+		}
+		if v.deleted > 0 {
+			parts = append(parts, counted(v.deleted, "deletion", "deletions"))
+		}
+		return line + "the database counted " + strings.Join(parts, " and ") + " in the transaction of the apply before its first write, " +
+			"which an event trigger that fires for a temporary table of the apply can make, also in a block that it rolls back, " +
+			"so the apply cannot tell which rows were written"
+	}
+	if v.rewritten > 0 {
+		what := "the table"
+		if v.partitioned {
+			what = "the table, or a partition of it,"
+		}
+		return line + "the transaction of the apply rewrote " + what + " after its first write, " +
+			"as CLUSTER, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
+			"so the apply cannot tell whether it changed rows that the plan does not show"
+	}
+	within := "the updates that the plan allows"
+	if len(l.b.keys) > 0 {
+		within = "the updates that " + keysPhrase(l.b.keys) + " can make"
+	}
+	noun, nouns := "update", "updates"
+	if l.b.moves {
+		noun, nouns = "update or move to another partition", "updates or moves to another partition"
+	}
+	bound := fmt.Sprintf("and the plan allows from %d to %d", l.b.least, l.b.most)
+	if l.b.least == l.b.most {
+		bound = fmt.Sprintf("and the plan has %d", l.b.least)
+	}
+	return line + "the transaction of the apply deleted or updated " + counted(v.written, "row", "rows") + " that the plan does not show, within " + within +
+		": the database counted " + counted(l.updates, noun, nouns) + ", " + bound
+}
+
 // keysPhrase names the foreign keys of keys with their actions, as in
 // `foreign key "labels_category_fkey" (ON UPDATE CASCADE)`.
 func keysPhrase(keys []updateKey) string {
@@ -730,9 +822,9 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 		if l.letThrough() {
 			through = append(through, strconv.Quote(l.name.String()))
 		}
-		beyond = beyond || l.moreDeletions || l.moreUpdates
+		beyond = beyond || l.moreDeletions || l.moreUpdates || l.versions != nil
 		short = short || l.short()
-		byKeys = byKeys || l.moreUpdates || l.namesDeleteKeys()
+		byKeys = byKeys || l.moreUpdates || l.namesDeleteKeys() || l.writtenByKeys()
 		keyed = keyed || l.namesKeys() || l.namesDeleteKeys()
 	}
 	what := "the database deleted or updated rows beyond the plan"

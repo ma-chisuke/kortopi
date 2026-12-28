@@ -1,0 +1,289 @@
+package postgres
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/ma-chisuke/kortopi/internal/declaration"
+)
+
+// The check of the rows that the plan does not show (ADR-0090). The
+// allowance of the actions ON UPDATE gives the bounds of the counts room,
+// and a write of a row that the plan does not show can take that room as
+// well as the action that it was made for. So the first write of an apply
+// saves, in its round trip, before its statement and before the records of
+// the allowance, the version of every row of each checked tree that the
+// plan does not show: its tableoid, its ctid, and its xmin. After the last
+// write, in the round trip that reads the allowance, the check counts the
+// saved rows that the transaction deleted or updated: a saved row that the
+// tree no longer holds at its tableoid and ctid with its xmin. In the heap,
+// a deletion, an update, and a move to another partition leave no version
+// of the row there that the transaction sees, while a lock of the row and a
+// write that a subtransaction rolled back leave it.
+//
+// A command that rewrites a relation, as CLUSTER and ALTER TABLE ... SET
+// TABLESPACE do, keeps the xmin of each row, and can put another row of the
+// same xmin at the place of a saved row, so the save also holds the file
+// node of each relation of the tree, and a relation whose file node changed
+// counts every saved row of it as written. A write of the transaction before
+// the save changes the rows that the save sees, which no version tells, so
+// the save also holds the updates and the deletions that the database
+// counted in each relation of the tree up to its scan, in the same
+// statement, after any event trigger that fires for it at its start.
+//
+// A tree is checked where a declared table of it has a record of the
+// allowance, the settings do not name its top in allow_unplanned_changes,
+// the tree holds no foreign table (foreignTop), and the role may read as a
+// whole its top (topReadable) and every declared table of it whose rows the
+// plan writes, by whose system columns the save leaves those rows out
+// (wholeReadable). Any other tree is held to its counts alone, as before
+// ADR-0090.
+
+// treeAlias is the alias of a row of a checked tree, read through its top,
+// in the statements of the check of the versions.
+const treeAlias = "t"
+
+// versionSave is the temporary table in which the first write of an apply
+// saves the versions of the rows of a checked tree that the plan does not
+// show, by the partitioned table at the top of the tree, or the table that
+// is no partition: top, its OID, and name, its name.
+//
+// A row of a saved version holds "rel", "tid", and "xm", the tableoid, the
+// ctid, and the xmin of the row, and NULL in the other columns. A row of a
+// relation of the tree holds "rel", its OID, "node", its file node, NULL for
+// a relation without storage, and "upd" and "del", the updates and the
+// deletions that the database counted in it for the transaction up to the
+// save, beyond those at the beginning of the transaction (readStart), and
+// NULL in "tid" and "xm".
+type versionSave struct {
+	top         uint32
+	name        declaration.TableName
+	partitioned bool
+	temp        string
+	create      string
+}
+
+// from returns the relation through which the statements read the rows of
+// the tree: the partitioned table at the top, or the table alone.
+func (v versionSave) from() string {
+	if v.partitioned {
+		return quoteTable(v.name)
+	}
+	return "ONLY " + quoteTable(v.name)
+}
+
+// versionSaves returns the saves of the versions of the checked trees, in
+// the order of the names of their tops. It runs at the first write of an
+// apply, once the records of the allowance are built.
+func (s *Session) versionSaves() []versionSave {
+	trees := make(map[uint32]versionSave)
+	for _, r := range s.reach {
+		lt := s.loaded[r.table]
+		if lt.top == 0 || !lt.meta.topReadable || lt.meta.foreignTop {
+			continue
+		}
+		if _, named := s.unplannedTops[lt.top]; named {
+			continue
+		}
+		v := versionSave{top: lt.top, name: lt.meta.name, partitioned: lt.meta.partitioned}
+		if n := len(lt.meta.partitionOf); n > 0 {
+			v.name, v.partitioned = lt.meta.partitionOf[n-1], true
+		}
+		trees[lt.top] = v
+	}
+	tops := slices.SortedFunc(maps.Keys(trees), func(a, b uint32) int {
+		return strings.Compare(trees[a].name.String(), trees[b].name.String())
+	})
+	out := make([]versionSave, 0, len(tops))
+	for _, top := range tops {
+		v := trees[top]
+		excluded, ok := s.shownRows(top)
+		if !ok {
+			continue
+		}
+		v.temp = s.nextTemp()
+		v.create = s.saveSQL(v, excluded)
+		out = append(out, v)
+	}
+	return out
+}
+
+// shownRows returns the queries of the rows of the tree top that the plan
+// shows as written, by their tableoid and ctid in the snapshot: those that
+// the updates of the plan write, and those that the deletions of an apply
+// that deletes delete, in each declared table of the tree, and the rows that
+// the effect of those deletions deletes or changes (ADR-0039). It returns
+// false where the role may not read the system columns of such a declared
+// table, which a privilege on each column does not give (wholeReadable): the
+// tree is then not checked.
+func (s *Session) shownRows(top uint32) ([]string, bool) {
+	var out []string
+	for _, name := range sortedNames(s.loaded) {
+		lt := s.loaded[name]
+		if lt.top != top {
+			continue
+		}
+		kinds := lt.writtenKinds(lt.updates > 0 && len(lt.c.compare) > 0, s.writesDeletes && lt.sync && lt.deletes > 0)
+		if kinds == "" {
+			continue
+		}
+		if !lt.meta.wholeReadable {
+			return nil, false
+		}
+		out = append(out, "SELECT "+storedAlias+".tableoid, "+storedAlias+".ctid FROM "+lt.c.stored+" AS "+storedAlias+
+			" LEFT JOIN "+lt.c.declared+" AS "+declaredAlias+" ON "+lt.c.match()+" WHERE "+kinds)
+	}
+	if s.writesDeletes && s.effect != "" {
+		out = append(out, "SELECT e.rel, e.tid FROM "+s.effect+" AS e WHERE e.kind OPERATOR(pg_catalog.=) '"+kindDeleted+
+			"' OR e.kind OPERATOR(pg_catalog.=) '"+kindChanged+"'")
+	}
+	return out, true
+}
+
+// writtenKinds returns the condition that the stored row s, with its
+// declared row d of a left join by the match key, is one that the plan
+// writes: with updates, a declared row whose compared columns differ, which
+// the update of the table writes, and, with deletes, a row that the
+// declaration lacks, which its deletion deletes. It returns "" where neither
+// holds.
+func (lt *loadedTable) writtenKinds(updates, deletes bool) string {
+	var kinds []string
+	if updates {
+		differs := make([]string, len(lt.c.compare))
+		for i, col := range lt.c.compare {
+			differs[i] = lt.c.differs(col)
+		}
+		kinds = append(kinds, declaredAlias+".ctid IS NOT NULL AND ("+strings.Join(differs, " OR ")+")")
+	}
+	if deletes {
+		kinds = append(kinds, declaredAlias+".ctid IS NULL")
+	}
+	if len(kinds) == 0 {
+		return ""
+	}
+	return "(" + strings.Join(kinds, " OR ") + ")"
+}
+
+// saveSQL returns the statement that creates the temporary table of v: the
+// versions of the rows of the tree, read through its top, but the rows of
+// excluded, and a row for each relation of the tree, with its file node and
+// what the database counted in it for the transaction so far. The counts at
+// the beginning of the transaction (readStart) are taken from them in the
+// statement, by their numbers.
+func (s *Session) saveSQL(v versionSave, excluded []string) string {
+	minus := " OPERATOR(pg_catalog.-) "
+	rows := "SELECT " + treeAlias + ".tableoid AS rel, " + treeAlias + ".ctid AS tid, " + treeAlias + ".xmin AS xm, " +
+		"NULL::pg_catalog.oid AS node, NULL::pg_catalog.int8 AS upd, NULL::pg_catalog.int8 AS del FROM " + v.from() + " AS " + treeAlias
+	if len(excluded) > 0 {
+		rows += " WHERE NOT EXISTS (SELECT FROM (" + strings.Join(excluded, " UNION ALL ") + ") AS o(rel, tid) WHERE o.rel OPERATOR(pg_catalog.=) " +
+			treeAlias + ".tableoid AND o.tid OPERATOR(pg_catalog.=) " + treeAlias + ".ctid)"
+	}
+	top := strconv.FormatUint(uint64(v.top), 10) + "::pg_catalog.oid"
+	updated, deleted := "pg_catalog.pg_stat_get_xact_tuples_updated(r.rel)", "pg_catalog.pg_stat_get_xact_tuples_deleted(r.rel)"
+	relations := " FROM (SELECT " + top + " UNION SELECT pt.relid::pg_catalog.oid FROM pg_catalog.pg_partition_tree(" + top +
+		"::pg_catalog.regclass) AS pt) AS r(rel)"
+	var starts []string
+	for _, rel := range slices.Sorted(maps.Keys(s.writtenStart)) {
+		if n := s.writtenStart[rel]; n.top == v.top && (n.updated != 0 || n.deleted != 0) {
+			starts = append(starts, fmt.Sprintf("(%d::pg_catalog.oid, %d::pg_catalog.int8, %d::pg_catalog.int8)", rel, n.updated, n.deleted))
+		}
+	}
+	if len(starts) > 0 {
+		relations += " LEFT JOIN (VALUES " + strings.Join(starts, ", ") + ") AS st(rel, upd, del) ON st.rel OPERATOR(pg_catalog.=) r.rel"
+		updated += minus + "COALESCE(st.upd, 0)"
+		deleted += minus + "COALESCE(st.del, 0)"
+	}
+	return "CREATE TEMPORARY TABLE " + v.temp + " ON COMMIT DROP AS " + rows +
+		" UNION ALL SELECT r.rel, NULL, NULL, pg_catalog.pg_relation_filenode(r.rel), " + updated + ", " + deleted + relations
+}
+
+// saveWhat says what the save of v does, in its errors.
+func (v versionSave) saveWhat() string {
+	return "save the versions of the rows of table " + v.name.String() + " that the plan does not show"
+}
+
+// versionsWhat says what the read of versionsSQL does, in its errors.
+const versionsWhat = "read the rows that the plan does not show and the transaction of the apply wrote"
+
+// versionsSQL returns the read, after the writes of an apply, of what the
+// saves of the session found, for each save, by its number: the saved rows
+// that the tree no longer holds at their tableoid and ctid with their xmin,
+// in relations that kept their file node; the relations of saved rows whose
+// file node changed; and the updates and the deletions that the database
+// counted in the tree before the save. It returns "" where the session holds
+// no save.
+func (s *Session) versionsSQL() string {
+	parts := make([]string, 0, len(s.versions))
+	for i, v := range s.versions {
+		x, y := reachAlias, "y"
+		rewritten := "SELECT " + y + ".rel, " + y + ".node IS NOT NULL AND (" + y + ".node OPERATOR(pg_catalog.=) pg_catalog.pg_relation_filenode(" + y +
+			".rel)) IS NOT TRUE FROM " + v.temp + " AS " + y + " WHERE " + y + ".tid IS NULL"
+		counted := func(column string) string {
+			return "(SELECT COALESCE(pg_catalog.sum(" + y + "." + column + "), 0) FROM " + v.temp + " AS " + y + " WHERE " + y + ".tid IS NULL)"
+		}
+		parts = append(parts, "SELECT "+strconv.Itoa(i)+
+			", pg_catalog.count(*) FILTER (WHERE r.rewritten IS NOT TRUE AND ("+treeAlias+".xmin OPERATOR(pg_catalog.=) "+x+".xm) IS NOT TRUE)"+
+			", pg_catalog.count(DISTINCT "+x+".rel) FILTER (WHERE r.rewritten), "+counted("upd")+", "+counted("del")+
+			" FROM "+v.temp+" AS "+x+" LEFT JOIN ("+rewritten+") AS r(rel, rewritten) ON r.rel OPERATOR(pg_catalog.=) "+x+".rel"+
+			" LEFT JOIN "+v.from()+" AS "+treeAlias+" ON "+treeAlias+".tableoid OPERATOR(pg_catalog.=) "+x+".rel AND "+
+			treeAlias+".ctid OPERATOR(pg_catalog.=) "+x+".tid WHERE "+x+".tid IS NOT NULL")
+	}
+	return strings.Join(parts, " UNION ALL ")
+}
+
+// versionCount is what the check of the versions found in a checked tree:
+// written, the saved rows that the transaction deleted or updated, in
+// relations that kept their file node; rewritten, the relations of saved
+// rows that a command rewrote; and updated and deleted, the updates and the
+// deletions that the database counted in the tree before the save. A tree
+// that is partitioned gets the error of a rewrite that names its
+// partitions.
+type versionCount struct {
+	written, rewritten, updated, deleted int64
+	partitioned                          bool
+}
+
+// fails reports whether the check of the versions stops the apply.
+func (v versionCount) fails() bool {
+	return v.written > 0 || v.rewritten > 0 || v.updated > 0 || v.deleted > 0
+}
+
+// versionsReading reads the rows of versionsSQL as a statement of a batch of
+// execWrite returns them, in text, for the saves of the session, by the OID
+// of the top of each tree.
+type versionsReading struct {
+	saves []versionSave
+	out   map[uint32]versionCount
+	err   error
+}
+
+// read reads the result of versionsSQL.
+func (r *versionsReading) read(res *pgconn.Result) {
+	r.out = make(map[uint32]versionCount, len(r.saves))
+	for _, row := range res.Rows {
+		if len(row) != 5 {
+			r.err = fmt.Errorf("the statement returned %d columns, not 5", len(row))
+			return
+		}
+		i, err := strconv.Atoi(string(row[0]))
+		if err == nil && (i < 0 || i >= len(r.saves)) {
+			err = fmt.Errorf("the read returned the save number %d of %d", i, len(r.saves))
+		}
+		var n [4]int64
+		for j := range n {
+			if err == nil {
+				n[j], err = strconv.ParseInt(string(row[1+j]), 10, 64)
+			}
+		}
+		if err != nil {
+			r.err = err
+			return
+		}
+		r.out[r.saves[i].top] = versionCount{written: n[0], rewritten: n[1], updated: n[2], deleted: n[3], partitioned: r.saves[i].partitioned}
+	}
+}

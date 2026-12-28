@@ -57,6 +57,15 @@ type tableMeta struct {
 	// as tableoid and ctid, needs: a privilege on each column does not give
 	// them.
 	wholeReadable bool
+	// topReadable is true when the role of the session may read the
+	// partitioned table at the top of the tree of the table, or the table
+	// itself where it is no partition, as a whole, SELECT on it, and row-level
+	// security hides none of its rows from the role; foreignTop is true when
+	// that tree holds a foreign table. The check of the rows that the plan
+	// does not show reads the tree through its top, so it leaves out a tree
+	// that it may not read so, and one that holds a foreign table, whose read
+	// would reach the server of the foreign table (ADR-0090).
+	topReadable, foreignTop bool
 	// hasRules is true when the catalogs mark the table as one that has, or
 	// had, rules, and rules holds those that can rewrite a write of an
 	// apply.
@@ -302,6 +311,9 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 			a.attnum IS NOT NULL AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'UPDATE'),
 			c.relkind IN ('r', 'p') AND pg_catalog.has_table_privilege(c.oid, 'DELETE'),
 			c.relkind IN ('r', 'p') AND pg_catalog.has_table_privilege(c.oid, 'SELECT'),
+			c.relkind IN ('r', 'p') AND COALESCE(pg_catalog.has_table_privilege(`+treeTopSQL+`, 'SELECT')
+				AND NOT pg_catalog.row_security_active(`+treeTopSQL+`), false),
+			c.relispartition AND `+holdsForeignSQL(treeTopSQL)+`,
 			ARRAY(SELECT ARRAY[an.nspname::pg_catalog.text, ac.relname::pg_catalog.text]
 				FROM pg_catalog.pg_partition_ancestors(c.oid::pg_catalog.regclass) WITH ORDINALITY AS pa(relid, n)
 				JOIN pg_catalog.pg_class AS ac ON ac.oid = pa.relid
@@ -339,7 +351,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 	for rows.Next() {
 		var schema, table, kind string
 		var oid uint32
-		var rowSecurity, hasRules, noKeyCheck, foreignTree, localPartitions bool
+		var rowSecurity, topReadable, foreignTop, hasRules, noKeyCheck, foreignTree, localPartitions bool
 		// The functions of the privileges read the newest catalogs, and give
 		// NULL for a table of the snapshot that is gone.
 		var schemaUsage, selectable, insertable, updatable, deletable, wholeReadable *bool
@@ -351,7 +363,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 		var partitionOf, partitions [][]string
 		var sequence []string
 		if err := rows.Scan(&schema, &table, &oid, &kind, &rowSecurity, &schemaUsage, &column, &notNull, &generated, &identityAlways, &typ, &hasDefault, &typeName, &collatable,
-			&selectable, &insertable, &updatable, &deletable, &wholeReadable, &partitionOf, &partitions, &hasRules, &noKeyCheck, &foreignTree, &localPartitions, &sequence); err != nil {
+			&selectable, &insertable, &updatable, &deletable, &wholeReadable, &topReadable, &foreignTop, &partitionOf, &partitions, &hasRules, &noKeyCheck, &foreignTree, &localPartitions, &sequence); err != nil {
 			return nil, fmt.Errorf("read the columns of the tables: %w", err)
 		}
 		m := metas[declaration.TableName{Schema: schema, Name: table}]
@@ -380,6 +392,8 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 		m.schemaUsage = *schemaUsage
 		m.deletable = *deletable
 		m.wholeReadable = *wholeReadable
+		m.topReadable = topReadable
+		m.foreignTop = foreignTop || foreignTree
 		m.hasRules = hasRules
 		m.noKeyCheck = noKeyCheck
 		m.oid = oid
@@ -555,6 +569,11 @@ func invalidPrimaryKey(partitioned, partitions bool) (reason, step string) {
 	}
 	return "its index is not valid", "rebuild the index of the primary key with REINDEX INDEX"
 }
+
+// treeTopSQL is the OID of the partitioned table at the top of the tree of
+// the relation c, or of c itself where it is no partition, in the queries of
+// the catalogs of the declared tables.
+const treeTopSQL = "COALESCE(pg_catalog.pg_partition_root(c.oid)::pg_catalog.oid, c.oid)"
 
 // holdsForeignSQL is an SQL condition that is true when the relation rel, an
 // expression of type regclass or oid, is a foreign table or holds one in its
