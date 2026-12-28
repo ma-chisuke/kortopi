@@ -363,14 +363,16 @@ func (lt *loadedTable) reachSQL(temp string, updates, deletes, noting bool, reac
 
 // recordReach returns prepare, the statements of the batch of a write of an
 // apply, with the statements that save the versions of the rows that the
-// plan does not show in each checked tree (versionSaves, ADR-0090), and then
-// those that create the records of the rows that the actions ON UPDATE
-// reach, after the first of them that reads nothing, its pick, where the
-// write is the first of the apply: the saves and the records hold the rows
-// as they are before the first write, in the round trip of that write
-// (ADR-0088). The saves come first, so that an event trigger that fires for
-// a record comes after them. Each is a DDL command of kortopi, whose error
-// names the event triggers that can have fired for it (ADR-0082).
+// plan does not show in each checked tree, each after the one that keeps the
+// relations of a partitioned tree that the newest catalogs hold
+// (versionSaves, ADR-0090), and then those that create the records of the
+// rows that the actions ON UPDATE reach, after the first of them that reads
+// nothing, its pick, where the write is the first of the apply: the saves
+// and the records hold the rows as they are before the first write, in the
+// round trip of that write (ADR-0088). The saves come first, so that an
+// event trigger that fires for a record comes after them. Each is a DDL
+// command of kortopi, whose error names the event triggers that can have
+// fired for it (ADR-0082).
 func (s *Session) recordReach(prepare []batchStatement) []batchStatement {
 	if s.reachRecorded {
 		return prepare
@@ -380,8 +382,11 @@ func (s *Session) recordReach(prepare []batchStatement) []batchStatement {
 		return prepare
 	}
 	s.versions = s.versionSaves()
-	statements := make([]batchStatement, 0, len(s.versions)+len(s.reach))
+	statements := make([]batchStatement, 0, 2*len(s.versions)+len(s.reach))
 	for _, v := range s.versions {
+		if v.newestCreate != "" {
+			statements = append(statements, batchStatement{what: v.saveWhat(), sql: v.newestCreate, command: createTableAs})
+		}
 		statements = append(statements, batchStatement{what: v.saveWhat(), sql: v.create, command: createTableAs})
 	}
 	for _, r := range s.reach {

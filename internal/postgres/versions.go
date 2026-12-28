@@ -35,15 +35,19 @@ import (
 // saved rows alone, so a partition that the transaction attaches after the
 // save, with its rows, is no part of it, and one that it detaches or drops
 // takes its saved rows away: the read also compares the relations of the
-// tree, as the transaction sees them, with those that the save holds, and
-// with those of the newest catalogs, which also hold a partition that
-// another session attached after the snapshot, whose rows the save does not
-// hold. The read finds the top by its name, and stops where the name finds
-// no table or another one. A write of the transaction before
-// the save changes the rows that the save sees, which no version tells, so
-// the save also holds the updates and the deletions that the database
-// counted in each relation of the tree up to its scan, in the same
-// statement, after any event trigger that fires for it at its start.
+// tree, as the transaction sees them, with those that the save holds. The
+// scan of the save reads the tree as the newest catalogs hold it, with a
+// partition that another session attached after the snapshot, so the save
+// also holds the relations that the newest catalogs hold in the tree right
+// before it, and the read compares those of the newest catalogs then with
+// both lists of the save: a partition that another session attached after
+// the save is one whose rows the save does not hold. The read finds the top
+// by its name, and stops where the name finds no table or another one. A
+// write of the transaction before the save changes the rows that the save
+// sees, which no version tells, so the save also holds the updates and the
+// deletions that the database counted in each relation of the tree up to
+// its scan, in the same statement, after any event trigger that fires for it
+// at its start.
 //
 // A tree is checked where a declared table of it has a record of the
 // allowance, the settings do not name its top in allow_unplanned_changes,
@@ -65,16 +69,25 @@ const treeAlias = "t"
 // A row of a saved version holds "rel", "tid", and "xm", the tableoid, the
 // ctid, and the xmin of the row, and NULL in the other columns. A row of a
 // relation of the tree holds "rel", its OID, "node", its file node, NULL for
-// a relation without storage, and "upd" and "del", the updates and the
+// a relation without storage, "upd" and "del", the updates and the
 // deletions that the database counted in it for the transaction up to the
-// save, beyond those at the beginning of the transaction (readStart), and
-// NULL in "tid" and "xm".
+// save, beyond those at the beginning of the transaction (readStart),
+// "seen", true for a relation that the transaction sees in the tree
+// (treeRelationsSQL), and false for one that only the newest catalogs hold
+// there, and NULL in "tid" and "xm".
+//
+// newest is the temporary table in which the statement newestCreate, right
+// before the save, keeps the relations of a partitioned tree that the newest
+// catalogs hold (newestRelationsSQL), and "" for a top that is not
+// partitioned.
 type versionSave struct {
-	top         uint32
-	name        declaration.TableName
-	partitioned bool
-	temp        string
-	create      string
+	top          uint32
+	name         declaration.TableName
+	partitioned  bool
+	temp         string
+	create       string
+	newest       string
+	newestCreate string
 }
 
 // from returns the relation through which the statements read the rows of
@@ -114,6 +127,10 @@ func (s *Session) versionSaves() []versionSave {
 		excluded, ok := s.shownRows(v)
 		if !ok {
 			continue
+		}
+		if v.partitioned {
+			v.newest = s.nextTemp()
+			v.newestCreate = "CREATE TEMPORARY TABLE " + v.newest + " ON COMMIT DROP AS " + newestRelationsSQL(v)
 		}
 		v.temp = s.nextTemp()
 		v.create = s.saveSQL(v, excluded)
@@ -181,21 +198,37 @@ func (lt *loadedTable) writtenKinds(updates, deletes bool) string {
 
 // saveSQL returns the statement that creates the temporary table of v: the
 // versions of the rows of the tree, read through its top, but the rows of
-// excluded, and a row for each relation of the tree, with its file node and
-// what the database counted in it for the transaction so far. The counts at
-// the beginning of the transaction (readStart) are taken from them in the
-// statement, by their numbers, for each relation whatever its tree was then,
-// so that a relation that moved to the tree since keeps its start.
+// excluded, and a row for each relation of the tree, as the transaction sees
+// it and as the newest catalogs held it right before the save, with its file
+// node and what the database counted in it for the transaction so far. The
+// counts at the beginning of the transaction (readStart) are taken from them
+// in the statement, by their numbers, for each relation whatever its tree
+// was then, so that a relation that moved to the tree since keeps its start.
+//
+// The scan of the tree through its top finds the partitions as PostgreSQL
+// does for a statement, in the newest catalogs, so it reads the rows of a
+// partition that another session attached after the snapshot of the
+// transaction, which the transaction does not see in the tree. The list of
+// the newest catalogs comes from the statement before the save, not from the
+// save itself: PostgreSQL fixes the partitions of the scan when it plans the
+// statement, and another session can attach a partition before the statement
+// then reads pg_partition_tree, so a list of the save could hold a partition
+// whose rows the scan did not read. The statement before takes ACCESS SHARE
+// on each partition that it lists, which holds off a DETACH PARTITION
+// without CONCURRENTLY and a DROP TABLE of it, so the scan reads each of
+// them, and a partition that another session adds between the two
+// statements is one that neither list holds, which stops the apply.
 func (s *Session) saveSQL(v versionSave, excluded []string) string {
 	minus := " OPERATOR(pg_catalog.-) "
 	rows := "SELECT " + treeAlias + ".tableoid AS rel, " + treeAlias + ".ctid AS tid, " + treeAlias + ".xmin AS xm, " +
-		"NULL::pg_catalog.oid AS node, NULL::pg_catalog.int8 AS upd, NULL::pg_catalog.int8 AS del FROM " + v.from() + " AS " + treeAlias
+		"NULL::pg_catalog.oid AS node, NULL::pg_catalog.int8 AS upd, NULL::pg_catalog.int8 AS del, NULL::pg_catalog.bool AS seen FROM " +
+		v.from() + " AS " + treeAlias
 	if len(excluded) > 0 {
 		rows += " WHERE NOT EXISTS (SELECT FROM (" + strings.Join(excluded, " UNION ALL ") + ") AS o(rel, tid) WHERE o.rel OPERATOR(pg_catalog.=) " +
 			treeAlias + ".tableoid AND o.tid OPERATOR(pg_catalog.=) " + treeAlias + ".ctid)"
 	}
 	updated, deleted := "pg_catalog.pg_stat_get_xact_tuples_updated(r.rel)", "pg_catalog.pg_stat_get_xact_tuples_deleted(r.rel)"
-	relations := " FROM (" + treeRelationsSQL(v) + ") AS r(rel)"
+	relations := " FROM (" + savedRelationsSQL(v) + ") AS r(rel, seen)"
 	var starts []string
 	for _, rel := range slices.Sorted(maps.Keys(s.writtenStart)) {
 		if n := s.writtenStart[rel]; n.updated != 0 || n.deleted != 0 {
@@ -208,7 +241,21 @@ func (s *Session) saveSQL(v versionSave, excluded []string) string {
 		deleted += minus + "COALESCE(st.del, 0)"
 	}
 	return "CREATE TEMPORARY TABLE " + v.temp + " ON COMMIT DROP AS " + rows +
-		" UNION ALL SELECT r.rel, NULL, NULL, pg_catalog.pg_relation_filenode(r.rel), " + updated + ", " + deleted + relations
+		" UNION ALL SELECT r.rel, NULL, NULL, pg_catalog.pg_relation_filenode(r.rel), " + updated + ", " + deleted + ", r.seen" + relations
+}
+
+// savedRelationsSQL returns the query of the relations of the tree of v that
+// the save holds, by their OIDs, with whether the transaction sees each in
+// the tree: those that it sees (treeRelationsSQL), and, below a partitioned
+// top, those that the newest catalogs held right before the save, in the
+// temporary table of v.newest.
+func savedRelationsSQL(v versionSave) string {
+	seen := "SELECT n.rel, true FROM (" + treeRelationsSQL(v) + ") AS n(rel)"
+	if v.newest == "" {
+		return seen
+	}
+	return "SELECT u.rel, pg_catalog.bool_or(u.seen) FROM (" + seen + " UNION ALL SELECT w.rel, false FROM " + v.newest +
+		" AS w) AS u(rel, seen) GROUP BY u.rel"
 }
 
 // treeRelationsSQL returns the query of the relations of the tree of v, by
@@ -233,10 +280,10 @@ func treeRelationsSQL(v versionSave) string {
 // the newest catalogs, by their OIDs, in one column: pg_partition_tree looks
 // the partitions up as PostgreSQL does for a statement, not in the snapshot
 // of the transaction, so it also finds a partition that another session
-// attached after the snapshot. ATTACH PARTITION takes SHARE UPDATE EXCLUSIVE
-// on the partitioned table, which the ACCESS SHARE of the save does not hold
-// off where the tree has no default partition. It gives no row for a
-// relation that no longer exists.
+// attached after the snapshot, and takes ACCESS SHARE on each partition.
+// ATTACH PARTITION takes SHARE UPDATE EXCLUSIVE on the partitioned table,
+// which the ACCESS SHARE of the save does not hold off where the tree has no
+// default partition. It gives no row for a relation that no longer exists.
 func newestRelationsSQL(v versionSave) string {
 	oid := oidLiteral(v.top)
 	return "SELECT " + oid + " AS rel UNION SELECT pt.relid::pg_catalog.oid FROM pg_catalog.pg_partition_tree(" + oid + "::pg_catalog.regclass) AS pt"
@@ -275,12 +322,12 @@ const versionsWhat = "read the rows that the plan does not show and the transact
 // in relations that kept their file node; the relations of saved rows whose
 // file node changed; the updates and the deletions that the database
 // counted in the tree before the save; the relations that the transaction
-// sees in the tree now and the save does not hold, or that the save holds
-// and the transaction no longer sees there; the relations that the newest
-// catalogs hold in the tree and the transaction does not see, which another
-// session attached after the snapshot; and whether the name of the top now
-// finds another table than the top. It returns "" where the session holds
-// no save.
+// sees in the tree now and the save does not hold as such, or that the save
+// holds as such and the transaction no longer sees there; the relations that
+// the newest catalogs hold in the tree and the save does not hold at all,
+// which another session attached after the save; and whether the name of the
+// top now finds another table than the top. It returns "" where the session
+// holds no save.
 func (s *Session) versionsSQL() string {
 	parts := make([]string, 0, len(s.versions))
 	for i, v := range s.versions {
@@ -291,9 +338,9 @@ func (s *Session) versionsSQL() string {
 			return "(SELECT COALESCE(pg_catalog.sum(" + y + "." + column + "), 0) FROM " + v.temp + " AS " + y + " WHERE " + y + ".tid IS NULL)"
 		}
 		changed := "(SELECT pg_catalog.count(*) FROM (" + treeRelationsSQL(v) + ") AS n(rel) FULL JOIN (SELECT " + y + ".rel FROM " + v.temp + " AS " + y +
-			" WHERE " + y + ".tid IS NULL) AS z(rel) ON z.rel OPERATOR(pg_catalog.=) n.rel WHERE n.rel IS NULL OR z.rel IS NULL)"
-		attached := "(SELECT pg_catalog.count(*) FROM (" + newestRelationsSQL(v) + ") AS w(rel) WHERE NOT EXISTS (SELECT FROM (" + treeRelationsSQL(v) +
-			") AS n(rel) WHERE n.rel OPERATOR(pg_catalog.=) w.rel))"
+			" WHERE " + y + ".tid IS NULL AND " + y + ".seen) AS z(rel) ON z.rel OPERATOR(pg_catalog.=) n.rel WHERE n.rel IS NULL OR z.rel IS NULL)"
+		attached := "(SELECT pg_catalog.count(*) FROM (" + newestRelationsSQL(v) + ") AS w(rel) WHERE NOT EXISTS (SELECT FROM " + v.temp + " AS " + y +
+			" WHERE " + y + ".tid IS NULL AND " + y + ".rel OPERATOR(pg_catalog.=) w.rel))"
 		replaced := "(pg_catalog.to_regclass(" + nameLiteral(v.name) + ")::pg_catalog.oid OPERATOR(pg_catalog.=) " + oidLiteral(v.top) + ") IS NOT TRUE"
 		parts = append(parts, "SELECT "+strconv.Itoa(i)+
 			", pg_catalog.count(*) FILTER (WHERE r.rewritten IS NOT TRUE AND ("+treeAlias+".xmin OPERATOR(pg_catalog.=) "+x+".xm) IS NOT TRUE)"+
@@ -358,7 +405,7 @@ func versionsReplacedError(replaced []versionSave) error {
 // relations, the relations that the transaction added to the tree or took
 // from it after the save, as by an ATTACH, a DETACH, a CREATE, or a DROP of
 // a partition; and attached, the partitions that another session attached
-// to the tree after the snapshot, whose rows the save could not hold. A tree
+// to the tree after the save, whose rows the save could not hold. A tree
 // that is partitioned gets the error of a rewrite that names its
 // partitions.
 type versionCount struct {

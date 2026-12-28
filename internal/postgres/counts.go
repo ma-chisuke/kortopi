@@ -767,7 +767,15 @@ func (l boundLine) text(settingsFile string) string {
 // write; the rows that the plan does not show that the transaction deleted
 // or updated, with the counts of the updates and their bounds, within which
 // they fell; or a partition that another session attached to the tree after
-// the snapshot.
+// the save, in the round trip of the first write.
+//
+// The line of another session says that it attached the partition, also
+// for one that it created: CREATE TABLE ... PARTITION OF takes ACCESS
+// EXCLUSIVE on the partitioned table that it adds the partition to, and the
+// save holds ACCESS SHARE on the top and on each partition of the tree until
+// the commit, so such a statement of another session waits for the commit
+// of the apply. A partition that another session created or attached before
+// the save is one that the save holds.
 func (l boundLine) versionsText() string {
 	v := l.versions
 	line := "table " + l.name.String() + ": "
@@ -795,7 +803,7 @@ func (l boundLine) versionsText() string {
 			"as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
 			"so the apply cannot tell whether it changed rows that the plan does not show"
 	case versionsAttached:
-		return line + "another session attached a partition to the tree of the table after the apply began, " +
+		return line + "another session attached a partition to the tree of the table after the first write of the apply, " +
 			"and the apply did not save the rows of that partition, so it cannot tell whether its transaction changed them"
 	}
 	within := "the updates that the plan allows"
@@ -867,7 +875,7 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 	// A partition that another session attached does not come back in the
 	// next apply, which saves its rows, as a change of the schema of another
 	// session does not (ADR-0082).
-	const attachedWhat = " after the apply began"
+	const attachedWhat = " after the first write of the apply"
 	if own == 0 {
 		these := "these tables"
 		if attached == 1 {
