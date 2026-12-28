@@ -528,8 +528,12 @@ const versionsWhat = "read the rows that the plan does not show and the transact
 // rows, however many the table holds. That scan is a TID scan whatever the
 // database, the role, or the connection sets: the read runs in the pinned
 // settings, which hold enable_tidscan on (settings), as a write and the
-// commit give it back the value of the session. Any other scanned part is
-// joined with the saved rows, whose room grows with them (ADR-0091).
+// commit give it back the value of the session. The settings of the costs
+// are not pinned, so a random_page_cost, of the session or of the
+// tablespace of the table, at which a scan of the whole table costs less
+// than a TID scan still makes the planner scan the table for each saved
+// row. Any other scanned part is joined with the saved rows, whose room
+// grows with them (ADR-0091).
 //
 // A relation that the save holds as only the newest catalogs held it is a
 // partition that another session attached after the snapshot of the
