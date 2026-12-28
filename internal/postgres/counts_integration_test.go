@@ -28,8 +28,18 @@ const (
 	countsOther    = "the database counted other deletions or updates than the plan has, so the apply stops before its commit: "
 	countsCauses   = "a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that"
 	countsOnUpdate = ", or an action ON UPDATE of a foreign key"
-	findTable      = ": find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it"
-	findTables     = ": find what changes these tables, among the triggers, the rules, and the event triggers that the plan names, and change it"
+	// countsUnclear starts the last line of an error whose one line is one
+	// of the check of the versions that cannot tell whether rows changed: a
+	// write before the save, a change of the partitions, or a rewrite
+	// (ADR-0090). countsRewriteStep and countsPartitionsStep are the step of
+	// the last line where the line is of a rewrite or of a change of the
+	// partitions.
+	countsUnclear = "the transaction of the apply changed the table in a way that keeps the apply from telling whether it deleted or updated rows " +
+		"that the plan does not show, so the apply stops before its commit: "
+	countsRewriteStep    = ", or run the command that rewrites the table before or after the apply, rather than in its transaction"
+	countsPartitionsStep = ", or run the command that changes the partitions of the table before or after the apply, rather than in its transaction"
+	findTable            = ": find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it"
+	findTables           = ": find what changes these tables, among the triggers, the rules, and the event triggers that the plan names, and change it"
 	// countsKeyStep is the step of the last line where a line names a
 	// foreign key with an action ON UPDATE.
 	countsKeyStep = ", or, where an action ON UPDATE of a foreign key that a line names made the updates, " +
@@ -257,7 +267,7 @@ func unshownError(table, line string) string {
 func earlyError(table, counts string) string {
 	return "table " + table + ": the database counted " + counts + " in the transaction of the apply before its first write, " +
 		"which an event trigger that fires for a temporary table of the apply can make, also in a block that it rolls back, " +
-		"so the apply cannot tell which rows were written\n" + countsBeyond + countsCauses + findTable + nameIt("{settings}", table)
+		"so the apply cannot tell which rows were written\n" + countsUnclear + countsCauses + findTable + nameIt("{settings}", table)
 }
 
 // rewriteError is the error of the check of the versions for e.r, a table
@@ -265,8 +275,8 @@ func earlyError(table, counts string) string {
 // the apply.
 func rewriteError() string {
 	return "table e.r: the transaction of the apply rewrote the table after its first write, " +
-		"as CLUSTER, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
-		"so the apply cannot tell whether it changed rows that the plan does not show\n" + countsBeyond + countsCauses + findTable + nameIt("{settings}", "e.r")
+		"as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
+		"so the apply cannot tell whether it changed rows that the plan does not show\n" + countsUnclear + countsCauses + findTable + countsRewriteStep + nameIt("{settings}", "e.r")
 }
 
 // partitionsError is the error of the check of the versions for table,
@@ -274,7 +284,7 @@ func rewriteError() string {
 // first write of the apply.
 func partitionsError(table string) string {
 	return "table " + table + ": the transaction of the apply attached, detached, created, or dropped a partition in the tree of the table after its first write, " +
-		"so the apply cannot tell whether it changed rows that the plan does not show\n" + countsBeyond + countsCauses + findTable + nameIt("{settings}", table)
+		"so the apply cannot tell whether it changed rows that the plan does not show\n" + countsUnclear + countsCauses + findTable + countsPartitionsStep + nameIt("{settings}", table)
 }
 
 // The check of the counts allows an action ON UPDATE of a foreign key that

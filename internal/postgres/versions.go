@@ -269,6 +269,29 @@ func (v versionCount) fails() bool {
 	return v.written > 0 || v.rewritten > 0 || v.updated > 0 || v.deleted > 0 || v.relations > 0
 }
 
+// The kinds of what the check of the versions found in a tree, in the
+// order of their precedence: a tree gets the line of the first that holds.
+const (
+	versionsEarly      = iota + 1 // a write of the tree before the save
+	versionsPartitions            // a relation more or less in the tree
+	versionsRewrite               // a rewrite of a relation of saved rows
+	versionsRows                  // saved rows that the transaction wrote
+)
+
+// kind returns the kind of the line of the tree, by the precedence of the
+// kinds.
+func (v versionCount) kind() int {
+	switch {
+	case v.updated > 0 || v.deleted > 0:
+		return versionsEarly
+	case v.relations > 0:
+		return versionsPartitions
+	case v.rewritten > 0:
+		return versionsRewrite
+	}
+	return versionsRows
+}
+
 // versionsReading reads the rows of versionsSQL as a statement of a batch of
 // execWrite returns them, in text, for the saves of the session, by the OID
 // of the top of each tree.

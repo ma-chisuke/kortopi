@@ -605,10 +605,19 @@ func (l boundLine) letThrough() bool {
 
 // writtenByKeys reports whether the line of the versions counts rows that
 // the transaction wrote, which an action ON UPDATE can have written, rather
-// than writes before the first write of the apply or a rewrite.
+// than writes before the first write of the apply, a change of the
+// partitions, or a rewrite.
 func (l boundLine) writtenByKeys() bool {
-	v := l.versions
-	return v != nil && v.updated == 0 && v.deleted == 0 && v.relations == 0 && v.rewritten == 0 && len(l.b.keys) > 0
+	return l.versionsKind() == versionsRows && len(l.b.keys) > 0
+}
+
+// versionsKind returns the kind of the line of the versions, or 0 for a line
+// of the bounds.
+func (l boundLine) versionsKind() int {
+	if l.versions == nil {
+		return 0
+	}
+	return l.versions.kind()
 }
 
 // dotted reports whether the name of a table holds a dot, which
@@ -759,7 +768,8 @@ func (l boundLine) text(settingsFile string) string {
 func (l boundLine) versionsText() string {
 	v := l.versions
 	line := "table " + l.name.String() + ": "
-	if v.updated > 0 || v.deleted > 0 {
+	switch v.kind() {
+	case versionsEarly:
 		var parts []string
 		if v.updated > 0 {
 			parts = append(parts, counted(v.updated, "update", "updates"))
@@ -770,18 +780,16 @@ func (l boundLine) versionsText() string {
 		return line + "the database counted " + strings.Join(parts, " and ") + " in the transaction of the apply before its first write, " +
 			"which an event trigger that fires for a temporary table of the apply can make, also in a block that it rolls back, " +
 			"so the apply cannot tell which rows were written"
-	}
-	if v.relations > 0 {
+	case versionsPartitions:
 		return line + "the transaction of the apply attached, detached, created, or dropped a partition in the tree of the table after its first write, " +
 			"so the apply cannot tell whether it changed rows that the plan does not show"
-	}
-	if v.rewritten > 0 {
+	case versionsRewrite:
 		what := "the table"
 		if v.partitioned {
 			what = "the table, or a partition of it,"
 		}
 		return line + "the transaction of the apply rewrote " + what + " after its first write, " +
-			"as CLUSTER, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
+			"as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
 			"so the apply cannot tell whether it changed rows that the plan does not show"
 	}
 	within := "the updates that the plan allows"
@@ -821,31 +829,50 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 	settingsFile := filepath.Join(c.s.dir, config.FileName)
 	out := make([]string, 0, len(lines)+1)
 	var through []string
-	var beyond, short, byKeys, keyed bool
+	// unclear is true where a line of the versions cannot tell whether rows
+	// changed: a write before the save, a change of the partitions, or a
+	// rewrite, of which the last two are commands that the step can move out
+	// of the apply.
+	var beyond, short, byKeys, keyed, unclear, rewrites, partitions bool
 	for _, l := range lines {
 		out = append(out, l.text(settingsFile))
 		if l.letThrough() {
 			through = append(through, strconv.Quote(l.name.String()))
 		}
-		beyond = beyond || l.moreDeletions || l.moreUpdates || l.versions != nil
+		kind := l.versionsKind()
+		beyond = beyond || l.moreDeletions || l.moreUpdates || kind == versionsRows
+		unclear = unclear || kind == versionsEarly || kind == versionsPartitions || kind == versionsRewrite
+		rewrites = rewrites || kind == versionsRewrite
+		partitions = partitions || kind == versionsPartitions
 		short = short || l.short()
 		byKeys = byKeys || l.moreUpdates || l.namesDeleteKeys() || l.writtenByKeys()
 		keyed = keyed || l.namesKeys() || l.namesDeleteKeys()
 	}
-	what := "the database deleted or updated rows beyond the plan"
+	these, them := "these tables", "them"
+	if len(lines) == 1 {
+		these, them = "the table", "it"
+	}
+	var what string
 	switch {
 	case beyond && short:
 		what = "the database counted other deletions or updates than the plan has"
 	case short:
 		what = "the database counted fewer deletions or updates than the plan has"
+	case beyond:
+		what = "the database deleted or updated rows beyond the plan"
+	}
+	// A line of the versions that cannot tell whether rows changed does not
+	// say that the database deleted or updated rows beyond the plan.
+	const unclearWhat = " in a way that keeps the apply from telling whether it deleted or updated rows that the plan does not show"
+	switch {
+	case unclear && what == "":
+		what = "the transaction of the apply changed " + these + unclearWhat
+	case unclear:
+		what += ", and the transaction of the apply changed other tables" + unclearWhat
 	}
 	causes := countCauses + " does that"
 	if byKeys {
 		causes += ", or an action ON UPDATE of a foreign key"
-	}
-	these, them := "these tables", "them"
-	if len(lines) == 1 {
-		these, them = "the table", "it"
 	}
 	last := what + ", so the apply stops before its commit: " + causes + ": find what changes " + these +
 		", among the triggers, the rules, and the event triggers that the plan names, and change it"
@@ -855,6 +882,23 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 		// change that it is (ADR-0042).
 		last += ", or, where an action ON UPDATE of a foreign key that a line names made the updates, " +
 			"change the referenced key with an UPDATE of your own before the apply, which the action follows"
+	}
+	if rewrites || partitions {
+		// A command that rewrites a table or changes its partitions does
+		// what it does as well outside the transaction of the apply, where
+		// the check of the versions does not see it.
+		command, table := "the command", "the table"
+		if len(lines) > 1 {
+			command, table = "a command", "a table"
+		}
+		does := "rewrites " + table
+		switch {
+		case rewrites && partitions:
+			does += " or changes its partitions"
+		case partitions:
+			does = "changes the partitions of " + table
+		}
+		last += ", or run " + command + " that " + does + " before or after the apply, rather than in its transaction"
 	}
 	if len(through) > 0 {
 		changes := them

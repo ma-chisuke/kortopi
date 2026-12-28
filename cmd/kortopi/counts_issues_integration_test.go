@@ -205,7 +205,16 @@ func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 		"or, if it changes the table on purpose, name it in allow_unplanned_changes of {settings}, as allow_unplanned_changes = [\"{table}\"]\n"
 	unshownB := strings.NewReplacer("{beyond}", ", or an action ON UPDATE of a foreign key", "{table}", "app.b").Replace(nameUnshown) +
 		"kortopi: nothing was changed\n"
-	rewrittenR := strings.NewReplacer("{beyond}", "", "{table}", "e.r").Replace(nameUnshown) + "kortopi: nothing was changed\n"
+	// rewrittenR is the last line of the error of the check of the versions
+	// for e.r, which a command rewrote after the first write: it cannot tell
+	// whether rows changed, and adds the step of the command.
+	rewrittenR := "kortopi: the transaction of the apply changed the table in a way that keeps the apply from telling whether it deleted or updated rows " +
+		"that the plan does not show, so the apply stops before its commit: " +
+		"a trigger, a rule, a constraint trigger deferred to the commit, or an event trigger does that: " +
+		"find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it, " +
+		"or run the command that rewrites the table before or after the apply, rather than in its transaction, " +
+		"or, if it changes the table on purpose, name it in allow_unplanned_changes of {settings}, as allow_unplanned_changes = [\"e.r\"]\n" +
+		"kortopi: nothing was changed\n"
 	// nameNotes is the last line of the error for shop.notes, with the
 	// causes for {beyond}.
 	const nameNotes = "kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: " +
@@ -529,7 +538,7 @@ func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 						"Not declared: 1 stored row in 1 table, which mode upsert does not delete.",
 					),
 					wantStderr: "kortopi: table e.r: the transaction of the apply rewrote the table after its first write, " +
-						"as CLUSTER, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
+						"as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
 						"so the apply cannot tell whether it changed rows that the plan does not show\n" + rewrittenR,
 				},
 			} {
