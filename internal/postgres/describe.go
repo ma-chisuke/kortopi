@@ -62,10 +62,13 @@ type tableMeta struct {
 	// itself where it is no partition, as a whole and by its name: USAGE on
 	// its schema, SELECT on it, and row-level security hides none of its rows
 	// from the role; foreignTop is true when that tree holds a foreign table.
-	// The check of the rows that the plan does not show reads the tree
-	// through its top, by its name, so it leaves out a tree that it may not
-	// read so, and one that holds a foreign table, whose read would reach the
-	// server of the foreign table (ADR-0090).
+	// Where the effect of the deletions can reach the tree outside its
+	// declared tables, the check of the rows that the plan does not show
+	// reads the tree through its top, by its name, so it then leaves out a
+	// tree that it may not read so, and one that holds a foreign table, whose
+	// read would reach the server of the foreign table (ADR-0090, ADR-0091).
+	// Neither reads a relation of the tree, so neither takes a lock on a
+	// partition that the declaration does not name.
 	topReadable, foreignTop bool
 	// hasRules is true when the catalogs mark the table as one that has, or
 	// had, rules, and rules holds those that can rewrite a write of an
@@ -315,7 +318,7 @@ func (s *Session) readColumns(ctx context.Context, metas map[declaration.TableNa
 			c.relkind IN ('r', 'p') AND COALESCE(pg_catalog.has_table_privilege(`+treeTopSQL+`, 'SELECT')
 				AND NOT pg_catalog.row_security_active(`+treeTopSQL+`)
 				AND pg_catalog.has_schema_privilege((SELECT tc.relnamespace FROM pg_catalog.pg_class AS tc WHERE tc.oid = `+treeTopSQL+`), 'USAGE'), false),
-			c.relispartition AND `+holdsForeignSQL(treeTopSQL)+`,
+			c.relispartition AND `+treeHoldsForeignSQL(treeTopSQL)+`,
 			ARRAY(SELECT ARRAY[an.nspname::pg_catalog.text, ac.relname::pg_catalog.text]
 				FROM pg_catalog.pg_partition_ancestors(c.oid::pg_catalog.regclass) WITH ORDINALITY AS pa(relid, n)
 				JOIN pg_catalog.pg_class AS ac ON ac.oid = pa.relid
@@ -585,6 +588,18 @@ const treeTopSQL = "COALESCE(pg_catalog.pg_partition_root(c.oid)::pg_catalog.oid
 func holdsForeignSQL(rel string) string {
 	return `EXISTS (SELECT FROM pg_catalog.pg_partition_tree(` + rel + `::pg_catalog.regclass) AS ft
 				JOIN pg_catalog.pg_class AS fc ON fc.oid = ft.relid WHERE fc.relkind = 'f')`
+}
+
+// treeHoldsForeignSQL is an SQL condition that is true when the relation
+// rel, an expression of type oid, is a foreign table or holds one in its
+// tree of partitions, at any depth, as the transaction sees the tree: a
+// recursive read of pg_inherits, which leaves out a partition pending
+// detach, as holdsForeignSQL does. Unlike pg_partition_tree, it reads no
+// relation of the tree, so it takes no lock on any (ADR-0091).
+func treeHoldsForeignSQL(rel string) string {
+	return `EXISTS (WITH RECURSIVE ft(rel) AS (SELECT ` + rel + ` UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits AS i JOIN ft ON i.inhparent = ft.rel
+				WHERE NOT i.inhdetachpending)
+				SELECT FROM ft JOIN pg_catalog.pg_class AS fc ON fc.oid = ft.rel WHERE fc.relkind = 'f')`
 }
 
 // defaultClassSQL is a scalar subquery that gives the default operator class

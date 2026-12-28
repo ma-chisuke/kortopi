@@ -212,9 +212,11 @@ type walk struct {
 // takes away, so the statement triggers of the relation fire all the same
 // (ADR-0081).
 type metKey struct {
-	// fromOID is the referencing relation, onDelete the action, and set the
-	// columns that SET NULL or SET DEFAULT sets.
+	// fromOID is the referencing relation, top the partitioned table at the
+	// top of its tree, or the relation itself, onDelete the action, and set
+	// the columns that SET NULL or SET DEFAULT sets.
 	fromOID  uint32
+	top      uint32
 	onDelete string
 	set      []string
 	// rows is true when the walk counted rows that the action deletes or
@@ -231,7 +233,7 @@ type metKey struct {
 // meet records that the walk met e, a foreign key with an action that
 // writes, and whether it counted rows that the action writes.
 func (w *walk) meet(e edge, rows bool, unknown plan.Unknown) {
-	k := metKey{fromOID: e.fromOID, onDelete: e.onDelete, rows: rows, unknown: unknown, disabled: e.triggersDisabled}
+	k := metKey{fromOID: e.fromOID, top: e.top, onDelete: e.onDelete, rows: rows, unknown: unknown, disabled: e.triggersDisabled}
 	if e.onDelete == "SET NULL" || e.onDelete == "SET DEFAULT" {
 		k.set = e.set
 	}

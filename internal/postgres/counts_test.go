@@ -94,7 +94,11 @@ func TestBoundsErrorOfCountsBelowTheBounds(t *testing.T) {
 // a rewrite, a change of the partitions, or a write before the save, does
 // not say that the database deleted or updated rows beyond the plan, and a
 // rewrite or a change of the partitions adds the step of running the command
-// outside the apply.
+// outside the apply. A line of the updates and the deletions that the
+// database counted outside the scanned part (ADR-0091) names each relation
+// with its counts, and its last line is that of rows beyond the plan, with
+// the step of naming the table; saved rows that the transaction wrote come
+// first.
 func TestBoundsErrorOfTheVersions(t *testing.T) {
 	t.Parallel()
 
@@ -121,7 +125,14 @@ func TestBoundsErrorOfTheVersions(t *testing.T) {
 		unclear   = " in a way that keeps the apply from telling whether it deleted or updated rows that the plan does not show"
 		stops     = ", so the apply stops before its commit: " + countCauses + " does that"
 		findThese = ": find what changes these tables, among the triggers, the rules, and the event triggers that the plan names, and change it"
+		findIt    = ": find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it"
+		outside   = `table app.b: the database counted 1 update in partition app.b_two in the transaction of the apply, where the plan shows no row, ` +
+			`within the updates that foreign key "b_code_fkey" (ON UPDATE CASCADE) can make: the database counted 2 updates, and the plan allows from 0 to 2`
+		beyond = "the database deleted or updated rows beyond the plan"
 	)
+	partition := func(name string, updated, deleted int64) outsideCount {
+		return outsideCount{name: declaration.TableName{Schema: "app", Name: name}, updated: updated, deleted: deleted}
+	}
 	settings := filepath.Join("data", "kortopi.toml")
 	for _, tt := range []struct {
 		name  string
@@ -146,6 +157,37 @@ func TestBoundsErrorOfTheVersions(t *testing.T) {
 				"the database deleted or updated rows beyond the plan, and the transaction of the apply changed other tables" + unclear + stops +
 				", or an action ON UPDATE of a foreign key" + findThese + ", or run a command that rewrites a table before or after the apply, rather than in its transaction" +
 				`, or, if it changes them on purpose, name them in allow_unplanned_changes of ` + settings + `, as allow_unplanned_changes = ["app.b", "app.c", "app.d"]`,
+		},
+		{
+			name:  "an update outside the scanned part",
+			lines: []boundLine{within("app", "b", []updateKey{key}, versionCount{outside: []outsideCount{partition("b_two", 1, 0)}})},
+			want: outside + "\n" + beyond + stops + ", or an action ON UPDATE of a foreign key" + findIt +
+				`, or, if it changes the table on purpose, name it in allow_unplanned_changes of ` + settings + `, as allow_unplanned_changes = ["app.b"]`,
+		},
+		{
+			name: "updates and deletions outside the scanned part in two partitions, without keys",
+			lines: []boundLine{
+				within("app", "c", nil, versionCount{outside: []outsideCount{partition("c_old", 0, 1), partition("c_two", 2, 1)}}),
+			},
+			want: "table app.c: the database counted 1 deletion in partition app.c_old, and 2 updates and 1 deletion in partition app.c_two in the transaction of the apply, " +
+				"where the plan shows no row, within the updates that the plan allows: the database counted 2 updates, and the plan allows from 0 to 2\n" +
+				beyond + stops + findIt + `, or, if it changes the table on purpose, name it in allow_unplanned_changes of ` + settings + `, as allow_unplanned_changes = ["app.c"]`,
+		},
+		{
+			name: "written rows before an update outside the scanned part",
+			lines: []boundLine{
+				within("app", "b", []updateKey{key}, versionCount{written: 1, outside: []outsideCount{partition("b_two", 1, 0)}}),
+			},
+			want: rows + "\n" + beyond + stops + ", or an action ON UPDATE of a foreign key" + findIt +
+				`, or, if it changes the table on purpose, name it in allow_unplanned_changes of ` + settings + `, as allow_unplanned_changes = ["app.b"]`,
+		},
+		{
+			name:  "an update outside the scanned part and a rewrite",
+			lines: []boundLine{within("app", "b", []updateKey{key}, versionCount{outside: []outsideCount{partition("b_two", 1, 0)}}), within("app", "c", nil, versionCount{rewritten: 1})},
+			want: outside + "\n" + rewrite + "\n" +
+				beyond + ", and the transaction of the apply changed another table" + unclear + stops +
+				", or an action ON UPDATE of a foreign key" + findThese + ", or run a command that rewrites a table before or after the apply, rather than in its transaction" +
+				`, or, if it changes them on purpose, name them in allow_unplanned_changes of ` + settings + `, as allow_unplanned_changes = ["app.b", "app.c"]`,
 		},
 		{
 			name:  "a partition that another session attached",

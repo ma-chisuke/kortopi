@@ -3,10 +3,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestApplyCountsTheReportedCasesCommand runs, as the binary does, the cases
@@ -42,6 +44,11 @@ import (
 //     write of the apply, and updates row 99 in the room that the rewrite
 //     gives. The check of the storage finds the table rewritten, and the
 //     apply stops (ADR-0090).
+//   - issue 251, cases 1 to 3: the check of the versions holds a table of
+//     15,000 to 100,000 rows that the plan does not show, on a database
+//     whose temp_file_limit lets few or no temporary files be written. The
+//     read finds the saved rows by their place, which needs no temporary
+//     file, so the apply commits, where it stopped on the limit (ADR-0091).
 func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 	const shop = `CREATE SCHEMA shop;
 		CREATE TABLE shop.categories (id integer PRIMARY KEY, name text NOT NULL);
@@ -197,6 +204,43 @@ func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 		END $$;
 		CREATE EVENT TRIGGER rw ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.rw();`
 	const rows243Second = `SELECT string_agg(concat_ws('/', id, code, parent_code, note), ' ' ORDER BY id) FROM e.r`
+	// issue251 is the schema of issue 251, whose series of rows that the
+	// declaration does not name ends at end, with work_mem at mem and
+	// temp_file_limit at limit for the sessions of the database.
+	issue251 := func(end int, mem, limit string) string {
+		return fmt.Sprintf(`CREATE SCHEMA app;
+			CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+			CREATE TABLE app.b (id int PRIMARY KEY, first text REFERENCES app.a (code) ON UPDATE CASCADE, note text);
+			INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+			INSERT INTO app.b VALUES (1, 'x', 'n');
+			INSERT INTO app.b SELECT g, NULL, 'n' FROM generate_series(1000, %d) AS g;
+			ANALYZE app.b;
+			DO $$ BEGIN EXECUTE format('ALTER DATABASE %%I SET work_mem = %%L', current_database(), '%s');
+				EXECUTE format('ALTER DATABASE %%I SET temp_file_limit = %%L', current_database(), '%s'); END $$;`, end, mem, limit)
+	}
+	const rows251 = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT (SELECT string_agg(id || '/' || first || '/' || note, ' ') FROM app.b WHERE id = 1)
+		UNION ALL SELECT count(*) || '/' || sum(id) FROM app.b`
+	files251 := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,first,note\n1,y,m\n"}
+	// stdout251 is the output of a committed apply of issue 251 for n rows
+	// that the declaration does not name.
+	stdout251 := func(n int) string {
+		return lines(
+			"app.a (upsert, key: id)",
+			"  ~ id=1  code: x -> y",
+			"  0 to insert, 1 to update",
+			"",
+			"app.b (upsert, key: id)",
+			"  ~ id=1  first: x -> y  note: n -> m",
+			"  0 to insert, 1 to update",
+			fmt.Sprintf("  %d stored rows are not declared, which mode upsert does not delete", n),
+			"",
+			"Plan: 0 to insert, 2 to update, 0 to delete in 2 tables.",
+			fmt.Sprintf("Not declared: %d stored rows in 1 table, which mode upsert does not delete.", n),
+			"",
+			"Applied: 0 inserted, 2 updated, 0 deleted.",
+		)
+	}
 	// nameUnshown is the last line of the error of the check of the
 	// versions for {table}, with the causes for {beyond}.
 	const nameUnshown = "kortopi: the database deleted or updated rows beyond the plan, so the apply stops before its commit: " +
@@ -541,6 +585,21 @@ func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 						"as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
 						"so the apply cannot tell whether it changed rows that the plan does not show\n" + rewrittenR,
 				},
+				{
+					name:   "issue 251, case 1, 15000 rows with work_mem at its least, and no temporary file",
+					schema: issue251(15999, "64kB", "0"), rows: rows251, files: files251,
+					wantStdout: stdout251(15000), wantRows: "[[1/y 2/z] [1/y/m] [15001/127492501]]",
+				},
+				{
+					name:   "issue 251, case 2, 100000 rows with the default work_mem, and no temporary file",
+					schema: issue251(100999, "4MB", "0"), rows: rows251, files: files251,
+					wantStdout: stdout251(100000), wantRows: "[[1/y 2/z] [1/y/m] [100001/5099950001]]",
+				},
+				{
+					name:   "issue 251, case 3, 30000 rows with work_mem at its least, and a limit above zero",
+					schema: issue251(30999, "64kB", "64kB"), rows: rows251, files: files251,
+					wantStdout: stdout251(30000), wantRows: "[[1/y 2/z] [1/y/m] [30001/479985001]]",
+				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					t.Parallel()
@@ -563,6 +622,127 @@ func TestApplyCountsTheReportedCasesCommand(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+// TestApplyCommitsBesideALockOfAnUndeclaredPartitionCommand runs, as the
+// binary does, the items of issue 250: an apply of the declared partition
+// app.b_one, whose keys reach the declared table app.a, so that the check of
+// the versions holds its tree (ADR-0090), while another session holds
+// app.b_two, a partition that the declaration does not name, in ACCESS
+// EXCLUSIVE mode. The check reads the declared partition alone, and takes no
+// lock on app.b_two (ADR-0091), so the apply commits: with --lock-timeout
+// 3s, where it waited for the lock until the timeout (item 1), and where the
+// other session asks for ACCESS EXCLUSIVE on app.b_one after the save, while
+// an event trigger at the end of the creation of a record of the allowance
+// waits for a lock that the test holds, where PostgreSQL ended the apply
+// with a deadlock (item 2): the request of the other session waits for the
+// commit of the apply, which waits for nothing that the session holds.
+func TestApplyCommitsBesideALockOfAnUndeclaredPartitionCommand(t *testing.T) {
+	const schema = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int, part text, first text, second text, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+		CREATE TABLE app.b_one PARTITION OF app.b FOR VALUES IN ('one');
+		CREATE TABLE app.b_two PARTITION OF app.b FOR VALUES IN ('two');
+		ALTER TABLE app.b_one ADD FOREIGN KEY (first) REFERENCES app.a (code) ON UPDATE CASCADE,
+			ADD FOREIGN KEY (second) REFERENCES app.a (code) ON UPDATE CASCADE;
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'one', 'x', 'x', 'n'), (99, 'two', 'z', 'z', 'n');`
+	// gate is the event trigger of item 2, which waits, once, at the end of
+	// the creation of the temporary table with a column "deleted", for a lock
+	// on public.gate.
+	const gate = `CREATE TABLE public.gate ();
+		CREATE FUNCTION public.at_record() RETURNS event_trigger LANGUAGE plpgsql AS $$
+			BEGIN IF COALESCE(current_setting('test.at_record', true), '') = '' AND EXISTS (SELECT FROM pg_catalog.pg_event_trigger_ddl_commands() AS c
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.objid WHERE a.attname = 'deleted' AND NOT a.attisdropped) THEN
+				PERFORM set_config('test.at_record', 'done', true); LOCK TABLE public.gate IN ACCESS SHARE MODE; END IF; END $$;
+		CREATE EVENT TRIGGER at_record ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.at_record();`
+	const rows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(concat_ws('/', tableoid::regclass, id, part, first, second, note), ' ' ORDER BY id)
+		FROM (SELECT tableoid, * FROM app.b_one UNION ALL SELECT tableoid, * FROM app.b_two) AS u`
+	files := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
+	// plan is the output of the plan, with events for the line of the event
+	// trigger, and applied that of the commit.
+	plan := func(events ...string) string {
+		return lines(append([]string{
+			"app.a (upsert, key: id)",
+			"  ~ id=1  code: x -> y",
+			"  0 to insert, 1 to update",
+			"",
+			"app.b_one (upsert, key: id, part)",
+			"  ~ id=1  part=one  first: x -> y  second: x -> y",
+			"  0 to insert, 1 to update",
+			"",
+			"Plan: 0 to insert, 2 to update, 0 to delete in 2 tables.",
+		}, events...)...)
+	}
+	applied := lines(
+		"",
+		"Applied: 0 inserted, 1 updated, 0 deleted.",
+		"Fewer than planned: 1 row to update of app.b_one held its declared values already, after the other writes of the apply.",
+	)
+	const wantRows = "[[1/y 2/z] [app.b_one/1/one/y/y/n app.b_two/99/two/z/z/n]]"
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			t.Parallel()
+			t.Run("item 1, a lock of another session with --lock-timeout", func(t *testing.T) {
+				t.Parallel()
+				db := srv.Database(t)
+				db.Exec(t, schema)
+				e := connect(t, db)
+				dir := writeFiles(t, files)
+				other := lockHolder(t, db, "LOCK TABLE app.b_two IN ACCESS EXCLUSIVE MODE")
+				code, stdout, stderr := e.command(t, "apply", "--dir", dir, "--lock-timeout", "3s")
+				if err := other.Rollback(context.Background()); err != nil {
+					t.Error(err)
+				}
+				if wantStdout := plan() + applied; code != exitOK || stdout != wantStdout || stderr != "" {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr empty", code, stdout, stderr, exitOK, wantStdout)
+				}
+				if got := fmt.Sprint(db.Query(t, rows)); got != wantRows {
+					t.Errorf("rows after the apply: %s, want %s", got, wantRows)
+				}
+			})
+			t.Run("item 2, a lock of another session that then asks for a declared partition", func(t *testing.T) {
+				t.Parallel()
+				db := srv.Database(t)
+				db.Exec(t, schema+gate)
+				e := connect(t, db)
+				dir := writeFiles(t, files)
+				other := lockHolder(t, db, "LOCK TABLE app.b_two IN ACCESS EXCLUSIVE MODE")
+				held := lockHolder(t, db, "LOCK TABLE public.gate IN ACCESS EXCLUSIVE MODE")
+				r, _ := e.start(t, nil, "apply", "--dir", dir)
+				waitForKortopi(t, db, "pid IN (SELECT pid FROM pg_catalog.pg_locks WHERE NOT granted AND relation = 'public.gate'::regclass)")
+				locked := make(chan error, 1)
+				go func() {
+					_, err := other.Exec(context.Background(), "LOCK TABLE app.b_one IN ACCESS EXCLUSIVE MODE")
+					locked <- err
+				}()
+				const waiting = "SELECT count(*) FROM pg_catalog.pg_locks WHERE NOT granted AND relation = 'app.b_one'::regclass AND mode = 'AccessExclusiveLock'"
+				for deadline := time.Now().Add(time.Minute); fmt.Sprint(db.Query(t, waiting)) != "[[1]]"; time.Sleep(20 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("the other session does not wait for app.b_one")
+					}
+				}
+				if err := held.Commit(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				code := r.wait(t)
+				if err := <-locked; err != nil {
+					t.Errorf("the lock of app.b_one by the other session: %v", err)
+				}
+				if err := other.Rollback(context.Background()); err != nil {
+					t.Error(err)
+				}
+				wantStdout := plan("The run can fire these event triggers, and the plan does not show what they do: at_record (ddl_command_end).") + applied
+				if code != exitOK || r.stdout.String() != wantStdout || r.stderr.String() != "" {
+					t.Errorf("kortopi apply = %d, stdout\n%s\nstderr\n%s\nwant %d, stdout\n%s\nstderr empty", code, r.stdout.String(), r.stderr.String(), exitOK, wantStdout)
+				}
+				if got := fmt.Sprint(db.Query(t, rows)); got != wantRows {
+					t.Errorf("rows after the apply: %s, want %s", got, wantRows)
+				}
+			})
 		})
 	}
 }

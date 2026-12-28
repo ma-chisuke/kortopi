@@ -364,8 +364,8 @@ func (lt *loadedTable) reachSQL(temp string, updates, deletes, noting bool, reac
 // recordReach returns prepare, the statements of the batch of a write of an
 // apply, with the statements that save the versions of the rows that the
 // plan does not show in each checked tree, each after the one that keeps the
-// relations of a partitioned tree that the newest catalogs hold
-// (versionSaves, ADR-0090), and then those that create the records of the
+// partitions that the newest catalogs hold below its partitioned roots
+// (versionSaves, ADR-0090, ADR-0091), and then those that create the records of the
 // rows that the actions ON UPDATE reach, after the first of them that reads
 // nothing, its pick, where the write is the first of the apply: the saves
 // and the records hold the rows as they are before the first write, in the
