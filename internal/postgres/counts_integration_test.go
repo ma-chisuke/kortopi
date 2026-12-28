@@ -2834,12 +2834,21 @@ func TestApplyCountsTheActionsOnUpdateForALimitedRole(t *testing.T) {
 // through its top, as under ADR-0090: the apply stops for a role that may
 // read the top, and the tree is left out, and the apply commits, for a role
 // without SELECT on the top and in a tree with a foreign partition.
+//
+// The rest of the tree is held by the counts of the transaction alone, and
+// the database counts no write of a statement that runs with track_counts
+// off, as in a function with SET track_counts = off, which a superuser can
+// make SECURITY DEFINER for any role: such an update of row 99 of app.b_two
+// commits. That is a limit of ADR-0091, where ADR-0090 stopped the apply by
+// the versions, and no count of an apply holds such a write, in any table.
+// The same update of row 77 of the declared partition still stops the
+// apply, by its versions.
 func TestApplyChecksATreeByItsDeclaredTables(t *testing.T) {
 	// The keys and the triggers are those of the partition, and b_touch,
-	// SECURITY DEFINER, runs {touch} whatever the role of the apply. {top} is
-	// the schema of the top, and {pk} its primary key, which a tree with a
-	// foreign partition cannot have: app.b_one then gets one of its own
-	// ({onePk}).
+	// SECURITY DEFINER, runs {touch} whatever the role of the apply, with the
+	// options {options}. {top} is the schema of the top, and {pk} its primary
+	// key, which a tree with a foreign partition cannot have: app.b_one then
+	// gets one of its own ({onePk}).
 	const schema = `CREATE SCHEMA app; CREATE SCHEMA hidden;
 		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
 		CREATE TABLE {top}.b (id int, part text, first text, second text, note text, owner int{pk}) PARTITION BY LIST (part);
@@ -2853,11 +2862,14 @@ func TestApplyChecksATreeByItsDeclaredTables(t *testing.T) {
 			BEGIN NEW.second := NEW.first; RETURN NEW; END $$;
 		CREATE TRIGGER b_second BEFORE UPDATE OF first ON app.b_one FOR EACH ROW
 			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.second();
-		CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+		CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER{options} AS $$
 			BEGIN {touch} RETURN NULL; END $$;
 		CREATE TRIGGER b_touch AFTER UPDATE OF first ON app.b_one FOR EACH ROW
 			WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`
 	const touchTwo = "UPDATE app.b_two SET note = note || '+' WHERE id = 99;"
+	// uncounted is the option of b_touch that takes its writes out of every
+	// count of the transaction.
+	const uncounted = " SET track_counts = off"
 	const writes = "GRANT USAGE ON SCHEMA app TO {role}; GRANT SELECT, INSERT, UPDATE, DELETE ON app.a, app.b_one TO {role};"
 	// owner is the foreign key of app.b_two whose action ON DELETE SET NULL
 	// writes row 77 where the apply deletes row 3 of app.a.
@@ -2883,7 +2895,8 @@ func TestApplyChecksATreeByItsDeclaredTables(t *testing.T) {
 			quoteLiteral(db.Name), quoteLiteral(db.Config.User), quoteLiteral(db.Config.Password))
 	}
 	tests := []struct {
-		name, top, grant, extra, touch string
+		// options are the options of app.touch, after SECURITY DEFINER.
+		name, top, grant, extra, touch, options string
 		// far adds the foreign partition app.b_far, whose server is the one
 		// of the test, noKey leaves the top without its primary key, and
 		// deletes adds owner, and applies app.a in mode sync, which deletes
@@ -2921,6 +2934,22 @@ func TestApplyChecksATreeByItsDeclaredTables(t *testing.T) {
 			// the apply holds it.
 			name: "a tree with a foreign partition whose row a trigger updates through the foreign table", top: "app", noKey: true, far: true,
 			touch: "UPDATE app.b_far SET note = note || '+' WHERE id = 99;", wantRows: "[[1/y 2/z] [1/one/y/y/n 99/two/z/z/n] [99/far/z/z/n+]]",
+		},
+		{
+			// The named limit: no count holds the update of row 99 of app.b_two
+			// by b_touch, and the check of the versions reads no row outside
+			// the declared partition, so the apply commits.
+			name: "a role that may read the top, and a write of another partition by a function that turns track_counts off", top: "app",
+			grant: writes + " GRANT SELECT ON app.b TO {role};", options: uncounted, wantRows: "[[1/y 2/z] [1/one/y/y/n 99/two/z/z/n+] [99/far/z/z/n]]",
+		},
+		{
+			// No count holds the update of row 77 either, but the check of the
+			// versions finds it.
+			name: "a role that may read the top, and a write of the declared partition by a function that turns track_counts off", top: "app",
+			grant: writes + " GRANT SELECT ON app.b TO {role};", options: uncounted,
+			extra: "INSERT INTO app.b_one VALUES (77, 'one', 'z', 'z', 'n');", touch: "UPDATE app.b_one SET note = note || '+' WHERE id = 77;",
+			wantErr: unshownError("app.b", `1 row that the plan does not show, within the updates that foreign keys "b_one_first_fkey" (ON UPDATE CASCADE) and `+
+				`"b_one_second_fkey" (ON UPDATE CASCADE) can make: the database counted 1 update, and the plan allows from 0 to 2`),
 		},
 		{
 			name: "a role that may read the top, where a deletion writes another partition", top: "app", deletes: true,
@@ -2964,7 +2993,7 @@ func TestApplyChecksATreeByItsDeclaredTables(t *testing.T) {
 						extra += owner
 						settings = config.New(map[declaration.TableName]config.Table{tn("app", "a"): {Mode: config.ModeSync}})
 					}
-					db.Exec(t, strings.NewReplacer("{top}", tt.top, "{pk}", pk, "{onePk}", onePk, "{touch}", touch).Replace(schema)+extra)
+					db.Exec(t, strings.NewReplacer("{top}", tt.top, "{pk}", pk, "{onePk}", onePk, "{touch}", touch, "{options}", tt.options).Replace(schema)+extra)
 					rows := `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
 						UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note, owner), ' ' ORDER BY id)
 						FROM (SELECT * FROM app.b_one UNION ALL SELECT * FROM app.b_two) AS b
