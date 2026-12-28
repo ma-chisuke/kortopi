@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -2975,6 +2976,110 @@ func TestApplyChecksAPartitionThatAnotherSessionAdds(t *testing.T) {
 					}
 					if after, want := fmt.Sprint(db.Query(t, rows)), "[[1/y 2/z] [1/one/y/y/n]]"; after != want {
 						t.Errorf("rows after the next apply: %s, want %s", after, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestApplyCommitsBesideAConcurrentDetachOfAnotherSession runs an apply of a
+// declared partition whose tree the check of the versions holds (ADR-0090),
+// in which another session attaches a partition before the save, as in
+// TestApplyChecksAPartitionThatAnotherSessionAdds, and begins a DETACH
+// PARTITION ... CONCURRENTLY of that partition, or of a partition that the
+// transaction sees, after the save, while an event trigger at the end of the
+// creation of a record of the allowance waits for a lock that the test
+// holds. The first transaction of the detach commits, and marks the
+// partition pending detach; the second waits for the commit of the apply.
+// The newest catalogs still hold the partition for the read, so the apply
+// commits, and the detach ends after it.
+func TestApplyCommitsBesideAConcurrentDetachOfAnotherSession(t *testing.T) {
+	const schema = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int, part text, first text, second text, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+		CREATE TABLE app.b_one PARTITION OF app.b FOR VALUES IN ('one');
+		CREATE TABLE app.b_two PARTITION OF app.b FOR VALUES IN ('two');
+		ALTER TABLE app.b_one ADD FOREIGN KEY (first) REFERENCES app.a (code) ON UPDATE CASCADE,
+			ADD FOREIGN KEY (second) REFERENCES app.a (code) ON UPDATE CASCADE;
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'one', 'x', 'x', 'n'), (99, 'two', 'z', 'z', 'n');
+		CREATE TABLE app.b_new (id int NOT NULL, part text NOT NULL, first text, second text, note text);
+		INSERT INTO app.b_new VALUES (500, 'new', 'z', 'z', 'n');
+		CREATE TABLE public.gate ();
+		CREATE FUNCTION public.at_record() RETURNS event_trigger LANGUAGE plpgsql AS $$
+			BEGIN IF COALESCE(current_setting('test.at_record', true), '') = '' AND EXISTS (SELECT FROM pg_catalog.pg_event_trigger_ddl_commands() AS c
+				JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.objid WHERE a.attname = 'deleted' AND NOT a.attisdropped) THEN
+				PERFORM set_config('test.at_record', 'done', true); LOCK TABLE public.gate IN ACCESS SHARE MODE; END IF; END $$;
+		CREATE EVENT TRIGGER at_record ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.at_record();`
+	const rows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id) FROM app.b_one`
+	files := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			for _, partition := range []string{"app.b_new", "app.b_two"} {
+				t.Run(partition, func(t *testing.T) {
+					db := database(t, srv)
+					db.Exec(t, schema)
+					dir := writeFiles(t, files)
+					decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+						csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note"),
+					}}
+					beforeSave := holder(t, db, "LOCK TABLE app.a IN ACCESS EXCLUSIVE MODE")
+					gate := holder(t, db, "LOCK TABLE public.gate IN ACCESS EXCLUSIVE MODE")
+					s, err := ConnectConfig(runContext(t), db.Config, Options{Dir: dir, Apply: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					type result struct {
+						r   *apply.Result
+						err error
+					}
+					done := make(chan result, 1)
+					go func() {
+						r, err := apply.Run(t.Context(), decl, nil, s, apply.Options{MaxDelete: apply.DefaultMaxDelete})
+						done <- result{r, err}
+					}()
+					waitForBackend(t, db, "wait_event_type = 'Lock'")
+					if _, err := beforeSave.Exec(t.Context(), "ALTER TABLE app.b ATTACH PARTITION app.b_new FOR VALUES IN ('new')"); err != nil {
+						t.Fatal(err)
+					}
+					if err := beforeSave.Commit(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					waitForBackend(t, db, "pid IN (SELECT pid FROM pg_catalog.pg_locks WHERE NOT granted AND relation = 'public.gate'::regclass)")
+					detached := make(chan error, 1)
+					go func() {
+						conn, err := pgx.ConnectConfig(context.Background(), db.Config)
+						if err != nil {
+							detached <- err
+							return
+						}
+						defer func() { _ = conn.Close(context.Background()) }()
+						_, err = conn.Exec(context.Background(), "ALTER TABLE app.b DETACH PARTITION "+partition+" CONCURRENTLY")
+						detached <- err
+					}()
+					pending := "SELECT inhdetachpending FROM pg_catalog.pg_inherits WHERE inhrelid = '" + partition + "'::regclass"
+					for deadline := time.Now().Add(time.Minute); fmt.Sprint(db.Query(t, pending)) != "[[t]]"; time.Sleep(20 * time.Millisecond) {
+						if time.Now().After(deadline) {
+							t.Fatalf("%s is not pending detach: %v", partition, db.Query(t, pending))
+						}
+					}
+					if err := gate.Commit(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					got := <-done
+					if err := s.Close(context.Background()); err != nil {
+						t.Error(err)
+					}
+					if err := <-detached; err != nil {
+						t.Errorf("the detach of %s: %v", partition, err)
+					}
+					if got.err != nil || got.r.Updated != 1 || fmt.Sprint(got.r.Uneven) != "[{app.b_one update 0 1}]" {
+						t.Fatalf("apply = %+v, %v, want 1 updated, and uneven [{app.b_one update 0 1}]", got.r, got.err)
+					}
+					if after, want := fmt.Sprint(db.Query(t, rows)), "[[1/y 2/z] [1/one/y/y/n]]"; after != want {
+						t.Errorf("rows after the apply: %s, want %s", after, want)
 					}
 				})
 			}
