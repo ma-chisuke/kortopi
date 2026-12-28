@@ -2708,6 +2708,87 @@ func TestApplyChecksNoTreeThatItMayNotRead(t *testing.T) {
 	}
 }
 
+// TestApplyStopsOnAPartitionThatAnotherSessionAttaches runs an apply of a
+// declared partition whose tree the check of the versions holds (ADR-0090)
+// while another session attaches a partition to the tree. The other session
+// holds app.b_one in SHARE mode, so the apply waits in its first write, after
+// the save, and then attaches app.b_new, which needs no more than SHARE
+// UPDATE EXCLUSIVE on app.b, and commits. The save holds no row of app.b_new,
+// so the apply stops before its commit, with a line that names the other
+// session, and the advice to run the apply again. The next apply saves the
+// rows of app.b_new, and commits.
+func TestApplyStopsOnAPartitionThatAnotherSessionAttaches(t *testing.T) {
+	const schema = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int, part text, first text, second text, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+		CREATE TABLE app.b_one PARTITION OF app.b FOR VALUES IN ('one');
+		CREATE TABLE app.b_two PARTITION OF app.b FOR VALUES IN ('two');
+		ALTER TABLE app.b_one ADD FOREIGN KEY (first) REFERENCES app.a (code) ON UPDATE CASCADE,
+			ADD FOREIGN KEY (second) REFERENCES app.a (code) ON UPDATE CASCADE;
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'one', 'x', 'x', 'n'), (99, 'two', 'z', 'z', 'n');
+		CREATE TABLE app.b_new (id int NOT NULL, part text NOT NULL, first text, second text, note text);
+		INSERT INTO app.b_new VALUES (500, 'new', 'z', 'z', 'n');`
+	const rows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id) FROM app.b_one`
+	const want = "table app.b: another session attached a partition to the tree of the table after the apply began, " +
+		"and the apply did not save the rows of that partition, so it cannot tell whether its transaction changed them\n" +
+		"another session attached a partition to the table after the apply began, so the apply stops before its commit: " +
+		"run the apply again, and make schema changes before an apply, not while it runs"
+	files := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
+	decl := func(dir string) *declaration.Declaration {
+		return &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+			csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note"),
+		}}
+	}
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, schema)
+			dir := writeFiles(t, files)
+			before := fmt.Sprint(db.Query(t, rows))
+			locker := holder(t, db, "LOCK TABLE app.b_one IN SHARE MODE")
+			s, err := ConnectConfig(runContext(t), db.Config, Options{Dir: dir, Apply: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				r   *apply.Result
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				r, err := apply.Run(t.Context(), decl(dir), nil, s, apply.Options{MaxDelete: apply.DefaultMaxDelete})
+				done <- result{r, err}
+			}()
+			waitForBackend(t, db, "wait_event_type = 'Lock'")
+			if _, err := locker.Exec(t.Context(), "ALTER TABLE app.b ATTACH PARTITION app.b_new FOR VALUES IN ('new')"); err != nil {
+				t.Fatal(err)
+			}
+			if err := locker.Commit(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			got := <-done
+			if err := s.Close(context.Background()); err != nil {
+				t.Error(err)
+			}
+			if got.err == nil || got.err.Error() != want {
+				t.Fatalf("apply = %+v, %v, want the error:\n%s", got.r, got.err, want)
+			}
+			if after := fmt.Sprint(db.Query(t, rows)); after != before {
+				t.Errorf("rows after the failed apply: %s, want %s", after, before)
+			}
+			r, err := applyWith(t, db, decl(dir), nil, apply.Options{MaxDelete: apply.DefaultMaxDelete})
+			if err != nil || r.Updated != 1 || fmt.Sprint(r.Uneven) != "[{app.b_one update 0 1}]" {
+				t.Fatalf("the next apply = %+v, %v, want 1 updated, and uneven [{app.b_one update 0 1}]", r, err)
+			}
+			if after, want := fmt.Sprint(db.Query(t, rows)), "[[1/y 2/z] [1/one/y/y/n]]"; after != want {
+				t.Errorf("rows after the next apply: %s, want %s", after, want)
+			}
+		})
+	}
+}
+
 // A write of an apply that finds its rows written already by a trigger goes
 // on, whatever the names of the tables, where the counts and the comparison
 // before the commit hold the result (ADR-0084), as the two cases of issue

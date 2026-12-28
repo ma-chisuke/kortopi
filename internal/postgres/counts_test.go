@@ -116,6 +116,7 @@ func TestBoundsErrorOfTheVersions(t *testing.T) {
 		rewrite   = "table app.c: the transaction of the apply rewrote the table after its first write, as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, so the apply cannot tell whether it changed rows that the plan does not show"
 		parts     = "table app.b: the transaction of the apply attached, detached, created, or dropped a partition in the tree of the table after its first write, so the apply cannot tell whether it changed rows that the plan does not show"
 		early     = "table app.c: the database counted 1 deletion in the transaction of the apply before its first write, which an event trigger that fires for a temporary table of the apply can make, also in a block that it rolls back, so the apply cannot tell which rows were written"
+		attached  = "table app.d: another session attached a partition to the tree of the table after the apply began, and the apply did not save the rows of that partition, so it cannot tell whether its transaction changed them"
 		unclear   = " in a way that keeps the apply from telling whether it deleted or updated rows that the plan does not show"
 		stops     = ", so the apply stops before its commit: " + countCauses + " does that"
 		findThese = ": find what changes these tables, among the triggers, the rules, and the event triggers that the plan names, and change it"
@@ -133,6 +134,21 @@ func TestBoundsErrorOfTheVersions(t *testing.T) {
 				"the database deleted or updated rows beyond the plan, and the transaction of the apply changed other tables" + unclear + stops +
 				", or an action ON UPDATE of a foreign key" + findThese + ", or run a command that rewrites a table before or after the apply, rather than in its transaction" +
 				`, or, if it changes them on purpose, name them in allow_unplanned_changes of ` + settings + `, as allow_unplanned_changes = ["app.b", "app.c"]`,
+		},
+		{
+			name:  "a partition that another session attached",
+			lines: []boundLine{within("app", "d", nil, versionCount{attached: 1, partitioned: true})},
+			want: attached + "\n" +
+				"another session attached a partition to the table after the apply began, so the apply stops before its commit: " +
+				"run the apply again, and make schema changes before an apply, not while it runs",
+		},
+		{
+			name:  "written rows and a partition that another session attached",
+			lines: []boundLine{within("app", "b", []updateKey{key}, versionCount{written: 1}), within("app", "d", nil, versionCount{attached: 1, partitioned: true})},
+			want: rows + "\n" + attached + "\n" +
+				"the database deleted or updated rows beyond the plan, and another session attached a partition to another table after the apply began" + stops +
+				", or an action ON UPDATE of a foreign key: find what changes the table, among the triggers, the rules, and the event triggers that the plan names, and change it" +
+				`, or, if it changes the table on purpose, name it in allow_unplanned_changes of ` + settings + `, as allow_unplanned_changes = ["app.b"]`,
 		},
 		{
 			name:  "a change of the partitions and a rewrite",

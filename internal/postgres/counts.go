@@ -597,8 +597,10 @@ func (b *treeBound) check(name declaration.TableName, got written, named bool) b
 // the apply all the same.
 func (l boundLine) letThrough() bool {
 	if l.versions != nil {
-		// The check of the versions leaves out a tree that the setting names.
-		return !l.named && !dotted(l.name)
+		// The check of the versions leaves out a tree that the setting
+		// names, but a partition that another session attached is no cause
+		// for the setting: the next apply saves its rows.
+		return !l.named && !dotted(l.name) && l.versions.kind() != versionsAttached
 	}
 	return !l.named && !l.short() && !l.b.moves && !dotted(l.name) && (!l.b.sync || !l.moreDeletions)
 }
@@ -762,9 +764,10 @@ func (l boundLine) text(settingsFile string) string {
 // wrote before the first write of the apply, where the database counted
 // such writes; a change of the partitions of the tree after the first
 // write; a rewrite of the table or of a partition of it after the first
-// write; or the rows that the plan does not show that the transaction
-// deleted or updated, with the counts of the updates and their bounds,
-// within which they fell.
+// write; the rows that the plan does not show that the transaction deleted
+// or updated, with the counts of the updates and their bounds, within which
+// they fell; or a partition that another session attached to the tree after
+// the snapshot.
 func (l boundLine) versionsText() string {
 	v := l.versions
 	line := "table " + l.name.String() + ": "
@@ -791,6 +794,9 @@ func (l boundLine) versionsText() string {
 		return line + "the transaction of the apply rewrote " + what + " after its first write, " +
 			"as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, " +
 			"so the apply cannot tell whether it changed rows that the plan does not show"
+	case versionsAttached:
+		return line + "another session attached a partition to the tree of the table after the apply began, " +
+			"and the apply did not save the rows of that partition, so it cannot tell whether its transaction changed them"
 	}
 	within := "the updates that the plan allows"
 	if len(l.b.keys) > 0 {
@@ -829,27 +835,49 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 	settingsFile := filepath.Join(c.s.dir, config.FileName)
 	out := make([]string, 0, len(lines)+1)
 	var through []string
-	// unclear is true where a line of the versions cannot tell whether rows
+	// unclear counts the lines of the versions that cannot tell whether rows
 	// changed: a write before the save, a change of the partitions, or a
 	// rewrite, of which the last two are commands that the step can move out
-	// of the apply.
-	var beyond, short, byKeys, keyed, unclear, rewrites, partitions bool
+	// of the apply. attached counts the lines of a partition that another
+	// session attached, and own the other lines, whose causes the
+	// transaction holds.
+	var beyond, short, byKeys, keyed, rewrites, partitions bool
+	var unclear, attached, own int
 	for _, l := range lines {
 		out = append(out, l.text(settingsFile))
+		kind := l.versionsKind()
+		if kind == versionsAttached {
+			attached++
+			continue
+		}
+		own++
 		if l.letThrough() {
 			through = append(through, strconv.Quote(l.name.String()))
 		}
-		kind := l.versionsKind()
 		beyond = beyond || l.moreDeletions || l.moreUpdates || kind == versionsRows
-		unclear = unclear || kind == versionsEarly || kind == versionsPartitions || kind == versionsRewrite
+		if kind == versionsEarly || kind == versionsPartitions || kind == versionsRewrite {
+			unclear++
+		}
 		rewrites = rewrites || kind == versionsRewrite
 		partitions = partitions || kind == versionsPartitions
 		short = short || l.short()
 		byKeys = byKeys || l.moreUpdates || l.namesDeleteKeys() || l.writtenByKeys()
 		keyed = keyed || l.namesKeys() || l.namesDeleteKeys()
 	}
+	// A partition that another session attached does not come back in the
+	// next apply, which saves its rows, as a change of the schema of another
+	// session does not (ADR-0082).
+	const attachedWhat = " after the apply began"
+	if own == 0 {
+		these := "these tables"
+		if attached == 1 {
+			these = "the table"
+		}
+		return errors.New(strings.Join(append(out, "another session attached a partition to "+these+attachedWhat+
+			", so the apply stops before its commit: run the apply again, and make schema changes before an apply, not while it runs"), "\n"))
+	}
 	these, them := "these tables", "them"
-	if len(lines) == 1 {
+	if own == 1 {
 		these, them = "the table", "it"
 	}
 	var what string
@@ -865,10 +893,16 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 	// say that the database deleted or updated rows beyond the plan.
 	const unclearWhat = " in a way that keeps the apply from telling whether it deleted or updated rows that the plan does not show"
 	switch {
-	case unclear && what == "":
+	case unclear > 0 && what == "":
 		what = "the transaction of the apply changed " + these + unclearWhat
-	case unclear:
+	case unclear > 0:
 		what += ", and the transaction of the apply changed other tables" + unclearWhat
+	}
+	switch {
+	case attached == 1:
+		what += ", and another session attached a partition to another table" + attachedWhat
+	case attached > 1:
+		what += ", and another session attached partitions to other tables" + attachedWhat
 	}
 	causes := countCauses + " does that"
 	if byKeys {
@@ -888,7 +922,7 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 		// what it does as well outside the transaction of the apply, where
 		// the check of the versions does not see it.
 		command, table := "the command", "the table"
-		if len(lines) > 1 {
+		if own > 1 {
 			command, table = "a command", "a table"
 		}
 		does := "rewrites " + table
@@ -902,14 +936,14 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 	}
 	if len(through) > 0 {
 		changes := them
-		if len(lines) == 1 {
+		if own == 1 {
 			changes = "the table"
 		}
 		names, list := "them", "["+strings.Join(through, ", ")+"]"
 		if len(through) == 1 {
 			names = "it"
 		}
-		if len(through) < len(lines) {
+		if len(through) < own {
 			names = "those that naming lets through"
 			if len(through) == 1 {
 				names = "the one that naming lets through"

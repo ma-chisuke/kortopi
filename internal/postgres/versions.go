@@ -34,7 +34,11 @@ import (
 // saved rows alone, so a partition that the transaction attaches after the
 // save, with its rows, is no part of it, and one that it detaches or drops
 // takes its saved rows away: the read also compares the relations of the
-// tree with those that the save holds. A write of the transaction before
+// tree, as the transaction sees them, with those that the save holds, and
+// with those of the newest catalogs, which also hold a partition that
+// another session attached after the snapshot, whose rows the save does not
+// hold. The read finds the top by its name, and stops where the name finds
+// no table. A write of the transaction before
 // the save changes the rows that the save sees, which no version tells, so
 // the save also holds the updates and the deletions that the database
 // counted in each relation of the tree up to its scan, in the same
@@ -106,7 +110,7 @@ func (s *Session) versionSaves() []versionSave {
 	out := make([]versionSave, 0, len(tops))
 	for _, top := range tops {
 		v := trees[top]
-		excluded, ok := s.shownRows(top)
+		excluded, ok := s.shownRows(v)
 		if !ok {
 			continue
 		}
@@ -117,7 +121,7 @@ func (s *Session) versionSaves() []versionSave {
 	return out
 }
 
-// shownRows returns the queries of the rows of the tree top that the plan
+// shownRows returns the queries of the rows of the tree of v that the plan
 // shows as written, by their tableoid and ctid in the snapshot: those that
 // the updates of the plan write, and those that the deletions of an apply
 // that deletes delete, in each declared table of the tree, and the rows of
@@ -126,11 +130,11 @@ func (s *Session) versionSaves() []versionSave {
 // false where the role may not read the system columns of such a declared
 // table, which a privilege on each column does not give (wholeReadable): the
 // tree is then not checked.
-func (s *Session) shownRows(top uint32) ([]string, bool) {
+func (s *Session) shownRows(v versionSave) ([]string, bool) {
 	var out []string
 	for _, name := range sortedNames(s.loaded) {
 		lt := s.loaded[name]
-		if lt.top != top {
+		if lt.top != v.top {
 			continue
 		}
 		kinds := lt.writtenKinds(lt.updates > 0 && len(lt.c.compare) > 0, s.writesDeletes && lt.sync && lt.deletes > 0)
@@ -145,7 +149,7 @@ func (s *Session) shownRows(top uint32) ([]string, bool) {
 	}
 	if s.writesDeletes && s.effect != "" {
 		out = append(out, "SELECT e.rel, e.tid FROM "+s.effect+" AS e WHERE (e.kind OPERATOR(pg_catalog.=) '"+kindDeleted+
-			"' OR e.kind OPERATOR(pg_catalog.=) '"+kindChanged+"') AND e.rel OPERATOR(pg_catalog.=) ANY (ARRAY("+treeRelationsSQL(top)+"))")
+			"' OR e.kind OPERATOR(pg_catalog.=) '"+kindChanged+"') AND e.rel OPERATOR(pg_catalog.=) ANY (ARRAY("+treeRelationsSQL(v)+"))")
 	}
 	return out, true
 }
@@ -190,7 +194,7 @@ func (s *Session) saveSQL(v versionSave, excluded []string) string {
 			treeAlias + ".tableoid AND o.tid OPERATOR(pg_catalog.=) " + treeAlias + ".ctid)"
 	}
 	updated, deleted := "pg_catalog.pg_stat_get_xact_tuples_updated(r.rel)", "pg_catalog.pg_stat_get_xact_tuples_deleted(r.rel)"
-	relations := " FROM (" + treeRelationsSQL(v.top) + ") AS r(rel)"
+	relations := " FROM (" + treeRelationsSQL(v) + ") AS r(rel)"
 	var starts []string
 	for _, rel := range slices.Sorted(maps.Keys(s.writtenStart)) {
 		if n := s.writtenStart[rel]; n.updated != 0 || n.deleted != 0 {
@@ -206,13 +210,40 @@ func (s *Session) saveSQL(v versionSave, excluded []string) string {
 		" UNION ALL SELECT r.rel, NULL, NULL, pg_catalog.pg_relation_filenode(r.rel), " + updated + ", " + deleted + relations
 }
 
-// treeRelationsSQL returns the query of the relations of the tree of top,
-// by their OIDs, in one column: top itself, and every partition below it,
-// at any depth. pg_partition_tree gives no row for a relation that no longer
-// exists.
-func treeRelationsSQL(top uint32) string {
-	oid := strconv.FormatUint(uint64(top), 10) + "::pg_catalog.oid"
+// treeRelationsSQL returns the query of the relations of the tree of v, by
+// their OIDs, in one column, as the transaction sees them: the top itself,
+// and, below a partitioned table, every partition at any depth, by a
+// recursive read of pg_inherits, but a partition pending detach, which a
+// query of the tree leaves out. An ordinary read of the catalogs sees the
+// snapshot of the transaction and what the transaction itself changed since,
+// and no partition that another session attached after the snapshot, so a
+// difference between two such reads is a change of the transaction itself
+// (newestRelationsSQL).
+func treeRelationsSQL(v versionSave) string {
+	oid := oidLiteral(v.top)
+	if !v.partitioned {
+		return "SELECT " + oid + " AS rel"
+	}
+	return "WITH RECURSIVE tr(rel) AS (SELECT " + oid + " UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits AS i JOIN tr " +
+		"ON i.inhparent OPERATOR(pg_catalog.=) tr.rel WHERE NOT i.inhdetachpending) SELECT tr.rel FROM tr"
+}
+
+// newestRelationsSQL returns the query of the relations of the tree of v in
+// the newest catalogs, by their OIDs, in one column: pg_partition_tree looks
+// the partitions up as PostgreSQL does for a statement, not in the snapshot
+// of the transaction, so it also finds a partition that another session
+// attached after the snapshot. ATTACH PARTITION takes SHARE UPDATE EXCLUSIVE
+// on the partitioned table, which the ACCESS SHARE of the save does not hold
+// off where the tree has no default partition. It gives no row for a
+// relation that no longer exists.
+func newestRelationsSQL(v versionSave) string {
+	oid := oidLiteral(v.top)
 	return "SELECT " + oid + " AS rel UNION SELECT pt.relid::pg_catalog.oid FROM pg_catalog.pg_partition_tree(" + oid + "::pg_catalog.regclass) AS pt"
+}
+
+// oidLiteral returns oid as a literal of the type oid.
+func oidLiteral(oid uint32) string {
+	return strconv.FormatUint(uint64(oid), 10) + "::pg_catalog.oid"
 }
 
 // saveWhat says what the save of v does, in its errors.
@@ -228,9 +259,12 @@ const versionsWhat = "read the rows that the plan does not show and the transact
 // that the tree no longer holds at their tableoid and ctid with their xmin,
 // in relations that kept their file node; the relations of saved rows whose
 // file node changed; the updates and the deletions that the database
-// counted in the tree before the save; and the relations that the tree holds
-// now and the save does not, or that the save holds and the tree no longer
-// does. It returns "" where the session holds no save.
+// counted in the tree before the save; the relations that the transaction
+// sees in the tree now and the save does not hold, or that the save holds
+// and the transaction no longer sees there; and the relations that the
+// newest catalogs hold in the tree and the transaction does not see, which
+// another session attached after the snapshot. It returns "" where the
+// session holds no save.
 func (s *Session) versionsSQL() string {
 	parts := make([]string, 0, len(s.versions))
 	for i, v := range s.versions {
@@ -240,11 +274,13 @@ func (s *Session) versionsSQL() string {
 		counted := func(column string) string {
 			return "(SELECT COALESCE(pg_catalog.sum(" + y + "." + column + "), 0) FROM " + v.temp + " AS " + y + " WHERE " + y + ".tid IS NULL)"
 		}
-		changed := "(SELECT pg_catalog.count(*) FROM (" + treeRelationsSQL(v.top) + ") AS n(rel) FULL JOIN (SELECT " + y + ".rel FROM " + v.temp + " AS " + y +
+		changed := "(SELECT pg_catalog.count(*) FROM (" + treeRelationsSQL(v) + ") AS n(rel) FULL JOIN (SELECT " + y + ".rel FROM " + v.temp + " AS " + y +
 			" WHERE " + y + ".tid IS NULL) AS z(rel) ON z.rel OPERATOR(pg_catalog.=) n.rel WHERE n.rel IS NULL OR z.rel IS NULL)"
+		attached := "(SELECT pg_catalog.count(*) FROM (" + newestRelationsSQL(v) + ") AS w(rel) WHERE NOT EXISTS (SELECT FROM (" + treeRelationsSQL(v) +
+			") AS n(rel) WHERE n.rel OPERATOR(pg_catalog.=) w.rel))"
 		parts = append(parts, "SELECT "+strconv.Itoa(i)+
 			", pg_catalog.count(*) FILTER (WHERE r.rewritten IS NOT TRUE AND ("+treeAlias+".xmin OPERATOR(pg_catalog.=) "+x+".xm) IS NOT TRUE)"+
-			", pg_catalog.count(DISTINCT "+x+".rel) FILTER (WHERE r.rewritten), "+counted("upd")+", "+counted("del")+", "+changed+
+			", pg_catalog.count(DISTINCT "+x+".rel) FILTER (WHERE r.rewritten), "+counted("upd")+", "+counted("del")+", "+changed+", "+attached+
 			" FROM "+v.temp+" AS "+x+" LEFT JOIN ("+rewritten+") AS r(rel, rewritten) ON r.rel OPERATOR(pg_catalog.=) "+x+".rel"+
 			" LEFT JOIN "+v.from()+" AS "+treeAlias+" ON "+treeAlias+".tableoid OPERATOR(pg_catalog.=) "+x+".rel AND "+
 			treeAlias+".ctid OPERATOR(pg_catalog.=) "+x+".tid WHERE "+x+".tid IS NOT NULL")
@@ -279,28 +315,34 @@ func (s *Session) versionsGoneAdvice(err *pgconn.PgError) string {
 // written, the saved rows that the transaction deleted or updated, in
 // relations that kept their file node; rewritten, the relations of saved
 // rows that a command rewrote; updated and deleted, the updates and the
-// deletions that the database counted in the tree before the save; and
+// deletions that the database counted in the tree before the save;
 // relations, the relations that the transaction added to the tree or took
 // from it after the save, as by an ATTACH, a DETACH, a CREATE, or a DROP of
-// a partition. A tree that is partitioned gets the error of a rewrite that
-// names its partitions.
+// a partition; and attached, the partitions that another session attached
+// to the tree after the snapshot, whose rows the save could not hold. A tree
+// that is partitioned gets the error of a rewrite that names its
+// partitions.
 type versionCount struct {
-	written, rewritten, updated, deleted, relations int64
-	partitioned                                     bool
+	written, rewritten, updated, deleted, relations, attached int64
+	partitioned                                               bool
 }
 
 // fails reports whether the check of the versions stops the apply.
 func (v versionCount) fails() bool {
-	return v.written > 0 || v.rewritten > 0 || v.updated > 0 || v.deleted > 0 || v.relations > 0
+	return v.written > 0 || v.rewritten > 0 || v.updated > 0 || v.deleted > 0 || v.relations > 0 || v.attached > 0
 }
 
 // The kinds of what the check of the versions found in a tree, in the
 // order of their precedence: a tree gets the line of the first that holds.
+// What the transaction did comes before a partition that another session
+// attached: a cause of the transaction comes back in the next apply, and
+// such a partition does not.
 const (
 	versionsEarly      = iota + 1 // a write of the tree before the save
 	versionsPartitions            // a relation more or less in the tree
 	versionsRewrite               // a rewrite of a relation of saved rows
 	versionsRows                  // saved rows that the transaction wrote
+	versionsAttached              // a partition of another session
 )
 
 // kind returns the kind of the line of the tree, by the precedence of the
@@ -313,8 +355,10 @@ func (v versionCount) kind() int {
 		return versionsPartitions
 	case v.rewritten > 0:
 		return versionsRewrite
+	case v.written > 0:
+		return versionsRows
 	}
-	return versionsRows
+	return versionsAttached
 }
 
 // versionsReading reads the rows of versionsSQL as a statement of a batch of
@@ -330,15 +374,15 @@ type versionsReading struct {
 func (r *versionsReading) read(res *pgconn.Result) {
 	r.out = make(map[uint32]versionCount, len(r.saves))
 	for _, row := range res.Rows {
-		if len(row) != 6 {
-			r.err = fmt.Errorf("the statement returned %d columns, not 6", len(row))
+		if len(row) != 7 {
+			r.err = fmt.Errorf("the statement returned %d columns, not 7", len(row))
 			return
 		}
 		i, err := strconv.Atoi(string(row[0]))
 		if err == nil && (i < 0 || i >= len(r.saves)) {
 			err = fmt.Errorf("the read returned the save number %d of %d", i, len(r.saves))
 		}
-		var n [5]int64
+		var n [6]int64
 		for j := range n {
 			if err == nil {
 				n[j], err = strconv.ParseInt(string(row[1+j]), 10, 64)
@@ -349,7 +393,7 @@ func (r *versionsReading) read(res *pgconn.Result) {
 			return
 		}
 		r.out[r.saves[i].top] = versionCount{
-			written: n[0], rewritten: n[1], updated: n[2], deleted: n[3], relations: n[4], partitioned: r.saves[i].partitioned,
+			written: n[0], rewritten: n[1], updated: n[2], deleted: n[3], relations: n[4], attached: n[5], partitioned: r.saves[i].partitioned,
 		}
 	}
 }
