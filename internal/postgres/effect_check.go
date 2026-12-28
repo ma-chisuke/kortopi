@@ -130,6 +130,11 @@ func (s *Session) runDeferred(ctx context.Context, count bool) (afterWrites, err
 	if len(s.versions) > 0 {
 		after = append(after, batchStatement{what: versionsWhat, sql: s.versionsSQL(), read: versions.read})
 	}
+	if s.beforeDeferred != nil {
+		if err := s.beforeDeferred(ctx, s.tx); err != nil {
+			return afterWrites{}, err
+		}
+	}
 	_, _, failed, _, err := s.execWrite(ctx, nil, batchStatement{what: deferredWhat, sql: "SET CONSTRAINTS ALL IMMEDIATE"}, after...)
 	if err == nil {
 		if count && reading.err != nil {

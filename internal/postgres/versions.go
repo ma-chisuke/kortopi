@@ -525,8 +525,11 @@ const versionsWhat = "read the rows that the plan does not show and the transact
 // read finds each saved row by its ctid, with a scan of the table by ctid
 // for each, which a subquery that OFFSET 0 keeps from being flattened into a
 // join holds to: the read then needs no memory and no temporary file for the
-// rows, however many the table holds. Any other scanned part is joined with
-// the saved rows, whose room grows with them (ADR-0091).
+// rows, however many the table holds. That scan is a TID scan whatever the
+// database, the role, or the connection sets: the read runs in the pinned
+// settings, which hold enable_tidscan on (settings), as a write and the
+// commit give it back the value of the session. Any other scanned part is
+// joined with the saved rows, whose room grows with them (ADR-0091).
 //
 // A relation that the save holds as only the newest catalogs held it is a
 // partition that another session attached after the snapshot of the

@@ -243,7 +243,7 @@ func TestSettingsOfTheSessionReadBack(t *testing.T) {
 				{name: "other values with a comma or a quote", params: map[string]string{
 					"DateStyle": "SQL, DMY", "TimeZone": "<+09>-09", "IntervalStyle": "iso_8601", "extra_float_digits": "3",
 					"bytea_output": "escape", "xmloption": "document", "row_security": "off", "array_nulls": "off",
-					"timezone_abbreviations": "India",
+					"timezone_abbreviations": "India", "enable_tidscan": "off",
 				}},
 			} {
 				t.Run(tt.name, func(t *testing.T) {

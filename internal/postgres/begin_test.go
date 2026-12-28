@@ -210,11 +210,11 @@ func TestBeginOfAnApplyFails(t *testing.T) {
 		{name: "an error message", answer: showAnswer(nil, unknown, "", &queries{}), want: `ERROR: unrecognized configuration parameter "xmloption" (SQLSTATE 42704)`},
 		{
 			name: "an answer without the values", answer: showAnswer(nil, nil, "", &queries{}),
-			want: "read the settings of the session: the server answered 1 of the 13 statements, BEGIN and a SHOW for each setting",
+			want: "read the settings of the session: the server answered 1 of the 14 statements, BEGIN and a SHOW for each setting",
 		},
 		{
 			name: "an empty answer", answer: answerRows(0),
-			want: "read the settings of the session: the server answered 0 of the 13 statements, BEGIN and a SHOW for each setting",
+			want: "read the settings of the session: the server answered 0 of the 14 statements, BEGIN and a SHOW for each setting",
 		},
 		{
 			name: "a row of two values", answer: answerRows(len(names)+1, "on", "off"),
