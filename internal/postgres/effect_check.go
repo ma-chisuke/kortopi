@@ -147,7 +147,7 @@ func (s *Session) runDeferred(ctx context.Context, count bool) (afterWrites, err
 	first := ctx.Err() == nil
 	failure := deferredError(failed, pgErr, s.deletesChecked)
 	if failed == versionsWhat && pgErr.Code == undefinedTable {
-		failure = &writeError{statement: failed, err: pgErr, advice: s.versionsGoneAdvice(pgErr)}
+		failure = &writeError{statement: failed, err: pgErr, advice: versionsGoneAdvice(s.versions)}
 	}
 	return afterWrites{}, failedBefore(ctx, first, s.referencedChange(ctx, failure, false))
 }

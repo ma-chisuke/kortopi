@@ -288,27 +288,33 @@ func (s *Session) versionsSQL() string {
 	return strings.Join(parts, " UNION ALL ")
 }
 
-// versionsGoneAdvice returns the advice of err, an error of the read of
-// versionsSQL for a relation that does not exist. The read names the top of
-// each checked tree by its name, and finds none where the transaction of
-// the apply renamed it, moved it to another schema, or dropped it after the
-// save, as an event trigger can: the save holds ACCESS SHARE on the top
-// until the commit, so no other session can. A rename of the schema of the
-// top takes no lock on the top, so it can come from another session too.
-// PostgreSQL names the relation as the statement wrote it, its schema and
-// its name joined by a dot, without quotes.
-func (s *Session) versionsGoneAdvice(err *pgconn.PgError) string {
-	table, does := "the table at the top of a tree whose rows the apply checks", "renames, moves, or drops that table, or renames its schema"
-	for _, v := range s.versions {
-		if strings.Contains(err.Message, `"`+v.name.Schema+"."+v.name.Name+`"`) {
-			table = "table " + v.name.String() + ", the top of a tree whose rows the apply checks,"
-			does = "renames, moves, or drops table " + v.name.String() + ", or renames schema " + v.name.Schema
-			break
-		}
+// versionsGoneAdvice returns the advice of an error of the read of
+// versionsSQL that finds none of the tops of gone by its name. The read
+// names the top of each checked tree by its name, and finds none where the
+// transaction of the apply renamed it, moved it to another schema, or
+// dropped it after the save, as an event trigger can:
+// the save holds ACCESS SHARE on the top until the commit, so no other
+// session can. A rename of the schema of the top takes no lock on the top,
+// so it can come from another session too. The error of PostgreSQL for a
+// relation that does not exist does not tell which of the tops it is, other
+// than in its message, whose words follow lc_messages, so the read that
+// fails names every top of the session.
+func versionsGoneAdvice(gone []versionSave) string {
+	if len(gone) == 1 {
+		name := gone[0].name
+		return "the read finds table " + name.String() + ", the top of a tree whose rows the apply checks, by its name, " +
+			"and the transaction of the apply renamed the table, moved it to another schema, or dropped it after its first write, as " + byTransaction +
+			" can, or it or another session renamed the schema of the table, so nothing was written: " +
+			findWhat("renames, moves, or drops table "+name.String()+", or renames schema "+name.Schema)
 	}
-	return "the read finds " + table + " by its name, and the transaction of the apply renamed the table, moved it to another schema, or dropped it " +
-		"after its first write, as " + byTransaction + " can, or it or another session renamed the schema of the table, " +
-		"so nothing was written: " + findWhat(does)
+	names := make([]string, len(gone))
+	for i, v := range gone {
+		names[i] = v.name.String()
+	}
+	return "the read finds the tables " + joinAnd(names) + ", the tops of the trees whose rows the apply checks, by their names, " +
+		"and the transaction of the apply renamed one of them, moved it to another schema, or dropped it after its first write, as " + byTransaction +
+		" can, or it or another session renamed the schema of one of them, so nothing was written: " +
+		findWhat("renames, moves, or drops one of the tables "+joinAnd(names)+", or renames its schema")
 }
 
 // versionCount is what the check of the versions found in a checked tree:
