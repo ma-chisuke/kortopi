@@ -117,8 +117,8 @@ github.com/tklauser/go-sysconf v0.4.0 h1:7H0uAN+7RkwWRaxhYXDLqa5V3LPrJeV8wmD9dRU
 github.com/tklauser/go-sysconf v0.4.0/go.mod h1:8mTNWyog7H+MpKijp4VmKJAd2bbYQ2zuUwkYRbUArPI=
 github.com/tklauser/numcpus v0.12.0 h1:NR85qdvHA9pFse3x3weVZ0r0ST8R6l5RHbZrlRaqob4=
 github.com/tklauser/numcpus v0.12.0/go.mod h1:ABHeXzJnr/qqwguhClkZKT1/8VABcYrsyUiUGobwWJg=
-github.com/wasilibs/go-pgquery v0.0.0-20261201015026-6cf36888cb11 h1:AUz1aQeqjWePRxujRsxaIDVN608LFPsxBfbr2Dl2rEU=
-github.com/wasilibs/go-pgquery v0.0.0-20261201015026-6cf36888cb11/go.mod h1:qsL+i7YEWvAeqOvbo1ARwbB6bdgdZKyravVkGOC8BYk=
+github.com/wasilibs/go-pgquery v0.0.0-20261224024513-1076f2164d90 h1:WBIq1GCE1Ic3vNtiKQlmtomJ310vX5fgXDOnKJRP4KI=
+github.com/wasilibs/go-pgquery v0.0.0-20261224024513-1076f2164d90/go.mod h1:auER1w6QcyFjF76OeugnhccT6GiHiMHjp2KUpg7/Dr8=
 github.com/wasilibs/wazero-helpers v0.0.0-20250123031827-cd30c44769bb h1:gQ+ZV4wJke/EBKYciZ2MshEouEHFuinB85dY3f5s1q8=
 github.com/wasilibs/wazero-helpers v0.0.0-20250123031827-cd30c44769bb/go.mod h1:jMeV4Vpbi8osrE/pKUxRZkVaA0EX7NZN0A9/oRzgpgY=
 github.com/yusufpapurcu/wmi v1.2.4 h1:zFUKzehAFReQwLys1b/iSMl+JQGSCSjtVqQn9bBrPo0=
