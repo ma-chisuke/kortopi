@@ -64,7 +64,7 @@ How can the check hold the rows that the plan does not show without locks and ro
 
 ## Decision Outcome
 
-Chosen option: "Save the rows of the declared tables alone, hold the rest of the tree to no update and no deletion, and find the saved rows by their place", because the plan shows no row outside the declared tables that it writes but those that the effect of the deletions writes, so the counts of the database can hold the rest of a tree to no update and no deletion without a lock on it or a scan of it, and a lookup of each saved row by its `ctid` in a declared table that is no partitioned table needs no memory that grows with its rows.
+Chosen option: "Save the rows of the declared tables alone, hold the rest of the tree to no update and no deletion, and find the saved rows by their place", because the plan shows no row outside the declared tables whose rows it writes but those that the effect of the deletions writes, so the counts of the database can hold the rest of a tree to no update and no deletion without a lock on it or a scan of it, and a lookup of each saved row by its `ctid` in a declared table that is no partitioned table needs no memory that grows with its rows.
 Items 1 and 2 of issue 250 commit, and so do cases 1 to 3 of issue 251.
 Items 2 and 3 of issue 247 are checked now.
 The new stops are an update or a deletion that the counts show outside the scanned part of a checked tree, also one that a subtransaction rolled back, and a rewrite of a relation there, also of one that holds no row.
