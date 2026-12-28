@@ -895,7 +895,9 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 	switch {
 	case unclear > 0 && what == "":
 		what = "the transaction of the apply changed " + these + unclearWhat
-	case unclear > 0:
+	case unclear == 1:
+		what += ", and the transaction of the apply changed another table" + unclearWhat
+	case unclear > 1:
 		what += ", and the transaction of the apply changed other tables" + unclearWhat
 	}
 	switch {

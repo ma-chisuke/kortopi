@@ -117,6 +117,7 @@ func TestBoundsErrorOfTheVersions(t *testing.T) {
 		parts     = "table app.b: the transaction of the apply attached, detached, created, or dropped a partition in the tree of the table after its first write, so the apply cannot tell whether it changed rows that the plan does not show"
 		early     = "table app.c: the database counted 1 deletion in the transaction of the apply before its first write, which an event trigger that fires for a temporary table of the apply can make, also in a block that it rolls back, so the apply cannot tell which rows were written"
 		attached  = "table app.d: another session attached a partition to the tree of the table after the apply began, and the apply did not save the rows of that partition, so it cannot tell whether its transaction changed them"
+		rewriteD  = "table app.d: the transaction of the apply rewrote the table after its first write, as CLUSTER, TRUNCATE, ALTER TABLE ... SET TABLESPACE, and an ALTER TABLE that changes the type of a column can, so the apply cannot tell whether it changed rows that the plan does not show"
 		unclear   = " in a way that keeps the apply from telling whether it deleted or updated rows that the plan does not show"
 		stops     = ", so the apply stops before its commit: " + countCauses + " does that"
 		findThese = ": find what changes these tables, among the triggers, the rules, and the event triggers that the plan names, and change it"
@@ -131,9 +132,20 @@ func TestBoundsErrorOfTheVersions(t *testing.T) {
 			name:  "written rows and a rewrite",
 			lines: []boundLine{within("app", "b", []updateKey{key}, versionCount{written: 1}), within("app", "c", nil, versionCount{rewritten: 1})},
 			want: rows + "\n" + rewrite + "\n" +
-				"the database deleted or updated rows beyond the plan, and the transaction of the apply changed other tables" + unclear + stops +
+				"the database deleted or updated rows beyond the plan, and the transaction of the apply changed another table" + unclear + stops +
 				", or an action ON UPDATE of a foreign key" + findThese + ", or run a command that rewrites a table before or after the apply, rather than in its transaction" +
 				`, or, if it changes them on purpose, name them in allow_unplanned_changes of ` + settings + `, as allow_unplanned_changes = ["app.b", "app.c"]`,
+		},
+		{
+			name: "written rows and two rewrites",
+			lines: []boundLine{
+				within("app", "b", []updateKey{key}, versionCount{written: 1}), within("app", "c", nil, versionCount{rewritten: 1}),
+				within("app", "d", nil, versionCount{rewritten: 1}),
+			},
+			want: rows + "\n" + rewrite + "\n" + rewriteD + "\n" +
+				"the database deleted or updated rows beyond the plan, and the transaction of the apply changed other tables" + unclear + stops +
+				", or an action ON UPDATE of a foreign key" + findThese + ", or run a command that rewrites a table before or after the apply, rather than in its transaction" +
+				`, or, if it changes them on purpose, name them in allow_unplanned_changes of ` + settings + `, as allow_unplanned_changes = ["app.b", "app.c", "app.d"]`,
 		},
 		{
 			name:  "a partition that another session attached",
@@ -163,7 +175,7 @@ func TestBoundsErrorOfTheVersions(t *testing.T) {
 			lines: []boundLine{short("app", "b"), within("app", "c", nil, versionCount{deleted: 1, rewritten: 1})},
 			want: "table app.b: the database counted 1 update in the transaction of the apply, fewer than the plan has, as when a TRUNCATE takes rows that the plan updates, " +
 				"which the database does not count, and the plan has 2\n" + early + "\n" +
-				"the database counted fewer deletions or updates than the plan has, and the transaction of the apply changed other tables" + unclear + stops + findThese +
+				"the database counted fewer deletions or updates than the plan has, and the transaction of the apply changed another table" + unclear + stops + findThese +
 				`, or, if it changes them on purpose, name the one that naming lets through in allow_unplanned_changes of ` + settings + `, as allow_unplanned_changes = ["app.c"]`,
 		},
 	} {

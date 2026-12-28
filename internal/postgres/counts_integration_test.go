@@ -1547,6 +1547,33 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			wantErr: replacedError,
 		},
 		actionCase{
+			// Two checked trees: a trigger writes row 99 of app.b in the room
+			// of the two keys, and an event trigger at the record detaches
+			// app.c_old from the tree of the declared partition app.c_one.
+			// The last line names the one other table in the singular.
+			name: "a row that two keys reach, whose second column a trigger before the first action writes, beside a partition of another tree that an event trigger detaches",
+			schema: twoKeys + twoKeysTouch + twoKeysSecond + `
+				CREATE TABLE app.c (id int, part text, a_code text REFERENCES app.a (code) ON UPDATE CASCADE, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+				CREATE TABLE app.c_one PARTITION OF app.c FOR VALUES IN ('one');
+				CREATE TABLE app.c_old PARTITION OF app.c FOR VALUES IN ('old');
+				INSERT INTO app.c VALUES (1, 'one', 'x', 'n'), (97, 'old', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.c DETACH PARTITION app.c_old;"),
+			rows: twoKeysRows + " UNION ALL SELECT string_agg(concat_ws('/', id, part, a_code, note), ' ' ORDER BY id) FROM app.c",
+			files: map[string]string{
+				"app/a.csv": "id,code\n1,y\n2,z\n", "app/b.csv": "id,first,second,note\n1,y,y,n\n", "app/c_one.csv": "id,part,a_code,note\n1,one,y,n\n",
+			},
+			tables: []declaration.Table{
+				csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "first", "second", "note"), csvTable("app", "c_one", "id", "part", "a_code", "note"),
+			},
+			wantErr: "table app.b: the transaction of the apply deleted or updated " + twoKeysUnshown + "\n" +
+				"table app.c: the transaction of the apply attached, detached, created, or dropped a partition in the tree of the table after its first write, " +
+				"so the apply cannot tell whether it changed rows that the plan does not show\n" +
+				"the database deleted or updated rows beyond the plan, and the transaction of the apply changed another table in a way that keeps the apply " +
+				"from telling whether it deleted or updated rows that the plan does not show, so the apply stops before its commit: " + countsCauses + countsOnUpdate + findTables +
+				", or run a command that changes the partitions of a table before or after the apply, rather than in its transaction" +
+				`, or, if it changes them on purpose, name them in allow_unplanned_changes of {settings}, as allow_unplanned_changes = ["app.b", "app.c"]`,
+		},
+		actionCase{
 			// The deletion of row 3 of app.a sets owner of row 77 of app.b,
 			// which the declaration does not hold, to NULL, as the plan
 			// shows: the save leaves the row out, and the apply commits, as
