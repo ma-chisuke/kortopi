@@ -272,6 +272,9 @@ Where the read joins the scanned part with those rows, for a partitioned root or
 The error then says what the statement holds, and advises raising the limit that the message names, or naming the table in `allow_unplanned_changes`, which leaves its tree out of the check ([Deletions or updates beyond the plan](#deletions-or-updates-beyond-the-plan)).
 Below a partitioned root, a command of another session that needs `ACCESS EXCLUSIVE` on a partition, as `ALTER TABLE ... DETACH PARTITION` without `CONCURRENTLY` and `DROP TABLE` of a partition do, or on the root, as `CREATE TABLE ... PARTITION OF` does, waits for the commit of the apply, which holds the root and its partitions from its plan on, as any apply that reads a partitioned table does.
 Outside the roots, the check takes no lock: a partition that another session holds there in `ACCESS EXCLUSIVE` mode does not make the first write wait, and one that another session attaches, creates, detaches, or drops there while the apply runs does not stop it, as before ADR-0090. A write of the transaction to such a partition is held by the counts.
+PostgreSQL itself takes `ACCESS SHARE` on the partitioned table above a declared partition at the first insertion or update of the partition on a server connection, as it reads the bounds of the partition to check the new rows, and holds it until the commit; a deletion takes none.
+From that write on, a `CREATE TABLE ... PARTITION OF` of that partitioned table, a `DETACH PARTITION` from it, also with `CONCURRENTLY`, and a `DROP TABLE` of another partition of it by another session wait for the commit of the apply; an `ATTACH PARTITION` does not.
+On a server connection whose earlier transaction inserted or updated rows of the partition, as can happen behind a connection pooler, PostgreSQL does not take that lock again.
 
 ### Sequences
 

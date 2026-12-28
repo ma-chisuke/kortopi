@@ -137,7 +137,7 @@ issue 247 の項目 1 はコミットのまま残る。そのテーブルはそ�
 
 ### 結果
 
-- 良い点：控えと読み取りはルートの外のリレーションにロックを取らない。そのため、宣言が挙げないパーティションをほかのセッションが持っていても、apply は待たず、デッドロックで終わることもない（issue 250）。そうしたパーティションへのほかのセッションの `DETACH PARTITION ... CONCURRENTLY` も、apply の実行中に終わる。ただし PostgreSQL 自身は今も、サーバー接続で宣言したパーティションに初めて挿入か更新をするときに、その上のパーティションテーブルに `ACCESS SHARE` を取る。そのため、その書き込みからコミットまで、ほかのセッションの次のコマンドは待つ。`CREATE TABLE ... PARTITION OF`、`CONCURRENTLY` なしの `DETACH PARTITION`、ほかのパーティションの `DROP TABLE` である。ADR-0090 の前も同じだった。
+- 良い点：控えと読み取りはルートの外のリレーションにロックを取らない。そのため、宣言が挙げないパーティションをほかのセッションが持っていても、apply は待たず、デッドロックで終わることもない（issue 250）。そうしたパーティションへのほかのセッションの `DETACH PARTITION ... CONCURRENTLY` も、apply の最初の書き込みより前に来れば、apply の実行中に終わる。ただし PostgreSQL 自身は今も、サーバー接続で宣言したパーティションに初めて挿入か更新をするときに、その上のパーティションテーブルに `ACCESS SHARE` を取る。そのため、その書き込みからコミットまで、ほかのセッションの次のコマンドは待つ。`CREATE TABLE ... PARTITION OF`、`CONCURRENTLY` の有無を問わない `DETACH PARTITION`、ほかのパーティションの `DROP TABLE` である。ADR-0090 の前も同じだった。
 - 良い点：パーティションテーブルでないルートの読み取りは、控えた行を TID スキャンで見つけ、一時ファイルを書かない。計画が示さない 200,000 行のテーブルの apply は、PostgreSQL 15 から 18 で `work_mem` が `64kB`、`temp_file_limit` が `0` でもコミットする。結合はそこで失敗した。控えも一時ファイルを書かない（issue 251）。
 - 良い点：控えは宣言したテーブルだけをスキャンするので、その費用は木のほかの部分ではなく、宣言したテーブルとともに増える。
 - 良い点：ロールが頂点を読めない木と、ルートの外に外部テーブルを含む木も、今は検査する。issue 247 の項目 2 と 3 は止まり、外部テーブルのパーティションを持つ木で、ルートの外のローカルのパーティションへの書き込みも止まる。
@@ -201,4 +201,4 @@ issue 247 の項目 1 はコミットのまま残る。そのテーブルはそ�
 - [Query Planning](https://www.postgresql.org/docs/current/runtime-config-query.html)：`enable_tidscan` と `random_page_cost` について
 - 利用者向けのリファレンス：[docs/reference/apply.ja.md](../reference/apply.ja.md#トランザクションの数)
 
-<!-- i18n-source: ADR-0091-save-the-rows-of-the-declared-tables-alone-and-find-them-by-their-place.md sha256:c978918925735b16046739fe988833b5a19f9e36d5f499e18a7bf4134a4235fb -->
+<!-- i18n-source: ADR-0091-save-the-rows-of-the-declared-tables-alone-and-find-them-by-their-place.md sha256:b759b7eaa3aeacaea7c9d9e1a10b2313d9bb540c1c27463b1a772cce81fd3fe0 -->
