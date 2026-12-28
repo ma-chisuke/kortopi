@@ -30,7 +30,11 @@ import (
 // TABLESPACE do, keeps the xmin of each row, and can put another row of the
 // same xmin at the place of a saved row, so the save also holds the file
 // node of each relation of the tree, and a relation whose file node changed
-// counts every saved row of it as written. A write of the transaction before
+// counts every saved row of it as written. The read joins the tree with the
+// saved rows alone, so a partition that the transaction attaches after the
+// save, with its rows, is no part of it, and one that it detaches or drops
+// takes its saved rows away: the read also compares the relations of the
+// tree with those that the save holds. A write of the transaction before
 // the save changes the rows that the save sees, which no version tells, so
 // the save also holds the updates and the deletions that the database
 // counted in each relation of the tree up to its scan, in the same
@@ -183,10 +187,8 @@ func (s *Session) saveSQL(v versionSave, excluded []string) string {
 		rows += " WHERE NOT EXISTS (SELECT FROM (" + strings.Join(excluded, " UNION ALL ") + ") AS o(rel, tid) WHERE o.rel OPERATOR(pg_catalog.=) " +
 			treeAlias + ".tableoid AND o.tid OPERATOR(pg_catalog.=) " + treeAlias + ".ctid)"
 	}
-	top := strconv.FormatUint(uint64(v.top), 10) + "::pg_catalog.oid"
 	updated, deleted := "pg_catalog.pg_stat_get_xact_tuples_updated(r.rel)", "pg_catalog.pg_stat_get_xact_tuples_deleted(r.rel)"
-	relations := " FROM (SELECT " + top + " UNION SELECT pt.relid::pg_catalog.oid FROM pg_catalog.pg_partition_tree(" + top +
-		"::pg_catalog.regclass) AS pt) AS r(rel)"
+	relations := " FROM (" + treeRelationsSQL(v.top) + ") AS r(rel)"
 	var starts []string
 	for _, rel := range slices.Sorted(maps.Keys(s.writtenStart)) {
 		if n := s.writtenStart[rel]; n.top == v.top && (n.updated != 0 || n.deleted != 0) {
@@ -202,6 +204,15 @@ func (s *Session) saveSQL(v versionSave, excluded []string) string {
 		" UNION ALL SELECT r.rel, NULL, NULL, pg_catalog.pg_relation_filenode(r.rel), " + updated + ", " + deleted + relations
 }
 
+// treeRelationsSQL returns the query of the relations of the tree of top,
+// by their OIDs, in one column: top itself, and every partition below it,
+// at any depth. pg_partition_tree gives no row for a relation that no longer
+// exists.
+func treeRelationsSQL(top uint32) string {
+	oid := strconv.FormatUint(uint64(top), 10) + "::pg_catalog.oid"
+	return "SELECT " + oid + " AS rel UNION SELECT pt.relid::pg_catalog.oid FROM pg_catalog.pg_partition_tree(" + oid + "::pg_catalog.regclass) AS pt"
+}
+
 // saveWhat says what the save of v does, in its errors.
 func (v versionSave) saveWhat() string {
 	return "save the versions of the rows of table " + v.name.String() + " that the plan does not show"
@@ -214,9 +225,10 @@ const versionsWhat = "read the rows that the plan does not show and the transact
 // saves of the session found, for each save, by its number: the saved rows
 // that the tree no longer holds at their tableoid and ctid with their xmin,
 // in relations that kept their file node; the relations of saved rows whose
-// file node changed; and the updates and the deletions that the database
-// counted in the tree before the save. It returns "" where the session holds
-// no save.
+// file node changed; the updates and the deletions that the database
+// counted in the tree before the save; and the relations that the tree holds
+// now and the save does not, or that the save holds and the tree no longer
+// does. It returns "" where the session holds no save.
 func (s *Session) versionsSQL() string {
 	parts := make([]string, 0, len(s.versions))
 	for i, v := range s.versions {
@@ -226,9 +238,11 @@ func (s *Session) versionsSQL() string {
 		counted := func(column string) string {
 			return "(SELECT COALESCE(pg_catalog.sum(" + y + "." + column + "), 0) FROM " + v.temp + " AS " + y + " WHERE " + y + ".tid IS NULL)"
 		}
+		changed := "(SELECT pg_catalog.count(*) FROM (" + treeRelationsSQL(v.top) + ") AS n(rel) FULL JOIN (SELECT " + y + ".rel FROM " + v.temp + " AS " + y +
+			" WHERE " + y + ".tid IS NULL) AS z(rel) ON z.rel OPERATOR(pg_catalog.=) n.rel WHERE n.rel IS NULL OR z.rel IS NULL)"
 		parts = append(parts, "SELECT "+strconv.Itoa(i)+
 			", pg_catalog.count(*) FILTER (WHERE r.rewritten IS NOT TRUE AND ("+treeAlias+".xmin OPERATOR(pg_catalog.=) "+x+".xm) IS NOT TRUE)"+
-			", pg_catalog.count(DISTINCT "+x+".rel) FILTER (WHERE r.rewritten), "+counted("upd")+", "+counted("del")+
+			", pg_catalog.count(DISTINCT "+x+".rel) FILTER (WHERE r.rewritten), "+counted("upd")+", "+counted("del")+", "+changed+
 			" FROM "+v.temp+" AS "+x+" LEFT JOIN ("+rewritten+") AS r(rel, rewritten) ON r.rel OPERATOR(pg_catalog.=) "+x+".rel"+
 			" LEFT JOIN "+v.from()+" AS "+treeAlias+" ON "+treeAlias+".tableoid OPERATOR(pg_catalog.=) "+x+".rel AND "+
 			treeAlias+".ctid OPERATOR(pg_catalog.=) "+x+".tid WHERE "+x+".tid IS NOT NULL")
@@ -239,18 +253,20 @@ func (s *Session) versionsSQL() string {
 // versionCount is what the check of the versions found in a checked tree:
 // written, the saved rows that the transaction deleted or updated, in
 // relations that kept their file node; rewritten, the relations of saved
-// rows that a command rewrote; and updated and deleted, the updates and the
-// deletions that the database counted in the tree before the save. A tree
-// that is partitioned gets the error of a rewrite that names its
-// partitions.
+// rows that a command rewrote; updated and deleted, the updates and the
+// deletions that the database counted in the tree before the save; and
+// relations, the relations that the transaction added to the tree or took
+// from it after the save, as by an ATTACH, a DETACH, a CREATE, or a DROP of
+// a partition. A tree that is partitioned gets the error of a rewrite that
+// names its partitions.
 type versionCount struct {
-	written, rewritten, updated, deleted int64
-	partitioned                          bool
+	written, rewritten, updated, deleted, relations int64
+	partitioned                                     bool
 }
 
 // fails reports whether the check of the versions stops the apply.
 func (v versionCount) fails() bool {
-	return v.written > 0 || v.rewritten > 0 || v.updated > 0 || v.deleted > 0
+	return v.written > 0 || v.rewritten > 0 || v.updated > 0 || v.deleted > 0 || v.relations > 0
 }
 
 // versionsReading reads the rows of versionsSQL as a statement of a batch of
@@ -266,15 +282,15 @@ type versionsReading struct {
 func (r *versionsReading) read(res *pgconn.Result) {
 	r.out = make(map[uint32]versionCount, len(r.saves))
 	for _, row := range res.Rows {
-		if len(row) != 5 {
-			r.err = fmt.Errorf("the statement returned %d columns, not 5", len(row))
+		if len(row) != 6 {
+			r.err = fmt.Errorf("the statement returned %d columns, not 6", len(row))
 			return
 		}
 		i, err := strconv.Atoi(string(row[0]))
 		if err == nil && (i < 0 || i >= len(r.saves)) {
 			err = fmt.Errorf("the read returned the save number %d of %d", i, len(r.saves))
 		}
-		var n [4]int64
+		var n [5]int64
 		for j := range n {
 			if err == nil {
 				n[j], err = strconv.ParseInt(string(row[1+j]), 10, 64)
@@ -284,6 +300,8 @@ func (r *versionsReading) read(res *pgconn.Result) {
 			r.err = err
 			return
 		}
-		r.out[r.saves[i].top] = versionCount{written: n[0], rewritten: n[1], updated: n[2], deleted: n[3], partitioned: r.saves[i].partitioned}
+		r.out[r.saves[i].top] = versionCount{
+			written: n[0], rewritten: n[1], updated: n[2], deleted: n[3], relations: n[4], partitioned: r.saves[i].partitioned,
+		}
 	}
 }

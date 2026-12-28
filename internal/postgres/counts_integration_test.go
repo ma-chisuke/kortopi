@@ -269,6 +269,14 @@ func rewriteError() string {
 		"so the apply cannot tell whether it changed rows that the plan does not show\n" + countsBeyond + countsCauses + findTable + nameIt("{settings}", "e.r")
 }
 
+// partitionsError is the error of the check of the versions for table,
+// the top of a tree whose partitions the transaction changed after the
+// first write of the apply.
+func partitionsError(table string) string {
+	return "table " + table + ": the transaction of the apply attached, detached, created, or dropped a partition in the tree of the table after its first write, " +
+		"so the apply cannot tell whether it changed rows that the plan does not show\n" + countsBeyond + countsCauses + findTable + nameIt("{settings}", table)
+}
+
 // The check of the counts allows an action ON UPDATE of a foreign key that
 // references a column that an update of the plan changes the rows of the
 // referencing table that it reaches and that the plan writes, by what the
@@ -831,19 +839,39 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			CREATE TRIGGER b_touch AFTER UPDATE OF first ON app.b FOR EACH ROW
 				WHEN (OLD.first IS DISTINCT FROM NEW.first) EXECUTE FUNCTION app.touch();`
 	}
-	// earlyWith is an event trigger that runs body once, at event of the
+	// eventWith is an event trigger that runs body once, at event of the
 	// first creation of a table from a query in the apply for which
-	// condition holds, before the first write where the event is
-	// ddl_command_end, as for the temporary tables of the declared rows. It
-	// sets a setting of the transaction, so that body runs once also where
-	// it rolls its write back. A setting that a transaction set before reads
-	// as empty, not as NULL.
-	earlyWith := func(event, condition, body string) string {
+	// condition holds: before the first write where the event is
+	// ddl_command_end and the condition holds for any such table, as for the
+	// temporary tables of the declared rows, and after the save of the
+	// versions where it holds for a record (atRecord). It sets a setting of
+	// the transaction, so that body runs once also where it rolls its write
+	// back. A setting that a transaction set before reads as empty, not as
+	// NULL.
+	eventWith := func(event, condition, body string) string {
 		return `CREATE FUNCTION public.early() RETURNS event_trigger LANGUAGE plpgsql AS $$
 			BEGIN IF COALESCE(current_setting('test.early', true), '') = '' AND ` + condition + ` THEN
 				PERFORM set_config('test.early', 'done', true); ` + body + ` END IF; END $$;
 			CREATE EVENT TRIGGER early ON ` + event + ` WHEN TAG IN ('CREATE TABLE AS') EXECUTE FUNCTION public.early();`
 	}
+	// atRecord holds at the end of the creation of a record of the allowance,
+	// the temporary table with a column "deleted", after the save.
+	const atRecord = `EXISTS (SELECT FROM pg_catalog.pg_event_trigger_ddl_commands() AS c JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.objid
+		WHERE a.attname = 'deleted' AND NOT a.attisdropped)`
+	// twoKeysParts is app.b of twoKeys, partitioned, of which the
+	// declaration names the partition app.b_one, with the rows of
+	// twoKeysPartsRows and the files of twoKeysPartsFiles.
+	const twoKeysParts = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int, part text, first text REFERENCES app.a (code) ON UPDATE CASCADE,
+			second text REFERENCES app.a (code) ON UPDATE CASCADE, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+		CREATE TABLE app.b_one PARTITION OF app.b FOR VALUES IN ('one');
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'one', 'x', 'x', 'n');`
+	const twoKeysPartsRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id) FROM app.b`
+	twoKeysPartsFiles := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
+	twoKeysPartsTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note")}
 	const twoKeysRows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
 		UNION ALL SELECT string_agg(id || '/' || first || '/' || second || '/' || note, ' ' ORDER BY id) FROM app.b`
 	twoKeysTables := []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b", "id", "first", "second", "note")}
@@ -1358,7 +1386,7 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			// write: the save sees the row as it wrote it, but holds the
 			// update that the database counted, and the apply stops.
 			name:   "a row that two keys reach, whose second column a trigger before the first action writes, beside an event trigger that writes once before the first write",
-			schema: twoKeys + twoKeysSecond + earlyWith("ddl_command_end", "true", "UPDATE app.b SET note = note || '+' WHERE id = 99;"),
+			schema: twoKeys + twoKeysSecond + eventWith("ddl_command_end", "true", "UPDATE app.b SET note = note || '+' WHERE id = 99;"),
 			rows:   twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
 			wantErr: earlyError("app.b", "1 update"),
 		},
@@ -1368,7 +1396,7 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			// statement: the apply stops.
 			name: "a row that two keys reach, whose second column a trigger before the first action writes, beside an event trigger that writes once at the start of the save",
 			schema: twoKeys + twoKeysSecond +
-				earlyWith("ddl_command_start", "current_query() LIKE '%pg_relation_filenode%'", "UPDATE app.b SET note = note || '+' WHERE id = 99;"),
+				eventWith("ddl_command_start", "current_query() LIKE '%pg_relation_filenode%'", "UPDATE app.b SET note = note || '+' WHERE id = 99;"),
 			rows: twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
 			wantErr: earlyError("app.b", "1 update"),
 		},
@@ -1377,7 +1405,7 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			// trigger rolls back is counted too, which the save cannot tell
 			// from one that stands: the apply stops.
 			name: "a row that two keys reach, whose second column a trigger before the first action writes, beside an event trigger that writes once before the first write in a block that it rolls back",
-			schema: twoKeys + twoKeysSecond + earlyWith("ddl_command_end", "true",
+			schema: twoKeys + twoKeysSecond + eventWith("ddl_command_end", "true",
 				"BEGIN UPDATE app.b SET note = note || '+' WHERE id = 99; RAISE EXCEPTION 'undo'; EXCEPTION WHEN OTHERS THEN NULL; END;"),
 			rows: twoKeysRows, files: twoKeysFiles("n"), tables: twoKeysTables,
 			wantErr: earlyError("app.b", "1 update"),
@@ -1402,6 +1430,42 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			files:   map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"},
 			tables:  []declaration.Table{csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note")},
 			wantErr: unshownError("app.b", twoKeysUnshown),
+		},
+		actionCase{
+			// An event trigger at the record of app.b_one, after the save,
+			// attaches app.b_old, with row 99, to the tree, and updates row
+			// 99 in the room that b_second leaves. The save does not hold the
+			// row, but the tree holds a relation that the save does not, and
+			// the apply stops.
+			name: "a row of a declared partition that two keys reach, whose second column a trigger before the first action writes, beside a partition that an event trigger attaches after the save and a write of its row",
+			schema: twoKeysParts + `CREATE TABLE app.b_old (id int NOT NULL, part text NOT NULL, first text, second text, note text);
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` + twoKeysSecond +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b ATTACH PARTITION app.b_old FOR VALUES IN ('old'); UPDATE app.b SET note = note || '+' WHERE id = 99;"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: partitionsError("app.b"),
+		},
+		actionCase{
+			// An event trigger at the record detaches app.b_old, whose row 99
+			// the save holds: the read no longer finds the row through the
+			// top, and the tree no longer holds a relation that the save
+			// holds. The line names the change of the partitions, not a write
+			// of the row.
+			name: "a row of a declared partition that two keys reach, beside a partition that an event trigger detaches after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "ALTER TABLE app.b DETACH PARTITION app.b_old;"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: partitionsError("app.b"),
+		},
+		actionCase{
+			// So does one that drops app.b_old, which the line does not take
+			// for a rewrite.
+			name: "a row of a declared partition that two keys reach, beside a partition that an event trigger drops after the save",
+			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
+				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
+				eventWith("ddl_command_end", atRecord, "DROP TABLE app.b_old;"),
+			rows: twoKeysPartsRows, files: twoKeysPartsFiles, tables: twoKeysPartsTables,
+			wantErr: partitionsError("app.b"),
 		},
 		actionCase{
 			// The deletion of row 3 of app.a sets owner of row 77 of app.b,

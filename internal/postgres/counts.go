@@ -608,7 +608,7 @@ func (l boundLine) letThrough() bool {
 // than writes before the first write of the apply or a rewrite.
 func (l boundLine) writtenByKeys() bool {
 	v := l.versions
-	return v != nil && v.updated == 0 && v.deleted == 0 && v.rewritten == 0 && len(l.b.keys) > 0
+	return v != nil && v.updated == 0 && v.deleted == 0 && v.relations == 0 && v.rewritten == 0 && len(l.b.keys) > 0
 }
 
 // dotted reports whether the name of a table holds a dot, which
@@ -751,8 +751,9 @@ func (l boundLine) text(settingsFile string) string {
 // versionsText returns the line of the error for l, a line of the versions
 // of the rows that the plan does not show (ADR-0090): what the transaction
 // wrote before the first write of the apply, where the database counted
-// such writes; a rewrite of the table or of a partition of it after the
-// first write; or the rows that the plan does not show that the transaction
+// such writes; a change of the partitions of the tree after the first
+// write; a rewrite of the table or of a partition of it after the first
+// write; or the rows that the plan does not show that the transaction
 // deleted or updated, with the counts of the updates and their bounds,
 // within which they fell.
 func (l boundLine) versionsText() string {
@@ -769,6 +770,10 @@ func (l boundLine) versionsText() string {
 		return line + "the database counted " + strings.Join(parts, " and ") + " in the transaction of the apply before its first write, " +
 			"which an event trigger that fires for a temporary table of the apply can make, also in a block that it rolls back, " +
 			"so the apply cannot tell which rows were written"
+	}
+	if v.relations > 0 {
+		return line + "the transaction of the apply attached, detached, created, or dropped a partition in the tree of the table after its first write, " +
+			"so the apply cannot tell whether it changed rows that the plan does not show"
 	}
 	if v.rewritten > 0 {
 		what := "the table"
