@@ -107,7 +107,7 @@ GRANT SELECT, UPDATE ON SEQUENCE catalog.plans_id_seq TO deployer;
 ```
 
 `ON UPDATE` の動作の許容分が数に余地を残すところでは、apply は計画が示さない行を確かめる。そのため、それらの動作が行に着く宣言したテーブルを含む木ごとに、ロールが全体を読める宣言したテーブルを名前で指して読む（[トランザクションの数](#トランザクションの数)）。全体を読めるとは、テーブルのスキーマへの `USAGE` とテーブルへの `SELECT` を持ち（列への権限では代わらない）、テーブルに行単位セキュリティが効いていないことである。
-木の検査には、計画が行を書く木の宣言したテーブルそれぞれと、木の少なくとも1つの宣言したテーブルについて、それらが要る。削除の波及が宣言したテーブルの外に届くところでは、検査は代わりに木を頂点のテーブルを通して読み、そのテーブルについてもそれらが要る。
+木の検査には、計画が行を書く木の宣言したテーブルそれぞれと、木の少なくとも1つの宣言したテーブルについて、それらが要る。削除の波及がそうして読むテーブルの外に届くところでは、検査は代わりに木を頂点のテーブルを通して読み、そのテーブルについてもそれらが要る。
 それらがないとき、apply は止まらず、その木を確かめない。`allow_unplanned_changes` が挙げる木と同じく、その木は数だけに照らされる。
 
 `session_replication_role` が `origin` でないセッションは、apply が拒む。そのときは、外部キーのトリガーが発火しないからである。
@@ -1059,12 +1059,12 @@ apply はこれらを終了コード 0 でコミットしうる。
 - 宣言しないテーブルや、宣言が挙げない列に更新が書く値も、数は見分けられない。apply はそのまま続く。
 - `postgres_fdw` のテーブルのような外部テーブルへのトランザクションの書き込みを、データベースは数えない。そのため、トリガーがそこでする削除や更新は見えず、apply はそれをコミットする。外部テーブルが、宣言したパーティションの木の中のパーティションであるときも同じである。
   外部テーブルをパーティションに持つテーブルは宣言できない（[宣言のファイル](declaration.ja.md#行を照合できないキー)）。そのため、計画は外部テーブルに何も書かない。木のほかのパーティションでの計画を超える削除や更新は、データベースが数えるので、apply を止める。
-  外部テーブルが宣言したテーブルの外にあるところでは、行バージョンの検査はそうした木を確かめ、`ON UPDATE` の動作の分の余地の中でのローカルのパーティションへの書き込みを止める。ただし、その余地の中での外部テーブルを通した書き込みはコミットする。削除の波及が宣言したテーブルの外に届くところでは、検査は外部テーブルを含む木を外す。頂点のテーブルを通した読み取りは外部テーブルを読むからである。そのため、そこでは余地の中で計画が示さない行を書く書き込みが、検査が外すほかの木と同じくコミットする。
+  外部テーブルはルートの外にあるので、行バージョンの検査はそうした木を確かめる。そして、ルートの外のローカルのパーティションへの、`ON UPDATE` の動作の分の余地の中での書き込みを止める。ただし、その余地の中での外部テーブルを通した書き込みはコミットする。削除の波及がルートの外に届くところでは、検査は外部テーブルを含む木を外す。頂点のテーブルを通した読み取りは外部テーブルを読むからである。そのため、そこでは余地の中で計画が示さない行を書く書き込みが、検査が外すほかの木と同じくコミットする。
 - トリガーのブロックがロールバックした削除や更新も、データベースは数える。`EXCEPTION` のあるブロックがその例である。そのため、そうしたブロックは、行の変わらない apply を止めることがある。
-- 行バージョンの検査が確かめる木（[トランザクションの数](#トランザクションの数)）では、apply の最初の書き込みのあとで木のリレーションを書き換えるトランザクションのコマンドは、値を変えるかどうかにかかわらず apply を止める。テーブルを書き換える `ALTER TABLE`、インデックスの順に並んだテーブルのものも含む `CLUSTER`、`ALTER TABLE ... SET TABLESPACE`、`TRUNCATE` がそれにあたる。宣言したテーブルの外では、リレーションが行を持たないときも止める。最初の書き込みのあとで木のパーティションをアタッチ、デタッチ、作成、削除するコマンドも止める。最初の書き込みより前の宣言したテーブルでの更新や削除も止める。apply の一時テーブルで発火するイベントトリガーの書き込みがそれにあたる。そのブロックがロールバックした書き込みも含む。計画が行を示さない、宣言したテーブルの外での更新や削除は、トランザクションのいつであっても apply を止める。トリガーのブロックがロールバックしたものも含む。そうしたコマンドは apply のトランザクションの中ではなく、apply の前かあとに動かすか、テーブルを `allow_unplanned_changes` に挙げる。挙げた木は検査から外れる。apply の最初の書き込みの途中かそのあと、パーティションを挙げる文からあとでほかのセッションが宣言したパーティションテーブルの下にアタッチしたパーティションも apply を止め、もう一度 apply するよう勧める。控えが記録したどちらの一覧もそのパーティションを持たないからである。大きな宣言したパーティションテーブルや、木の複数の宣言したテーブルでは、`temp_file_limit` などのサーバーの上限で読み取りは失敗しうる。検査のない apply ならコミットする場合でもそうである。読み取りは、計画が示さないそれらの行ごとに1行を結合するからである。書き込みのあとの読み取りは、確かめる宣言したテーブルをそれぞれ名前で見つける。そのため、最初の書き込みのあとでトランザクションがそうしたテーブルの名前を変える、ほかのスキーマへ移す、削除すると、読み取りのエラーで apply は止まる。トランザクションかほかのセッションがそのスキーマの名前を変えたときも同じであり、ほかのテーブルがその名前を取ったときも同じである。
+- 行バージョンの検査が確かめる木（[トランザクションの数](#トランザクションの数)）では、apply の最初の書き込みのあとで木のリレーションを書き換えるトランザクションのコマンドは、値を変えるかどうかにかかわらず apply を止める。テーブルを書き換える `ALTER TABLE`、インデックスの順に並んだテーブルのものも含む `CLUSTER`、`ALTER TABLE ... SET TABLESPACE`、`TRUNCATE` がそれにあたる。スキャンする部分の外では、リレーションが行を持たないときも止める。最初の書き込みのあとで木のパーティションをアタッチ、デタッチ、作成、削除するコマンドも止める。最初の書き込みより前の宣言したテーブルでの更新や削除も止める。apply の一時テーブルで発火するイベントトリガーの書き込みがそれにあたる。そのブロックがロールバックした書き込みも含む。計画が行を示さない、スキャンする部分の外での更新や削除は、トランザクションのいつであっても apply を止める。トリガーのブロックがロールバックしたものも含む。そうしたコマンドは apply のトランザクションの中ではなく、apply の前かあとに動かすか、テーブルを `allow_unplanned_changes` に挙げる。挙げた木は検査から外れる。apply の最初の書き込みの途中かそのあと、パーティションを挙げる文からあとでほかのセッションが宣言したパーティションテーブルの下にアタッチしたパーティションも apply を止め、もう一度 apply するよう勧める。控えが記録したどちらの一覧もそのパーティションを持たないからである。大きな宣言したパーティションテーブルや、木の複数の宣言したテーブルでは、`temp_file_limit` などのサーバーの上限で読み取りは失敗しうる。検査のない apply ならコミットする場合でもそうである。読み取りは、計画が示さないそれらの行ごとに1行を結合するからである。書き込みのあとの読み取りは、確かめる宣言したテーブルをそれぞれ名前で見つける。そのため、最初の書き込みのあとでトランザクションがそうしたテーブルの名前を変える、ほかのスキーマへ移す、削除すると、読み取りのエラーで apply は止まる。トランザクションかほかのセッションがそのスキーマの名前を変えたときも同じであり、ほかのテーブルがその名前を取ったときも同じである。
 - `TRUNCATE` が消すものは数えず、ほかの検査が止めなければ apply は続く。
   削除のない apply では、`TRUNCATE` が空にした `allow_unplanned_changes` のテーブルについて、コミットのあとの行はそのあとにデータベースが数えたものだけを伝える。設定が挙げないテーブルでは、`TRUNCATE` は見えない。
-  行バージョンの検査が確かめる木でも、最初の書き込みより前の `TRUNCATE` と挿入は見えず、それらが残した行を控えが取る。トランザクションが先に新しいファイルノードを与えたリレーションを最初の書き込みのあとで `TRUNCATE` すると、そのリレーションはファイルノードを保ったままその場で空になる。トランザクションの先の `TRUNCATE` がそうしたリレーションの例である。そのあとの挿入は、控えた場所にトランザクションの `xmin` で行を置き、検査はそれらを控えた行とみなす。そのため、そうして戻った変わった行は余地の中でコミットする。apply の開始のあとでほかのセッションが宣言したテーブルの外にアタッチしたパーティションの `TRUNCATE` は、まったく見えない。トランザクションにはそのパーティションが木の中に見えないからである。
+  行バージョンの検査が確かめる木でも、最初の書き込みより前の `TRUNCATE` と挿入は見えず、それらが残した行を控えが取る。トランザクションが先に新しいファイルノードを与えたリレーションを最初の書き込みのあとで `TRUNCATE` すると、そのリレーションはファイルノードを保ったままその場で空になる。トランザクションの先の `TRUNCATE` がそうしたリレーションの例である。そのあとの挿入は、控えた場所にトランザクションの `xmin` で行を置き、検査はそれらを控えた行とみなす。そのため、そうして戻った変わった行は余地の中でコミットする。apply の開始のあとでほかのセッションがルートの外にアタッチしたパーティションの `TRUNCATE` は、まったく見えない。トランザクションにはそのパーティションが木の中に見えないからである。
 - 発火させた行を更新する `AFTER INSERT` か `AFTER UPDATE` のトリガーは、計画を超える更新をする。列を `UPDATE` で埋めるトリガーがその例であり、行が宣言のとおりに終わっても apply を止める。
   そのテーブルを `allow_unplanned_changes` に挙げてすべての上の側の範囲を外すか、その仕事を `BEFORE` のトリガーへ移す。
 - トリガーのような apply のほかの書き込みが先に挿入した宣言した行は、宣言が挙げない列に、その書き込みが与えた値を持つ。apply の挿入なら、そうした列には既定値が入る。コミット前の比較は宣言した値しか読まないので、apply は続く。
@@ -1650,7 +1650,7 @@ kortopi: table sales.price: the database counted 1 update in the transaction of 
 kortopi: table app.b: the transaction of the apply deleted or updated 1 row that the plan does not show, within the updates that foreign keys "b_first_fkey" (ON UPDATE CASCADE) and "b_second_fkey" (ON UPDATE CASCADE) can make: the database counted 2 updates, and the plan allows from 0 to 2
 ```
 
-2つのキーの動作が残した余地の中で、計画が示さない `app.b` の行 99 をトリガーが書いた。1つめの動作より前のトリガーが2つめのキーの列を書き、2つめのキーが行を見つけないときなどである。範囲は守られているので、行は検査が見つけたものを伝え、許容分が余地を残したキーを挙げる。計画が行を示さない、木の宣言したテーブルの外でデータベースが数えた更新や削除は、同じ数と範囲とともに、各リレーションを挙げる。
+2つのキーの動作が残した余地の中で、計画が示さない `app.b` の行 99 をトリガーが書いた。1つめの動作より前のトリガーが2つめのキーの列を書き、2つめのキーが行を見つけないときなどである。範囲は守られているので、行は検査が見つけたものを伝え、許容分が余地を残したキーを挙げる。計画が行を示さない、木のスキャンする部分の外でデータベースが数えた更新や削除は、同じ数と範囲とともに、各リレーションを挙げる。
 
 ```text
 kortopi: table app.b: the database counted 1 update in partition app.b_two in the transaction of the apply, where the plan shows no row, within the updates that foreign keys "b_one_first_fkey" (ON UPDATE CASCADE) and "b_one_second_fkey" (ON UPDATE CASCADE) can make: the database counted 2 updates, and the plan allows from 0 to 2
@@ -1664,7 +1664,7 @@ kortopi: table app.b: the transaction of the apply attached, detached, created, 
 kortopi: table app.c: the database counted 1 update in the transaction of the apply before its first write, which an event trigger that fires for a temporary table of the apply can make, also in a block that it rolls back, so the apply cannot tell which rows were written
 ```
 
-パーティションテーブルの書き換えの行は `rewrote the table, or a partition of it,` と言う。木が得るこうした行は1つである。控えが最初の書き込みより前の書き込みを数えたときはその行になる。そうでなければパーティションの変更の行、それもなければ書き換えの行、それもなければ行の書き込みの行になる。それもなければ宣言したテーブルの外の書き込みの行、それもなければほかのセッションがアタッチや作成をしたパーティションの行になる。最後の行は原因を挙げ、行がキーを挙げるときは `or an action ON UPDATE of a foreign key` を含む。設定の例はそのテーブルを挙げる。挙げると、その木は検査から外れ、範囲の内の書き込みが通る。
+パーティションテーブルの書き換えの行は `rewrote the table, or a partition of it,` と言う。木が得るこうした行は1つである。控えが最初の書き込みより前の書き込みを数えたときはその行になる。そうでなければパーティションの変更の行、それもなければ書き換えの行、それもなければ行の書き込みの行になる。それもなければスキャンする部分の外の書き込みの行、それもなければほかのセッションがアタッチや作成をしたパーティションの行になる。最後の行は原因を挙げ、行がキーを挙げるときは `or an action ON UPDATE of a foreign key` を含む。設定の例はそのテーブルを挙げる。挙げると、その木は検査から外れ、範囲の内の書き込みが通る。
 これら3つの行は行が変わったかどうかを見分けられない。そのため最後の行は、データベースが計画を超えて行を削除または更新したとは言わない。書き換えの行とパーティションの変更の行には、手順が加わる。
 
 ```text
@@ -2019,4 +2019,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。[ADR-0084](../adr/ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.ja.md) もそのあとの決定である。
 
-<!-- i18n-source: apply.md sha256:c6a6bba18b2777646badffe3e9161e284b922af0d6ac80b03e7e66e0cb6628e1 -->
+<!-- i18n-source: apply.md sha256:35088ccd1dfeffc00db9351d12e296c28a83a8ad8dd7fab906e47beab402cf3c -->
