@@ -3,6 +3,8 @@ package postgres
 import (
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/ma-chisuke/kortopi/internal/declaration"
 )
 
@@ -47,47 +49,110 @@ func TestVersionsGoneAdvice(t *testing.T) {
 }
 
 // TestVersionsAdvice holds the advice of an error of the save or of the read
-// of the check of the versions that has no advice of its own (ADR-0090): it
-// says what the statement reads, and advises running the apply again, or
-// naming a top in allow_unplanned_changes, which cannot name one whose name
-// holds a dot.
+// of the check of the versions that has no advice of its own (ADR-0090). An
+// error of a resource of the server says what the statement holds, and
+// advises giving the server what the message names, or naming the top in
+// allow_unplanned_changes. Any other error says what the statement reads,
+// and advises running the apply again, then finding what changes the table,
+// or naming the top. The setting cannot name a top whose name holds a dot.
 func TestVersionsAdvice(t *testing.T) {
 	t.Parallel()
 
 	b := versionSave{name: declaration.TableName{Schema: "app", Name: "b"}}
 	c := versionSave{name: declaration.TableName{Schema: "shop", Name: "c"}}
 	dot := versionSave{name: declaration.TableName{Schema: "app", Name: "d.e"}}
-	const one = "it reads the tree of table app.b through the table, by its name, for the check of the rows that the plan does not show, " +
-		"and the transaction of the apply or another session can have changed the table or its partitions since the apply began: run the apply again"
-	const several = " through those tables, by their names, for the check of the rows that the plan does not show, " +
-		"and the transaction of the apply or another session can have changed one of the tables or its partitions since the apply began: run the apply again"
-	const setting = " in allow_unplanned_changes of data/kortopi.toml, which leaves its tree out of the check"
+	other := &pgconn.PgError{Code: "42703", Message: "column t.tableoid does not exist"}
+	tempFiles := &pgconn.PgError{Code: "53400", Message: `temporary file size exceeds "temp_file_limit" (256kB)`}
+	disk := &pgconn.PgError{Code: "53100", Message: `could not write to file "base/pgsql_tmp/pgsql_tmp1.0": No space left on device`}
+	memory := &pgconn.PgError{Code: "53200", Message: "out of memory"}
+	locks := &pgconn.PgError{Code: "53200", Message: "out of shared memory", Hint: `You might need to increase "max_locks_per_transaction".`}
+	const changed = ", for the check of the rows that the plan does not show, and the transaction of the apply or another session can have changed "
+	const again = " since the apply began: run the apply again, and make schema changes before an apply, not while it runs; if it stops again, "
+	const find = ", among the triggers, the rules, and the constraint triggers of that table and of others, " +
+		"and the event triggers on DDL commands, which the temporary tables of the apply fire, and change it"
+	const one = "it reads the tree of table app.b through the table, by its name" + changed + "the table or its partitions" + again +
+		"find what changes table app.b or its partitions" + find
+	const several = " through those tables, by their names" + changed + "one of the tables or its partitions" + again
+	const setting = " in allow_unplanned_changes of data/kortopi.toml"
+	const its = ", which leaves its tree out of the check"
+	const those = ", which leaves those trees out of the check"
+	const saved = "it holds a row for each row of the tree of table app.b that the plan does not show, for the check of those rows, " +
+		"so the room that it needs on the server grows with the tree: "
+	const joined = " with the saved rows, a row for each row of the trees that the plan does not show, for the check of those rows, " +
+		"so the room that it needs on the server grows with the trees: raise the limit that the message names"
 	s := &Session{dir: "data"}
 	for _, tt := range []struct {
 		name  string
 		saves []versionSave
+		read  bool
+		err   *pgconn.PgError
 		want  string
 	}{
-		{name: "one save", saves: []versionSave{b}, want: one + ", or name the table" + setting},
+		{name: "the save of a tree", saves: []versionSave{b}, err: other, want: one + ", or name the table" + setting + its},
+		{name: "the read of a tree", saves: []versionSave{b}, read: true, err: other, want: one + ", or name the table" + setting + its},
 		{
-			name: "one save whose name holds a dot", saves: []versionSave{dot},
-			want: "it reads the tree of table app.d.e through the table, by its name, for the check of the rows that the plan does not show, " +
-				"and the transaction of the apply or another session can have changed the table or its partitions since the apply began: run the apply again",
-		},
-		{name: "two saves", saves: []versionSave{b, c}, want: "it reads the trees of the tables app.b and shop.c" + several + ", or name one of them" + setting},
-		{
-			name: "two saves, one of whose names holds a dot", saves: []versionSave{dot, c},
-			want: "it reads the trees of the tables app.d.e and shop.c" + several + ", or name table shop.c" + setting,
+			name: "a tree whose name holds a dot", saves: []versionSave{dot}, err: other,
+			want: "it reads the tree of table app.d.e through the table, by its name" + changed + "the table or its partitions" + again +
+				"find what changes table app.d.e or its partitions" + find,
 		},
 		{
-			name: "three saves, one of whose names holds a dot", saves: []versionSave{b, dot, c},
-			want: "it reads the trees of the tables app.b, app.d.e, and shop.c" + several + ", or name one of the tables app.b and shop.c" + setting,
+			name: "two trees", saves: []versionSave{b, c}, read: true, err: other,
+			want: "it reads the trees of the tables app.b and shop.c" + several + "find what changes one of the tables app.b and shop.c or their partitions" + find +
+				", or name one of them" + setting + its,
+		},
+		{
+			name: "two trees, one of whose names holds a dot", saves: []versionSave{dot, c}, read: true, err: other,
+			want: "it reads the trees of the tables app.d.e and shop.c" + several + "find what changes one of the tables app.d.e and shop.c or their partitions" + find +
+				", or name table shop.c" + setting + its,
+		},
+		{
+			name: "three trees, one of whose names holds a dot", saves: []versionSave{b, dot, c}, read: true, err: other,
+			want: "it reads the trees of the tables app.b, app.d.e, and shop.c" + several +
+				"find what changes one of the tables app.b, app.d.e, and shop.c or their partitions" + find + ", or name one of the tables app.b and shop.c" + setting + its,
+		},
+		{
+			name: "the save of a tree, past temp_file_limit", saves: []versionSave{b}, err: tempFiles,
+			want: saved + "raise the limit that the message names, or name the table" + setting + its,
+		},
+		{
+			name: "the save of a tree, on a full disk", saves: []versionSave{b}, err: disk,
+			want: saved + "free disk space on the server, or name the table" + setting + its,
+		},
+		{
+			name: "the save of a tree, out of memory", saves: []versionSave{b}, err: memory,
+			want: saved + "give the server more memory, or name the table" + setting + its,
+		},
+		{
+			name: "the save of a tree, out of shared memory", saves: []versionSave{b}, err: locks,
+			want: saved + "raise the setting that the hint names, or name the table" + setting + its,
+		},
+		{
+			name: "the read of a tree, past temp_file_limit", saves: []versionSave{b}, read: true, err: tempFiles,
+			want: "it joins the tree of table app.b with the saved rows, a row for each row of the tree that the plan does not show, for the check of those rows, " +
+				"so the room that it needs on the server grows with the tree: raise the limit that the message names, or name the table" + setting + its,
+		},
+		{
+			name: "the read of a tree whose name holds a dot, past temp_file_limit", saves: []versionSave{dot}, read: true, err: tempFiles,
+			want: "it joins the tree of table app.d.e with the saved rows, a row for each row of the tree that the plan does not show, for the check of those rows, " +
+				"so the room that it needs on the server grows with the tree: raise the limit that the message names",
+		},
+		{
+			name: "the read of two trees, past temp_file_limit", saves: []versionSave{b, c}, read: true, err: tempFiles,
+			want: "it joins the trees of the tables app.b and shop.c" + joined + ", or name the tables of the large trees among them" + setting + those,
+		},
+		{
+			name: "the read of two trees, one of whose names holds a dot, past temp_file_limit", saves: []versionSave{dot, c}, read: true, err: tempFiles,
+			want: "it joins the trees of the tables app.d.e and shop.c" + joined + ", or name table shop.c" + setting + " where its tree is large" + its,
+		},
+		{
+			name: "the read of three trees, one of whose names holds a dot, past temp_file_limit", saves: []versionSave{b, dot, c}, read: true, err: tempFiles,
+			want: "it joins the trees of the tables app.b, app.d.e, and shop.c" + joined + ", or name the tables of the large trees among app.b and shop.c" + setting + those,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := s.versionsAdvice(tt.saves); got != tt.want {
+			if got := s.versionsAdvice(tt.saves, tt.read, tt.err); got != tt.want {
 				t.Errorf("versionsAdvice() =\n%s\nwant\n%s", got, tt.want)
 			}
 		})

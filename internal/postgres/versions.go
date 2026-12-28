@@ -401,18 +401,38 @@ func versionsGoneAdvice(gone []versionSave) string {
 		findWhat("renames, moves, or drops one of the tables "+joinAnd(names)+", or renames its schema")
 }
 
-// versionsAdvice returns the advice of an error of the save of the versions
-// of the trees of saves, or of their read (versionsSQL), that has no advice
-// of its own. Each statement reads a tree through its top, by its name, and
-// the transaction of the apply or another session can have changed the top
-// or its partitions since the apply began in a way that the statement does
-// not stand, as where another session attached a foreign table, whose
-// server the statement then reaches, or the transaction put a view under
-// the name of the top. The next apply reads the tree as it is then, and
-// leaves out a tree that holds a foreign table, and naming the top in
+// The SQLSTATE of the errors of a resource of the server: its class, and
+// two of its codes.
+const (
+	insufficientResources = "53"
+	diskFull              = "53100"
+	outOfMemory           = "53200"
+)
+
+// versionsAdvice returns the advice of err, an error of the save of the
+// versions of the trees of saves, or of their read (versionsSQL) where read
+// is true, that has no advice of its own.
+//
+// The save holds a row for each row of a tree that the plan does not show,
+// and the read joins those rows with the tree, so the room that each needs
+// on the server grows with the tree, and an error of a resource of the
+// server (insufficientResources), as where the read writes more temporary
+// files than temp_file_limit allows, comes back in the next apply: the
+// advice says so, and gives the steps that give the statement its room or
+// leave the tree out (resourceAdvice).
+//
+// Any other error names no cause that the apply can tell. Each statement
+// reads a tree through its top, by its name, and the transaction of the
+// apply or another session can have changed the top or its partitions since
+// the apply began in a way that the statement does not stand, as where
+// another session attached a foreign table, whose server the statement then
+// reaches, or the transaction put a view under the name of the top. A
+// change of another session does not come back in the next apply, which
+// reads the tree as it is then, and leaves out a tree that holds a foreign
+// table, and one of the transaction does (ADR-0082). Naming the top in
 // allow_unplanned_changes leaves its tree out of the check, but where the
 // name holds a dot, which the setting cannot name (dotted).
-func (s *Session) versionsAdvice(saves []versionSave) string {
+func (s *Session) versionsAdvice(saves []versionSave, read bool, err *pgconn.PgError) string {
 	names := make([]string, len(saves))
 	var nameable []string
 	for i, v := range saves {
@@ -421,11 +441,17 @@ func (s *Session) versionsAdvice(saves []versionSave) string {
 			nameable = append(nameable, names[i])
 		}
 	}
+	settings := " in " + config.UnplannedKey + " of " + filepath.Join(s.dir, config.FileName)
+	if strings.HasPrefix(err.Code, insufficientResources) {
+		return resourceAdvice(names, nameable, settings, read, err)
+	}
 	advice := "it reads the tree of table " + names[0] + " through the table, by its name, for the check of the rows that the plan does not show, " +
-		"and the transaction of the apply or another session can have changed the table or its partitions since the apply began: run the apply again"
+		"and the transaction of the apply or another session can have changed the table or its partitions since the apply began: " + runAgain +
+		findWhat("changes table "+names[0]+" or its partitions")
 	if len(saves) > 1 {
 		advice = "it reads the trees of the tables " + joinAnd(names) + " through those tables, by their names, for the check of the rows that the plan does not show, " +
-			"and the transaction of the apply or another session can have changed one of the tables or its partitions since the apply began: run the apply again"
+			"and the transaction of the apply or another session can have changed one of the tables or its partitions since the apply began: " + runAgain +
+			findWhat("changes one of the tables "+joinAnd(names)+" or their partitions")
 	}
 	var name string
 	switch {
@@ -440,7 +466,54 @@ func (s *Session) versionsAdvice(saves []versionSave) string {
 	default:
 		name = "one of the tables " + joinAnd(nameable)
 	}
-	return advice + ", or name " + name + " in " + config.UnplannedKey + " of " + filepath.Join(s.dir, config.FileName) + ", which leaves its tree out of the check"
+	return advice + ", or name " + name + settings + ", which leaves its tree out of the check"
+}
+
+// resourceAdvice is the advice of versionsAdvice for err, an error of a
+// resource of the server, of the save of the tree of the table of names, or
+// of the read of the trees of the tables of names where read is true. It
+// says what the statement holds, and gives the step that gives the server
+// what the message of err names: free disk space for a full disk; for a lack
+// of memory, the setting that the hint names, as max_locks_per_transaction
+// for a lack of shared memory, or else more memory; and for any other, the
+// limit that the message names, as temp_file_limit. The last step names in
+// the setting, which settings gives, the tables of nameable, whose names
+// the setting can hold, and of several trees, those of the large ones, which
+// need the room.
+func resourceAdvice(names, nameable []string, settings string, read bool, err *pgconn.PgError) string {
+	var advice string
+	switch {
+	case !read:
+		advice = "it holds a row for each row of the tree of table " + names[0] + " that the plan does not show, for the check of those rows, " +
+			"so the room that it needs on the server grows with the tree"
+	case len(names) == 1:
+		advice = "it joins the tree of table " + names[0] + " with the saved rows, a row for each row of the tree that the plan does not show, " +
+			"for the check of those rows, so the room that it needs on the server grows with the tree"
+	default:
+		advice = "it joins the trees of the tables " + joinAnd(names) + " with the saved rows, a row for each row of the trees that the plan does not show, " +
+			"for the check of those rows, so the room that it needs on the server grows with the trees"
+	}
+	switch {
+	case err.Code == diskFull:
+		advice += ": free disk space on the server"
+	case err.Code == outOfMemory && err.Hint != "":
+		advice += ": raise the setting that the hint names"
+	case err.Code == outOfMemory:
+		advice += ": give the server more memory"
+	default:
+		advice += ": raise the limit that the message names"
+	}
+	switch {
+	case len(nameable) == 0:
+		return advice
+	case len(names) == 1:
+		return advice + ", or name the table" + settings + ", which leaves its tree out of the check"
+	case len(nameable) == 1:
+		return advice + ", or name table " + nameable[0] + settings + " where its tree is large, which leaves its tree out of the check"
+	case len(nameable) == len(names):
+		return advice + ", or name the tables of the large trees among them" + settings + ", which leaves those trees out of the check"
+	}
+	return advice + ", or name the tables of the large trees among " + joinAnd(nameable) + settings + ", which leaves those trees out of the check"
 }
 
 // adviseSave gives failure, the error of a write whose statement that
@@ -454,7 +527,7 @@ func (s *Session) adviseSave(failed string, failure error) {
 	}
 	for _, v := range s.versions {
 		if v.saveWhat() == failed {
-			we.advice = s.versionsAdvice([]versionSave{v})
+			we.advice = s.versionsAdvice([]versionSave{v}, false, we.err)
 			return
 		}
 	}
@@ -475,7 +548,7 @@ func (s *Session) versionsReadAdvice(err *pgconn.PgError) string {
 	case "40001", deadlockDetected, insufficientPrivilege:
 		return adviceFor(err, "", declaration.TableName{})
 	}
-	return s.versionsAdvice(s.versions)
+	return s.versionsAdvice(s.versions, true, err)
 }
 
 // versionsReplacedError is the error of the read of versionsSQL where the

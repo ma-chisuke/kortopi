@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1551,7 +1552,7 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			// One that puts a view under the name of the top makes the read
 			// fail before it compares what the name finds, since a view has
 			// no tableoid: the error says what the read does, and advises
-			// running the apply again.
+			// running the apply again, then finding what changes the table.
 			name: "a row of a declared partition that two keys reach, beside an event trigger that puts a view under the name of the top after the save",
 			schema: twoKeysParts + `CREATE TABLE app.b_old PARTITION OF app.b FOR VALUES IN ('old');
 				INSERT INTO app.b_old VALUES (99, 'old', 'z', 'z', 'n');` +
@@ -1560,7 +1561,9 @@ func TestApplyCountsTheActionsOnUpdate(t *testing.T) {
 			wantErr: "read the rows that the plan does not show and the transaction of the apply wrote: column t.tableoid does not exist: " +
 				"it reads the tree of table app.b through the table, by its name, for the check of the rows that the plan does not show, " +
 				"and the transaction of the apply or another session can have changed the table or its partitions since the apply began: " +
-				"run the apply again, or name the table in allow_unplanned_changes of {settings}, which leaves its tree out of the check",
+				"run the apply again, and make schema changes before an apply, not while it runs; if it stops again, find what changes table app.b or its partitions, " +
+				"among the triggers, the rules, and the constraint triggers of that table and of others, and the event triggers on DDL commands, " +
+				"which the temporary tables of the apply fire, and change it, or name the table in allow_unplanned_changes of {settings}, which leaves its tree out of the check",
 		},
 		actionCase{
 			// Two checked trees: a trigger writes row 99 of app.b in the room
@@ -2974,6 +2977,67 @@ func TestApplyChecksAPartitionThatAnotherSessionAdds(t *testing.T) {
 						t.Errorf("rows after the next apply: %s, want %s", after, want)
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestApplyStopsWhereTheCheckOfTheVersionsLacksRoom runs an apply whose
+// check of the versions (ADR-0090) holds a tree of 200,000 rows that the
+// plan does not show, on a database whose work_mem and temp_file_limit are
+// small: the read of the check writes more temporary files than the limit
+// allows, so the apply stops, and the error says what the read holds and
+// advises raising the limit or naming the table in allow_unplanned_changes.
+// The next apply, with the table named there, leaves the tree out of the
+// check, and commits.
+func TestApplyStopsWhereTheCheckOfTheVersionsLacksRoom(t *testing.T) {
+	const schema = `CREATE SCHEMA app;
+		CREATE TABLE app.a (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+		CREATE TABLE app.b (id int, part text, first text, second text, note text, PRIMARY KEY (id, part)) PARTITION BY LIST (part);
+		CREATE TABLE app.b_one PARTITION OF app.b FOR VALUES IN ('one');
+		CREATE TABLE app.b_two PARTITION OF app.b FOR VALUES IN ('two');
+		ALTER TABLE app.b_one ADD FOREIGN KEY (first) REFERENCES app.a (code) ON UPDATE CASCADE,
+			ADD FOREIGN KEY (second) REFERENCES app.a (code) ON UPDATE CASCADE;
+		INSERT INTO app.a VALUES (1, 'x'), (2, 'z');
+		INSERT INTO app.b VALUES (1, 'one', 'x', 'x', 'n');
+		INSERT INTO app.b SELECT g, 'two', 'z', 'z', 'n' FROM generate_series(1000, 200999) AS g;
+		ANALYZE app.b;
+		DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET work_mem = %L', current_database(), '64kB');
+			EXECUTE format('ALTER DATABASE %I SET temp_file_limit = %L', current_database(), '256kB'); END $$;`
+	const rows = `SELECT string_agg(id || '/' || code, ' ' ORDER BY id) FROM app.a
+		UNION ALL SELECT string_agg(concat_ws('/', id, part, first, second, note), ' ' ORDER BY id) FROM app.b_one
+		UNION ALL SELECT concat_ws('/', count(*), sum(id)) FROM app.b_two`
+	files := map[string]string{"app/a.csv": "id,code\n1,y\n2,z\n", "app/b_one.csv": "id,part,first,second,note\n1,one,y,y,n\n"}
+	for _, srv := range eachServer(t) {
+		t.Run(srv.Name, func(t *testing.T) {
+			db := database(t, srv)
+			db.Exec(t, schema)
+			dir := writeFiles(t, files)
+			decl := &declaration.Declaration{Dir: dir, Tables: []declaration.Table{
+				csvTable("app", "a", "id", "code"), csvTable("app", "b_one", "id", "part", "first", "second", "note"),
+			}}
+			before := fmt.Sprint(db.Query(t, rows))
+			limit := "temp_file_limit"
+			if srv.Major >= 18 {
+				limit = strconv.Quote(limit)
+			}
+			want := "read the rows that the plan does not show and the transaction of the apply wrote: temporary file size exceeds " + limit + " (256kB): " +
+				"it joins the tree of table app.b with the saved rows, a row for each row of the tree that the plan does not show, for the check of those rows, " +
+				"so the room that it needs on the server grows with the tree: raise the limit that the message names, " +
+				"or name the table in allow_unplanned_changes of " + filepath.Join(dir, config.FileName) + ", which leaves its tree out of the check"
+			r, err := applyWith(t, db, decl, nil, apply.Options{MaxDelete: apply.DefaultMaxDelete})
+			if err == nil || err.Error() != want {
+				t.Fatalf("apply = %+v, %v, want the error:\n%s", r, err, want)
+			}
+			if after := fmt.Sprint(db.Query(t, rows)); after != before {
+				t.Errorf("rows after the failed apply: %s, want %s", after, before)
+			}
+			r, err = applyWith(t, db, decl, config.New(nil, declaration.TableName{Schema: "app", Name: "b"}), apply.Options{MaxDelete: apply.DefaultMaxDelete})
+			if err != nil || r.Updated != 1 {
+				t.Fatalf("the apply with app.b in allow_unplanned_changes = %+v, %v, want 1 updated", r, err)
+			}
+			if after, want := fmt.Sprint(db.Query(t, rows)), "[[1/y 2/z] [1/one/y/y/n] [200000/20199900000]]"; after != want {
+				t.Errorf("rows after the apply: %s, want %s", after, want)
 			}
 		})
 	}
