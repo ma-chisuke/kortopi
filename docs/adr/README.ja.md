@@ -96,5 +96,6 @@
 | [ADR-0088](ADR-0088-count-the-allowance-of-the-actions-on-update-by-the-rows-that-the-writes-of-the-apply-wrote.ja.md) | `ON UPDATE` の動作の許容分を、apply の書き込みが書いた行で数える | accepted | 2026-12-22 |
 | [ADR-0089](ADR-0089-count-one-action-on-update-for-a-row-that-the-order-gives-nothing-and-that-was-written-before-the-update-of-the-apply.ja.md) | 更新の順番が何も与えず、apply の更新より前に書かれた行に、`ON UPDATE` の動作を1つ数える | accepted | 2026-12-24 |
 | [ADR-0090](ADR-0090-check-the-versions-of-the-rows-that-the-plan-does-not-show-where-the-allowance-leaves-room.ja.md) | 許容分が余地を残すところでは、計画が示さない行の行バージョンを確かめる | accepted | 2026-12-28 |
+| [ADR-0091](ADR-0091-save-the-rows-of-the-declared-tables-alone-and-find-them-by-their-place.ja.md) | 宣言したテーブルの行だけを控え、場所で見つける | accepted | 2026-12-28 |
 
-<!-- i18n-source: README.md sha256:e2a43db61bc69eaf91f0ff231a55634a9295b4ec89acc477045d223fa4700602 -->
+<!-- i18n-source: README.md sha256:1c83f2074cea9140f0eb1d82f005ac4a020903f7361e3b17366e2e0ad1c746cf -->
