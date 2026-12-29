@@ -78,15 +78,21 @@ func (s *Session) PrepareWrites(ctx context.Context, deletes bool) (err error) {
 //
 // The bounds leave room where an action that the allowance counts did not
 // write its row, so a tree within them is checked once more, in the same
-// round trip (ADR-0090): the first write saved the versions of the rows of
-// the tree that the plan does not show, with the file node of each of its
-// relations and the updates and deletions counted before the save
-// (versionSave), and the read after the writes (versionsSQL) finds the
-// saved rows that the transaction deleted or updated, the relations that it
-// rewrote, and the writes before the save. A tree that shows any of them
-// gets a line of its own in the error. A tree that the settings name, whose
-// top the role may not read whole, or that holds a foreign table is not
-// checked so.
+// round trip (ADR-0090, ADR-0091): the first write saved the versions of the
+// rows of the roots of the tree, its declared tables that the role may read
+// whole, that the plan does not show, with the file node of each relation of
+// the tree and the updates and deletions counted in the roots and their
+// partitions before the save (versionSave), and the read after the writes
+// (versionsSQL) finds the saved rows that the transaction deleted or
+// updated, the relations that it rewrote, and the writes before the save.
+// The rest of the tree, where the plan shows no row, is held to no update
+// and no deletion in its counts. A tree that shows any of them gets a line
+// of its own in the error. A tree that the settings name, or with a
+// declared table whose rows the plan writes and that the role may not read
+// whole, is not checked so, and neither is one whose top the role may not
+// read whole, or that holds a foreign table, where the effect of the
+// deletions reaches the tree outside the roots, which makes the top the one
+// root.
 //
 // A table of unplanned, which the settings name in allow_unplanned_changes,
 // may show more deletions and updates than the plan, and any insertions,
@@ -449,11 +455,16 @@ func (c *countCheck) run(ctx context.Context, tables []apply.TableWrites) (apply
 		}
 		// A checked tree within its bounds whose transaction wrote rows that
 		// the plan does not show, as in the room that the allowance of the
-		// actions ON UPDATE gives (ADR-0090).
-		if v, ok := c.versions[top]; ok && !isNamed && v.fails() {
-			l.versions = &v
-			lines = append(lines, l)
-			continue
+		// actions ON UPDATE gives (ADR-0090), or whose counts show an update
+		// or a deletion outside its scanned part, where the plan shows no row
+		// (ADR-0091).
+		if v, ok := c.versions[top]; ok && !isNamed {
+			v.outside = c.outside(top, v.scanned)
+			if v.fails() {
+				l.versions = &v
+				lines = append(lines, l)
+				continue
+			}
 		}
 		if set {
 			out.Unplanned = append(out.Unplanned, apply.Unplanned{Table: names[top], Deleted: int(w.deleted), Inserted: int(w.inserted), Updates: int(w.updated), SetBack: true})
@@ -523,6 +534,32 @@ func (c *countCheck) sinceStart(rel uint32) written {
 	}
 	w := n.since(c.s.writtenStart[rel].written)
 	return written{deleted: max(w.deleted, 0), updated: max(w.updated, 0), inserted: max(w.inserted, 0)}
+}
+
+// outside returns what the database counted since the beginning of the
+// transaction in each relation of the tree of top that is not in scanned,
+// the scanned part of the check of the versions, and that shows updates or
+// deletions, in the order of their names (ADR-0091). The plan shows no row
+// of such a relation: the declared tables of the tree that the plan writes
+// are in the scanned part, and so is every relation that the effect of the
+// deletions reaches (versionRoots). The counts follow the newest catalogs,
+// so a partition that another session attached outside the scanned part
+// after the snapshot has its counts in the tree, and a write that a
+// subtransaction rolled back counts too.
+func (c *countCheck) outside(top uint32, scanned map[uint32]bool) []outsideCount {
+	var out []outsideCount
+	for rel, n := range c.now {
+		if n.top != top || scanned[rel] {
+			continue
+		}
+		if w := c.sinceStart(rel); w.updated > 0 || w.deleted > 0 {
+			out = append(out, outsideCount{name: n.name, updated: w.updated, deleted: w.deleted})
+		}
+	}
+	slices.SortFunc(out, func(a, b outsideCount) int {
+		return cmp.Or(cmp.Compare(a.name.Schema, b.name.Schema), cmp.Compare(a.name.Name, b.name.Name))
+	})
+	return out
 }
 
 // boundLine is what the counts of one tree showed against its bound.
@@ -606,11 +643,19 @@ func (l boundLine) letThrough() bool {
 }
 
 // writtenByKeys reports whether the line of the versions counts rows that
-// the transaction wrote, which an action ON UPDATE can have written, rather
-// than writes before the first write of the apply, a change of the
-// partitions, or a rewrite.
+// the transaction wrote, or writes outside the scanned part, which an action
+// ON UPDATE can have made, rather than writes before the first write of the
+// apply, a change of the partitions, or a rewrite.
 func (l boundLine) writtenByKeys() bool {
-	return l.versionsKind() == versionsRows && len(l.b.keys) > 0
+	return l.beyondPlan() && len(l.b.keys) > 0
+}
+
+// beyondPlan reports whether the line of the versions counts writes of rows
+// that the plan does not show: saved rows that the transaction wrote, or
+// updates and deletions outside the scanned part.
+func (l boundLine) beyondPlan() bool {
+	kind := l.versionsKind()
+	return kind == versionsRows || kind == versionsOutside
 }
 
 // versionsKind returns the kind of the line of the versions, or 0 for a line
@@ -764,29 +809,30 @@ func (l boundLine) text(settingsFile string) string {
 const attachedWhat = " during or after the first write of the apply"
 
 // versionsText returns the line of the error for l, a line of the versions
-// of the rows that the plan does not show (ADR-0090): what the transaction
-// wrote before the first write of the apply, where the database counted
-// such writes; a change of the partitions of the tree after the first
-// write; a rewrite of the table or of a partition of it after the first
-// write; the rows that the plan does not show that the transaction deleted
-// or updated, with the counts of the updates and their bounds, within which
-// they fell; or a partition that another session attached to the tree, or
-// created in it, after the statement before the save listed the partitions,
-// in the round trip of the first write.
+// of the rows that the plan does not show (ADR-0090, ADR-0091): what the
+// transaction wrote in the scanned part before the first write of the apply,
+// where the database counted such writes; a change of the partitions of the
+// tree after the first write; a rewrite of the table or of a partition of it
+// after the first write; the rows that the plan does not show that the
+// transaction deleted or updated, with the counts of the updates and their
+// bounds, within which they fell; the updates and the deletions that the
+// database counted outside the scanned part, where the plan shows no row,
+// by relation, with the same counts and bounds; or a partition that another
+// session attached below a partitioned root, after the statement before the
+// save listed the partitions, in the round trip of the first write.
 //
 // The line of another session says that it attached or created the
 // partition during or after the first write. ATTACH PARTITION takes SHARE
-// UPDATE EXCLUSIVE on the partitioned table, which the locks of the save do
-// not hold off where the tree has no default partition, and CREATE TABLE ...
-// PARTITION OF takes ACCESS EXCLUSIVE on it, which comes in between the
-// statement before the save, which locks the partitions that it lists and
-// not the top, and the save, whose scan holds ACCESS SHARE on the top until
-// the commit. A partition that comes in between the two statements is one
-// that neither list of the save holds, though the scan of the save may have
-// read its rows, so the line says no more than that the apply cannot tell
-// whether its transaction changed them. A partition that another session
-// attached or created before the statement before the save is one that the
-// save holds.
+// UPDATE EXCLUSIVE on the partitioned table, which the locks of the plan do
+// not hold off where the tree has no default partition. CREATE TABLE ...
+// PARTITION OF takes ACCESS EXCLUSIVE on it, which the plan holds off below
+// a partitioned root, whose rows it read, but the words of the line stay
+// those of ADR-0090. A partition that comes in between the statement before
+// the save and the save is one that neither list of the save holds, though
+// the scan of the save may have read its rows, so the line says no more than
+// that the apply cannot tell whether its transaction changed them. A
+// partition that another session attached before the statement before the
+// save is one that the save holds.
 func (l boundLine) versionsText() string {
 	v := l.versions
 	line := "table " + l.name.String() + ": "
@@ -829,8 +875,32 @@ func (l boundLine) versionsText() string {
 	if l.b.least == l.b.most {
 		bound = fmt.Sprintf("and the plan has %d", l.b.least)
 	}
-	return line + "the transaction of the apply deleted or updated " + counted(v.written, "row", "rows") + " that the plan does not show, within " + within +
-		": the database counted " + counted(l.updates, noun, nouns) + ", " + bound
+	tail := ", within " + within + ": the database counted " + counted(l.updates, noun, nouns) + ", " + bound
+	if v.kind() == versionsOutside {
+		return line + "the database counted " + outsidePhrase(v.outside) + " in the transaction of the apply, where the plan shows no row" + tail
+	}
+	return line + "the transaction of the apply deleted or updated " + counted(v.written, "row", "rows") + " that the plan does not show" + tail
+}
+
+// outsidePhrase names the counts of each relation of outside, as in "1
+// update in partition app.b_two", and, for several, "1 deletion in
+// partition app.b_three, and 1 update in partition app.b_two".
+func outsidePhrase(outside []outsideCount) string {
+	parts := make([]string, len(outside))
+	for i, o := range outside {
+		var counts []string
+		if o.updated > 0 {
+			counts = append(counts, counted(o.updated, "update", "updates"))
+		}
+		if o.deleted > 0 {
+			counts = append(counts, counted(o.deleted, "deletion", "deletions"))
+		}
+		parts[i] = strings.Join(counts, " and ") + " in partition " + o.name.String()
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	return strings.Join(parts[:len(parts)-1], ", ") + ", and " + parts[len(parts)-1]
 }
 
 // keysPhrase names the foreign keys of keys with their actions, as in
@@ -873,7 +943,7 @@ func (c *countCheck) boundsError(lines []boundLine) error {
 		if l.letThrough() {
 			through = append(through, strconv.Quote(l.name.String()))
 		}
-		beyond = beyond || l.moreDeletions || l.moreUpdates || kind == versionsRows
+		beyond = beyond || l.moreDeletions || l.moreUpdates || l.beyondPlan()
 		if kind == versionsEarly || kind == versionsPartitions || kind == versionsRewrite {
 			unclear++
 		}

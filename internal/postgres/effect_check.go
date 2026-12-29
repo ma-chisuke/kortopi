@@ -112,10 +112,10 @@ const deferredWhat = "run the constraints deferred to the commit"
 // ON UPDATE reach give the bounds of the counts, by declared table, where
 // the first write recorded them (allowanceSQL, ADR-0088), and what the saves
 // of the versions of the rows that the plan does not show found, by tree,
-// where the first write saved them (versionsSQL, ADR-0090): a name of a top
-// that finds another table than the top stops the apply there, as a read
-// that finds no table by that name does, and an error of that read gets the
-// advice of versionsReadAdvice.
+// where the first write saved them (versionsSQL, ADR-0090, ADR-0091): a
+// name of a root that finds another table than the root stops the apply
+// there, as a read that finds no table by that name does, and an error of
+// that read gets the advice of versionsReadAdvice.
 func (s *Session) runDeferred(ctx context.Context, count bool) (afterWrites, error) {
 	var after []batchStatement
 	var reading countsReading
@@ -129,6 +129,11 @@ func (s *Session) runDeferred(ctx context.Context, count bool) (afterWrites, err
 	versions := versionsReading{saves: s.versions}
 	if len(s.versions) > 0 {
 		after = append(after, batchStatement{what: versionsWhat, sql: s.versionsSQL(), read: versions.read})
+	}
+	if s.beforeDeferred != nil {
+		if err := s.beforeDeferred(ctx, s.tx); err != nil {
+			return afterWrites{}, err
+		}
 	}
 	_, _, failed, _, err := s.execWrite(ctx, nil, batchStatement{what: deferredWhat, sql: "SET CONSTRAINTS ALL IMMEDIATE"}, after...)
 	if err == nil {

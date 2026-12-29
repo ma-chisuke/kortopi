@@ -115,6 +115,12 @@ type Options struct {
 // writes it. row_security is off, so that a policy of row-level security
 // makes a query fail instead of hiding rows from it.
 //
+// enable_tidscan changes no value and no row, but whether the planner may
+// find a row by its ctid: the read of the check of the versions finds each
+// saved row of a table so, and without a TID scan it would scan the table
+// for each saved row, in time that grows with the square of its rows, while
+// the apply holds its locks (versionsSQL, ADR-0091).
+//
 // The pinned values are for reading and comparing. The statements of an
 // apply that write rows of the tables run with the values that the session
 // had before kortopi pinned them, all but client_encoding (ADR-0037).
@@ -135,6 +141,7 @@ var settings = [...][2]string{
 	// (ADR-0037).
 	{"array_nulls", "on"},
 	{"timezone_abbreviations", "Default"},
+	{"enable_tidscan", "on"},
 }
 
 // applicationName names kortopi to the server, unless the environment names
@@ -378,6 +385,11 @@ type Session struct {
 	// the stored rows that the declaration lacks, before the count, so that
 	// a test can make PostgreSQL end the count (countUndeclared).
 	beforeCount func(ctx context.Context, tx pgx.Tx) error
+	// beforeDeferred, when it is not nil, runs right before the batch of
+	// runDeferred, in the pinned settings, in which the reads of that batch
+	// run too, so that a test can read the plan of the read of the versions
+	// of the rows that the plan does not show (versionsSQL).
+	beforeDeferred func(ctx context.Context, tx pgx.Tx) error
 	// sequenceHook, when it is set, runs in the savepoint of each statement
 	// on a sequence, right before the statement, with the name of its step
 	// (onSequence), for the tests of a statement that PostgreSQL ends or

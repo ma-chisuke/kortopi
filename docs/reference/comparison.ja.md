@@ -44,6 +44,7 @@ kortopi は、ファイルのテキストをデータベースと比べること
 | `array_nulls` | `on` | 配列の `{NULL}` は、テキスト `NULL` ではなく NULL の要素である。 |
 | `timezone_abbreviations` | `Default` | 値の中のタイムゾーンの略称、たとえば `EST` は、PostgreSQL の略称の組 `Default` で読む。そこでは `EST` は UTC より5時間遅れている。 |
 
+計画と apply は `enable_tidscan` も on に固定する。これは値を何も変えない。apply の行バージョンの検査は、データベースの設定によらず、これを使って行を場所で見つける（[kortopi apply](apply.ja.md#トランザクションの数)）。
 apply も、これらの設定で読み、比べる。ただし、行は kortopi が固定する前にセッションが持っていた設定で書く。そのため、テーブルの既定値とトリガーは、アプリケーションの設定を見る（[kortopi apply](apply.ja.md#書き込みの設定)）。
 [kortopi export](export.ja.md) も、これらの設定で値を書く。そのため、計画はそのファイルを同じ値として読み戻す。
 SQL として出力した計画は、設定の違うセッションでも同じに読めるように各値を書く（[スクリプトの値](plan.ja.md#スクリプトの値)）。
@@ -207,4 +208,4 @@ PostgreSQL が行を読み込むとき、どの値も列に合う必要がある
 
 これらの決まりの理由は、[ADR-0009](../adr/ADR-0009-let-postgresql-interpret-declared-values.ja.md)・[ADR-0023](../adr/ADR-0023-compare-values-with-the-equality-of-their-type-in-pinned-settings.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0040](../adr/ADR-0040-compare-an-interval-by-its-months-days-and-time.ja.md) にある。
 
-<!-- i18n-source: comparison.md sha256:870fa956a3b424587214e92f04a62af37e146a481fffb53b5f1b0f0a294087c1 -->
+<!-- i18n-source: comparison.md sha256:1adcdab4b8fb869e5cae753a0d73176d3f89036c4395cc748b599841fd7dbef3 -->
