@@ -973,6 +973,13 @@ An apply can commit these with exit status 0.
 The checks after the deletions stop some of them, where they touch a relation that the deletions can reach or a declared table ([The guards on deletions](#the-guards-on-deletions)). They are no part of the guarantee: what gets through them is a known limit, below, and not a defect.
 So a `TRUNCATE` in a trigger of a deletion can stop an apply where the same `TRUNCATE` in a trigger of an insert commits.
 
+The second sentence is about the numbers that the database counts, and nothing wider (ADR-0092).
+It does not say which rows, or which columns of a row, the writes within the bounds wrote. A deletion or an update of a row that the plan does not show commits where the counts hold it within their bounds, as where an action `ON UPDATE` leaves room, and so does a write that the database does not count.
+The check of the versions of the rows that the plan does not show stops such a write where it sees it ([The counts of the transaction](#the-counts-of-the-transaction)). It is no part of the guarantee either: what gets through it is a known limit, below, and not a defect.
+
+An apply that does what its plan shows must commit: one whose rows are as its output announced, and whose transaction made no deletion and no update but those of the plan and those that the foreign keys make with them.
+Where such an apply stops on a bound of the counts, fails in a statement of a check on a limit of the server for the rows that the plan does not show, or waits for a lock that a check alone takes on a relation that its plan does not reach, that is a defect. Report it.
+
 A plan, and the plan that an apply prints before its writes, name the triggers, the rules, and the event triggers that the run can fire ([kortopi plan](plan.md#the-triggers-that-a-run-can-fire)).
 The plan does not show what they do. Read the functions of the triggers that it names: they are where to look for what no check sees.
 
