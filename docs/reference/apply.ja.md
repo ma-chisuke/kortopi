@@ -1034,6 +1034,13 @@ apply はこれらを終了コード 0 でコミットしうる。
 削除のあとの検査は、これらのうち、削除が着きうるリレーションか宣言したテーブルに触れるものの一部を止める（[削除の安全策](#削除の安全策)）。ただし、これらは保証の一部ではない。これらの検査を通るものは、下の分かっている制限であって、不具合ではない。
 そのため、削除のトリガーの `TRUNCATE` は apply を止めうるが、挿入のトリガーの同じ `TRUNCATE` はコミットされる。
 
+2つ目の文は、データベースが数える数についての文であり、それより広いことは述べない（ADR-0092）。
+この文は、範囲の中の書き込みがどの行を書いたか、行のどの列を書いたかを述べない。計画が示さない行の削除や更新は、数が範囲の中に収めるところではコミットする。`ON UPDATE` の動作が余地を残すところがそうである。データベースが数えない書き込みもコミットする。
+計画が示さない行の行バージョンの検査は、そうした書き込みを、見えるところでは止める（[トランザクションの数](#トランザクションの数)）。この検査も保証の一部ではない。この検査を通るものは、下の分かっている制限であって、不具合ではない。
+
+計画どおりに書いた apply は、コミットしなければならない。行が出力の告げたとおりであり、トランザクションが、計画の削除と更新、それに伴って外部キーがする削除と更新のほかに、削除も更新もしていない apply である。
+そうした apply が次のどれかになれば、不具合である。数の範囲で止まる。計画が示さない行のために、検査の文がサーバーの上限で失敗する。検査だけが取るロックを、計画の着かないリレーションで待つ。そのときは報告してほしい。
+
 計画と、apply が書き込みの前に出す計画は、実行が発火させうるトリガー・ルール・イベントトリガーを名前で挙げる（[kortopi plan](plan.ja.md#実行が発火させうるトリガー)）。
 計画は、それらがすることを示さない。計画が挙げるトリガーの関数を読む。どの検査にも見えないことは、そこで探す。
 
@@ -2021,4 +2028,4 @@ kortopi: an apply needs session_replication_role = origin, but the session has "
 
 この振る舞いの理由は、[ADR-0017](../adr/ADR-0017-apply-in-one-transaction-in-foreign-key-order.ja.md)・[ADR-0018](../adr/ADR-0018-guard-deletions.ja.md)・[ADR-0026](../adr/ADR-0026-run-an-apply-in-one-snapshot-under-a-lock-of-the-transaction.ja.md)・[ADR-0027](../adr/ADR-0027-allow-deletions-with-a-flag-and-a-limit-of-the-run.ja.md)・[ADR-0037](../adr/ADR-0037-write-with-the-settings-of-the-session-and-decide-in-the-pinned-settings.ja.md)・[ADR-0038](../adr/ADR-0038-stop-on-a-rule-of-a-table-that-an-apply-would-write-through.ja.md)・[ADR-0039](../adr/ADR-0039-plan-and-guard-the-whole-effect-of-deletions.ja.md) にある。そのあとの決定は、[ADR-0042](../adr/ADR-0042-compare-every-declared-table-again-before-the-commit-of-an-apply.ja.md)・[ADR-0043](../adr/ADR-0043-cancel-the-statement-of-an-interrupted-run-and-give-up-a-commit-only-on-a-second-interrupt.ja.md)・[ADR-0044](../adr/ADR-0044-set-the-lock-timeout-of-a-run-with-a-flag-local-to-each-transaction.ja.md)・[ADR-0049](../adr/ADR-0049-leave-foreign-keys-not-enforced-out-of-the-order-of-an-apply.ja.md)・[ADR-0050](../adr/ADR-0050-sum-up-the-levels-that-repeat-a-foreign-key-in-one-line-of-the-plan.ja.md)・[ADR-0051](../adr/ADR-0051-let-the-settings-name-the-tables-that-the-deletions-of-an-apply-may-change-beyond-its-plan.ja.md)・[ADR-0053](../adr/ADR-0053-stop-an-apply-on-insertions-into-the-tables-that-its-deletions-reach.ja.md)・[ADR-0054](../adr/ADR-0054-order-a-declared-partition-by-the-foreign-keys-of-its-tree.ja.md)・[ADR-0063](../adr/ADR-0063-stop-an-apply-whose-transaction-changes-or-locks-a-relation-that-its-deletions-can-reach.ja.md)・[ADR-0068](../adr/ADR-0068-report-a-crash-with-status-1-and-its-outcome-and-end-the-others-with-sigabrt-and-no-core-file.ja.md)・[ADR-0069](../adr/ADR-0069-ask-the-server-what-became-of-a-commit-that-got-an-error-and-name-its-session-and-transaction.ja.md) にある。[ADR-0084](../adr/ADR-0084-check-the-counts-of-the-deletions-and-the-updates-in-every-apply-that-writes.ja.md) もそのあとの決定である。
 
-<!-- i18n-source: apply.md sha256:0274f89959d8a569ec1bdd5129dd670fb07f606100855561cf0f858d784e6ddc -->
+<!-- i18n-source: apply.md sha256:65cad40b31962c94fbbcb604324548a2c5afcb22f1d77e0cc0f0eae70555c29f -->
